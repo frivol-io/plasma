@@ -27,6 +27,14 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+/// A value that an `Apply` computes from its left row. `id` must differ from those of the `Apply` nodes
+/// around it.
+@derive(Eq)
+pub struct ApplyParam {
+    pub id: u64,
+    pub value: BoundExpr,
+}
+
 /// What a node does with its inputs. Expressions refer to the input's columns by position; in a join's
 /// condition the right input's columns follow the left's.
 @derive(Eq)
@@ -44,6 +52,10 @@ pub enum Operation {
     Aggregate { groups: Vec<NamedExpr>, aggregates: Vec<NamedExpr> },
     /// Without a condition every pair of rows matches; an inner join is then a cross join.
     Join { kind: JoinKind, condition: Option<BoundExpr> },
+    /// Runs the right input for each left row, with the outer columns set to `params`, and joins its rows
+    /// to that row. `kind` is `Semi`, `Anti` or `Single`. For `Single` the condition reads only the left
+    /// row, and the right input does not run if it is not true. The optimizer replaces this with joins.
+    Apply { kind: JoinKind, params: Vec<ApplyParam>, condition: Option<BoundExpr> },
     Sort { keys: Vec<SortKey> },
     /// Skips `offset` rows, then returns at most `count`, or all of them.
     Limit { count: Option<u64>, offset: u64 },
@@ -69,6 +81,34 @@ pub fn Plan.inputs(p: Plan) -> [Plan] {
 
 pub fn Plan.schema(p: Plan) -> view Schema {
     p.schema
+}
+
+/// Visits the expressions of this node, but not of its inputs.
+pub fn Plan.each_expr(p: Plan, visit: BoundExpr -> ()) {
+    match p.op {
+        .Scan { .. } | .Limit { .. } | .Union => {},
+        .Values { rows, .. } => {
+            for row in rows { for e in row { visit(e) } }
+        },
+        .Filter { condition } => visit(condition),
+        .Project { exprs } => {
+            for item in exprs { visit(item.expr) }
+        },
+        .Aggregate { groups, aggregates } => {
+            for item in groups { visit(item.expr) }
+            for item in aggregates { visit(item.expr) }
+        },
+        .Join { condition, .. } => {
+            if condition is .Some(e) { visit(e) }
+        },
+        .Apply { params, condition, .. } => {
+            for param in params { visit(param.value) }
+            if condition is .Some(e) { visit(e) }
+        },
+        .Sort { keys } => {
+            for key in keys { visit(key.expr) }
+        },
+    }
 }
 
 pub fn Plan.into_parts(move p: Plan) -> (Operation, Vec<Plan>) {
@@ -146,6 +186,11 @@ pub fn Plan.join(move left: Plan, move right: Plan, kind: JoinKind, move conditi
     Plan.from_parts(.Join { kind, condition }, [move left, move right])?
 }
 
+/// Joins the rows of a subquery, whose outer columns are `params`, to each row of `left`.
+pub fn Plan.apply(move left: Plan, move right: Plan, kind: JoinKind, move params: Vec<ApplyParam>, move condition: Option<BoundExpr>) -> Plan fails { plasma.types.TypeError } {
+    Plan.from_parts(.Apply { kind, params, condition }, [move left, move right])?
+}
+
 pub fn Plan.sort(move input: Plan, move keys: Vec<SortKey>) -> Plan fails { plasma.types.TypeError } {
     Plan.from_parts(.Sort { keys }, [move input])?
 }
@@ -164,7 +209,7 @@ pub fn Plan.union(move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError
 pub fn Plan.from_parts(move op: Operation, move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
     let arity: u64 = match op {
         .Scan { .. } | .Values { .. } => 0,
-        .Join { .. } => 2,
+        .Join { .. } | .Apply { .. } => 2,
         .Union => std.num.max(inputs.len(), 1),
         _ => 1,
     }
@@ -193,7 +238,24 @@ pub fn Plan.from_parts(move op: Operation, move inputs: Vec<Plan>) -> Plan fails
             plan_node(.Project { exprs }, move inputs, move fields)
         },
         .Aggregate { groups, aggregates } => aggregate_node(move groups, move aggregates, move inputs)?,
-        .Join { kind, condition } => join_node(kind, move condition, move inputs)?,
+        .Join { kind, condition } => {
+            let (on, fields) = join_parts(kind, move condition, inputs)?
+            plan_node(.Join { kind, condition: move on }, move inputs, move fields)
+        },
+        .Apply { kind, params, condition } => {
+            let checked = Vec.with_capacity<ApplyParam>(params.len())
+            for param in move params {
+                let ApplyParam { id, value } = move param
+                checked.push(ApplyParam { id, value: row_expr(move value, inputs[0].schema.fields, "a subquery's parameter")? })
+            }
+            let width = inputs[0].schema.len()
+            let reads_right = condition is .Some(c) && contains(c, { n => n.op is .Column(own) && !own.outer && own.index >= width })
+            if !(kind is .Semi | .Anti | .Single) || (kind == .Single && reads_right) {
+                fail plasma.types.TypeError { message: "an Apply is semi, anti or single, and a single one has a condition on the left row; join the inputs instead" }
+            }
+            let (on, fields) = join_parts(kind, move condition, inputs)?
+            plan_node(.Apply { kind, params: move checked, condition: move on }, move inputs, move fields)
+        },
         .Sort { keys } => {
             if keys.is_empty() {
                 fail plasma.types.TypeError { message: "ORDER BY needs at least one key; leave out the sort instead" }
@@ -298,7 +360,7 @@ priv fn aggregate_node(move groups: Vec<NamedExpr>, move aggregates: Vec<NamedEx
     plan_node(.Aggregate { groups: move keys, aggregates: move checked }, move inputs, move fields)
 }
 
-priv fn join_node(kind: JoinKind, move on: Option<BoundExpr>, move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
+priv fn join_parts(kind: JoinKind, move on: Option<BoundExpr>, inputs: [Plan]) -> (Option<BoundExpr>, Vec<Field>) fails { plasma.types.TypeError } {
     let both = inputs[0].schema.fields.clone()
     both.append_move(inputs[1].schema.fields.clone())
     let checked: Option<BoundExpr> = .None
@@ -314,7 +376,7 @@ priv fn join_node(kind: JoinKind, move on: Option<BoundExpr>, move inputs: Vec<P
         .Full => as_nullable(both),
         .Semi | .Anti => left.clone(),
     }
-    plan_node(.Join { kind, condition: move checked }, move inputs, move fields)
+    (move checked, move fields)
 }
 
 priv fn joined(move left: Vec<Field>, move right: Vec<Field>) -> Vec<Field> {

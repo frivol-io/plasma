@@ -1,0 +1,670 @@
+namespace plasma.optimizer
+
+// Some subqueries need a copy of the plan that they depend on. Without a limit, subqueries in a row could
+// double the plan each time.
+priv const MAX_COPIED_NODES: u64 = 20000
+
+// Something about the query that cannot become a join yet.
+priv struct Refused {
+    message: str,
+}
+
+// The row that a subquery depends on.
+priv struct Outer {
+    left: plasma.plan.Plan,
+    guard: Option<plasma.plan.BoundExpr>,
+    ids: Vec<u64>,
+    values: Vec<plasma.plan.BoundExpr>,
+    // The distinct parameters of all left rows, once something needs them. Then `keys` are its columns:
+    // the parameters, and the text of floating-point ones, because 0.0 and -0.0 are not distinct.
+    asked: Option<plasma.plan.Plan>,
+    keys: Vec<plasma.plan.BoundExpr>,
+    copied: u64,
+}
+
+// A subquery that no longer depends on its parameters, except that a row belongs to a left row only if
+// `parts` are true. `columns` says where the original columns are. Without parts nothing has moved.
+priv struct Pulled {
+    plan: plasma.plan.Plan,
+    columns: Vec<u64>,
+    parts: Vec<plasma.plan.BoundExpr>,
+    // Where the columns of `Outer.asked` are. If set, each row is there because of a left row, so that
+    // computing something for it raises no error that the query would not have raised.
+    asked: Option<Vec<u64>>,
+}
+
+/// Replaces each `Apply` with joins, so that a subquery runs once instead of once for each row.
+priv fn decorrelate(move plan: plasma.plan.Plan, mut copied: u64) -> plasma.plan.Plan fails { plasma.types.TypeError, Refused } {
+    plasma.plan.rewrite(move plan) { move n =>
+        if !(n.op() is .Apply { .. }) { return move n }
+        let (op, inputs) = n.into_parts()
+        let right = taken(mut inputs, 1)?
+        let left = taken(mut inputs, 0)?
+        match move op {
+            .Apply { kind, params, condition } => joined(move left, move right, kind, move params, move condition, mut copied)?,
+            _ => fail plasma.types.TypeError { message: "expected a subquery" },
+        }
+    }?
+}
+
+priv fn joined(move left: plasma.plan.Plan, move right: plasma.plan.Plan, kind: plasma.plan.JoinKind, move params: Vec<plasma.plan.ApplyParam>, move condition: Option<plasma.plan.BoundExpr>, mut copied: u64) -> plasma.plan.Plan fails { plasma.types.TypeError, Refused } {
+    let ids = used_params(right, [p.id for p in params])
+    let (depends, risky) = (false, false)
+    plasma.plan.walk(right) { n =>
+        n.each_expr { e =>
+            if !depends_on(e, ids) { return () }
+            depends = true
+            risky = risky || may_fail(e)
+        }
+        if depends && risky { .Stop } else { .Continue }
+    }
+    if !depends {
+        let plain = if kind == .Single && condition.is_none() && has_one_row(right, false) { plasma.plan.JoinKind.Inner } else { kind }
+        return plasma.plan.Plan.join(move left, move right, plain, move condition)?
+    }
+    let guard: Option<plasma.plan.BoundExpr> = if kind == .Single { condition.clone() } else { .None }
+    let values = Vec.with_capacity<plasma.plan.BoundExpr>(params.len())
+    for p in move params {
+        let plasma.plan.ApplyParam { id, value } = move p
+        if position(ids, id).is_none() { continue }
+        let guarded = guard.is_some() && (risky || may_fail(value))
+        values.push(if guarded { only_if(guard, move value)? } else { move value })
+    }
+    let outer = Outer { left, guard, ids, values, asked: .None, keys: [], copied }
+    let out = if kind == .Single && has_one_row(right, true) {
+        value_joined(move right, mut outer)?
+    } else {
+        rows_joined(move right, kind, move condition, mut outer)?
+    }
+    copied = outer.copied
+    out
+}
+
+priv fn used_params(right: plasma.plan.Plan, ids: [u64]) -> Vec<u64> {
+    let used: Vec<bool> = Vec.filled(ids.len(), false)
+    plasma.plan.walk(right) { n =>
+        n.each_expr { e =>
+            plasma.plan.walk(e) { part =>
+                if part.op() is .Column(c) && c.outer && position(ids, c.index) is .Some(at) { used[at] = true }
+                .Continue
+            }
+        }
+        .Continue
+    }
+    [ids[i] for i in 0..ids.len() if used[i]]
+}
+
+priv fn rows_joined(move right: plasma.plan.Plan, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, mut outer: Outer) -> plasma.plan.Plan fails { plasma.types.TypeError, Refused } {
+    let width = outer.left.schema().len()
+    let p = pulled(move right, mut outer)?
+    if kind != .Single && condition is .Some(c) && may_fail(c) { p = asked_for(move p, mut outer)? }
+    let Pulled { plan, columns, parts, .. } = move p
+    let on: Vec<plasma.plan.BoundExpr> = []
+    if move condition is .Some(c) { on.push(moved_to(move c) { i => if i < width { i } else { columns[i - width] + width } }?) }
+    on.append_move(on_left(move parts, outer)?)
+    let out = plasma.plan.Plan.join(outer.left.clone(), move plan, kind, all_of(move on)?)?
+    if kind != .Single { return out }
+    let kept = [i for i in 0..width]
+    for c in columns { kept.push(c + width) }
+    only_columns(move out, kept)?
+}
+
+// A subquery that computes one row from an aggregate or from nothing. A left row without matching rows
+// needs that row too, with a count of 0, so what is above the aggregate is computed after the join.
+priv fn value_joined(move right: plasma.plan.Plan, mut outer: Outer) -> plasma.plan.Plan fails { plasma.types.TypeError, Refused } {
+    let width = outer.left.schema().len()
+    let names = [f.name.clone() for f in outer.left.schema().fields]
+    for f in right.schema().fields { names.push(f.name.clone()) }
+    let above: Vec<plasma.plan.Operation> = []
+    let base = move right
+    while base.op() is .Project { .. } | .Filter { .. } | .Sort { .. } {
+        let (op, inputs) = base.into_parts()
+        above.push(move op)
+        base = taken(mut inputs, 0)?
+    }
+    let (op, inputs) = base.into_parts()
+    // The columns of the subquery for a left row, over the columns of `plan`.
+    let values: Vec<plasma.plan.BoundExpr> = []
+    let plan = outer.left.clone()
+    if op is .Aggregate { .. } {
+        let p = grouped(pulled(taken(mut inputs, 0)?, mut outer)?, move op, mut outer)?
+        let Pulled { plan: groups, columns, parts, .. } = move p
+        let kind: plasma.plan.JoinKind = if parts.is_empty() { .Inner } else { .Left }
+        let on: Vec<plasma.plan.BoundExpr> = []
+        if kind == .Left && outer.guard is .Some(g) { on.push(g.clone()) }
+        on.append_move(on_left(move parts, outer)?)
+        let counts = count_columns(groups, columns)
+        plan = plasma.plan.Plan.join(move plan, move groups, kind, all_of(move on)?)?
+        for i in 0..columns.len() { values.push(or_zero(plan.schema().column(columns[i] + width)?, counts[i])?) }
+    } else {
+        let row = plasma.plan.Plan.from_parts(move op, move inputs)?
+        if row.schema().len() > 0 {
+            plan = plasma.plan.Plan.join(move plan, move row, .Inner, .None)?
+            for i in width..plan.schema().len() { values.push(plan.schema().column(i)?) }
+        }
+    }
+    let flag = outer.guard.clone()
+    while !above.is_empty() {
+        let op = above.pop() catch { NotFound => break }
+        // One projection for each level, so that values used twice are not computed twice.
+        let row = [plan.schema().column(i)? for i in 0..width]
+        row.append_move(move values)
+        if flag is .Some(f) { row.push(f.clone()) }
+        plan = plasma.plan.Plan.project(move plan, move row)?
+        values = [plan.schema().column(i)? for i in width..plan.schema().len()]
+        if flag.is_some() { flag = .Some(taken(mut values, values.len() - 1)?) }
+        match move op {
+            .Project { exprs } => {
+                let next = Vec.with_capacity<plasma.plan.BoundExpr>(exprs.len())
+                for item in exprs {
+                    let e = on_values(item.expr.clone(), values, outer)?
+                    next.push(if may_fail(e) { only_if(flag, move e)? } else { move e })
+                }
+                values = move next
+            },
+            .Filter { condition } => {
+                let e = on_values(move condition, values, outer)?
+                flag = .Some(if flag.is_some() { only_if(flag, move e)? } else { move e })
+            },
+            _ => {},
+        }
+    }
+    let row = Vec.with_capacity<plasma.plan.BoundExpr>(width + values.len())
+    for i in 0..width { row.push(plan.schema().column(i)?) }
+    for v in move values { row.push(only_if(flag, move v)?) }
+    let exprs = Vec.with_capacity<plasma.plan.NamedExpr>(row.len())
+    for expr in move row { exprs.push(plasma.plan.NamedExpr { expr, name: names[exprs.len()].clone() }) }
+    plasma.plan.Plan.from_parts(.Project { exprs }, [move plan])?
+}
+
+priv fn on_values(move e: plasma.plan.BoundExpr, values: [plasma.plan.BoundExpr], outer: Outer) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.rewrite(move e) { move n =>
+        let .Column(c) = n.op() else { return move n }
+        if !c.outer { return values[c.index].clone() }
+        if position(outer.ids, c.index) is .Some(at) { outer.values[at].clone() } else { move n }
+    }?
+}
+
+priv fn only_if(condition: Option<plasma.plan.BoundExpr>, move value: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let .Some(c) = condition else { return value }
+    plasma.plan.BoundExpr.case(.None, [(c.clone(), move value)], .None)?
+}
+
+// Which of these columns of an aggregation are counts.
+priv fn count_columns(plan: plasma.plan.Plan, columns: [u64]) -> Vec<bool> {
+    let .Aggregate { groups, aggregates } = plan.op() else { return Vec.filled(columns.len(), false) }
+    [aggregates[c - groups.len()].expr.op() is .Aggregate { function, .. } && function.name == "count" for c in columns]
+}
+
+priv fn or_zero(move e: plasma.plan.BoundExpr, count: bool) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    if !count { return e }
+    let zero = plasma.plan.BoundExpr.literal(plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(0), e.data_type())?)
+    let coalesce = plasma.plan.BoundFunction { name: "coalesce", returns: e.data_type().to_owned(), nulls: .EveryArgument }
+    plasma.plan.BoundExpr.function(move coalesce, [move e, move zero])?
+}
+
+// Whether this returns one row, or with `filters` one row that a filter may remove.
+priv fn has_one_row(p: plasma.plan.Plan, filters: bool) -> bool {
+    let one = false
+    plasma.plan.walk(p) { n =>
+        match n.op() {
+            .Project { .. } | .Sort { .. } => return .Continue,
+            .Filter { .. } if filters => return .Continue,
+            .Aggregate { groups, .. } => one = groups.is_empty(),
+            .Values { rows, .. } => one = rows.len() == 1,
+            _ => {},
+        }
+        .Stop
+    }
+    one
+}
+
+priv fn position(ids: [u64], id: u64) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn depends_on(e: plasma.plan.BoundExpr, ids: [u64]) -> bool {
+    plasma.plan.contains(e, { n => n.op() is .Column(c) && c.outer && position(ids, c.index).is_some() })
+}
+
+priv fn reads_columns(e: plasma.plan.BoundExpr) -> bool {
+    plasma.plan.contains(e, { n => n.op() is .Column(c) && !c.outer })
+}
+
+priv fn moved_to(move e: plasma.plan.BoundExpr, to: u64 -> u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.rewrite(move e) { move n =>
+        if n.op() is .Column(c) && !c.outer {
+            plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: to(c.index), name: c.name.clone(), data_type: c.data_type.clone(), nullable: c.nullable })
+        } else {
+            move n
+        }
+    }?
+}
+
+priv fn all_moved(move parts: Vec<plasma.plan.BoundExpr>, to: u64 -> u64) -> Vec<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let out = Vec.with_capacity<plasma.plan.BoundExpr>(parts.len())
+    for p in move parts { out.push(moved_to(move p, to)?) }
+    out
+}
+
+// Replaces the parameters with `with(i)`.
+priv fn with_params(move e: plasma.plan.BoundExpr, ids: [u64], with: u64 -> plasma.plan.BoundExpr fails E) -> plasma.plan.BoundExpr fails { plasma.types.TypeError, E } {
+    plasma.plan.rewrite(move e) { move n =>
+        if n.op() is .Column(c) && c.outer && position(ids, c.index) is .Some(at) { with(at)? } else { move n }
+    }?
+}
+
+// The parts as conditions of a join with the left rows on its left.
+priv fn on_left(move parts: Vec<plasma.plan.BoundExpr>, outer: Outer) -> Vec<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let width = outer.left.schema().len()
+    let out = Vec.with_capacity<plasma.plan.BoundExpr>(parts.len())
+    let moved = all_moved(move parts, { i => i + width })?
+    for p in move moved { out.push(with_params(move p, outer.ids) { at => outer.values[at].clone() }?) }
+    out
+}
+
+priv fn resolved(move e: plasma.plan.BoundExpr, plan: plasma.plan.Plan, asked: [u64], outer: Outer) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    with_params(move e, outer.ids) { at => plan.schema().column(asked[at])? }?
+}
+
+priv fn only_columns(move p: plasma.plan.Plan, columns: [u64]) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    if columns == [i for i in 0..p.schema().len()] { return p }
+    let exprs = [plasma.plan.NamedExpr { expr: p.schema().column(c)?, name: p.schema().fields[c].name.clone() } for c in columns]
+    plasma.plan.Plan.from_parts(.Project { exprs: move exprs }, [move p])?
+}
+
+// Joins the subquery's rows to the distinct parameters of the left rows, which leaves only rows that
+// belong to one and gives everything above the parameters as columns.
+priv fn asked_for(move p: Pulled, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    if p.asked.is_some() { return p }
+    if outer.asked.is_none() { outer.asked = .Some(distinct_params(mut outer)?) }
+    let .Some(asked) = outer.asked else { return p }
+    let count = outer.keys.len()
+    let Pulled { plan, columns, parts, .. } = move p
+    let on = Vec.with_capacity<plasma.plan.BoundExpr>(parts.len())
+    let own = [i for i in 0..count]
+    let moved = all_moved(move parts, { i => i + count })?
+    for part in move moved { on.push(resolved(move part, asked, own, outer)?) }
+    outer.copied += nodes_up_to(asked, MAX_COPIED_NODES)
+    if outer.copied > MAX_COPIED_NODES { fail too_large() }
+    let both = if plan.schema().len() == 0 { asked.clone() } else { plasma.plan.Plan.join(asked.clone(), move plan, .Inner, all_of(move on)?)? }
+    of_asked(move both, [c + count for c in columns], move own, outer)?
+}
+
+priv fn too_large() -> Refused {
+    Refused { message: "the subqueries of this query depend on each other's tables in a way that makes the plan too large; use fewer of them in one SELECT, or write them as joins" }
+}
+
+priv fn of_asked(move plan: plasma.plan.Plan, move columns: Vec<u64>, move asked: Vec<u64>, outer: Outer) -> Pulled fails { plasma.types.TypeError } {
+    let parts = Vec.with_capacity<plasma.plan.BoundExpr>(asked.len())
+    for i in 0..asked.len() { parts.push(plasma.plan.BoundExpr.binary(.Comparison(.IsNotDistinctFrom), outer.keys[i].clone(), plan.schema().column(asked[i])?)?) }
+    Pulled { plan, columns, parts, asked: .Some(move asked) }
+}
+
+priv fn distinct_params(mut outer: Outer) -> plasma.plan.Plan fails { plasma.types.TypeError, Refused } {
+    // The copy must give the same rows as the original.
+    if plasma.plan.contains(outer.left, { n => n.op() is .Limit { .. } || sums_floats(n) }) {
+        fail Refused { message: "this subquery needs the rows of the outer query twice, and LIMIT or a sum or average of real or double precision could make them differ; write the subquery as a join" }
+    }
+    let values = outer.values.clone()
+    let keys: Vec<plasma.plan.BoundExpr> = []
+    for i in 0..values.len() {
+        let v = values[i]
+        keys.push(plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: outer.ids[i], name: plasma.plan.ColumnName.new("outer"), data_type: v.data_type().to_owned(), nullable: v.nullable(), outer: true }))
+    }
+    for i in 0..outer.values.len() {
+        if !(outer.values[i].data_type() is .Real | .Double) { continue }
+        values.push(plasma.plan.BoundExpr.cast(outer.values[i].clone(), .Text, false)?)
+        keys.push(plasma.plan.BoundExpr.cast(keys[i].clone(), .Text, false)?)
+    }
+    outer.keys = move keys
+    let source = outer.left.clone()
+    if outer.guard is .Some(g) { source = plasma.plan.Plan.filter(move source, g.clone())? }
+    plasma.plan.Plan.aggregate(move source, move values, [])?
+}
+
+priv fn sums_floats(p: plasma.plan.Plan) -> bool {
+    let .Aggregate { aggregates, .. } = p.op() else { return false }
+    let found = false
+    for a in aggregates {
+        found = found || a.expr.op() is .Aggregate { function, .. } && function.name is "sum" | "avg" && a.expr.args()[0].data_type() is .Real | .Double
+    }
+    found
+}
+
+priv fn nodes_up_to(p: plasma.plan.Plan, most: u64) -> u64 {
+    let count: u64 = 0
+    plasma.plan.walk(p) { _ =>
+        count += 1
+        if count > most { .Stop } else { .Continue }
+    }
+    count
+}
+
+// Moves everything that depends on the parameters up to the top.
+priv fn pulled(move p: plasma.plan.Plan, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    let nodes: Vec<(plasma.plan.Operation, u64)> = []
+    let pending: Vec<plasma.plan.Plan> = [move p]
+    while !pending.is_empty() {
+        let (op, inputs) = (pending.pop() catch { NotFound => break }).into_parts()
+        nodes.push((move op, inputs.len()))
+        inputs.reverse()
+        pending.append_move(move inputs)
+    }
+    let built: Vec<Pulled> = []
+    while !nodes.is_empty() {
+        let (op, count) = nodes.pop() catch { NotFound => break }
+        let below = Vec.with_capacity<Pulled>(count)
+        for _ in 0..count { below.push(built.pop() catch { NotFound => break }) }
+        built.push(pulled_through(move op, move below, mut outer)?)
+    }
+    taken(mut built, 0)?
+}
+
+priv fn pulled_through(move op: plasma.plan.Operation, move below: Vec<Pulled>, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    match op {
+        .Filter { condition } => filtered_rows(taken(mut below, 0)?, condition.clone(), mut outer)?,
+        .Project { .. } => pulled_project(taken(mut below, 0)?, move op, mut outer)?,
+        .Aggregate { groups, .. } => {
+            let global = groups.is_empty()
+            let p = grouped(taken(mut below, 0)?, move op, mut outer)?
+            if global && !p.parts.is_empty() { with_empty_groups(move p, mut outer)? } else { move p }
+        },
+        .Join { kind, condition } => {
+            let right = taken(mut below, 1)?
+            let left = taken(mut below, 0)?
+            pulled_join(move left, move right, kind, condition.clone(), mut outer)?
+        },
+        .Union => united(move below, mut outer)?,
+        .Sort { .. } | .Limit { .. } if below[0].parts.is_empty() => {
+            let Pulled { plan, .. } = taken(mut below, 0)?
+            let depends = false
+            if op is .Sort { keys } {
+                for k in keys { depends = depends || depends_on(k.expr, outer.ids) }
+            }
+            if depends { uncorrelated(move plan) } else { uncorrelated(plasma.plan.Plan.from_parts(move op, [move plan])?) }
+        },
+        // Without LIMIT the order of a subquery's rows does not matter.
+        .Sort { .. } => taken(mut below, 0)?,
+        .Limit { .. } => fail Refused { message: "LIMIT and OFFSET are not supported yet in a subquery that uses columns of the outer query; use min or max to pick a row, or remove them" },
+        .Scan { .. } | .Values { .. } => {
+            let leaf = plasma.plan.Plan.from_parts(move op, [])?
+            let depends = false
+            leaf.each_expr { e => depends = depends || depends_on(e, outer.ids) }
+            if depends { fail plasma.types.TypeError { message: "a row of values uses an outer column" } }
+            uncorrelated(move leaf)
+        },
+        .Apply { .. } => fail plasma.types.TypeError { message: "the subquery inside another is not a join yet" },
+    }
+}
+
+priv fn uncorrelated(move plan: plasma.plan.Plan) -> Pulled {
+    let columns = [i for i in 0..plan.schema().len()]
+    Pulled { plan, columns, parts: [], asked: .None }
+}
+
+// Uses the condition as a filter, except for the parts that need a parameter. What may fail may only see the
+// rows that the others keep, which needs the parameters as columns.
+priv fn filtered_rows(move p: Pulled, move condition: plasma.plan.BoundExpr, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    let c = moved_to(move condition, { i => p.columns[i] })?
+    if p.asked is .Some(asked) {
+        let known = resolved(move c, p.plan, asked, outer)?
+        p.plan = plasma.plan.Plan.filter(move p.plan, move known)?
+        return p
+    }
+    if p.parts.is_empty() && !depends_on(c, outer.ids) {
+        p.plan = plasma.plan.Plan.filter(move p.plan, move c)?
+        return p
+    }
+    let (safe, risky): (Vec<plasma.plan.BoundExpr>, Vec<plasma.plan.BoundExpr>) = ([], [])
+    let split = conjuncts(move c)
+    for part in move split {
+        if may_fail(part) {
+            risky.push(move part)
+        } else if depends_on(part, outer.ids) {
+            p.parts.push(move part)
+        } else {
+            safe.push(move part)
+        }
+    }
+    p.plan = filtered(move p.plan, move safe)?
+    if risky.is_empty() { return p }
+    if !p.parts.is_empty() {
+        p = asked_for(move p, mut outer)?
+        let count = outer.keys.len()
+        if move all_of(all_moved(move risky, { i => i + count })?)? is .Some(rest) {
+            let known = if p.asked is .Some(asked) { resolved(move rest, p.plan, asked, outer)? } else { move rest }
+            p.plan = plasma.plan.Plan.filter(move p.plan, move known)?
+        }
+        return p
+    }
+    let own: Vec<plasma.plan.BoundExpr> = []
+    for part in move risky {
+        if depends_on(part, outer.ids) { p.parts.push(move part) } else { own.push(move part) }
+    }
+    p.plan = filtered(move p.plan, move own)?
+    p
+}
+
+priv fn pulled_project(move p: Pulled, move op: plasma.plan.Operation, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    let .Project { exprs } = move op else { fail plasma.types.TypeError { message: "expected a projection" } }
+    let needed = false
+    for item in exprs { needed = needed || depends_on(item.expr, outer.ids) || (!p.parts.is_empty() && may_fail(item.expr)) }
+    let below = if needed { asked_for(move p, mut outer)? } else { move p }
+    let width = exprs.len()
+    let items = Vec.with_capacity<plasma.plan.NamedExpr>(width)
+    for item in move exprs {
+        let plasma.plan.NamedExpr { expr, name } = move item
+        items.push(plasma.plan.NamedExpr { expr: settled(move expr, below, outer)?, name })
+    }
+    let Pulled { plan, parts, asked, .. } = move below
+    let kept = used_by(parts, asked)
+    for c in kept { items.push(plasma.plan.NamedExpr { expr: plan.schema().column(c)?, name: plan.schema().fields[c].name.clone() }) }
+    let out = plasma.plan.Plan.from_parts(.Project { exprs: move items }, [move plan])?
+    let moved = all_moved(move parts, { c => width + (position(kept, c) ?? 0) })?
+    Pulled { plan: move out, columns: [i for i in 0..width], parts: move moved, asked: if asked is .Some(a) { .Some([width + (position(kept, c) ?? 0) for c in a]) } else { .None } }
+}
+
+// An expression of the original node over the columns of `below`.
+priv fn settled(move e: plasma.plan.BoundExpr, below: Pulled, outer: Outer) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let placed = moved_to(move e, { i => below.columns[i] })?
+    if below.asked is .Some(asked) { resolved(move placed, below.plan, asked, outer)? } else { placed }
+}
+
+priv fn used_by(parts: [plasma.plan.BoundExpr], asked: Option<Vec<u64>>) -> Vec<u64> {
+    let out: Vec<u64> = if asked is .Some(a) { a.clone() } else { [] }
+    for p in parts {
+        plasma.plan.walk(p) { n =>
+            if n.op() is .Column(c) && !c.outer { out.push(c.index) }
+            .Continue
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+// Groups also by what each part compares with a parameter, so that a left row matches one group. A left
+// row that matches none is the caller's concern.
+priv fn grouped(move p: Pulled, move op: plasma.plan.Operation, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    let .Aggregate { groups, aggregates } = move op else { fail plasma.types.TypeError { message: "expected an aggregation" } }
+    let needed = false
+    for item in groups { needed = needed || depends_on(item.expr, outer.ids) || (!p.parts.is_empty() && may_fail(item.expr)) }
+    for item in aggregates { needed = needed || depends_on(item.expr, outer.ids) || (!p.parts.is_empty() && aggregate_may_fail(item.expr)) }
+    for part in p.parts { needed = needed || own_side(part, outer.ids).is_none() }
+    let below = if needed { asked_for(move p, mut outer)? } else { move p }
+    let (keys, calls): (Vec<plasma.plan.NamedExpr>, Vec<plasma.plan.NamedExpr>) = ([], [])
+    for item in move groups {
+        let plasma.plan.NamedExpr { expr, name } = move item
+        keys.push(plasma.plan.NamedExpr { expr: settled(move expr, below, outer)?, name })
+    }
+    for item in move aggregates {
+        let plasma.plan.NamedExpr { expr, name } = move item
+        calls.push(plasma.plan.NamedExpr { expr: settled(move expr, below, outer)?, name })
+    }
+    let Pulled { plan, parts, asked, .. } = move below
+    let count = keys.len()
+    let columns = [if i < count { i } else { i + parts.len() } for i in 0..count + calls.len()]
+    let sides: Vec<u64> = []
+    for part in parts {
+        let side = own_side(part, outer.ids) ?? 0
+        sides.push(side)
+        keys.push(plasma.plan.NamedExpr { expr: part.args()[side].clone(), name: plasma.plan.ColumnName.new("key") })
+    }
+    let out = plasma.plan.Plan.from_parts(.Aggregate { groups: move keys, aggregates: move calls }, [move plan])?
+    let matched = Vec.with_capacity<plasma.plan.BoundExpr>(parts.len())
+    for part in move parts {
+        let at = matched.len()
+        let .Binary(compare) = part.op() else { fail plasma.types.TypeError { message: "expected a comparison" } }
+        let args = part.args()
+        let key = out.schema().column(count + at)?
+        matched.push(if sides[at] == 0 { plasma.plan.BoundExpr.binary(compare, move key, args[1].clone())? } else { plasma.plan.BoundExpr.binary(compare, args[0].clone(), move key)? })
+    }
+    // Parts made by `asked_for` are in the order of its columns.
+    let known: Option<Vec<u64>> = if asked is .Some(a) { .Some([count + i for i in 0..a.len()]) } else { .None }
+    Pulled { plan: move out, columns, parts: move matched, asked: move known }
+}
+
+// Which argument of `parameter = column` is the column's side.
+priv fn own_side(part: plasma.plan.BoundExpr, ids: [u64]) -> Option<u64> {
+    if !(part.op() is .Binary(.Comparison(.Eq)) | .Binary(.Comparison(.IsNotDistinctFrom))) { return .None }
+    let args = part.args()
+    for side in 0..2u64 {
+        if !depends_on(args[side], ids) && !reads_columns(args[1 - side]) { return .Some(side) }
+    }
+    .None
+}
+
+// For sums of numbers this small, no table is large enough to exceed the result type.
+priv fn aggregate_may_fail(e: plasma.plan.BoundExpr) -> bool {
+    let .Aggregate { function, .. } = e.op() else { return true }
+    for a in e.args() {
+        if may_fail(a) { return true }
+    }
+    if function.name is "count" | "min" | "max" { return false }
+    if !(function.name is "sum" | "avg") { return true }
+    match e.args()[0].data_type() {
+        .TinyInt | .SmallInt | .Integer | .UTinyInt | .USmallInt | .UInteger | .Real | .Double => false,
+        .Decimal { spec } => spec.precision() > 24,
+        _ => true,
+    }
+}
+
+// An aggregate without groups returns a row also for a left row that matches nothing.
+priv fn with_empty_groups(move p: Pulled, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    if outer.asked.is_none() { outer.asked = .Some(distinct_params(mut outer)?) }
+    let .Some(asked) = outer.asked else { return p }
+    let count = outer.keys.len()
+    outer.copied += nodes_up_to(asked, MAX_COPIED_NODES)
+    if outer.copied > MAX_COPIED_NODES { fail too_large() }
+    let own = [i for i in 0..count]
+    let Pulled { plan, columns, parts, .. } = move p
+    let on = Vec.with_capacity<plasma.plan.BoundExpr>(parts.len())
+    let moved = all_moved(move parts, { i => i + count })?
+    for part in move moved { on.push(resolved(move part, asked, own, outer)?) }
+    let counts = count_columns(plan, columns)
+    let both = plasma.plan.Plan.join(asked.clone(), move plan, .Left, all_of(move on)?)?
+    let fields = both.schema().fields.clone()
+    let exprs = [plasma.plan.NamedExpr { expr: both.schema().column(i)?, name: fields[i].name.clone() } for i in own]
+    for i in 0..columns.len() {
+        let at = columns[i] + count
+        exprs.push(plasma.plan.NamedExpr { expr: or_zero(both.schema().column(at)?, counts[i])?, name: fields[at].name.clone() })
+    }
+    let out = plasma.plan.Plan.from_parts(.Project { exprs }, [move both])?
+    of_asked(move out, [i + count for i in 0..columns.len()], move own, outer)?
+}
+
+priv fn pulled_join(move left: Pulled, move right: Pulled, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    let depends = condition is .Some(c) && depends_on(c, outer.ids)
+    if !depends && left.parts.is_empty() && right.parts.is_empty() {
+        return uncorrelated(plasma.plan.Plan.join(move left.plan, move right.plan, kind, move condition)?)
+    }
+    if kind == .Inner { return inner_joined(move left, move right, move condition, mut outer)? }
+    if kind == .Full {
+        fail Refused { message: "FULL JOIN is not supported yet in a subquery that uses columns of the outer query in or below the join; use the outer columns in WHERE only, or write the subquery as a join" }
+    }
+    // A right join is a left join with the inputs the other way round.
+    let swap = kind == .Right
+    let (kept, other) = if swap { (move right, move left) } else { (move left, move right) }
+    let risky = kind == .Single || condition is .Some(c) && may_fail_in_part(c)
+    if depends || !other.parts.is_empty() || risky && !kept.parts.is_empty() { kept = asked_for(move kept, mut outer)? }
+    if risky && !other.parts.is_empty() { other = asked_for(move other, mut outer)? }
+    let shift = kept.plan.schema().len()
+    let on: Vec<plasma.plan.BoundExpr> = []
+    let Pulled { plan: other_plan, columns: other_columns, parts: other_parts, .. } = move other
+    if kept.asked is .Some(asked) {
+        let moved = all_moved(move other_parts, { i => i + shift })?
+        for part in move moved { on.push(resolved(move part, kept.plan, asked, outer)?) }
+    }
+    let places = kept.columns.clone()
+    let others = [c + shift for c in other_columns]
+    if swap {
+        others.append_copy(places)
+        places = move others
+    } else {
+        places.append_copy(others)
+    }
+    if move condition is .Some(c) {
+        let e = moved_to(move c, { i => places[i] })?
+        on.push(if kept.asked is .Some(asked) { resolved(move e, kept.plan, asked, outer)? } else { move e })
+    }
+    let columns = if kind is .Semi | .Anti { kept.columns.clone() } else { places }
+    let plan = plasma.plan.Plan.join(move kept.plan, move other_plan, if swap { .Left } else { kind }, all_of(move on)?)?
+    Pulled { plan, columns, parts: move kept.parts, asked: move kept.asked }
+}
+
+priv fn inner_joined(move left: Pulled, move right: Pulled, move condition: Option<plasma.plan.BoundExpr>, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    let shift = left.plan.schema().len()
+    let Pulled { plan: left_plan, columns, parts, asked } = move left
+    let Pulled { plan: right_plan, columns: right_columns, parts: right_parts, asked: right_asked } = move right
+    right_parts = all_moved(move right_parts, { i => i + shift })?
+    for c in right_columns { columns.push(c + shift) }
+    let on: Vec<plasma.plan.BoundExpr> = []
+    if asked is .Some(a) {
+        for part in move right_parts { on.push(resolved(move part, left_plan, a, outer)?) }
+    } else if right_asked is .Some(a) {
+        // The right input's columns come after the left's, so its own positions need the shift too.
+        for part in move parts { on.push(with_params(move part, outer.ids) { at => shifted(right_plan.schema().column(a[at])?, shift)? }?) }
+        parts = move right_parts
+        asked = .Some([c + shift for c in a])
+    } else {
+        parts.append_move(move right_parts)
+    }
+    let rest: Vec<plasma.plan.BoundExpr> = []
+    if move condition is .Some(c) {
+        let alone = asked.is_some() || parts.is_empty() && !depends_on(c, outer.ids)
+        let split = conjuncts(move c)
+        for part in move split {
+            let stays = !depends_on(part, outer.ids) && (alone || !may_fail(part))
+            if stays { on.push(moved_to(move part, { i => columns[i] })?) } else { rest.push(move part) }
+        }
+    }
+    let plan = plasma.plan.Plan.join(move left_plan, move right_plan, .Inner, all_of(move on)?)?
+    let out = Pulled { plan, columns, parts, asked }
+    if move all_of(move rest)? is .Some(c) { filtered_rows(move out, move c, mut outer)? } else { out }
+}
+
+priv fn shifted(move e: plasma.plan.BoundExpr, by: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    moved_to(move e, { i => i + by })?
+}
+
+priv fn united(move branches: Vec<Pulled>, mut outer: Outer) -> Pulled fails { plasma.types.TypeError, Refused } {
+    let depends = false
+    for b in branches { depends = depends || !b.parts.is_empty() }
+    let plans = Vec.with_capacity<plasma.plan.Plan>(branches.len())
+    if !depends {
+        for b in move branches { plans.push(move b.plan) }
+        return uncorrelated(plasma.plan.Plan.union(move plans)?)
+    }
+    let width = branches[0].columns.len()
+    for b in move branches {
+        let Pulled { plan, columns, asked, .. } = asked_for(move b, mut outer)?
+        if asked is .Some(a) { columns.append_copy(a) }
+        plans.push(only_columns(move plan, columns)?)
+    }
+    let asked = [width + i for i in 0..outer.keys.len()]
+    of_asked(plasma.plan.Plan.union(move plans)?, [i for i in 0..width], move asked, outer)?
+}

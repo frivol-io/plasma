@@ -32,6 +32,40 @@ A rule must:
 The function cannot capture variables or use `fails`. It returns a `Result`, which `try` makes from a
 function that can fail: `Rule.node("merge_limits", { move p => try merge_limit(move p) })`.
 
+## Subqueries
+
+`decorrelate` replaces each [`Apply`](logical-plan.md#nodes) with joins, so that a subquery runs once and not once for each
+row. It runs before the rules, which therefore work on subqueries like on any other join. It starts with the innermost
+subquery.
+
+A right input without outer columns only needs a `Join` of the same kind. Otherwise `pulled` goes through the right input
+from the bottom up and moves each condition that uses an outer column to the top, where it becomes part of the join's
+condition. So `WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x)` is a semi join on `b.x = a.x`.
+
+- An `Aggregate` also groups by the columns that are compared with the outer row. `(SELECT max(b.y) FROM b WHERE b.x = a.x)`
+  becomes a left join on `max(b.y)` grouped by `b.x`.
+- Without `GROUP BY`, an aggregate returns a row even for no input. For a left row without a group the count is 0 and
+  other aggregates are null, so a `Project` puts `coalesce(count, 0)` above the join. What the subquery does above
+  the aggregate moves above the join too.
+- Some conditions cannot move, such as `b.x < a.x` below an aggregate, an outer column in a select list, or a
+  condition below one branch of a `UNION`. Then `asked_for` joins the subquery's rows to the distinct
+  values of the left rows, which makes them ordinary columns. The left input is then in the plan twice.
+
+Errors follow the [rules below](#conditions-that-can-raise-an-error). A calculation that may fail must not see rows of the
+subquery that belong to no left row. If a condition moved away from below it, it also needs `asked_for`. There are two
+exceptions:
+
+- A subquery, or a part of one, that uses no outer column runs once, even if no row needs it. Its errors are reported.
+- A hash join computes both sides of an equality once for each row, also if the other input is empty.
+
+These are refused with an error:
+
+- `LIMIT` and `OFFSET` in a subquery with outer columns.
+- `FULL JOIN` in or above the part of a subquery that uses outer columns.
+- Plans that need the left input twice if that has a `LIMIT` or adds up floating-point numbers, because the two
+  copies could give different rows.
+- Plans with more than 20,000 copied nodes. Subqueries in a row could otherwise double the plan each time.
+
 ## Simplifying expressions
 
 These rules make expressions cheaper before other rules look at them:

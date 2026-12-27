@@ -1,0 +1,123 @@
+namespace plasma.optimizer
+
+// Outer column 7 is `a.id`, and 8 is `a.n`.
+priv fn outer_column(id: u64) -> plasma.plan.BoundExpr {
+    plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: id, name: plasma.plan.ColumnName.qualified(["a"], if id == 7 { "id" } else { "n" }), data_type: .Integer, nullable: true, outer: true })
+}
+
+priv fn applied(move right: plasma.plan.Plan, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let left = part("a")?
+    let params: Vec<plasma.plan.ApplyParam> = [plasma.plan.ApplyParam { id: 7, value: col(left, "a.id")? }, plasma.plan.ApplyParam { id: 8, value: col(left, "a.n")? }]
+    plasma.plan.Plan.apply(move left, move right, kind, move params, move condition)?
+}
+
+priv fn joins_of(p: plasma.plan.Plan) -> str {
+    let copied: u64 = 0
+    try { decorrelate(p.clone(), mut copied)?.outline(20) } catch {
+        Refused { message } => "refused: $message",
+        plasma.types.TypeError { message } => "bug: $message",
+    }
+}
+
+priv fn matching(move extra: Vec<plasma.plan.BoundExpr>) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let b = part("b")?
+    let all: Vec<plasma.plan.BoundExpr> = [comparing(.Eq, col(b, "b.id")?, outer_column(7))?]
+    all.append_move(move extra)
+    where_all(move b, move all)?
+}
+
+priv fn call(name: str, move args: Vec<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.plan.NameError, plasma.types.TypeError } {
+    plasma.plan.bind_aggregate(name, move args, false, .None)?
+}
+
+test "a subquery that reads no outer column is a join" {
+    let b = part("b")?
+    assert joins_of(applied(b.clone(), .Semi, .None)?) == "Join semi\n  $A\n  $B"
+    assert joins_of(applied(b.clone(), .Single, .None)?) == "Join single\n  $A\n  $B"
+    let count = plasma.plan.Plan.aggregate(b.clone(), [], [call("count", [])?])?
+    assert joins_of(applied(count.clone(), .Single, .None)?) == "Join inner\n  $A\n  Aggregate count(*) AS count\n    $B"
+    let filtered = plasma.plan.Plan.filter(count.clone(), comparing(.Gt, count.schema().column(0)?, count.schema().column(0)?)?)?
+    assert joins_of(applied(move filtered, .Single, .None)?).starts_with("Join single\n")
+}
+
+test "conditions on outer columns become join conditions" {
+    let b = part("b")?
+    let p = matching([is_number(b, "b.n", "1")?])?
+    let on = "b.id = a.id\n  $A\n  Filter b.n = 1\n    $B"
+    assert joins_of(applied(p.clone(), .Semi, .None)?) == "Join semi on $on"
+    assert joins_of(applied(p.clone(), .Anti, .None)?) == "Join anti on $on"
+    assert joins_of(applied(p.clone(), .Single, .None)?) == "Join single on $on"
+    let sorted = plasma.plan.Plan.sort(move p, [plasma.plan.SortKey { expr: col(b, "b.n")?, descending: false, nulls_first: false }])?
+    assert joins_of(applied(move sorted, .Semi, .None)?) == "Join semi on $on"
+}
+
+test "an aggregate is grouped by what it compares with the outer row" {
+    let p = matching([])?
+    let least = plasma.plan.Plan.aggregate(p.clone(), [], [call("min", [col(p, "b.n")?])?])?
+    let shape = "Join left on key = a.id\n    $A\n    Aggregate"
+    assert joins_of(applied(least.clone(), .Single, .None)?) == "Project a.id, a.n, a.price, a.note, min\n  $shape min(b.n) AS min by b.id AS key\n      $B"
+    let count = plasma.plan.Plan.aggregate(p.clone(), [], [call("count", [])?])?
+    let zero = "coalesce(count, CAST(0 AS bigint)) AS count"
+    assert joins_of(applied(count.clone(), .Single, .None)?) == "Project a.id, a.n, a.price, a.note, $zero\n  $shape count(*) AS count by b.id AS key\n      $B"
+}
+
+test "a comparison without an equality needs the distinct outer values" {
+    let b = part("b")?
+    let p = plasma.plan.Plan.filter(b.clone(), comparing(.Lt, col(b, "b.n")?, outer_column(8))?)?
+    let count = plasma.plan.Plan.aggregate(move p, [], [call("count", [])?])?
+    assert joins_of(applied(move count, .Single, .None)?) == "Project a.id, a.n, a.price, a.note, coalesce(count, CAST(0 AS bigint)) AS count\n  Join left on a.n IS NOT DISTINCT FROM key\n    $A\n    Aggregate count(*) AS count by a.n AS key\n      Join inner on b.n < a.n\n        Aggregate by a.n\n          $A\n        $B"
+}
+
+test "a calculation that may fail runs only for rows of an outer row" {
+    let b = part("b")?
+    let divided = math(.Div, number("1")?, col(b, "b.n")?)?
+    let sum = plasma.plan.Plan.aggregate(matching([])?, [], [call("sum", [divided.clone()])?])?
+    let joins = joins_of(applied(move sum, .Single, .None)?)
+    if !joins.contains("Aggregate sum(1 / b.n) AS sum by a.id AS key\n      Join inner on b.id = a.id\n        Aggregate by a.id\n") { return std.test.fail_msg(joins) }
+    let filtered = joins_of(applied(matching([comparing(.Gt, divided, number("0")?)?])?, .Semi, .None)?)
+    assert filtered.starts_with("Join semi on a.id IS NOT DISTINCT FROM a.id\n")
+    assert filtered.contains("Filter 1 / b.n > 0\n    Join inner on b.id = a.id\n")
+}
+
+test "what cannot become a join is refused" {
+    let limited = plasma.plan.Plan.limit(matching([])?, .Some(1), 0)?
+    assert joins_of(applied(move limited, .Single, .None)?).starts_with("refused: LIMIT and OFFSET are not supported yet in a subquery that uses columns of the outer query; ")
+    let full = plasma.plan.Plan.join(matching([])?, part("c")?, .Full, .None)?
+    assert joins_of(applied(move full, .Semi, .None)?).starts_with("refused: FULL JOIN is not supported yet")
+
+    let b = part("b")?
+    let below = plasma.plan.Plan.filter(b.clone(), comparing(.Lt, col(b, "b.n")?, outer_column(8))?)?
+    let count = plasma.plan.Plan.aggregate(move below, [], [call("count", [])?])?
+    let first = plasma.plan.Plan.limit(part("a")?, .Some(3), 0)?
+    let params: Vec<plasma.plan.ApplyParam> = [plasma.plan.ApplyParam { id: 8, value: col(first, "a.n")? }]
+    let twice = plasma.plan.Plan.apply(move first, move count, .Single, move params, .None)?
+    assert joins_of(twice).starts_with("refused: this subquery needs the rows of the outer query twice, and LIMIT")
+}
+
+test "subqueries that copy each other stop at a limit" {
+    let b = part("b")?
+    let p = part("a")?
+    for _ in 0..40 {
+        let below = plasma.plan.Plan.filter(b.clone(), comparing(.Lt, col(b, "b.n")?, outer_column(8))?)?
+        let count = plasma.plan.Plan.aggregate(move below, [], [call("count", [])?])?
+        let params: Vec<plasma.plan.ApplyParam> = [plasma.plan.ApplyParam { id: 8, value: p.schema().column(1)? }]
+        p = plasma.plan.Plan.apply(move p, move count, .Single, move params, .None)?
+    }
+    let message = try { optimize(move p, default_rules(), false)?.plan.outline(1) } catch { Error { message } => message.clone() }
+    assert message.starts_with("the subqueries of this query depend on each other's tables")
+}
+
+test "optimize replaces subqueries before the rules run" {
+    let p = applied(matching([])?, .Semi, .None)?
+    let out = optimize(move p, default_rules(), true)?
+    assert out.plan.outline(9) == "Join semi on b.id = a.id\n  $A\n  Scan b (id)"
+    let .Some(trace) = out.trace else { return std.test.fail_msg("no trace") }
+    assert trace.steps[0].rule == "decorrelate"
+}
+
+test "rows are estimated before a subquery is a join too" {
+    let filtered = matching([])?
+    assert estimate(filtered, facts_about_tables())[0] is .Some(rows) && rows.to_text() == "at most 100 rows"
+    assert estimated(applied(filtered.clone(), .Single, .None)?) == "1000 rows"
+    assert estimated(applied(move filtered, .Anti, .None)?) == "at most 1000 rows"
+}

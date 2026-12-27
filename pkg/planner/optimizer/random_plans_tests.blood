@@ -122,6 +122,25 @@ priv fn holds(e: plasma.plan.BoundExpr, row: [plasma.plan.Literal], how: How) ->
     is_true(run(e, row, how)?) == .Some(true)
 }
 
+priv fn matches(condition: plasma.plan.BoundExpr, pair: [plasma.plan.Literal], left_width: u64, how: How) -> bool fails { Raise, plasma.types.TypeError } {
+    if how != .Keyed { return holds(condition, pair, how)? }
+    let equal = true
+    let rest: Vec<plasma.plan.BoundExpr> = []
+    for c in conjuncts(condition.clone()) {
+        if is_join_key(c, left_width) {
+            let same = holds(c, pair, how) catch {
+                Raise => false,
+                _ => ?,
+            }
+            equal = equal && same
+        } else {
+            rest.push(c.clone())
+        }
+    }
+    if !equal { return false }
+    if move all_of(move rest)? is .Some(c) { holds(c, pair, how)? } else { true }
+}
+
 priv fn bool_order(a: bool, b: bool) -> std.Ordering {
     if a == b { .Equal } else if b { .Less } else { .Greater }
 }
@@ -136,10 +155,12 @@ priv fn order_of(a: plasma.plan.Literal, b: plasma.plan.Literal) -> std.Ordering
 
 // Runs a plan the plain way: every node computes everything it says, for every row it gets.
 priv fn run_plan(p: plasma.plan.Plan, tables: [TestTable], how: How) -> Vec<Vec<plasma.plan.Literal>> fails { Raise, plasma.types.TypeError } {
+    if p.op() is .Apply { kind, params, condition } { return run_apply(p.inputs(), kind, params, condition, tables, how)? }
     let below: Vec<Vec<Vec<plasma.plan.Literal>>> = []
     for i in p.inputs() { below.push(run_plan(i, tables, how)?) }
     let out: Vec<Vec<plasma.plan.Literal>> = []
     match p.op() {
+        .Apply { .. } => {},
         .Scan { source, columns, filter, .. } => {
             for row in tables[std.num.parse_u64(source) catch { _ => fail Raise.Raise }].rows {
                 if filter is .None || filter is .Some(e) && holds(e, row, how)? { out.push([row[c].clone() for c in columns]) }
@@ -212,7 +233,7 @@ priv fn run_plan(p: plasma.plan.Plan, tables: [TestTable], how: How) -> Vec<Vec<
                 for i in 0..below[1].len() {
                     let pair = left.clone()
                     pair.append_move(below[1][i].clone())
-                    if condition is .Some(c) && !holds(c, pair, how)? { continue }
+                    if condition is .Some(c) && !matches(c, pair, left.len(), how)? { continue }
                     if found && kind == .Single { if how is .NoErrors { continue } else { fail Raise.Raise } }
                     found = true
                     used[i] = true
@@ -235,6 +256,42 @@ priv fn run_plan(p: plasma.plan.Plan, tables: [TestTable], how: How) -> Vec<Vec<
         },
     }
     out
+}
+
+// Runs the subquery again for each row, with the parameters written into it. It also runs without a row,
+// because joins read what does not depend on the row in any case.
+priv fn run_apply(inputs: [plasma.plan.Plan], kind: plasma.plan.JoinKind, params: [plasma.plan.ApplyParam], condition: Option<plasma.plan.BoundExpr>, tables: [TestTable], how: How) -> Vec<Vec<plasma.plan.Literal>> fails { Raise, plasma.types.TypeError } {
+    let out: Vec<Vec<plasma.plan.Literal>> = []
+    let ids = [p.id for p in params]
+    let _ = run_plan(with_values(inputs[1], ids, [plasma.plan.Literal.null(p.value.data_type()) for p in params])?, tables, how)?
+    let rows = run_plan(inputs[0], tables, how)?
+    for left in rows {
+        let found: Vec<Vec<plasma.plan.Literal>> = []
+        if kind != .Single || condition is .None || condition is .Some(c) && holds(c, left, how)? {
+            let values = [run(p.value, left, how)? for p in params]
+            for right in run_plan(with_values(inputs[1], ids, values)?, tables, how)? {
+                let pair = left.clone()
+                pair.append_move(right.clone())
+                if kind == .Single || condition is .None || condition is .Some(c) && holds(c, pair, how)? { found.push(move pair) }
+            }
+        }
+        if kind is .Semi | .Anti {
+            if found.is_empty() == (kind == .Anti) { out.push(left.clone()) }
+            continue
+        }
+        if found.len() > 1 && !(how is .NoErrors) { fail Raise.Raise }
+        if found.is_empty() {
+            let row = left.clone()
+            row.append_move(nulls_of(inputs[1]))
+            found.push(move row)
+        }
+        out.push(found[0].clone())
+    }
+    out
+}
+
+priv fn with_values(p: plasma.plan.Plan, ids: [u64], values: [plasma.plan.Literal]) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    plasma.plan.rewrite(p.clone()) { move n => n.rewrite_exprs { move e => .Changed(with_params(move e, ids) { at => plasma.plan.BoundExpr.literal(values[at].clone()) }?) }?.into_node() }?
 }
 
 priv fn nulls_of(p: plasma.plan.Plan) -> Vec<plasma.plan.Literal> {
@@ -327,4 +384,79 @@ test "optimized plans return the same rows and raise no new errors" (seed: u64) 
 
 test "more optimized plans return the same rows and raise no new errors" (seed: u64) {
     optimizes_correctly(seed.wrapping_add(200))?
+}
+
+priv fn random_subquery(mut r: Random, tables: [TestTable], depth: u64) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let left = random_plan(mut r, tables, draw(mut r, 3))?
+    let below = draw(mut r, depth)
+    let right = if depth > 1 && draw(mut r, 3) == 0 { random_subquery(mut r, tables, depth - 1)? } else { random_plan(mut r, tables, below)? }
+    let kinds: [plasma.plan.JoinKind; 5] = [.Semi, .Anti, .Single, .Single, .Single]
+    let kind = kinds[draw(mut r, 5)]
+    let counts = kind == .Single && draw(mut r, 4) > 0
+    if counts {
+        let count = plasma.plan.BoundFunction { name: "count", returns: .BigInt, nulls: .Never }
+        let args: Vec<plasma.plan.BoundExpr> = []
+        if draw(mut r, 2) == 0 { args.push(random_item(mut r, right.schema().fields)?) }
+        right = plasma.plan.Plan.aggregate(move right, [], [plasma.plan.BoundExpr.aggregate(move count, move args, false, .None)?])?
+        let fields = right.schema().fields.clone()
+        if draw(mut r, 3) == 0 { right = plasma.plan.Plan.filter(move right, random_condition(mut r, fields)?)? }
+        if draw(mut r, 3) == 0 { right = plasma.plan.Plan.project(move right, [random_item(mut r, fields)?, random_item(mut r, fields)?])? }
+    }
+    let params: Vec<plasma.plan.ApplyParam> = []
+    for i in 0..left.schema().len() { params.push(plasma.plan.ApplyParam { id: draw(mut r, 1 << 40), value: left.schema().column(i)? }) }
+    let own = plasma.plan.rewrite(move right) { move n => n.rewrite_exprs { move e => .Changed(with_outer_columns(mut r, move e, params)?) }?.into_node() }?
+    let used = used_params(own, [p.id for p in params])
+    let kept = [p.clone() for p in params if position(used, p.id).is_some()]
+    let condition: Option<plasma.plan.BoundExpr> = .None
+    if draw(mut r, 3) > 0 {
+        let fields = left.schema().fields.clone()
+        if kind != .Single { fields.append_move(own.schema().fields.clone()) }
+        condition = .Some(random_condition(mut r, fields)?)
+    }
+    plasma.plan.Plan.apply(move left, move own, kind, move kept, move condition)?
+}
+
+priv fn with_outer_columns(mut r: Random, move e: plasma.plan.BoundExpr, params: [plasma.plan.ApplyParam]) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let part = if e.op() is .Binary(.And) { 3 } else { 8 }
+    plasma.plan.rewrite(move e) { move n =>
+        if !(n.op() is .Column(_) | .Literal(_)) || draw(mut r, part) > 0 { return move n }
+        let same = [p.clone() for p in params if p.value.data_type() == n.data_type()]
+        if same.is_empty() { return move n }
+        let chosen = same[draw(mut r, same.len())]
+        plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: chosen.id, name: plasma.plan.ColumnName.new("outer"), data_type: n.data_type().to_owned(), nullable: true, outer: true })
+    }?
+}
+
+test "subqueries as joins return the same rows and raise no new errors" (seed: u64) {
+    let r = Random { state: seed + 200 }
+    let (raised, filled, refused, dependent) = (0u64, 0u64, 0u64, 0u64)
+    for _ in 0..1500 {
+        let tables = [random_table(mut r, "a")?, random_table(mut r, "b")?, random_table(mut r, "c")?]
+        let depth = 1 + draw(mut r, 3)
+        let p = random_subquery(mut r, tables, depth)?
+        let copied: u64 = 0
+        let joins = decorrelate(p.clone(), mut copied) catch {
+            Refused { .. } => {
+                refused += 1
+                continue
+            },
+            plasma.types.TypeError { message } => return std.test.fail_msg("${p.outline(99)}\n$message"),
+        }
+        let failure = "${p.outline(99)}\nbecame\n${joins.outline(99)}"
+        if plasma.plan.contains(joins, { n => n.op() is .Apply { .. } }) { return std.test.fail_msg("$failure\nwith a subquery") }
+        if copied > 0 { dependent += 1 }
+        let out = optimize(p.clone(), default_rules(), false) catch { Error { message } => return std.test.fail_msg("$failure\n$message") }
+        assert out.unfinished.is_none()
+        let before = rows_of(p, tables, .Eager)?
+        if before is .Some(rows) {
+            if rows != "" { filled += 1 }
+            for after in [joins.clone(), out.plan.clone()] {
+                let got = rows_of(after, tables, .Keyed)?
+                if got != before { return std.test.fail_msg("$failure\nrows $rows\nbecame ${got ?? "an error"}\nfrom\n${after.outline(99)}") }
+            }
+        } else {
+            raised += 1
+        }
+    }
+    if !(raised > 50 && filled > 300 && refused < 400 && dependent > 100) { return std.test.fail_msg("raised $raised filled $filled refused $refused dependent $dependent") }
 }

@@ -17,6 +17,7 @@ columns, each with a name, a type and whether it can be null.
 | `Project` | 1 | one per expression |
 | `Aggregate` | 1 | the groups, then the aggregates |
 | `Join` | 2 | left, then right; only left for `Semi` and `Anti` |
+| `Apply` | 2 | as the `Join` of its kind |
 | `Union` | 1 or more | names from the first input, at the common type of all inputs |
 
 A scan names its table with a string, `source`. Whoever builds the plan decides what that string means.
@@ -36,6 +37,15 @@ Other SQL constructs are combinations of these nodes:
 | `HAVING` | `Filter` above the `Aggregate` |
 | `sum(a) + 1` | `Project` above the `Aggregate`, which only holds the calls themselves |
 | `SELECT` without `FROM` | `Project` above `Values` with one row and no columns |
+
+An `Apply` runs its right input for each left row, and is how a subquery
+starts. The right input can use *outer* columns: a `BoundColumn` with `outer` set, whose `index` is the `id` of one of
+the `params` of an `Apply` above. Each `param` is an expression over the left row. The kinds are `Semi`, `Anti` and
+`Single`, and a condition of `Single` reads only the left row: if it is not true, the right input does not run and its
+columns are null. The [optimizer](optimizer.md#subqueries) replaces every `Apply` with joins before anything else, so its
+other rules and the executor never see one.
+
+A `Single` join is a left join that raises an error when a left row has more than one match.
 
 `Plan.empty` is a relation with columns but no rows, for example to replace `WHERE FALSE`.
 
