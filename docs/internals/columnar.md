@@ -22,3 +22,15 @@ A validity bitmap has one bit per value, least significant bit first: value `i` 
   multiples of 8.
 - `count_set`, `and` and `or` read 64 bits at a time from any offset and write a bitmap that starts
   at offset 0.
+
+## Primitive and Boolean arrays
+
+`PrimitiveArray<T>` pairs a `DataType` with a `Buffer<T>` and an optional validity bitmap. The value
+type `T` sets the width: integers, floats, the temporal types (`Date32` and `Time32` use `i32`;
+`Date64`, `Time64`, `Timestamp` and `Duration` use `i64`) and `Decimal128`, which uses `Int128`
+(16 bytes, little endian) because Blood has no 128-bit integer yet
+([anomalyco/blood#9092](https://github.com/anomalyco/blood/issues/9092)).
+Null slots hold zero. `BooleanArray` packs values into a bitmap, one bit each.
+
+Build arrays with `PrimitiveBuilder` or `BooleanBuilder`. An array without nulls has no validity
+bitmap, and slicing an array returns a view without copying.
