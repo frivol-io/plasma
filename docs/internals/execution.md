@@ -46,6 +46,7 @@ matches, so it must run inside the join: an outer join still returns a row whose
 | `Full` | right | left | pairs, and rows of both sides without a match |
 | `Semi` | right | left | left rows with a match, once |
 | `Anti` | right | left | left rows without a match |
+| `Single` | right | left | as `Left`, but a second match for a left row is an error |
 
 The choice does not depend on the size of the tables. Left columns always come before right columns.
 A full join needs a pipeline of its own for the right rows without a match (`Unmatched`). It runs after
@@ -168,6 +169,7 @@ When the condition has a `leftover`, it runs on those pairs, and only pairs wher
 - `Inner` returns the matching pairs.
 - `Left` and `Right` return each probe row's pairs, or the row once with nulls for the other side
   when none match. The output keeps probe row order within a unit.
+- `Single` does what `Left` does, and fails when a row has a second match.
 - `Semi` returns each probe row with a match once, `Anti` each row without one.
 - `Full` does what `Left` does, and each worker also marks the build rows that matched. After the
   probe pipeline, the marks of all workers are combined. The `Unmatched` source then returns the

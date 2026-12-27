@@ -41,7 +41,7 @@ Other SQL constructs are combinations of these nodes:
 
 ## Nullability
 
-- `Left` makes the right columns nullable, `Right` the left ones, and `Full` both.
+- `Left` and `Single` make the right columns nullable, `Right` the left ones, and `Full` both.
 - A `Union` or `Values` column is nullable if it is in any input or row.
 - An `Aggregate` without groups returns one row even if its input is empty. Its aggregates are
   therefore nullable, except those with the null rule `Never`, such as `count`. With groups, every group
