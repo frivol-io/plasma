@@ -34,3 +34,15 @@ Null slots hold zero. `BooleanArray` packs values into a bitmap, one bit each.
 
 Build arrays with `PrimitiveBuilder` or `BooleanBuilder`. An array without nulls has no validity
 bitmap, and slicing an array returns a view without copying.
+
+## String and binary arrays
+
+`VarBinaryArray<O>` is the offset layout: `Utf8` and `Binary` use `i32` offsets, `LargeUtf8` and
+`LargeBinary` use `i64`. Value `i` is `data[offsets[i]..offsets[i + 1]]`.
+
+`ViewArray` is the view layout (`Utf8View`, `BinaryView`). Each value has a 16-byte view: a `u32`
+length, then either the bytes themselves when they fit in 12 bytes, or a 4-byte prefix, a buffer
+index and an offset into one of the data buffers. The builder starts a new data buffer every 16 MiB.
+
+UTF-8 types validate every value when the array is built. `to_view` and `to_offsets` convert
+between the two layouts.

@@ -1,0 +1,133 @@
+namespace plasma.columnar
+
+pub trait Offset {
+    fn zero() -> Self
+    fn to_index(o: Self) -> u64
+    fn from_index(n: u64) -> Option<Self>
+    fn byte_width() -> u64
+}
+
+impl Offset for i32 {
+    fn zero() -> i32 { 0 }
+    fn to_index(o: i32) -> u64 { o.to_u64() }
+    fn from_index(n: u64) -> Option<i32> { if n > 2147483647 { .None } else { .Some(n.to_i32()) } }
+    fn byte_width() -> u64 { 4 }
+}
+
+impl Offset for i64 {
+    fn zero() -> i64 { 0 }
+    fn to_index(o: i64) -> u64 { o.to_u64() }
+    fn from_index(n: u64) -> Option<i64> { if n > 9223372036854775807 { .None } else { .Some(n.to_i64()) } }
+    fn byte_width() -> u64 { 8 }
+}
+
+pub struct VarBinaryArray<O: Discard> {
+    priv data_type: DataType,
+    priv offsets: Buffer<O>,
+    priv data: Buffer<u8>,
+    priv validity: Bitmap,
+}
+
+pub struct VarBinaryBuilder<O: Discard> {
+    priv offsets: Vec<O>,
+    priv data: Vec<u8>,
+    priv validity: BitmapBuilder,
+    priv nulls: u64,
+}
+
+pub fn VarBinaryArray.new<O: Offset + Copy>(move data_type: DataType, move offsets: Buffer<O>, move data: Buffer<u8>, move validity: Option<Bitmap>) -> VarBinaryArray<O> fails { InvalidArray } {
+    let want = Offset.byte_width<O>()
+    if data_type.offset_width() != .Some(want) {
+        fail InvalidArray { message: "$data_type does not use $want-byte offsets" }
+    }
+    let offs = offsets.view()
+    if offs.len() == 0 {
+        fail InvalidArray { message: "offsets need at least one entry" }
+    }
+    let len = offs.len() - 1
+    for i in 0..len {
+        if Offset.to_index<O>(offs[i]) > Offset.to_index<O>(offs[i + 1]) {
+            fail InvalidArray { message: "offsets decrease at value $i" }
+        }
+    }
+    if Offset.to_index<O>(offs[len]) > data.len() {
+        fail InvalidArray { message: "offsets point past the end of the data buffer" }
+    }
+    if validity is .Some(bits) {
+        if bits.len() != len {
+            fail InvalidArray { message: "validity has ${bits.len()} bits for $len values" }
+        }
+    }
+    let bits = match move validity {
+        .Some(given) => given,
+        .None => Bitmap.filled(0, true),
+    }
+    let array = VarBinaryArray { data_type, offsets, data, validity: bits }
+    if array.data_type.is_utf8() {
+        for i in 0..len {
+            if array.is_valid(i) {
+                std.bytes.validate_utf8(array.value(i)) catch { std.Malformed { .. } => fail InvalidArray { message: "value $i is not valid UTF-8" } }
+            }
+        }
+    }
+    array
+}
+
+pub fn VarBinaryArray.data_type<O>(a: VarBinaryArray<O>) -> view DataType {
+    a.data_type
+}
+
+pub fn VarBinaryArray.len<O>(a: VarBinaryArray<O>) -> u64 {
+    a.offsets.len() - 1
+}
+
+pub fn VarBinaryArray.null_count<O>(a: VarBinaryArray<O>) -> u64 {
+    a.validity.view().count_unset()
+}
+
+pub fn VarBinaryArray.is_valid<O>(a: VarBinaryArray<O>, i: u64) -> bool requires i < a.len() {
+    a.validity.len() == 0 || a.validity.view().get(i)
+}
+
+pub fn VarBinaryArray.value<O: Offset + Copy>(a: VarBinaryArray<O>, i: u64) -> [u8] requires i < a.len() {
+    let offs = a.offsets.view()
+    a.data.slice(Offset.to_index<O>(offs[i]), Offset.to_index<O>(offs[i + 1]) - Offset.to_index<O>(offs[i]))
+}
+
+pub fn VarBinaryArray.get<O: Offset + Copy>(a: VarBinaryArray<O>, i: u64) -> Option<[u8]> requires i < a.len() {
+    if a.is_valid(i) { .Some(a.value(i)) } else { .None }
+}
+
+pub fn VarBinaryArray.to_view<O: Offset + Copy>(a: VarBinaryArray<O>) -> ViewArray fails { InvalidArray } {
+    let b = ViewBuilder.with_capacity(a.len())
+    for i in 0..a.len() {
+        if a.get(i) is .Some(bytes) { b.push(bytes) } else { b.push_null() }
+    }
+    b.finish(if a.data_type.is_utf8() { .Utf8View } else { .BinaryView })?
+}
+
+pub fn VarBinaryBuilder.with_capacity<O: Offset + Copy>(n: u64) -> VarBinaryBuilder<O> {
+    let offsets = Vec.with_capacity<O>(n + 1)
+    offsets.push(Offset.zero<O>())
+    VarBinaryBuilder { offsets, data: Vec.new<u8>(), validity: BitmapBuilder.with_capacity(n), nulls: 0 }
+}
+
+pub fn VarBinaryBuilder.push<O: Offset + Copy>(mut b: VarBinaryBuilder<O>, bytes: [u8]) fails { InvalidArray } {
+    b.data.push_bytes(bytes)
+    let end = Offset.from_index<O>(b.data.len()) ?? fail InvalidArray { message: "data exceeds the offset range; use a Large type" }
+    b.offsets.push(end)
+    b.validity.push(true)
+}
+
+pub fn VarBinaryBuilder.push_null<O: Offset + Copy>(mut b: VarBinaryBuilder<O>) {
+    let last = b.offsets[b.offsets.len() - 1].clone()
+    b.offsets.push(last)
+    b.validity.push(false)
+    b.nulls = b.nulls + 1
+}
+
+pub fn VarBinaryBuilder.finish<O: Offset + Copy>(move b: VarBinaryBuilder<O>, move data_type: DataType) -> VarBinaryArray<O> fails { InvalidArray } {
+    let VarBinaryBuilder { offsets, data, validity, nulls } = move b
+    let bits: Option<Bitmap> = if nulls == 0 { .None } else { .Some(validity.finish()) }
+    VarBinaryArray.new(move data_type, Buffer.from_vec(move offsets), Buffer.from_vec(move data), move bits)?
+}
