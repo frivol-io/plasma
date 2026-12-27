@@ -1,0 +1,528 @@
+namespace plasma.plan
+
+/// The most columns that the tables of one query can have together.
+pub const MAX_SCOPE_COLUMNS: u64 = 200000
+
+priv const MAX_MERGED: u64 = 100
+
+/// Where a column's value comes from. `Cast` and `Coalesce` refer to other columns of the scope.
+@derive(Copy)
+priv enum Origin {
+    Field(u64),
+    Cast(u64),
+    Coalesce(u64, u64),
+}
+
+priv struct ScopeColumn {
+    name: str,
+    origin: Origin,
+    data_type: plasma.types.SqlType,
+    size: u64,
+    replaced: bool = false,
+}
+
+/// Something in `FROM` that a column can be qualified with. It has the columns from `first`.
+priv struct Relation {
+    name: Vec<str>,
+    aliased_table: Option<Vec<str>>,
+    is_alias: bool,
+    first: u64,
+    count: u64,
+}
+
+/// Columns with one name: all of them, and those that the bare name refers to.
+priv struct Named {
+    all: Vec<u64>,
+    visible: Vec<u64>,
+}
+
+/// The names that an expression can use, and the input columns they stand for. A scope starts as a table
+/// and grows with joins. Its expressions refer to the columns of all its tables, one after the other,
+/// which is what a tree of `Join` nodes over full scans returns.
+pub struct Scope {
+    priv fields: Vec<Field>,
+    priv columns: Vec<ScopeColumn>,
+    priv visible: Vec<u64>,
+    priv names: std.BTreeMap<str, u64>,
+    priv named: Vec<Named>,
+    priv relations: Vec<Relation>,
+    priv relations_by_name: std.BTreeMap<str, Vec<u64>>,
+}
+
+/// The scope of a query without `FROM`.
+pub fn Scope.empty() -> Scope {
+    Scope { fields: [], columns: [], visible: [], names: std.BTreeMap.new(), named: [], relations: [], relations_by_name: std.BTreeMap.new() }
+}
+
+/// A table, or `table AS alias (columns)`. An alias hides the table's own name. Columns beyond the end
+/// of `columns` keep their names.
+pub fn Scope.table(table: Table, alias: Option<str>, columns: [str]) -> Scope fails { NameError } {
+    let name: Vec<str> = if alias is .Some(a) { [a.clone()] } else { table.name.clone() }
+    let count = table.columns.len()
+    check_width(count)?
+    check_renamed(name, count, columns)?
+    let qualifier: Vec<str> = [name[name.len() - 1].clone()]
+    let s = Scope.empty()
+    for i in 0..count {
+        let c = table.columns[i]
+        let column = if i < columns.len() { columns[i].clone() } else { c.name.clone() }
+        s.fields.push(Field { name: ColumnName { qualifier: qualifier.clone(), name: column.clone() }, data_type: c.data_type.clone(), nullable: c.nullable })
+        add_column(mut s, ScopeColumn { name: move column, origin: .Field(i), data_type: c.data_type.clone(), size: 1 }, true)
+    }
+    let aliased_table: Option<Vec<str>> = if alias.is_some() { .Some(table.name.clone()) } else { .None }
+    add_relation(mut s, Relation { name: move name, aliased_table, is_alias: alias.is_some(), first: 0, count })?
+    s
+}
+
+/// `(join) AS name (columns)`. The alias hides the names of the joined tables.
+pub fn Scope.alias(move s: Scope, name: str, columns: [str]) -> Scope fails { NameError } {
+    let count = s.visible.len()
+    check_width(s.columns.len() + count)?
+    check_renamed([name.clone()], count, columns)?
+    let shown = std.mem.take(mut s.visible)
+    for id in shown {
+        let slot = s.names.get_cloned(s.columns[id].name) ?? continue
+        s.named[slot].visible.clear()
+    }
+    s.relations.clear()
+    s.relations_by_name = std.BTreeMap.new()
+    let first = s.columns.len()
+    for i in 0..count {
+        let column = s.columns[shown[i]].clone()
+        column.replaced = false
+        if i < columns.len() { column.name = columns[i].clone() }
+        add_column(mut s, move column, true)
+    }
+    add_relation(mut s, Relation { name: [name.clone()], aliased_table: .None, is_alias: true, first, count })?
+    s
+}
+
+/// Two items separated by a comma, or joined by `CROSS JOIN`.
+pub fn Scope.cross(move left: Scope, move right: Scope) -> Scope fails { NameError } {
+    check_width(left.columns.len() + right.columns.len())?
+    let Scope { fields, columns, visible, relations, .. } = move right
+    let column_base = left.columns.len()
+    let field_base = left.fields.len()
+    left.fields.append_move(move fields)
+    for column in move columns {
+        column.origin = match column.origin {
+            .Field(i) => .Field(i + field_base),
+            .Cast(i) => .Cast(i + column_base),
+            .Coalesce(a, b) => .Coalesce(a + column_base, b + column_base),
+        }
+        add_column(mut left, move column, false)
+    }
+    for id in visible { show_column(mut left, id + column_base) }
+    for relation in move relations {
+        relation.first += column_base
+        add_relation(mut left, move relation)?
+    }
+    left
+}
+
+/// `on` gets the scope of both sides, to build the condition with. A semi or anti join returns only the
+/// left side.
+pub fn Scope.join(move left: Scope, move right: Scope, kind: JoinKind, on: Scope -> BoundExpr fails E) -> (Scope, BoundExpr) fails { NameError, E } {
+    let left_fields = left.fields.len()
+    let kept: Option<Scope> = if kind == .Semi || kind == .Anti { .Some(left.clone()) } else { .None }
+    let both = Scope.cross(move left, move right)?
+    let condition = on(both)?
+    if move kept is .Some(s) { return (move s, move condition) }
+    extend_with_nulls(mut both, kind, left_fields)
+    (move both, move condition)
+}
+
+/// The columns that `NATURAL JOIN` joins on, in the order of the left side.
+pub fn Scope.natural_columns(left: Scope, right: Scope) -> Vec<str> {
+    let shared: Vec<str> = []
+    for id in right.visible {
+        let name = right.columns[id].name
+        for _ in shown_as(left, name) { shared.push(name.clone()) }
+    }
+    if shared.len() < 2 { return shared }
+    [left.columns[id].name.clone() for id in left.visible if !shown_as(right, left.columns[id].name).is_empty()]
+}
+
+/// Joins on equal values of `columns`, which must be in both sides once. Each pair becomes one column of
+/// the result, in front of the others; `alias` names those columns. Without columns, as in a `NATURAL
+/// JOIN` of tables that share none, there is no condition.
+pub fn Scope.join_using(move left: Scope, move right: Scope, kind: JoinKind, columns: [str], alias: Option<str>) -> (Scope, Option<BoundExpr>) fails { NameError } {
+    let sorted = [i for i in 0..columns.len()]
+    sorted.sort_by({ (a: u64, b: u64) -> Ordering => std.text.cmp(columns[a], columns[b]).then(a.cmp(b)) })
+    for i in 1..sorted.len() {
+        if columns[sorted[i]] == columns[sorted[i - 1]] {
+            fail NameError { message: "column ${shown_name(columns[sorted[i]])} is listed twice in the join; list it once", part: .Listed(sorted[i]) }
+        }
+    }
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..columns.len() {
+        pairs.push((joined_column(left, columns[i], i, "left")?, joined_column(right, columns[i], i, "right")?))
+    }
+    let kept: Option<Scope> = if kind == .Semi || kind == .Anti { .Some(left.clone()) } else { .None }
+    let left_fields = left.fields.len()
+    let right_ids = left.columns.len()
+    let both = Scope.cross(move left, move right)?
+    let condition: Option<BoundExpr> = .None
+    for i in 0..pairs.len() {
+        let (a, b) = pairs[i]
+        let equal = equal_columns(both, a, b + right_ids) catch {
+            plasma.types.TypeError { message } => fail NameError { message: "cannot join on column ${shown_name(columns[i])}: $message", part: .Listed(i) },
+        }
+        condition = match move condition {
+            .None => .Some(move equal),
+            .Some(all) => .Some(BoundExpr.binary(.And, move all, move equal) catch {
+                plasma.types.TypeError { message } => fail NameError { message, part: .Listed(i) },
+            }),
+        }
+    }
+    if move kept is .Some(s) { return (move s, move condition) }
+    extend_with_nulls(mut both, kind, left_fields)
+
+    let first = both.columns.len()
+    for i in 0..pairs.len() {
+        let (a, b) = pairs[i]
+        let merged = merge_columns(mut both, kind, a, b + right_ids, i)?
+        both.columns[a].replaced = true
+        both.columns[b + right_ids].replaced = true
+        let slot = both.names.get_cloned(columns[i]) ?? continue
+        both.named[slot].visible.clear()
+        merged.name = columns[i].clone()
+        add_column(mut both, move merged, false)
+    }
+    let order = Vec.with_capacity<u64>(both.visible.len())
+    for i in 0..pairs.len() { order.push(first + i) }
+    for id in both.visible {
+        if !both.columns[id].replaced { order.push(id) }
+    }
+    both.visible = move order
+    for i in 0..pairs.len() {
+        let slot = both.names.get_cloned(columns[i]) ?? continue
+        both.named[slot].visible.push(first + i)
+    }
+    check_width(both.columns.len())?
+    if alias is .Some(name) {
+        add_relation(mut both, Relation { name: [name.clone()], aliased_table: .None, is_alias: true, first, count: pairs.len() })?
+    }
+    (move both, move condition)
+}
+
+/// The columns of all tables, one after the other, as a tree of joins returns them.
+pub fn Scope.fields(s: Scope) -> [Field] {
+    s.fields
+}
+
+/// Whether a column can be qualified with `qualifier`.
+pub fn Scope.has_table(s: Scope, qualifier: [str]) -> bool {
+    !matching_relations(s, qualifier).is_empty()
+}
+
+/// The column a name refers to, or an error that suggests names or lists the candidates.
+pub fn Scope.column(s: Scope, name: ColumnName) -> BoundExpr fails { NameError } {
+    let found: Vec<u64> = if name.qualifier.is_empty() {
+        shown_as(s, name.name).to_vec()
+    } else {
+        within(s, find_relation(s, name.qualifier)?, name.name)
+    }
+    if found.is_empty() { fail missing_column(s, name) }
+    if found.len() > 1 { fail ambiguous_column(s, name, found) }
+    column_expr(s, found[0])?
+}
+
+/// What `*` stands for.
+pub fn Scope.all_columns(s: Scope) -> Vec<NamedExpr> fails { NameError } {
+    if s.relations.is_empty() {
+        fail NameError { message: "SELECT * needs a FROM clause; name a table, or write out the values to select", part: .Table }
+    }
+    let out = Vec.with_capacity<NamedExpr>(s.visible.len())
+    for id in s.visible { out.push(output(s, id)?) }
+    out
+}
+
+/// What `qualifier.*` stands for.
+pub fn Scope.columns_of(s: Scope, qualifier: [str]) -> Vec<NamedExpr> fails { NameError } {
+    let r = s.relations[find_relation(s, qualifier)?]
+    let out = Vec.with_capacity<NamedExpr>(r.count)
+    for id in r.first..r.first + r.count { out.push(output(s, id)?) }
+    out
+}
+
+priv fn output(s: Scope, id: u64) -> NamedExpr fails { NameError } {
+    let name = ColumnName.new(s.columns[id].name)
+    if owner(s, id) is .Some(r) { name.qualifier = s.relations[r].name.clone() }
+    NamedExpr { expr: column_expr(s, id)?, name }
+}
+
+priv fn check_width(count: u64) fails { NameError } {
+    if count > MAX_SCOPE_COLUMNS {
+        fail NameError { message: "the tables in FROM have more than $MAX_SCOPE_COLUMNS columns together; join fewer or narrower tables", part: .Table }
+    }
+}
+
+priv fn check_renamed(name: [str], count: u64, columns: [str]) fails { NameError } {
+    if columns.len() > count {
+        fail NameError { message: "${shown_path(name)} has ${counted(count, "column")}, but ${counted(columns.len(), "name")} were given for them; remove the extra names", part: .Listed(count) }
+    }
+}
+
+priv fn counted(n: u64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+priv fn add_column(mut s: Scope, move column: ScopeColumn, visible: bool) {
+    let id = s.columns.len()
+    let slot = s.names.get_cloned(column.name) ?? s.named.len()
+    if slot == s.named.len() {
+        s.names.insert(column.name.clone(), slot)
+        s.named.push(Named { all: [], visible: [] })
+    }
+    s.named[slot].all.push(id)
+    s.columns.push(move column)
+    if visible {
+        s.named[slot].visible.push(id)
+        s.visible.push(id)
+    }
+}
+
+priv fn show_column(mut s: Scope, id: u64) {
+    s.visible.push(id)
+    let slot = s.names.get_cloned(s.columns[id].name) ?? return
+    s.named[slot].visible.push(id)
+}
+
+// Two tables with the same name but different schemas are allowed, as in PostgreSQL; the bare name is
+// then ambiguous.
+priv fn add_relation(mut s: Scope, move relation: Relation) fails { NameError } {
+    let last = relation.name[relation.name.len() - 1].clone()
+    let ids = s.relations_by_name.get_cloned(last) ?? []
+    for i in ids {
+        let other = s.relations[i]
+        if relation.is_alias || other.is_alias || relation.name == other.name {
+            fail NameError { message: "table name ${shown_name(last)} is used twice in FROM; give each use its own alias, for example ${shown_name(last)} AS ${shown_name("${cut(last)}2")}", part: .Table }
+        }
+    }
+    ids.push(s.relations.len())
+    s.relations_by_name.insert(move last, move ids)
+    s.relations.push(move relation)
+}
+
+priv fn extend_with_nulls(mut s: Scope, kind: JoinKind, left_fields: u64) {
+    if kind == .Right || kind == .Full {
+        for i in 0..left_fields { s.fields[i].nullable = true }
+    }
+    if kind == .Left || kind == .Full {
+        for i in left_fields..s.fields.len() { s.fields[i].nullable = true }
+    }
+}
+
+priv fn joined_column(side: Scope, name: str, i: u64, which: str) -> u64 fails { NameError } {
+    let ids = shown_as(side, name)
+    if ids.is_empty() {
+        let e = missing_column(side, ColumnName.new(name))
+        fail NameError { message: "$which side of the join: ${e.message}", part: .Listed(i) }
+    }
+    if ids.len() > 1 {
+        fail NameError { message: "column ${shown_name(name)} is ${ids.len()} times in the $which side of the join; use ON to say which one to join on", part: .Listed(i) }
+    }
+    ids[0]
+}
+
+priv fn equal_columns(s: Scope, a: u64, b: u64) -> BoundExpr fails { plasma.types.TypeError } {
+    BoundExpr.binary(.Comparison(.Eq), build_column(s, a)?, build_column(s, b)?)?
+}
+
+priv fn merge_columns(mut s: Scope, kind: JoinKind, left: u64, right: u64, listed: u64) -> ScopeColumn fails { NameError } {
+    let common = plasma.types.common_type([s.columns[left].data_type.clone(), s.columns[right].data_type.clone()]) catch {
+        plasma.types.TypeError { message } => fail NameError { message, part: .Listed(listed) },
+    }
+    let merged = if kind == .Full {
+        ScopeColumn { name: "", origin: .Coalesce(left, right), data_type: move common, size: s.columns[left].size + s.columns[right].size }
+    } else {
+        let side = if kind == .Right || (kind == .Inner && s.columns[left].data_type != common && s.columns[right].data_type == common) { right } else { left }
+        let c = s.columns[side].clone()
+        c.replaced = false
+        if c.data_type != common {
+            c.origin = .Cast(side)
+            c.data_type = move common
+            c.size += 1
+        }
+        move c
+    }
+    if merged.size > MAX_MERGED {
+        fail NameError { message: "column ${shown_name(s.columns[left].name)} joins too many tables with USING or NATURAL FULL JOIN; join at most $MAX_MERGED of them, or use ON", part: .Listed(listed) }
+    }
+    merged
+}
+
+priv fn column_expr(s: Scope, id: u64) -> BoundExpr fails { NameError } {
+    build_column(s, id) catch {
+        plasma.types.TypeError { message } => fail NameError { message, part: .Column },
+    }
+}
+
+// Recursion is safe here: merge_columns limits how many columns one of them stands for.
+priv fn build_column(s: Scope, id: u64) -> BoundExpr fails { plasma.types.TypeError } {
+    let c = s.columns[id]
+    match c.origin {
+        .Field(index) => {
+            let Field { name, data_type, nullable } = s.fields[index].clone()
+            BoundExpr.column(BoundColumn { index, name, data_type, nullable })
+        },
+        .Cast(input) => implicit(build_column(s, input)?, c.data_type)?,
+        .Coalesce(a, b) => {
+            let args: Vec<BoundExpr> = [implicit(build_column(s, a)?, c.data_type)?, implicit(build_column(s, b)?, c.data_type)?]
+            BoundExpr.function(BoundFunction { name: "coalesce", returns: c.data_type.clone(), nulls: .EveryArgument }, move args)?
+        },
+    }
+}
+
+priv fn shown_as(s: Scope, name: str) -> [u64] {
+    let slot = s.names.get_cloned(name) ?? return s.visible[0..0]
+    s.named[slot].visible
+}
+
+priv fn within(s: Scope, relation: u64, name: str) -> Vec<u64> {
+    let r = s.relations[relation]
+    let .Some(slot) = s.names.get_cloned(name) else { return [] }
+    let all = s.named[slot].all
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if all[middle] < r.first { low = middle + 1 } else { high = middle }
+    }
+    let out: Vec<u64> = []
+    while low < all.len() && all[low] < r.first + r.count {
+        out.push(all[low])
+        low += 1
+    }
+    out
+}
+
+priv fn matching_relations(s: Scope, qualifier: [str]) -> Vec<u64> {
+    if qualifier.is_empty() { return [] }
+    let ids = s.relations_by_name.get_cloned(qualifier[qualifier.len() - 1]) ?? []
+    [i for i in ids if ends_with(s.relations[i].name, qualifier)]
+}
+
+priv fn find_relation(s: Scope, qualifier: [str]) -> u64 fails { NameError } {
+    let found = matching_relations(s, qualifier)
+    if found.len() == 1 { return found[0] }
+    if found.len() > 1 {
+        fail NameError { message: "table ${shown_path(qualifier)} is ambiguous; write ${alternatives([shown_path(s.relations[i].name) for i in found])}", part: .Table }
+    }
+    let message = "table ${shown_path(qualifier)} is not in the FROM clause"
+    let closest = closest_to(qualifier[qualifier.len() - 1])
+    for i in 0..s.relations.len() {
+        let r = s.relations[i]
+        if r.aliased_table is .Some(table) && ends_with(table, qualifier) {
+            fail NameError { message: "table ${shown_path(qualifier)} is called ${shown_path(r.name)} here; use that alias instead", part: .Table }
+        }
+        offer(mut closest, i, r.name[r.name.len() - 1])
+    }
+    let similar = best_ids(move closest)
+    if !similar.is_empty() {
+        message.push("; did you mean ${alternatives([relation_name(s, i) for i in similar])}?")
+    } else if s.relations.is_empty() {
+        message.push(", because the query has none; add one")
+    } else {
+        let first = std.num.min(s.relations.len(), MAX_LISTED)
+        message.push(", which has ${listing([relation_name(s, i) for i in 0..first], s.relations.len())}")
+    }
+    fail NameError { message, part: .Table }
+}
+
+// Relations are in the order of their columns, and their ranges do not overlap.
+priv fn owner(s: Scope, id: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = s.relations.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if s.relations[middle].first + s.relations[middle].count <= id { low = middle + 1 } else { high = middle }
+    }
+    if low < s.relations.len() && s.relations[low].first <= id { .Some(low) } else { .None }
+}
+
+priv fn qualified_name(s: Scope, relation: u64, column: str) -> str {
+    "${relation_name(s, relation)}.${shown_name(column)}"
+}
+
+priv fn relation_name(s: Scope, relation: u64) -> str {
+    let name = s.relations[relation].name
+    let last: [str] = name[name.len() - 1..name.len()]
+    if matching_relations(s, last).len() == 1 { shown_path(last) } else { shown_path(name) }
+}
+
+// How to write a reference to this column, as briefly as its name allows.
+priv fn reference(s: Scope, id: u64) -> str {
+    let name = s.columns[id].name
+    if shown_as(s, name) == [id] { return shown_name(name) }
+    if owner(s, id) is .Some(r) { qualified_name(s, r, name) } else { shown_name(name) }
+}
+
+priv fn missing_column(s: Scope, name: ColumnName) -> NameError {
+    let bare = name.qualifier.is_empty()
+    let written = if bare { shown_name(name.name) } else { "${shown_path(name.qualifier)}.${shown_name(name.name)}" }
+    let message = "column $written does not exist"
+    if bare && s.relations.is_empty() {
+        message.push("; the query has no FROM clause, so add one, or write text in single quotes")
+        return NameError { message, part: .Column }
+    }
+    if bare && matching_relations(s, [name.name.clone()]).len() > 0 {
+        message.push("; ${shown_name(name.name)} is a table, so name one of its columns")
+        return NameError { message, part: .Column }
+    }
+    let ids: Vec<u64> = s.visible.clone()
+    if !bare {
+        let relation = find_relation(s, name.qualifier) catch { NameError { message, part } => return NameError { message, part } }
+        let r = s.relations[relation]
+        ids = [id for id in r.first..r.first + r.count]
+    }
+    let closest = closest_to(name.name)
+    for id in ids { offer(mut closest, id, s.columns[id].name) }
+    let similar = best_ids(move closest)
+    if !similar.is_empty() {
+        let names = [if bare { reference(s, id) } else { "${shown_path(name.qualifier)}.${shown_name(s.columns[id].name)}" } for id in similar]
+        message.push("; did you mean ${alternatives(names)}?")
+        return NameError { message, part: .Column }
+    }
+    let elsewhere = shown_as(s, name.name)
+    if !elsewhere.is_empty() {
+        let shown = std.num.min(elsewhere.len(), MAX_LISTED)
+        message.push("; did you mean ${alternatives([reference(s, id) for id in elsewhere[0..shown]])}?")
+        return NameError { message, part: .Column }
+    }
+    let shown = std.num.min(ids.len(), MAX_LISTED)
+    let place = if bare { "the columns here are" } else { "its columns are" }
+    message.push(if ids.is_empty() { "; there are no columns here" } else { "; $place ${listing([reference(s, id) for id in ids[0..shown]], ids.len())}" })
+    if name.name.contains(" ") { message.push(", and text needs single quotes") }
+    NameError { message, part: .Column }
+}
+
+priv fn ambiguous_column(s: Scope, name: ColumnName, ids: [u64]) -> NameError {
+    let written = if name.qualifier.is_empty() { shown_name(name.name) } else { "${shown_path(name.qualifier)}.${shown_name(name.name)}" }
+    let candidates: Vec<str> = []
+    let shared = false
+    for id in ids[0..std.num.min(ids.len(), MAX_LISTED + 1)] {
+        let candidate = describe(s, id)
+        if candidates.contains(candidate) { shared = true } else { candidates.push(move candidate) }
+    }
+    let message = if shared {
+        "column $written is ambiguous, because ${listing(candidates, candidates.len())} stands for more than one column; give the columns different names with a table alias, such as AS t (a, b)"
+    } else {
+        "column $written is ambiguous; it can be ${alternatives(candidates)}"
+    }
+    if ids.len() > candidates.len() && !shared { message.push(", among ${ids.len()} columns") }
+    NameError { message, part: .Column }
+}
+
+priv fn describe(s: Scope, id: u64) -> str {
+    let c = s.columns[id]
+    if owner(s, id) is .Some(r) { return qualified_name(s, r, c.name) }
+    let source = id
+    while s.columns[source].origin is .Cast(input) { source = input }
+    match s.columns[source].origin {
+        .Coalesce(_, _) => "the joined column ${shown_name(c.name)}",
+        .Field(i) => "${shown_path(s.fields[i].name.qualifier)}.${shown_name(s.fields[i].name.name)}",
+        _ => shown_name(c.name),
+    }
+}
