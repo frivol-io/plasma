@@ -143,8 +143,27 @@ sorted order into batches of `morsel_rows` rows. Equal keys keep their input ord
 of workers. The `Sorted` source passes those batches on in order, so a `LIMIT` above it takes the
 first rows. Sorting holds all rows in memory; spilling comes with the memory manager (M3).
 
-Hash table sinks and the sources that read them are not wired up yet (#69). Plans that need them
-fail with a message that names the ticket.
+A **HashTable** sink collects the build side's batches in unit order. A second scheduler run gives
+each worker some of those batches: it evaluates the join keys and inserts them into its own
+`JoinBuilder`, numbering the rows by their position in the build side. A third run builds partition
+`p` of the hash table on worker `p` with `JoinTable.build`, as many partitions as there were
+builders. The batches are then concatenated, so a build row number is a row of one batch. A hash
+table holds at most 2^32 rows.
+
+A **HashProbe** operator evaluates its keys on each unit and looks them up in all partitions, which
+every worker reads without locks. It gathers the matching pairs with `take`, left columns first.
+When the condition has a `leftover`, it runs on those pairs, and only pairs where it is true match:
+
+- `Inner` returns the matching pairs.
+- `Left` and `Right` return each probe row's pairs, or the row once with nulls for the other side
+  when none match. The output keeps probe row order within a unit.
+- `Semi` returns each probe row with a match once, `Anti` each row without one.
+- `Full` does what `Left` does, and each worker also marks the build rows that matched. After the
+  probe pipeline, the marks of all workers are combined. The `Unmatched` source then returns the
+  build rows nobody marked, after nulls for the left columns.
+
+A key with `nulls_equal` (`IS NOT DISTINCT FROM`) matches null to null; with `=` a row with a null
+key matches nothing.
 
 ### Pipeline breakers
 
@@ -155,9 +174,9 @@ own state while the morsels stream through, and the states are merged at the end
   merge is split into as many hash partitions as there are workers. Worker `p` merges partition `p`
   of every worker's table with `GroupTable.merge_partition` and `Accumulator.merge`, so the merge
   runs on all cores too and no group is merged twice. The output is the partitions one after another.
-- **Hash join build.** Each worker inserts its build morsels into its own `JoinBuilder`. Worker `p`
-  then builds partition `p` of the hash table with `JoinTable.build`. Probing is a streaming step:
-  every worker probes its morsels against all partitions, read-only.
+- **Hash join build.** Each worker inserts some of the build side's batches into its own
+  `JoinBuilder`. Worker `p` then builds partition `p` of the hash table with `JoinTable.build`.
+  Probing is a streaming step: every worker probes its morsels against all partitions, read-only.
 - **Sort.** Workers sort each morsel into a `SortedRun`, and `merge_runs` merges the runs ordered
   by morsel index. Equal keys then keep their input order, as with one worker. `ORDER BY ... LIMIT`
   keeps only the top rows of each run with `top_n_run`.
