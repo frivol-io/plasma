@@ -83,5 +83,6 @@ values. Batches encoded apart have different values for the same key, so
 
 A `Schema` is a list of `Field`s (name, type, nullability, metadata). `RecordBatch.new` checks that
 there is one column per field, that all columns have the same length, that each column's type
-matches its field, and that non-nullable columns have no nulls. `RecordBatch.project` moves the
+matches its field, and that non-nullable columns have no nulls. `RecordBatch.with_rows` also takes the
+number of rows, so a batch without columns can still have rows. `RecordBatch.project` moves the
 chosen columns into a new batch without copying them.
