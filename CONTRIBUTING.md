@@ -16,9 +16,10 @@ a change needs before it can be merged. [`AGENTS.md`](https://github.com/frivol-
 1. Fork the repository (or branch, if you are a maintainer) from `main`.
 2. Install the pinned Blood toolchain, [uv](https://docs.astral.sh/uv/) and
    [prek](https://github.com/j178/prek) (`uv tool install prek`), then run `just setup` (see [`AGENTS.md`](https://github.com/frivol-io/plasma/blob/main/AGENTS.md#commands)).
-   The hooks check each commit message, run the fast checks on commit and the full tests on push.
+   The hooks check each commit message and run the fast checks on commit. The full tests run in CI
+   on your pull request.
 3. Make the change with its tests and docs (see the Definition of Done below).
-4. Run `just ci`, or `prek run --all-files` and `prek run --all-files --stage pre-push`.
+4. Optionally run the full tests locally with `just ci`, or `prek run --all-files --stage pre-push`.
 5. Open a pull request using the template and link the issue (`Closes #123`).
 6. To update your branch, **rebase** onto `main`. Do not merge `main` into it.
 
@@ -76,7 +77,8 @@ sign-off on your last commits: `git rebase --signoff main` and force-push your b
 
 ## CI
 
-CI runs the hooks from `.pre-commit-config.yaml`, the same ones `prek install` sets up locally.
+CI runs the hooks from `.pre-commit-config.yaml`. `prek install` sets up the `commit-msg` and
+`pre-commit` stages locally; the `pre-push` stage, with the full tests, runs only in CI.
 Every pull request runs one `ci` job on Linux x86_64 and Linux arm64, with a step per stage.
 macOS is not in CI for now ([#199](https://github.com/frivol-io/plasma/issues/199)):
 
