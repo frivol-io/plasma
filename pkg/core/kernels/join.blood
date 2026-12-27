@@ -1,0 +1,133 @@
+namespace plasma.kernels
+
+pub struct JoinError {
+    message: str,
+}
+
+pub struct JoinBuilder {
+    priv groups: GroupTable,
+    priv row_groups: Vec<u64>,
+    priv rows: Vec<u64>,
+    priv ids: Vec<u64>,
+}
+
+pub struct JoinTable {
+    priv groups: GroupTable,
+    priv offsets: Vec<u64>,
+    priv rows: Vec<u64>,
+}
+
+pub struct JoinMatches {
+    probe_rows: Vec<u32>,
+    build_rows: Vec<u64>,
+    priv offsets: Vec<u64>,
+    priv scratch: Vec<u8>,
+}
+
+pub fn JoinBuilder.new(move types: Vec<plasma.columnar.DataType>) -> JoinBuilder fails { JoinError } {
+    let groups = GroupTable.new(move types) catch { GroupError { message } => fail JoinError { message } }
+    JoinBuilder { groups, row_groups: Vec.new<u64>(), rows: Vec.new<u64>(), ids: Vec.new<u64>() }
+}
+
+pub fn JoinBuilder.insert(mut b: JoinBuilder, keys: [plasma.columnar.Array], first_row: u64) fails { JoinError } {
+    b.groups.insert(keys, mut b.ids) catch { GroupError { message } => fail JoinError { message } }
+    for r in 0..b.ids.len() {
+        if !has_null_key(keys, r) {
+            b.row_groups.push(b.ids[r])
+            b.rows.push(first_row + r)
+        }
+    }
+}
+
+pub fn JoinTable.build(builders: [JoinBuilder], partition: u64, partitions: u64) -> JoinTable fails { JoinError } requires builders.len() > 0 && partition < partitions && partitions <= 0xffffffff {
+    let types = Vec.with_capacity<plasma.columnar.DataType>(builders[0].groups.types.len())
+    for t in builders[0].groups.types {
+        types.push(t.clone())
+    }
+    let groups = GroupTable.new(move types) catch { GroupError { message } => fail JoinError { message } }
+    let ids = Vec.new<u64>()
+    let pair_groups = Vec.new<u64>()
+    let pair_rows = Vec.new<u64>()
+    for b in builders {
+        groups.merge_partition(b.groups, partition, partitions, mut ids) catch { GroupError { message } => fail JoinError { message } }
+        for i in 0..b.rows.len() {
+            let g = ids[b.row_groups[i]]
+            if g != NOT_IN_PARTITION {
+                pair_groups.push(g)
+                pair_rows.push(b.rows[i])
+            }
+        }
+    }
+    let offsets = Vec.filled<u64>(groups.len() + 1, 0)
+    for g in pair_groups {
+        offsets[g + 1] = offsets[g + 1] + 1
+    }
+    for g in 0..groups.len() {
+        offsets[g + 1] = offsets[g + 1] + offsets[g]
+    }
+    let fill = Vec.with_capacity<u64>(groups.len())
+    for g in 0..groups.len() {
+        fill.push(offsets[g])
+    }
+    let rows = Vec.filled<u64>(pair_rows.len(), 0)
+    for i in 0..pair_rows.len() {
+        let g = pair_groups[i]
+        rows[fill[g]] = pair_rows[i]
+        fill[g] = fill[g] + 1
+    }
+    JoinTable { groups, offsets, rows }
+}
+
+pub fn JoinTable.row_count(t: JoinTable) -> u64 {
+    t.rows.len()
+}
+
+pub fn JoinMatches.new() -> JoinMatches {
+    JoinMatches { probe_rows: Vec.new<u32>(), build_rows: Vec.new<u64>(), offsets: Vec.new<u64>(), scratch: Vec.new<u8>() }
+}
+
+pub fn probe(parts: [JoinTable], keys: [plasma.columnar.Array], mut out: JoinMatches) fails { JoinError } requires parts.len() > 0 && parts.len() <= 0xffffffff {
+    let types = parts[0].groups.types
+    if keys.len() != types.len() {
+        fail JoinError { message: "expected ${types.len()} join key columns, got ${keys.len()}" }
+    }
+    let n = if keys.len() == 0 { 0 } else { keys[0].len() }
+    for c in 0..keys.len() {
+        if keys[c].len() != n {
+            fail JoinError { message: "join key column ${c} has ${keys[c].len()} rows, expected ${n}" }
+        }
+        if keys[c].data_type() != types[c] {
+            fail JoinError { message: "join key column ${c} is ${type_label(keys[c].data_type())}, but the build side is ${type_label(types[c])}; cast one side first" }
+        }
+    }
+    if n > 0xffffffff {
+        fail JoinError { message: "the probe batch has $n rows, more than one batch can hold; split it first" }
+    }
+    out.probe_rows.clear()
+    out.build_rows.clear()
+    encode(keys, n, mut out.offsets, mut out.scratch)
+    let count = parts.len()
+    for r in 0..n {
+        if has_null_key(keys, r) {
+            continue
+        }
+        let key = out.scratch[out.offsets[r]..out.offsets[r + 1]]
+        let h = hash_bytes(key)
+        let part = parts[partition_of(h, count)]
+        if find_group(part.groups, key, h) is .Some(g) {
+            for i in part.offsets[g]..part.offsets[g + 1] {
+                out.probe_rows.push(r.to_u32())
+                out.build_rows.push(part.rows[i])
+            }
+        }
+    }
+}
+
+priv fn has_null_key(keys: [plasma.columnar.Array], r: u64) -> bool {
+    for k in keys {
+        if !k.is_valid(r) {
+            return true
+        }
+    }
+    false
+}
