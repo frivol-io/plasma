@@ -59,3 +59,17 @@ Numbers pass through the `CastNative` trait. Every value widens to an `i64`, `u6
 narrows to the target with a range check, so each type needs only one conversion each way.
 Strings, dates and timestamps convert through their text form. Dates and timestamps are held as
 seconds plus nanoseconds, which keeps every Arrow time unit exact.
+
+## Grouping
+
+`GroupTable` gives each distinct key a dense group id, starting at 0. Hash aggregate and hash join
+build on it. `insert(keys, ids)` takes one or more key columns of a batch and writes one group id
+per row, adding new keys as it meets them. Keys follow SQL grouping: nulls form one group, `NaN`
+matches `NaN`, and `0.0` matches `-0.0`.
+
+Each row's key is encoded into bytes: a validity byte, then 8 canonical bytes for numbers, booleans
+and dates, or a length and the bytes for strings. The table hashes and compares these encodings in
+an open-addressing table that doubles when it is half full. A warm table reuses its buffers, so
+inserting a batch doesn't allocate. `keys()` decodes the groups back into columns of the original
+types. `merge(other, ids)` adds another table's groups, so each worker of the morsel scheduler can
+build its own table and the results are merged at the end. Decimal128 keys aren't supported yet.

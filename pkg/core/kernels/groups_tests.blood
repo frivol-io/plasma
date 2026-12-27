@@ -1,0 +1,211 @@
+namespace plasma.kernels
+
+priv fn i64_keys(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .I64(b.finish(.Int64)?)
+}
+
+priv fn f64_keys(values: [f64]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(values.len())
+    for v in values {
+        b.push(v)
+    }
+    .F64(b.finish(.Float64)?)
+}
+
+priv fn str_keys(values: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.ViewBuilder.with_capacity(values.len())
+    for v in values {
+        if v is .Some(s) { b.push(std.bytes.of_str(s).view_of()) } else { b.push_null() }
+    }
+    .Views(b.finish(.Utf8View)?)
+}
+
+priv fn ids_of(mut t: GroupTable, keys: [plasma.columnar.Array]) -> Vec<u64> fails { GroupError } {
+    let ids = Vec.new<u64>()
+    t.insert(keys, mut ids)?
+    ids
+}
+
+test "same keys get the same dense ids across batches" {
+    let r = try {
+        let t = GroupTable.new([.Int64])?
+        let first = ids_of(mut t, [i64_keys([.Some(7), .Some(3), .Some(7), .None])?])?
+        let second = ids_of(mut t, [i64_keys([.None, .Some(3), .Some(9)])?])?
+        assert first == [0, 1, 0, 2]
+        assert second == [2, 1, 3]
+        assert t.len() == 4
+        let keys = t.keys()?
+        if keys[0] is .I64(k) {
+            assert k.view().get(0) == .Some(7)
+            assert k.view().get(2) == .None
+            assert k.view().get(3) == .Some(9)
+        } else {
+            assert false
+        }
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "floats group NaN with NaN and zero with negative zero" {
+    let r = try {
+        let t = GroupTable.new([.Float64])?
+        let ids = ids_of(mut t, [f64_keys([std.f64.NAN, 0.0, -0.0, std.f64.NAN, 1.5])?])?
+        assert ids == [0, 1, 1, 0, 2]
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "strings and multi-column keys" {
+    let r = try {
+        let t = GroupTable.new([.Utf8View, .Int64])?
+        let names = str_keys([.Some("a"), .Some("a string longer than twelve"), .Some("a"), .None, .Some("a")])?
+        let nums = i64_keys([.Some(1), .Some(1), .Some(1), .Some(1), .Some(2)])?
+        let ids = ids_of(mut t, [names, nums])?
+        assert ids == [0, 1, 0, 2, 3]
+        let keys = t.keys()?
+        if keys[0] is .Views(k) {
+            assert k.get(1) == .Some(std.bytes.of_str("a string longer than twelve").view_of())
+            assert k.get(2) == .None
+        } else {
+            assert false
+        }
+        if keys[1] is .I64(k) { assert k.view().get(3) == .Some(2) } else { assert false }
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "the table grows past its first size" {
+    let r = try {
+        let t = GroupTable.new([.Int64])?
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(5000)
+        for i in 0..5000u64 {
+            b.push((i % 3000).to_i64())
+        }
+        let ids = ids_of(mut t, [.I64(b.finish(.Int64)?)])?
+        assert t.len() == 3000
+        assert ids[4999] == ids[1999]
+        assert ids[2999] == 2999
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "merging per-worker tables maps their groups" {
+    let r = try {
+        let a = GroupTable.new([.Int64])?
+        let b = GroupTable.new([.Int64])?
+        let _ = ids_of(mut a, [i64_keys([.Some(1), .Some(2)])?])?
+        let _ = ids_of(mut b, [i64_keys([.Some(2), .None, .Some(3)])?])?
+        let mapping = Vec.new<u64>()
+        a.merge(b, mut mapping)?
+        assert mapping == [1, 2, 3]
+        assert a.len() == 4
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "mismatched keys are rejected" {
+    let msg = try {
+        let t = GroupTable.new([.Int64])?
+        let _ = ids_of(mut t, [f64_keys([1.0])?])?
+        "<no error>"
+    } catch {
+        GroupError { message } => message,
+        plasma.columnar.InvalidArray { .. } => "<invalid>",
+    }
+    assert msg == "key column 0 is Float64, expected Int64"
+    let decimal = try {
+        let _ = GroupTable.new([.Decimal128 { precision: 10, scale: 2 }])?
+        "<no error>"
+    } catch {
+        GroupError { message } => message,
+    }
+    assert decimal == "cannot group by Decimal128 keys yet; cast them to another type first"
+}
+
+test "empty batches add no groups" {
+    let r = try {
+        let t = GroupTable.new([.Int64])?
+        let ids = ids_of(mut t, [i64_keys([])?])?
+        assert ids.len() == 0
+        assert t.len() == 0
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "a warm table does not allocate per batch" {
+    let r = try {
+        let t = GroupTable.new([.Int64])?
+        let keys = [i64_keys([.Some(1), .Some(2), .Some(3), .Some(1)])?]
+        let ids = Vec.with_capacity<u64>(4)
+        t.insert(keys, mut ids)?
+        let before = std.perf.heap_allocs()
+        t.insert(keys, mut ids)?
+        t.insert(keys, mut ids)?
+        assert std.perf.heap_allocs() - before <= 2
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+pub fn bench_group_i64(mut b: std.perf.Bencher) -> u64 {
+    let x = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(4096)
+    for i in 0..4096u64 {
+        x.push((i * 7919 % 1024).to_i64())
+    }
+    let keys = [plasma.columnar.Array.I64(x.finish(.Int64) catch { plasma.columnar.InvalidArray { .. } => return 0 })]
+    let t = GroupTable.new([.Int64]) catch { GroupError { .. } => return 0 }
+    let ids = Vec.with_capacity<u64>(4096)
+    let acc: u64 = 0
+    while b.step() {
+        t.insert(keys, mut ids) catch { GroupError { .. } => return 0 }
+        acc = acc.wrapping_add(ids[17])
+    }
+    acc
+}
+
+pub fn bench_group_utf8(mut b: std.perf.Bencher) -> u64 {
+    let x = plasma.columnar.ViewBuilder.with_capacity(4096)
+    for i in 0..4096u64 {
+        x.push(std.bytes.of_str("customer-${i * 7919 % 1024}").view_of())
+    }
+    let keys = [plasma.columnar.Array.Views(x.finish(.Utf8View) catch { plasma.columnar.InvalidArray { .. } => return 0 })]
+    let t = GroupTable.new([.Utf8View]) catch { GroupError { .. } => return 0 }
+    let ids = Vec.with_capacity<u64>(4096)
+    let acc: u64 = 0
+    while b.step() {
+        t.insert(keys, mut ids) catch { GroupError { .. } => return 0 }
+        acc = acc.wrapping_add(ids[17])
+    }
+    acc
+}
