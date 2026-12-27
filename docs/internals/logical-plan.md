@@ -73,3 +73,5 @@ What replaces a plan must have the same number of columns with the same types. A
 columns therefore has to replace the parent and the child together.
 
 `into_parts` takes a node apart and `from_parts` puts one together.
+
+`outline` prints a plan or an expression down to a given depth.
