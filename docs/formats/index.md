@@ -6,7 +6,7 @@ Status: design only, except for the formats with a page of their own below.
 
 | Format | Read | Write |
 |---|---|---|
-| CSV | [Blood API only](csv.md) | planned (M1) |
+| CSV | [Blood API only](csv.md) | [Blood API only](csv.md#writing) |
 | Parquet | [flat columns, Blood API only](parquet.md) | planned (M1) |
 | JSON / NDJSON | planned (M4) | planned (M4) |
 | Delta Lake | planned (M7) | planned (M7) |

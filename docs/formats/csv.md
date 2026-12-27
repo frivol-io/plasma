@@ -1,10 +1,9 @@
 # CSV
 
 :::{note}
-Status: `pkg/formats/csv` reads CSV into record batches. It has no Python or SQL API yet, reads the
-whole file into memory first, and runs on one thread
-([#93](https://github.com/frivol-io/plasma/issues/93)). Writing is
-[#92](https://github.com/frivol-io/plasma/issues/92).
+Status: `pkg/formats/csv` reads CSV into record batches and writes them back. It has no Python or
+SQL API yet. Reading loads the whole file into memory first and runs on one thread
+([#93](https://github.com/frivol-io/plasma/issues/93)).
 :::
 
 The reader follows [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180) and reports input that breaks
@@ -33,6 +32,8 @@ Without a schema, the types are [inferred](#inferring-a-schema).
 | `batch_rows` | 2048 | Most rows in one batch. A batch also ends after 64 MiB of text |
 | `sample_rows` | 1000 | Rows read to infer a schema |
 
+The reader and the writer share `Dialect`:
+
 | `Dialect` | Default | Meaning |
 |---|---|---|
 | `delimiter` | `,` | One ASCII character between fields |
@@ -41,7 +42,7 @@ Without a schema, the types are [inferred](#inferring-a-schema).
 | `null_text` | empty | The unquoted text that means null |
 | `trailing_delimiter` | false | Every row ends with an extra delimiter |
 
-`Dialect.tpch()` reads the `.tbl` files that TPC-H's `dbgen` writes: `|` as delimiter, one after
+`Dialect.tpch()` is the layout of the `.tbl` files that TPC-H's `dbgen` writes: `|` as delimiter, one after
 every row, no header and no quotes.
 
 ## Rows and fields
@@ -131,3 +132,40 @@ Lines count every line feed, including those inside quotes. Columns count charac
 point at the start of the bad field, or at the place where the row stops making sense. The reader
 reports the first bad row in the file, and keeps failing with it if you call `next_batch()` again.
 Within a row, a mistake in the quoting or the number of fields is reported before a bad value.
+
+## Writing
+
+```text
+let out = std.bytes.Bytes.new()
+let w = plasma.formats.csv.Writer.new(schema, .{}, mut out)?
+w.write_batch(batch, mut out)?
+```
+
+`Writer.new(schema, dialect, out)` appends the header row, if the dialect has one. `write_batch`
+appends the rows of a batch, which must have the writer's column names and types. The caller owns
+the buffer: send its bytes to a file or socket and clear it between batches to keep memory flat.
+If a batch fails, the buffer goes back to its length from before that batch.
+
+Reading the output with the same schema and dialect gives the same values and nulls. The writer
+refuses anything that would not read back, with the row and column in the error.
+
+- Rows end with LF.
+- Text gets quotes only when it needs them: when it contains the delimiter, a quote, CR or LF, when
+  it equals `null_text`, when it is empty in a one-column file, or when it starts the file with a
+  byte order mark. Numbers and dates get quotes only if they clash with an unusual delimiter, quote
+  or `null_text`.
+- Nulls are `null_text` without quotes. In a one-column file with the default `null_text`, a null is
+  a blank line, which many other CSV readers skip; set `null_text` when another program reads the file.
+- With `quote: .None`, text that needs quotes is an error.
+
+| Type | Written as |
+|---|---|
+| `Boolean` | `true`, `false` |
+| Floats | The shortest text that reads back as the same value: `0.1`, `100.0`, `1e20`, `-0.0`, `NaN`, `Infinity`, `-Infinity`. The sign and payload of a `NaN` are not kept |
+| `Decimal128` | Every decimal place of the type: `17.00`. A value with more digits than the precision is an error |
+| `Date32`, `Date64` | `YYYY-MM-DD`. A `Date64` that is not a whole day is an error |
+| `Timestamp` | `YYYY-MM-DD HH:MM:SS`, then the fraction without trailing zeros, then `Z` if the type has a time zone |
+
+Years outside 0000 to 9999 are errors. Types the reader does not support are refused by `Writer.new`.
+
+CSV does not store types. Without a schema, text such as `123` reads back as a number.
