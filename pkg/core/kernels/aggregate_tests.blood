@@ -1,0 +1,185 @@
+namespace plasma.kernels
+
+priv fn agg(func: AggFunc, groups: [u64], group_count: u64, values: plasma.columnar.Array) -> plasma.columnar.Array fails { AggregateError } {
+    let acc = Accumulator.new(func, values.data_type())?
+    acc.update(groups, group_count, values)?
+    acc.finish(group_count)?
+}
+
+priv fn agg_i64(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .I64(b.finish(.Int64)?)
+}
+
+priv fn agg_f64(values: [f64]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(values.len())
+    for v in values {
+        b.push(v)
+    }
+    .F64(b.finish(.Float64)?)
+}
+
+priv fn agg_str(values: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.ViewBuilder.with_capacity(values.len())
+    for v in values {
+        if v is .Some(s) { b.push(std.bytes.of_str(s).view_of()) } else { b.push_null() }
+    }
+    .Views(b.finish(.Utf8View)?)
+}
+
+priv fn i64_at(a: plasma.columnar.Array, i: u64) -> Option<i64> {
+    if a is .I64(x) { x.view().get(i) } else { .None }
+}
+
+priv fn f64_at(a: plasma.columnar.Array, i: u64) -> Option<f64> {
+    if a is .F64(x) { x.view().get(i) } else { .None }
+}
+
+test "count, sum, min, max and avg per group" {
+    let r = try {
+        let groups: Vec<u64> = [0, 1, 0, 1, 0, 2]
+        let values = agg_i64([.Some(5), .Some(-2), .None, .Some(7), .Some(1), .None])?
+        let count = agg(.Count, groups.view_of(), 3, values)?
+        let sum = agg(.Sum, groups.view_of(), 3, values)?
+        let min = agg(.Min, groups.view_of(), 3, values)?
+        let max = agg(.Max, groups.view_of(), 3, values)?
+        let avg = agg(.Avg, groups.view_of(), 3, values)?
+        assert i64_at(count, 0) == .Some(2)
+        assert i64_at(count, 2) == .Some(0)
+        assert i64_at(sum, 0) == .Some(6)
+        assert i64_at(sum, 1) == .Some(5)
+        assert i64_at(sum, 2) == .None
+        assert i64_at(min, 1) == .Some(-2)
+        assert i64_at(max, 1) == .Some(7)
+        assert i64_at(max, 2) == .None
+        assert f64_at(avg, 0) == .Some(3.0)
+        assert f64_at(avg, 2) == .None
+        true
+    } catch {
+        AggregateError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "count star counts null rows and empty groups get zero" {
+    let acc = Accumulator.new(.CountStar, .Int64) catch { AggregateError { .. } => { assert false; return } }
+    let groups: Vec<u64> = [0, 0, 1]
+    acc.update_rows(groups.view_of(), 3)
+    let out = acc.finish(3) catch { AggregateError { .. } => { assert false; return } }
+    assert i64_at(out, 0) == .Some(2)
+    assert i64_at(out, 2) == .Some(0)
+}
+
+test "an ungrouped aggregate over no rows gives one row" {
+    let r = try {
+        let empty: Vec<u64> = []
+        let sum = agg(.Sum, empty.view_of(), 1, agg_i64([])?)?
+        let count = agg(.Count, empty.view_of(), 1, agg_i64([])?)?
+        assert sum.len() == 1
+        assert i64_at(sum, 0) == .None
+        assert i64_at(count, 0) == .Some(0)
+        true
+    } catch {
+        AggregateError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "integer sum overflow is an error" {
+    let msg = try {
+        let groups: Vec<u64> = [0, 0]
+        let _ = agg(.Sum, groups.view_of(), 1, agg_i64([.Some(std.i64.MAX), .Some(1)])?)?
+        "<no error>"
+    } catch {
+        AggregateError { message } => message,
+        plasma.columnar.InvalidArray { .. } => "<invalid>",
+    }
+    assert msg == "integer out of range in SUM; cast the input to Float64 first"
+}
+
+test "NaN is the largest float" {
+    let r = try {
+        let groups: Vec<u64> = [0, 0, 0, 1, 1]
+        let values = agg_f64([1.0, std.f64.NAN, -3.0, std.f64.NAN, std.f64.NAN])?
+        let min = agg(.Min, groups.view_of(), 2, values)?
+        let max = agg(.Max, groups.view_of(), 2, values)?
+        assert f64_at(min, 0) == .Some(-3.0)
+        assert std.f64.is_nan(f64_at(max, 0) ?? 0.0)
+        assert std.f64.is_nan(f64_at(min, 1) ?? 0.0)
+        true
+    } catch {
+        AggregateError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "min and max of strings compare bytes" {
+    let r = try {
+        let groups: Vec<u64> = [0, 0, 0, 1]
+        let values = agg_str([.Some("pear"), .Some("apple"), .None, .None])?
+        let min = agg(.Min, groups.view_of(), 2, values)?
+        let max = agg(.Max, groups.view_of(), 2, values)?
+        if min is .Views(x) {
+            assert x.get(0) == .Some(std.bytes.of_str("apple").view_of())
+            assert x.get(1) == .None
+        } else {
+            assert false
+        }
+        if max is .Views(x) { assert x.get(0) == .Some(std.bytes.of_str("pear").view_of()) } else { assert false }
+        true
+    } catch {
+        AggregateError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "count distinct ignores nulls and repeats across batches" {
+    let r = try {
+        let acc = Accumulator.new(.CountDistinct, .Utf8View)?
+        let g1: Vec<u64> = [0, 0, 1, 0]
+        acc.update(g1.view_of(), 2, agg_str([.Some("a"), .Some("b"), .Some("a"), .Some("a")])?)?
+        let g2: Vec<u64> = [0, 1, 1]
+        acc.update(g2.view_of(), 2, agg_str([.Some("b"), .None, .Some("c")])?)?
+        let out = acc.finish(2)?
+        assert i64_at(out, 0) == .Some(2)
+        assert i64_at(out, 1) == .Some(2)
+        true
+    } catch {
+        AggregateError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "aggregates reject inputs they cannot use" {
+    let sum_text = try { let _ = Accumulator.new(.Sum, .Utf8)?; "<no error>" } catch { AggregateError { message } => message }
+    assert sum_text == "SUM does not accept Utf8; cast it to a number first"
+    let avg_date = try { let _ = Accumulator.new(.Avg, .Date32)?; "<no error>" } catch { AggregateError { message } => message }
+    assert avg_date == "AVG does not accept Date32; cast it to a number first"
+    let min_date = try { Accumulator.new(.Min, .Date32)?.output_type() } catch { AggregateError { .. } => .Boolean }
+    assert min_date == .Date32
+}
+
+pub fn bench_sum_i64_grouped(mut b: std.perf.Bencher) -> u64 {
+    let x = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(4096)
+    let groups = Vec.with_capacity<u64>(4096)
+    for i in 0..4096u64 {
+        x.push(i.to_i64())
+        groups.push(i * 7919 % 1024)
+    }
+    let values: plasma.columnar.Array = .I64(x.finish(.Int64) catch { plasma.columnar.InvalidArray { .. } => return 0 })
+    let acc = Accumulator.new(.Sum, .Int64) catch { AggregateError { .. } => return 0 }
+    let n: u64 = 0
+    while b.step() {
+        acc.update(groups.view_of(), 1024, values) catch { AggregateError { .. } => return 0 }
+        n = n + 1
+    }
+    n
+}

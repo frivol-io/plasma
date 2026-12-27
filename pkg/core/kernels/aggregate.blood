@@ -1,0 +1,361 @@
+namespace plasma.kernels
+
+@derive(Copy, Eq, Show)
+pub enum AggFunc {
+    CountStar,
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+    CountDistinct,
+}
+
+pub struct AggregateError {
+    message: str,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Signed,
+    Unsigned,
+    Float,
+    Bool,
+    Bytes,
+}
+
+pub struct Accumulator {
+    priv func: AggFunc,
+    priv input: plasma.columnar.DataType,
+    priv kind: Kind,
+    priv counts: Vec<i64>,
+    priv ints: Vec<i64>,
+    priv uints: Vec<u64>,
+    priv floats: Vec<f64>,
+    priv texts: Vec<Vec<u8>>,
+    priv distinct: Option<GroupTable>,
+    priv pair_ids: Vec<u64>,
+}
+
+pub fn AggFunc.name(f: AggFunc) -> str {
+    match f {
+        .CountStar => "COUNT(*)",
+        .Count => "COUNT",
+        .Sum => "SUM",
+        .Min => "MIN",
+        .Max => "MAX",
+        .Avg => "AVG",
+        .CountDistinct => "COUNT(DISTINCT)",
+    }
+}
+
+pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> Accumulator fails { AggregateError } {
+    let kind = kind_of(input) ?? fail AggregateError { message: "${func.name()} does not accept ${type_label(input)} yet" }
+    let numeric = kind == .Signed || kind == .Unsigned || kind == .Float
+    let plain_number = numeric && !is_temporal(input)
+    let ok = match func {
+        .CountStar | .Count | .CountDistinct => true,
+        .Sum | .Avg => plain_number,
+        .Min | .Max => kind != .Bool,
+    }
+    if !ok {
+        fail AggregateError { message: "${func.name()} does not accept ${type_label(input)}; cast it to a number first" }
+    }
+    let distinct: Option<GroupTable> = if func == .CountDistinct {
+        let types: Vec<plasma.columnar.DataType> = [.UInt64, input.clone()]
+        .Some(GroupTable.new(move types) catch { GroupError { message } => fail AggregateError { message } })
+    } else {
+        .None
+    }
+    Accumulator {
+        func,
+        input,
+        kind,
+        counts: Vec.new<i64>(),
+        ints: Vec.new<i64>(),
+        uints: Vec.new<u64>(),
+        floats: Vec.new<f64>(),
+        texts: Vec.new<Vec<u8>>(),
+        distinct,
+        pair_ids: Vec.new<u64>(),
+    }
+}
+
+pub fn Accumulator.output_type(acc: Accumulator) -> plasma.columnar.DataType {
+    match acc.func {
+        .CountStar | .Count | .CountDistinct => .Int64,
+        .Avg => .Float64,
+        .Sum => match acc.kind {
+            .Unsigned => .UInt64,
+            .Float => .Float64,
+            _ => .Int64,
+        },
+        .Min | .Max => acc.input.clone(),
+    }
+}
+
+pub fn Accumulator.update_rows(mut acc: Accumulator, groups: [u64], group_count: u64) {
+    ensure_groups(mut acc, group_count)
+    for g in groups {
+        acc.counts[g] = acc.counts[g] + 1
+    }
+}
+
+pub fn Accumulator.update(mut acc: Accumulator, groups: [u64], group_count: u64, values: plasma.columnar.Array) fails { AggregateError } requires groups.len() == values.len() {
+    if values.data_type() != acc.input {
+        fail AggregateError { message: "${acc.func.name()} expected ${type_label(acc.input)} input, got ${type_label(values.data_type())}" }
+    }
+    ensure_groups(mut acc, group_count)
+    if acc.func == .CountDistinct {
+        return count_distinct(mut acc, groups, values)?
+    }
+    match values {
+        .Boolean(x) => {
+            let v = x.view()
+            for r in 0..v.len() {
+                if v.is_valid(r) {
+                    acc.counts[groups[r]] = acc.counts[groups[r]] + 1
+                }
+            }
+        },
+        .I8(x) => update_numbers(mut acc, groups, x.view())?,
+        .I16(x) => update_numbers(mut acc, groups, x.view())?,
+        .I32(x) => update_numbers(mut acc, groups, x.view())?,
+        .I64(x) => update_numbers(mut acc, groups, x.view())?,
+        .U8(x) => update_numbers(mut acc, groups, x.view())?,
+        .U16(x) => update_numbers(mut acc, groups, x.view())?,
+        .U32(x) => update_numbers(mut acc, groups, x.view())?,
+        .U64(x) => update_numbers(mut acc, groups, x.view())?,
+        .F32(x) => update_numbers(mut acc, groups, x.view())?,
+        .F64(x) => update_numbers(mut acc, groups, x.view())?,
+        .I128(_) => fail AggregateError { message: "${acc.func.name()} does not accept Decimal128 yet" },
+        .Offsets32(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
+        .Offsets64(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
+        .Views(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
+    }
+}
+
+pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.columnar.Array fails { AggregateError } {
+    ensure_groups(mut acc, group_count)
+    let n = group_count
+    match acc.func {
+        .CountStar | .Count | .CountDistinct => {
+            let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+            for g in 0..n {
+                b.push(acc.counts[g])
+            }
+            .I64(primitive_out(move b, .Int64)?)
+        },
+        .Avg => {
+            let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            for g in 0..n {
+                if acc.counts[g] == 0 { b.push_null() } else { b.push(acc.floats[g] / acc.counts[g].to_f64()) }
+            }
+            .F64(primitive_out(move b, .Float64)?)
+        },
+        .Sum => match acc.kind {
+            .Unsigned => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<u64>(n)
+                for g in 0..n {
+                    if acc.counts[g] == 0 { b.push_null() } else { b.push(acc.uints[g]) }
+                }
+                .U64(primitive_out(move b, .UInt64)?)
+            },
+            .Float => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+                for g in 0..n {
+                    if acc.counts[g] == 0 { b.push_null() } else { b.push(acc.floats[g]) }
+                }
+                .F64(primitive_out(move b, .Float64)?)
+            },
+            _ => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+                for g in 0..n {
+                    if acc.counts[g] == 0 { b.push_null() } else { b.push(acc.ints[g]) }
+                }
+                .I64(primitive_out(move b, .Int64)?)
+            },
+        },
+        .Min | .Max => {
+            if acc.kind == .Bytes {
+                let b = plasma.columnar.ViewBuilder.with_capacity(n)
+                for g in 0..n {
+                    if acc.counts[g] == 0 { b.push_null() } else { b.push(acc.texts[g].view_of()) }
+                }
+                let views = b.finish(if acc.input.is_utf8() { .Utf8View } else { .BinaryView }) catch {
+                    plasma.columnar.InvalidArray { message } => fail AggregateError { message },
+                }
+                return to_bytes_type(move views, acc.input) catch { GroupError { message } => fail AggregateError { message } }
+            }
+            let bits = Vec.with_capacity<Option<u64>>(n)
+            for g in 0..n {
+                bits.push(if acc.counts[g] == 0 { .None } else {
+                    .Some(match acc.kind {
+                        .Signed => acc.ints[g].to_u64(),
+                        .Unsigned => acc.uints[g],
+                        _ => std.f64.to_bits(acc.floats[g]),
+                    })
+                })
+            }
+            from_bits(bits, acc.input) catch { GroupError { message } => fail AggregateError { message } }
+        },
+    }
+}
+
+priv fn update_numbers<T: CastNative + plasma.columnar.Native + Copy>(mut acc: Accumulator, groups: [u64], v: plasma.columnar.PrimitiveView<T>) fails { AggregateError } {
+    let func = acc.func
+    for r in 0..v.len() {
+        if !v.is_valid(r) {
+            continue
+        }
+        let g = groups[r]
+        let first = acc.counts[g] == 0
+        acc.counts[g] = acc.counts[g] + 1
+        if func == .Count {
+            continue
+        }
+        match CastNative.widen<T>(v.values[r]) {
+            .Signed(x) => {
+                if func == .Sum {
+                    acc.ints[g] = std.i64.checked_add(acc.ints[g], x) catch { std.Overflow { .. } => fail sum_overflow() }
+                } else if func == .Avg {
+                    acc.floats[g] = acc.floats[g] + x.to_f64()
+                } else if first || (func == .Min && x < acc.ints[g]) || (func == .Max && x > acc.ints[g]) {
+                    acc.ints[g] = x
+                }
+            },
+            .Unsigned(x) => {
+                if func == .Sum {
+                    acc.uints[g] = std.u64.checked_add(acc.uints[g], x) catch { std.Overflow { .. } => fail sum_overflow() }
+                } else if func == .Avg {
+                    acc.floats[g] = acc.floats[g] + x.to_f64()
+                } else if first || (func == .Min && x < acc.uints[g]) || (func == .Max && x > acc.uints[g]) {
+                    acc.uints[g] = x
+                }
+            },
+            .Float(x) => {
+                if func == .Sum || func == .Avg {
+                    acc.floats[g] = acc.floats[g] + x
+                } else if first || (func == .Min && float_less(x, acc.floats[g])) || (func == .Max && float_less(acc.floats[g], x)) {
+                    acc.floats[g] = x
+                }
+            },
+        }
+    }
+}
+
+priv fn update_texts(mut acc: Accumulator, groups: [u64], n: u64, value: u64 -> Option<[u8]>) {
+    let func = acc.func
+    for r in 0..n {
+        if value(r) is .Some(b) {
+            let g = groups[r]
+            let first = acc.counts[g] == 0
+            acc.counts[g] = acc.counts[g] + 1
+            if func == .Min || func == .Max {
+                let c = compare_bytes(b, acc.texts[g].view_of())
+                if first || (func == .Min && c < 0) || (func == .Max && c > 0) {
+                    acc.texts[g].clear()
+                    acc.texts[g].push_bytes(b)
+                }
+            }
+        }
+    }
+}
+
+priv fn count_distinct(mut acc: Accumulator, groups: [u64], values: plasma.columnar.Array) fails { AggregateError } {
+    let gb = plasma.columnar.PrimitiveBuilder.with_capacity<u64>(groups.len())
+    for g in groups {
+        gb.push(g)
+    }
+    let group_column: plasma.columnar.Array = .U64(primitive_out(move gb, .UInt64)?)
+    let table = std.mem.take(mut acc.distinct)
+    if table is .Some(t) {
+        let before = t.len()
+        let keys: Vec<plasma.columnar.Array> = [group_column, values.clone()]
+        t.insert(keys.view_of(), mut acc.pair_ids) catch { GroupError { message } => fail AggregateError { message } }
+        for r in 0..groups.len() {
+            if acc.pair_ids[r] >= before && !values_is_null(values, r) {
+                before = acc.pair_ids[r] + 1
+                acc.counts[groups[r]] = acc.counts[groups[r]] + 1
+            }
+        }
+        acc.distinct = .Some(t)
+    }
+}
+
+priv fn values_is_null(a: plasma.columnar.Array, r: u64) -> bool {
+    match a {
+        .Boolean(x) => !x.view().is_valid(r),
+        .I8(x) => !x.view().is_valid(r),
+        .I16(x) => !x.view().is_valid(r),
+        .I32(x) => !x.view().is_valid(r),
+        .I64(x) => !x.view().is_valid(r),
+        .U8(x) => !x.view().is_valid(r),
+        .U16(x) => !x.view().is_valid(r),
+        .U32(x) => !x.view().is_valid(r),
+        .U64(x) => !x.view().is_valid(r),
+        .F32(x) => !x.view().is_valid(r),
+        .F64(x) => !x.view().is_valid(r),
+        .I128(x) => !x.view().is_valid(r),
+        .Offsets32(x) => !x.is_valid(r),
+        .Offsets64(x) => !x.is_valid(r),
+        .Views(x) => !x.is_valid(r),
+    }
+}
+
+priv fn ensure_groups(mut acc: Accumulator, n: u64) {
+    while acc.counts.len() < n {
+        acc.counts.push(0)
+        acc.ints.push(0)
+        acc.uints.push(0)
+        acc.floats.push(0.0)
+        if acc.kind == .Bytes {
+            acc.texts.push(Vec.new<u8>())
+        }
+    }
+}
+
+priv fn float_less(a: f64, b: f64) -> bool {
+    if std.f64.is_nan(a) {
+        return false
+    }
+    std.f64.is_nan(b) || a < b
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+priv fn sum_overflow() -> AggregateError {
+    AggregateError { message: "integer out of range in SUM; cast the input to Float64 first" }
+}
+
+priv fn kind_of(t: plasma.columnar.DataType) -> Option<Kind> {
+    match t {
+        .Boolean => .Some(.Bool),
+        .Int8 | .Int16 | .Int32 | .Int64 | .Date32 | .Date64 | .Time32 { .. } | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => .Some(.Signed),
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => .Some(.Unsigned),
+        .Float32 | .Float64 => .Some(.Float),
+        .Utf8 | .LargeUtf8 | .Utf8View | .Binary | .LargeBinary | .BinaryView => .Some(.Bytes),
+        .Decimal128 { .. } => .None,
+    }
+}
+
+priv fn is_temporal(t: plasma.columnar.DataType) -> bool {
+    match t {
+        .Date32 | .Date64 | .Time32 { .. } | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn primitive_out<T: plasma.columnar.Native + Copy>(move b: plasma.columnar.PrimitiveBuilder<T>, move ty: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<T> fails { AggregateError } {
+    b.finish(move ty) catch {
+        plasma.columnar.InvalidArray { message } => fail AggregateError { message },
+    }
+}

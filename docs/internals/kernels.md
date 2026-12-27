@@ -73,3 +73,23 @@ an open-addressing table that doubles when it is half full. A warm table reuses 
 inserting a batch doesn't allocate. `keys()` decodes the groups back into columns of the original
 types. `merge(other, ids)` adds another table's groups, so each worker of the morsel scheduler can
 build its own table and the results are merged at the end. Decimal128 keys aren't supported yet.
+
+## Aggregate functions
+
+An `Accumulator` computes one aggregate for every group. `update(groups, group_count, values)`
+takes a batch's group ids from `GroupTable` and the input column; `finish(group_count)` returns one
+value per group. An aggregate without `GROUP BY` uses one group. `COUNT(*)` uses `update_rows`,
+because it reads no column.
+
+| Function | Input | Result |
+|---|---|---|
+| `COUNT(*)`, `COUNT`, `COUNT(DISTINCT)` | any type | `Int64`; `0` for a group with no rows |
+| `SUM` | numbers | `Int64` for signed integers, `UInt64` for unsigned, `Float64` for floats |
+| `AVG` | numbers | `Float64` |
+| `MIN`, `MAX` | numbers, dates, times, strings, binary | the input type |
+
+These follow PostgreSQL: nulls are skipped, and `SUM`, `AVG`, `MIN` and `MAX` of a group with no
+non-null values are null. Integer `SUM` overflow raises an error. `NaN` is the largest float.
+Strings compare byte by byte. Two choices differ from PostgreSQL, which uses exact `numeric`
+results: integer `AVG` is a `Float64`, and `SUM` of `Int64` raises on overflow.
+`COUNT(DISTINCT)` keeps a `GroupTable` of (group, value) pairs.
