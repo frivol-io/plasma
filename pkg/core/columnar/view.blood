@@ -1,0 +1,167 @@
+namespace plasma.columnar
+
+pub const MAX_INLINE: u64 = 12
+
+priv const BLOCK_BYTES: u64 = 1 << 24
+
+pub struct ViewArray {
+    priv data_type: DataType,
+    priv views: Buffer<u8>,
+    priv buffers: Vec<Buffer<u8>>,
+    priv validity: Bitmap,
+}
+
+pub struct ViewBuilder {
+    priv views: Vec<u8>,
+    priv current: Vec<u8>,
+    priv buffers: Vec<Buffer<u8>>,
+    priv validity: BitmapBuilder,
+    priv nulls: u64,
+}
+
+pub fn ViewArray.new(move data_type: DataType, move views: Buffer<u8>, move buffers: Vec<Buffer<u8>>, move validity: Option<Bitmap>) -> ViewArray fails { InvalidArray } {
+    if data_type != .Utf8View && data_type != .BinaryView {
+        fail InvalidArray { message: "$data_type is not a view type" }
+    }
+    if views.len() % 16 != 0 {
+        fail InvalidArray { message: "the views buffer is not a whole number of 16-byte views" }
+    }
+    let len = views.len() / 16
+    if validity is .Some(bits) {
+        if bits.len() != len {
+            fail InvalidArray { message: "validity has ${bits.len()} bits for $len values" }
+        }
+    }
+    for i in 0..len {
+        let v = views.slice(16 * i, 16)
+        let n = u32_le(v, 0).to_u64()
+        if n > MAX_INLINE {
+            let buffer = u32_le(v, 8).to_u64()
+            let offset = u32_le(v, 12).to_u64()
+            if buffer >= buffers.len() || offset + n > buffers[buffer].len() {
+                fail InvalidArray { message: "view $i points outside its data buffer" }
+            }
+        }
+    }
+    let bits = match move validity {
+        .Some(given) => given,
+        .None => Bitmap.filled(0, true),
+    }
+    let array = ViewArray { data_type, views, buffers, validity: bits }
+    if array.data_type.is_utf8() {
+        for i in 0..len {
+            if array.is_valid(i) {
+                std.bytes.validate_utf8(array.value(i)) catch { std.Malformed { .. } => fail InvalidArray { message: "value $i is not valid UTF-8" } }
+            }
+        }
+    }
+    array
+}
+
+pub fn ViewArray.data_type(a: ViewArray) -> view DataType {
+    a.data_type
+}
+
+pub fn ViewArray.len(a: ViewArray) -> u64 {
+    a.views.len() / 16
+}
+
+pub fn ViewArray.null_count(a: ViewArray) -> u64 {
+    a.validity.view().count_unset()
+}
+
+pub fn ViewArray.buffer_count(a: ViewArray) -> u64 {
+    a.buffers.len()
+}
+
+pub fn ViewArray.is_valid(a: ViewArray, i: u64) -> bool requires i < a.len() {
+    a.validity.len() == 0 || a.validity.view().get(i)
+}
+
+pub fn ViewArray.is_inline(a: ViewArray, i: u64) -> bool requires i < a.len() {
+    u32_le(a.views.slice(16 * i, 16), 0).to_u64() <= MAX_INLINE
+}
+
+pub fn ViewArray.value(a: ViewArray, i: u64) -> [u8] requires i < a.len() {
+    let v = a.views.slice(16 * i, 16)
+    let n = u32_le(v, 0).to_u64()
+    if n <= MAX_INLINE {
+        return v[4..4 + n]
+    }
+    let buffer = u32_le(v, 8).to_u64()
+    let offset = u32_le(v, 12).to_u64()
+    a.buffers[buffer].slice(offset, n)
+}
+
+pub fn ViewArray.get(a: ViewArray, i: u64) -> Option<[u8]> requires i < a.len() {
+    if a.is_valid(i) { .Some(a.value(i)) } else { .None }
+}
+
+pub fn ViewArray.to_offsets<O: Offset + Copy>(a: ViewArray, move data_type: DataType) -> VarBinaryArray<O> fails { InvalidArray } {
+    let b = VarBinaryBuilder.with_capacity<O>(a.len())
+    for i in 0..a.len() {
+        if a.get(i) is .Some(bytes) { b.push(bytes)? } else { b.push_null() }
+    }
+    b.finish(move data_type)?
+}
+
+pub fn ViewBuilder.with_capacity(n: u64) -> ViewBuilder {
+    ViewBuilder {
+        views: Vec.with_capacity<u8>(16 * n),
+        current: Vec.new<u8>(),
+        buffers: Vec.new<Buffer<u8>>(),
+        validity: BitmapBuilder.with_capacity(n),
+        nulls: 0,
+    }
+}
+
+pub fn ViewBuilder.push(mut b: ViewBuilder, bytes: [u8]) {
+    let n = bytes.len()
+    let v: [u8; 16] = [0; 16]
+    put_u32_le(mut v, 0, n.to_u32())
+    if n <= MAX_INLINE {
+        for k in 0..n {
+            v[4 + k] = bytes[k]
+        }
+    } else {
+        if b.current.len() + n > BLOCK_BYTES && b.current.len() > 0 {
+            let full = std.mem.take(mut b.current)
+            b.buffers.push(Buffer.from_vec(move full))
+        }
+        for k in 0..4u64 {
+            v[4 + k] = bytes[k]
+        }
+        put_u32_le(mut v, 8, b.buffers.len().to_u32())
+        put_u32_le(mut v, 12, b.current.len().to_u32())
+        b.current.push_bytes(bytes)
+    }
+    b.views.push_bytes(v)
+    b.validity.push(true)
+}
+
+pub fn ViewBuilder.push_null(mut b: ViewBuilder) {
+    let empty: [u8; 16] = [0; 16]
+    b.views.push_bytes(empty)
+    b.validity.push(false)
+    b.nulls = b.nulls + 1
+}
+
+pub fn ViewBuilder.finish(move b: ViewBuilder, move data_type: DataType) -> ViewArray fails { InvalidArray } {
+    let ViewBuilder { views, current, buffers, validity, nulls } = move b
+    if current.len() > 0 {
+        buffers.push(Buffer.from_vec(move current))
+    }
+    let bits: Option<Bitmap> = if nulls == 0 { .None } else { .Some(validity.finish()) }
+    ViewArray.new(move data_type, Buffer.from_vec(move views), move buffers, move bits)?
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn put_u32_le(mut b: [u8], at: u64, x: u32) {
+    b[at] = x.to_u8()
+    b[at + 1] = (x >> 8).to_u8()
+    b[at + 2] = (x >> 16).to_u8()
+    b[at + 3] = (x >> 24).to_u8()
+}
