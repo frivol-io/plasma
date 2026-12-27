@@ -79,3 +79,4 @@ write(
 write("dictionary_snappy", compression="snappy", data_page_version="2.0")
 write("dictionary_gzip", compression="gzip", data_page_version="1.0")
 write("dictionary_lz4", compression="lz4", data_page_version="1.0")
+write("dictionary_brotli", compression="brotli", data_page_version="1.0")
