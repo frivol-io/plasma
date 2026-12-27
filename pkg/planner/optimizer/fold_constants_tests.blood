@@ -1,0 +1,134 @@
+namespace plasma.optimizer
+
+priv fn number(text: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.literal(plasma.plan.Literal.number(text)?)
+}
+
+priv fn null_of(t: plasma.types.SqlType) -> plasma.plan.BoundExpr {
+    plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(t))
+}
+
+priv fn truth_of(v: Option<bool>) -> plasma.plan.BoundExpr {
+    plasma.plan.BoundExpr.literal(truth(v))
+}
+
+priv fn column_of(t: plasma.types.SqlType, nullable: bool) -> plasma.plan.BoundExpr {
+    plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: 0, name: plasma.plan.ColumnName.new("x"), data_type: t.clone(), nullable })
+}
+
+priv fn math(op: plasma.types.ArithmeticOp, move a: plasma.plan.BoundExpr, move b: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.binary(.Arithmetic(op), move a, move b)?
+}
+
+priv fn comparing(op: plasma.plan.Comparison, move a: plasma.plan.BoundExpr, move b: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.binary(.Comparison(op), move a, move b)?
+}
+
+// The one column expressions here may use is `x`.
+priv fn result_of(e: plasma.plan.BoundExpr) -> str fails { Error, plasma.types.TypeError } {
+    let fields: Vec<plasma.plan.Field> = []
+    plasma.plan.walk(e) { n =>
+        if fields.is_empty() && n.op() is .Column(c) {
+            fields.push(plasma.plan.Field { name: c.name.clone(), data_type: c.data_type.clone(), nullable: c.nullable })
+        }
+        .Continue
+    }
+    let out = simplified_expr(e, fields)?
+    assert out.data_type() == e.data_type()
+    out.to_sql()
+}
+
+test "arithmetic on constants" {
+    let cases: Vec<(plasma.types.ArithmeticOp, str, str, str)> = [
+        (.Add, "1", "2", "3"),
+        (.Div, "-7", "2", "-3"),
+        (.Rem, "-7", "3", "-1"),
+        (.Mul, "3000000000", "3", "9000000000"),
+        (.Mul, "1.50", "2.25", "3.3750"),
+        (.Sub, "0.05", "1.00", "-0.95"),
+        (.Rem, "7.5", "2.0", "1.5"),
+        (.Div, "10.00", "4.00", "2.5000000000000000"),
+    ]
+    for (op, a, b, want) in cases {
+        let out = result_of(math(op, number(a)?, number(b)?)?)?
+        assert out == want || out.starts_with("CAST($want AS ")
+    }
+}
+
+test "an expression that would raise stays as it is" {
+    let largest = std.i32.MAX
+    let text = plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("12x"))
+    let cases: Vec<(plasma.plan.BoundExpr, str)> = [
+        (math(.Div, number("1")?, number("0")?)?, "1 / 0"),
+        (math(.Rem, number("1.5")?, number("0.0")?)?, "1.5 % 0.0"),
+        (math(.Add, number("$largest")?, number("1")?)?, "2147483647 + 1"),
+        (plasma.plan.BoundExpr.cast(text.clone(), .Integer, false)?, "CAST('12x' AS integer)"),
+        (plasma.plan.BoundExpr.cast(text.clone(), .Integer, true)?, "CAST(NULL AS integer)"),
+        (plasma.plan.BoundExpr.cast(number("70000")?, .SmallInt, false)?, "CAST(70000 AS smallint)"),
+    ]
+    for (e, want) in cases { assert result_of(e)? == want }
+}
+
+test "a null makes the result null unless another argument may raise" {
+    let x = column_of(.Integer, true)
+    let quotient = math(.Div, number("1")?, x.clone())?
+    assert result_of(math(.Add, x.clone(), null_of(.Integer))?)? == "CAST(NULL AS integer)"
+    assert result_of(comparing(.Eq, null_of(.Integer), x.clone())?)? == "CAST(NULL AS boolean)"
+    assert result_of(math(.Add, quotient, null_of(.Integer))?)? == "1 / x + CAST(NULL AS integer)"
+    assert result_of(plasma.plan.BoundExpr.cast(null_of(.Unknown), plasma.types.SqlType.decimal(10, 2)?, false)?)? == "CAST(NULL AS decimal(10, 2))"
+    assert result_of(plasma.plan.BoundExpr.negate(null_of(.Integer))?)? == "CAST(NULL AS integer)"
+    let pattern = plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("a%"))
+    assert result_of(plasma.plan.BoundExpr.like(null_of(.Text), move pattern, .None, false)?)? == "CAST(NULL AS boolean)"
+}
+
+test "comparisons that hold for most values but not all stay" {
+    let x = column_of(.Double, true)
+    let zero = plasma.plan.BoundExpr.literal(plasma.plan.Literal.double(0.0))
+    assert result_of(comparing(.Eq, x.clone(), x.clone())?)? == "x = x"
+    assert result_of(math(.Mul, x.clone(), zero.clone())?)? == "x * CAST('0.0' AS double precision)"
+    assert result_of(math(.Add, x.clone(), zero.clone())?)? == "x + CAST('0.0' AS double precision)"
+    assert result_of(math(.Mul, plasma.plan.BoundExpr.literal(plasma.plan.Literal.double(std.f64.NAN)), move zero)?)? == "CAST('NaN' AS double precision)"
+}
+
+test "IN and BETWEEN with nulls" {
+    let (one, two, three) = (number("1")?, number("2")?, number("3")?)
+    let null = null_of(.Integer)
+    let cases: Vec<(plasma.plan.BoundExpr, Option<bool>)> = [
+        (plasma.plan.BoundExpr.in_list(three.clone(), [one.clone(), null.clone()], false)?, .None),
+        (plasma.plan.BoundExpr.in_list(one.clone(), [null.clone(), one.clone()], false)?, .Some(true)),
+        (plasma.plan.BoundExpr.in_list(one.clone(), [two.clone(), null.clone()], true)?, .None),
+        (plasma.plan.BoundExpr.in_list(null.clone(), [one.clone()], false)?, .None),
+        (plasma.plan.BoundExpr.between(two.clone(), null.clone(), one.clone(), false)?, .Some(false)),
+        (plasma.plan.BoundExpr.between(two.clone(), null.clone(), one.clone(), true)?, .Some(true)),
+        (plasma.plan.BoundExpr.between(one.clone(), null.clone(), two.clone(), false)?, .None),
+    ]
+    for (e, want) in cases { assert result_of(e)? == truth(want).to_sql() }
+}
+
+test "dates and timestamps" {
+    let quoted = plasma.plan.BoundExpr.literal(plasma.plan.Literal.quoted("2024-02-29"))
+    let day = plasma.plan.BoundExpr.cast(move quoted, .Date, false)?
+    let later = plasma.plan.BoundExpr.literal(plasma.plan.Literal.date(std.i32.MAX))
+    assert result_of(day)? == "CAST('2024-02-29' AS date)"
+    assert result_of(comparing(.Lt, day.clone(), later.clone())?)? == "TRUE"
+    let instant: plasma.types.SqlType = .Timestamp { unit: .Microsecond, timezone: .None }
+    assert result_of(plasma.plan.BoundExpr.cast(move day, instant, false)?)? == "CAST('2024-02-29 00:00:00' AS timestamp(6))"
+    let beyond: plasma.types.SqlType = .Timestamp { unit: .Nanosecond, timezone: .None }
+    assert result_of(plasma.plan.BoundExpr.cast(move later, beyond, false)?)?.starts_with("CAST(CAST(")
+}
+
+test "operations without a kernel stay" {
+    let five = number("5")?
+    let flag = truth_of(.Some(false))
+    let call = plasma.plan.BoundFunction { name: "abs", returns: .Integer, nulls: .AnyArgument }
+    let day = plasma.plan.BoundExpr.literal(plasma.plan.Literal.date(0))
+    let cases: Vec<(plasma.plan.BoundExpr, str)> = [
+        (plasma.plan.BoundExpr.negate(five.clone())?, "-5"),
+        (comparing(.Lt, number("1.5")?, number("2.5")?)?, "1.5 < 2.5"),
+        (plasma.plan.BoundExpr.cast(number("1.5")?, .Double, false)?, "CAST(1.5 AS double precision)"),
+        (comparing(.Lt, flag.clone(), truth_of(.Some(true)))?, "FALSE < TRUE"),
+        (math(.Add, move day, five.clone())?, "CAST('1970-01-01' AS date) + 5"),
+        (plasma.plan.BoundExpr.function(move call, [five.clone()])?, "abs(5)"),
+    ]
+    for (e, want) in cases { assert result_of(e)? == want }
+}

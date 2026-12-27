@@ -32,6 +32,40 @@ A rule must:
 The function cannot capture variables or use `fails`. It returns a `Result`, which `try` makes from a
 function that can fail: `Rule.node("merge_limits", { move p => try merge_limit(move p) })`.
 
+## Simplifying expressions
+
+These rules make expressions cheaper before other rules look at them:
+
+| Rule | What it does |
+|---|---|
+| `fold_constants` | computes operations on literals, and makes an operation on `NULL` null |
+| `simplify_booleans` | `x AND TRUE`, `x = TRUE`, `NOT (a < b)`, `IS NULL` on a column that is never null |
+| `simplify_cases` | leaves out `CASE` branches that no row takes, and those after one that every row takes |
+| `remove_redundant_casts` | leaves out casts to the type a value already has, including precision, scale and time zone, and casts to a wider integer type inside another cast |
+| `simplify_conditions` | removes filters that are always true, and makes a filter or inner join that is never true an empty relation |
+
+They follow these principles:
+
+- **One implementation.** `evaluate` runs the [kernels](kernels.md) on arrays of one row, so folding and
+  execution give the same values.
+- **Errors belong to rows.** `1 / 0` stays in the plan. The query fails only if a row reaches it, not when
+  the table is empty or a `CASE` skips it. PostgreSQL reports such an error while planning.
+- **Errors are not hidden.** An operand that could raise stays, even when the result is known:
+  `1 / x > 0 AND FALSE`, `1 / x + NULL`. PostgreSQL drops both. `may_fail` lists the operations
+  that never raise; anything else counts as one that could, and so does an expression of more than 100
+  nodes.
+- **Rows nobody reads are not computed.** An empty relation replaces a filter together with its input, so
+  an error in the input does not appear. PostgreSQL does the same.
+- **Only what holds for every value.** `x = x` and `x * 0` stay because of nulls and `NaN`.
+
+Outer joins with a condition that is never true stay, because they still return rows. So does an
+`Aggregate` above an empty relation.
+
+These have no kernel yet, so expressions with them stay as they are: a minus sign in front of a value,
+`LIKE`, functions, date and interval arithmetic, comparing decimals or booleans, and casts from or to
+decimals, times, intervals and `timestamp with time zone`. An operation on a `NULL` literal does not need
+a kernel and becomes null. When one of these gets a kernel, add it to `evaluate.blood`.
+
 ## Order
 
 Inputs come before the nodes above them, and a node's expressions before the node itself. At each node the
