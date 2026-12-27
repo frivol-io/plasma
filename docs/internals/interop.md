@@ -25,7 +25,12 @@ ownership and calls the producer's release callbacks afterwards.
 
 Booleans, signed and unsigned integers, floats, dates, times, timestamps (with or without a time
 zone), durations, strings and binary in all three layouts (`u`/`z`, `U`/`Z` and the `vu`/`vz` views),
-and record batches. Decimal128, nested types and dictionaries raise an error that names the format.
+nested types at any depth (`+l`, `+L`, `+w:n`, `+s` and `+m`), and record batches. Decimal128 raises
+an error that names the format, and dictionary-encoded arrays raise an error asking to decode them.
+
+A struct array without nulls at the top level is read as a record batch; one with nulls is read as a
+`StructArray`. Exported lists keep their offsets and export the whole child array; imported lists are
+rebased so the child holds only the values the lists use.
 
 ## ABI version
 

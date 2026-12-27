@@ -13,6 +13,7 @@ pub const SCHEMA_BYTES: u64 = 72
 pub const ARRAY_BYTES: u64 = 80
 
 priv const FLAG_NULLABLE: u64 = 2
+priv const FLAG_MAP_KEYS_SORTED: u64 = 4
 
 priv const S_FORMAT: u64 = 0
 priv const S_NAME: u64 = 1
@@ -67,7 +68,35 @@ pub fn format_of(t: plasma.columnar.DataType) -> str fails { CDataError } {
         .Utf8View => "vu",
         .BinaryView => "vz",
         .Decimal128 { .. } => fail CDataError { message: "exporting Decimal128 is not supported yet" },
-        .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Map { .. } => fail CDataError { message: "exporting nested type $t is not supported yet" },
+        .List { .. } => "+l",
+        .LargeList { .. } => "+L",
+        .FixedSizeList { size, .. } => "+w:$size",
+        .Struct { .. } => "+s",
+        .Map { .. } => "+m",
+    }
+}
+
+priv fn child_fields(t: plasma.columnar.DataType) -> Vec<plasma.columnar.Field> {
+    let out = Vec.new<plasma.columnar.Field>()
+    match t {
+        .List { field } => out.push(field.view().to_owned()),
+        .LargeList { field } => out.push(field.view().to_owned()),
+        .FixedSizeList { field, .. } => out.push(field.view().to_owned()),
+        .Map { field, .. } => out.push(field.view().to_owned()),
+        .Struct { fields } => {
+            for f in fields {
+                out.push(f.clone())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn check_exportable(t: plasma.columnar.DataType) fails { CDataError } {
+    format_of(t)?
+    for f in child_fields(t) {
+        check_exportable(f.data_type)?
     }
 }
 
@@ -214,18 +243,36 @@ priv fn read_c_string(addr: u64) -> str needs { std.Unsafe } {
 }
 
 pub fn export_field(name: str, t: plasma.columnar.DataType, nullable: bool, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
+    check_exportable(t)?
+    write_field(name, t, nullable, out, cb)?
+}
+
+priv fn write_field(name: str, t: plasma.columnar.DataType, nullable: bool, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
     let format = format_of(t)?
-    write_schema(out, format, name, if nullable { FLAG_NULLABLE } else { 0 }, 0, 0, cb)
+    let fields = child_fields(t)
+    let n = fields.len()
+    let children = if n == 0 { 0 } else { alloc(8 * n) }
+    for i in 0..n {
+        let child = alloc(SCHEMA_BYTES)
+        put(children, i, child)
+        write_field(fields[i].name, fields[i].data_type, fields[i].nullable, child, cb)?
+    }
+    let sorted = if t is .Map { keys_sorted, .. } && keys_sorted { FLAG_MAP_KEYS_SORTED } else { 0 }
+    write_schema(out, format, name, (if nullable { FLAG_NULLABLE } else { 0 }) | sorted, n, children, cb)
 }
 
 pub fn export_batch_schema(schema: plasma.columnar.Schema, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
     let n = schema.len()
+    for i in 0..n {
+        let f = schema.fields[i]
+        check_exportable(f.data_type)?
+    }
     let children = alloc(8 * n)
     for i in 0..n {
         let f = schema.fields[i]
         let child = alloc(SCHEMA_BYTES)
         put(children, i, child)
-        export_field(f.name, f.data_type, f.nullable, child, cb)?
+        write_field(f.name, f.data_type, f.nullable, child, cb)?
     }
     write_schema(out, "+s", "", 0, n, children, cb)
 }
@@ -243,7 +290,13 @@ priv fn write_schema(out: u64, format: str, name: str, flags: u64, n_children: u
 }
 
 pub fn export_array(a: plasma.columnar.Array, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
+    check_exportable(a.data_type())?
+    write_array_of(a, out, cb)
+}
+
+priv fn write_array_of(a: plasma.columnar.Array, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } {
     let buffers = Vec.new<u64>()
+    let kids = Vec.new<view plasma.columnar.Array>()
     match a {
         .Boolean(x) => {
             let v = x.view()
@@ -260,7 +313,7 @@ pub fn export_array(a: plasma.columnar.Array, out: u64, cb: Callbacks) needs { s
         .U64(x) => primitive_out(x, 8, mut buffers),
         .F32(x) => primitive_out(x, 4, mut buffers),
         .F64(x) => primitive_out(x, 8, mut buffers),
-        .I128(_) => fail CDataError { message: "exporting Decimal128 is not supported yet" },
+        .I128(_) => {},
         .Offsets32(x) => {
             buffers.push(validity_out(x.validity(), x.len()))
             buffers.push(copy_values_out(x.offsets(), 4))
@@ -281,18 +334,52 @@ pub fn export_array(a: plasma.columnar.Array, out: u64, cb: Callbacks) needs { s
             }
             buffers.push(copy_values_out(sizes.view_of(), 8))
         },
-        .List(_) | .LargeList(_) | .FixedSizeList(_) | .Struct(_) | .Map(_) => fail CDataError { message: "exporting nested type ${a.data_type()} is not supported yet" },
+        .List(x) => {
+            buffers.push(validity_out(x.validity(), x.len()))
+            buffers.push(copy_values_out(x.offsets(), 4))
+            kids.push(x.values())
+        },
+        .LargeList(x) => {
+            buffers.push(validity_out(x.validity(), x.len()))
+            buffers.push(copy_values_out(x.offsets(), 8))
+            kids.push(x.values())
+        },
+        .Map(x) => {
+            buffers.push(validity_out(x.validity(), x.len()))
+            buffers.push(copy_values_out(x.offsets(), 4))
+            kids.push(x.values())
+        },
+        .FixedSizeList(x) => {
+            buffers.push(validity_out(x.validity(), x.len()))
+            kids.push(x.values())
+        },
+        .Struct(x) => {
+            buffers.push(validity_out(x.validity(), x.len()))
+            for i in 0..x.child_count() {
+                kids.push(x.child(i))
+            }
+        },
     }
-    write_array(out, a.len(), a.null_count(), buffers.view_of(), 0, 0, cb)
+    let n = kids.len()
+    let children = if n == 0 { 0 } else { alloc(8 * n) }
+    for i in 0..n {
+        let child = alloc(ARRAY_BYTES)
+        put(children, i, child)
+        write_array_of(kids[i], child, cb)
+    }
+    write_array(out, a.len(), a.null_count(), buffers.view_of(), n, children, cb)
 }
 
 pub fn export_batch(b: plasma.columnar.RecordBatch, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
     let n = b.column_count()
+    for i in 0..n {
+        check_exportable(b.column(i).data_type())?
+    }
     let children = alloc(8 * n)
     for i in 0..n {
         let child = alloc(ARRAY_BYTES)
         put(children, i, child)
-        export_array(b.column(i), child, cb)?
+        write_array_of(b.column(i), child, cb)
     }
     let no_validity: Vec<u64> = [0]
     write_array(out, b.rows(), 0, no_validity.view_of(), n, children, cb)
@@ -389,11 +476,57 @@ pub struct ImportedField {
 
 pub fn import_field(s: u64) -> ImportedField needs { std.Unsafe } fails { CDataError } {
     let format = read_c_string(get(s, S_FORMAT))
+    if get(s, S_DICTIONARY) != 0 {
+        fail CDataError { message: "dictionary-encoded arrays are not supported yet; decode them first" }
+    }
+    let data_type = if format.len() > 0 && format.byte(0) == 43 { nested_type_of(s, format)? } else { type_of(format)? }
     ImportedField {
         name: read_c_string(get(s, S_NAME)),
-        data_type: type_of(format)?,
+        data_type,
         nullable: (get(s, S_FLAGS) & FLAG_NULLABLE) != 0,
     }
+}
+
+priv fn nested_type_of(s: u64, format: str) -> plasma.columnar.DataType needs { std.Unsafe } fails { CDataError } {
+    let n = get(s, S_N_CHILDREN)
+    let fields = Vec.with_capacity<plasma.columnar.Field>(n)
+    for i in 0..n {
+        let f = import_field(get(get(s, S_CHILDREN), i))?
+        fields.push(plasma.columnar.Field { name: f.name, data_type: f.data_type, nullable: f.nullable })
+    }
+    if format == "+s" {
+        return .Struct { fields }
+    }
+    let size = fixed_size_of(format)
+    let known = format == "+l" || format == "+L" || format == "+m" || size is .Some(_)
+    if !known {
+        fail unsupported_format(format)
+    }
+    if n != 1 {
+        fail CDataError { message: "Arrow format '${format}' needs one child, got $n" }
+    }
+    let item = Box.new(fields[0].clone())
+    match format {
+        "+l" => .List { field: item },
+        "+L" => .LargeList { field: item },
+        "+m" => .Map { field: item, keys_sorted: (get(s, S_FLAGS) & FLAG_MAP_KEYS_SORTED) != 0 },
+        _ => .FixedSizeList { field: item, size: size ?? 0 },
+    }
+}
+
+priv fn fixed_size_of(format: str) -> Option<u64> {
+    if format.len() < 4 || format.byte(1) != 119 || format.byte(2) != 58 {
+        return .None
+    }
+    let size = 0u64
+    for i in 3..format.len() {
+        let b = format.byte(i)
+        if b < 48 || b > 57 || size > 100000000000 {
+            return .None
+        }
+        size = size * 10 + (b - 48).to_u64()
+    }
+    .Some(size)
 }
 
 pub fn is_batch(s: u64) -> bool needs { std.Unsafe } {
@@ -453,7 +586,22 @@ priv fn import_slice(t: plasma.columnar.DataType, a: u64, offset: u64, length: u
             .LargeUtf8 | .LargeBinary => .Offsets64(offsets_in<i64>(t, data, get(buffers, 2), offset, length, move validity)?),
             .Utf8View | .BinaryView => .Views(views_in(t, a, offset, length, move validity)?),
             .Decimal128 { .. } => fail CDataError { message: "importing Decimal128 is not supported yet" },
-            .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Map { .. } => fail CDataError { message: "importing nested type $t is not supported yet" },
+            .List { .. } => .List(list_in<i32>(t, a, offset, length, move validity)?),
+            .LargeList { .. } => .LargeList(list_in<i64>(t, a, offset, length, move validity)?),
+            .Map { .. } => .Map(list_in<i32>(t, a, offset, length, move validity)?),
+            .FixedSizeList { field, size } => {
+                let child = get(get(a, A_CHILDREN), 0)
+                let values = import_slice(field.view().data_type, child, get(child, A_OFFSET) + offset * size, length * size)?
+                .FixedSizeList(plasma.columnar.FixedSizeListArray.new(t.clone(), length, move values, move validity)?)
+            },
+            .Struct { fields } => {
+                let children = Vec.with_capacity<plasma.columnar.Array>(fields.len())
+                for i in 0..fields.len() {
+                    let child = get(get(a, A_CHILDREN), i)
+                    children.push(import_slice(fields[i].data_type, child, get(child, A_OFFSET) + offset, length)?)
+                }
+                .Struct(plasma.columnar.StructArray.new(t.clone(), length, move children, move validity)?)
+            },
         }
     } catch {
         plasma.columnar.InvalidArray { message } => fail CDataError { message },
@@ -507,4 +655,27 @@ priv fn views_in(t: plasma.columnar.DataType, a: u64, offset: u64, length: u64, 
         data.push(plasma.columnar.Buffer.from_vec(copy_in(get(buffers, 2 + i), 0, sizes.read_at(i).to_u64())))
     }
     plasma.columnar.ViewArray.new(t.clone(), plasma.columnar.Buffer.from_vec(move views), move data, move validity)?
+}
+
+priv fn list_in<O: plasma.columnar.Offset + Copy>(t: plasma.columnar.DataType, a: u64, offset: u64, length: u64, move validity: Option<plasma.columnar.Bitmap>) -> plasma.columnar.ListArray<O> needs { std.Unsafe } fails { plasma.columnar.InvalidArray, CDataError } {
+    let item = match t {
+        .List { field } => field.view().data_type.clone(),
+        .LargeList { field } => field.view().data_type.clone(),
+        .Map { field, .. } => field.view().data_type.clone(),
+        _ => fail CDataError { message: "$t is not a list type" },
+    }
+    let src = std.ffi.Ptr.from_raw<O>(get(get(a, A_BUFFERS), 1))
+    let base = plasma.columnar.Offset.to_index<O>(src.read_at(offset))
+    let rebased = Vec.with_capacity<O>(length + 1)
+    for i in 0..length + 1 {
+        let o = plasma.columnar.Offset.to_index<O>(src.read_at(offset + i))
+        if o < base {
+            fail CDataError { message: "list offsets decrease at list $i" }
+        }
+        rebased.push(plasma.columnar.Offset.from_index<O>(o - base) ?? plasma.columnar.Offset.zero<O>())
+    }
+    let end = plasma.columnar.Offset.to_index<O>(src.read_at(offset + length))
+    let child = get(get(a, A_CHILDREN), 0)
+    let values = import_slice(item, child, get(child, A_OFFSET) + base, end - base)?
+    plasma.columnar.ListArray.new(t.clone(), plasma.columnar.Buffer.from_vec(move rebased), move values, move validity)?
 }
