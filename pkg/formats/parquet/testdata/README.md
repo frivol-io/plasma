@@ -6,6 +6,9 @@
 lists, in data page v1, v2 and dictionary-encoded) are written by `uv run generate_nested.py`, and
 the test in `file_tests.blood` checks them against DuckDB's reading of the same files.
 
+`page_index.parquet` has small pages, a page index and Bloom filters, and is written by
+`uv run generate_index.py`.
+
 `written_by_plasma.parquet` is written by Plasma. A test in `writer_tests.blood` compares it with what
 the writer gives now, and `uv run check_written.py` checks it with pyarrow and DuckDB. When the writer
 changes on purpose, write the new bytes from that test to the file and run the script again.

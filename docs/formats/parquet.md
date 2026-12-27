@@ -53,8 +53,14 @@ A condition compares a column with a value (`Compare`), or with several (`In`), 
 one of the columns you read.
 
 **Filter the batches as well.** The reader only leaves out data in which no row can meet the condition.
-Other rows that do not meet it still come back. The reader skips row groups by the statistics of their
-column chunks. `Reader.counts()` tells how many it read and skipped.
+Other rows that do not meet it still come back. The reader uses, in this order:
+
+1. The statistics of each column chunk, to skip row groups.
+2. The page index, to skip pages. All columns skip the same rows. A column without an offset index is
+   walked page by page, and the pages it does not need are not decompressed.
+
+`Reader.counts()` tells how many row groups each step skipped, and how many data pages of the columns
+were read and skipped.
 
 Comparisons follow SQL: a null meets none of them, NaN equals NaN and is larger than any other float,
 and -0.0 equals 0.0. The value has to be of the column's kind. Integers and decimals compare with each
@@ -68,9 +74,12 @@ When in doubt, the reader keeps the data. It does so for:
 - bounds in a file that does not name their order, unless they are the deprecated `min` and `max` of
   signed integers. Those are wrong for unsigned numbers, strings and some decimals in old files;
 - bounds that the type cannot hold, a minimum above the maximum, and null counts outside the row group;
-- floats that may include NaN, if NaN meets the condition.
+- floats that may include NaN, if NaN meets the condition;
+- pages, if the read includes a nested column.
 
-The reader has to believe what the file says about its data, and it does not check data that it skips.
+A damaged index is ignored if the damage shows. A page that does not have the rows the index gives it is
+an error. Otherwise the reader has to believe what the file says about its data, and it does not check
+data that it skips.
 
 ## Types
 

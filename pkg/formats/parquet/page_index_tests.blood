@@ -1,0 +1,275 @@
+namespace plasma.formats.parquet
+
+priv fn first_rows(file: [u8], metadata: FileMetadata, columns: [str], move condition: Condition, batch_rows: u64) -> (str, ReadCounts) fails { Error } {
+    let r = Reader.new(file, metadata, ReadOptions { columns: .Some(columns.to_vec()), condition: .Some(condition), batch_rows })?
+    let out = ""
+    while r.next_batch()? is .Some(batch) {
+        for i in 0..batch.rows() {
+            for c in 0..batch.column_count() {
+                out.push(cell(batch.column(c), i))
+                out.push(if c + 1 < batch.column_count() { "," } else { ";" })
+            }
+        }
+    }
+    (out, r.counts())
+}
+
+priv const FLAT: [str; 6] = ["id", "big", "unsigned", "price", "real", "text"]
+
+/// The rows of the whole file, one per entry.
+priv fn all_rows(file: [u8], metadata: FileMetadata) -> Vec<str> fails { Error } {
+    let (text, _) = first_rows(file, metadata, FLAT, .All { parts: [] }, 2_048)?
+    [row.clone() for row in text.split(";")]
+}
+
+priv fn joined(rows: Vec<str>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to {
+        out.push(rows[i])
+        out.push(";")
+    }
+    out
+}
+
+test "pages are skipped in every column, with and without an offset index" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let rows = all_rows(file, metadata)?
+        for indexed in [true, false] {
+            if !indexed {
+                for g in 0..metadata.row_groups.len() {
+                    for c in 1..metadata.row_groups[g].chunks.len() {
+                        metadata.row_groups[g].chunks[c].offset_index = Stored {}
+                    }
+                }
+            }
+            for batch_rows in [1u64, 7, 2_048] {
+                let (got, counts) = first_rows(file, metadata, FLAT, is("id", .Equal, whole_number(300)), batch_rows)?
+                assert got == joined(rows, 290, 330)
+                assert counts.row_groups_read == 1 && counts.row_groups_skipped_by_statistics == 2
+                assert counts.pages_read == 12 && counts.pages_skipped == 55
+            }
+        }
+    }
+}
+
+test "a batch gathers rows from several places" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let ends: Condition = .Any { parts: [is("id", .Less, whole_number(10)), is("id", .Greater, whole_number(245))] }
+        let r = Reader.new(file, metadata, ReadOptions { columns: .Some(["text", "id"]), row_groups: .Some([0u64]), condition: .Some(ends) })?
+        let batch = r.next_batch()? ?? fail malformed("no rows")
+        assert batch.rows() == 50
+        assert cell(batch.column(1), 39) == "39" && cell(batch.column(1), 40) == "240"
+        assert cell(batch.column(0), 40) == "éé080"
+        assert r.next_batch()?.is_none()
+    }
+}
+
+test "nested columns are read without skipping pages" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let (got, counts) = first_rows(file, metadata, ["id", "tags"], is("id", .Equal, whole_number(301)), 2_048)?
+        assert got.contains("301,[301, 302];") && got.starts_with("250,[];")
+        assert counts.row_groups_skipped_by_statistics == 2 && counts.pages_skipped == 0
+    }
+}
+
+priv fn append_offset_index(mut file: Vec<u8>, starts: [(i64, i64)]) -> Stored fails { thrift.Error } {
+    let at = file.len()
+    let w = thrift.Writer.append_to(std.mem.take(mut file))
+    w.begin_struct()?
+    w.field(1)?
+    w.begin_list(.Struct, starts.len())?
+    for (offset, row) in starts {
+        w.begin_struct()?
+        w.field(1)?
+        w.write_i64(offset)?
+        w.field(2)?
+        w.write_i32(1)?
+        w.field(3)?
+        w.write_i64(row)?
+        w.end_struct()?
+    }
+    w.end_struct()?
+    file = w.finish()?
+    Stored { offset: at.to_i64(), bytes: (file.len() - at).to_i32() }
+}
+
+test "an offset index that cannot be right is not used" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let (want, _) = first_rows(file, metadata, ["unsigned"], is("id", .Equal, whole_number(300)), 2_048)?
+        let chunk = metadata.row_groups[1].chunks[2].data_page_offset
+        let cases: [[(i64, i64); 2]; 6] = [
+            [(chunk, 1), (chunk + 40, 40)],
+            [(chunk, 0), (chunk + 40, 0)],
+            [(chunk, 0), (chunk, 40)],
+            [(chunk, 0), (chunk + 40, 250)],
+            [(chunk, 0), (chunk + 1_000_000, 40)],
+            [(4, 0), (chunk + 40, 40)],
+        ]
+        for starts in cases {
+            metadata.row_groups[1].chunks[2].offset_index = append_offset_index(mut file, starts)?
+            let (got, counts) = first_rows(file, metadata, ["unsigned"], is("id", .Equal, whole_number(300)), 2_048)?
+            assert got == want && counts.pages_skipped == 6
+        }
+        metadata.row_groups[1].chunks[2].offset_index = Stored { offset: 4, bytes: std.i32.MAX }
+        let (got, _) = first_rows(file, metadata, ["unsigned"], is("id", .Equal, whole_number(300)), 2_048)?
+        assert got == want
+    }
+}
+
+test "an offset index that contradicts the pages is an error" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let part = metadata.row_groups[1].chunks[2].offset_index
+        let starts = read_page_starts(file[part.offset.to_u64()..], DEFAULT_MAX_MEMORY)?
+        let moved: Vec<(i64, i64)> = [(p.offset.to_i64(), if p.row == 0 { 0 } else { p.row.to_i64() + 1 }) for p in starts]
+        metadata.row_groups[1].chunks[2].offset_index = append_offset_index(mut file, moved)?
+        let message = try {
+            let _ = first_rows(file, metadata, ["unsigned"], is("id", .Equal, whole_number(300)), 2_048)?
+            "read"
+        } catch { Error { message, .. } => message }
+        assert message.ends_with("the page holds 40 values but the page index gives it 41")
+    }
+}
+
+test "ranges of rows intersect and unite" {
+    let a: Vec<RowRange> = [RowRange { start: 0, end: 10 }, RowRange { start: 20, end: 30 }]
+    let b: Vec<RowRange> = [RowRange { start: 5, end: 20 }, RowRange { start: 25, end: 26 }, RowRange { start: 28, end: 40 }]
+    let both: Vec<RowRange> = [RowRange { start: 5, end: 10 }, RowRange { start: 25, end: 26 }, RowRange { start: 28, end: 30 }]
+    assert intersect(a, b) == both
+    let either = unite(a, b)
+    assert either.len() == 1 && either[0] == RowRange { start: 0, end: 40 }
+    assert intersect(a, []).len() == 0 && unite(a, []) == a
+}
+
+@derive(Copy)
+priv struct Draw {
+    state: u64,
+}
+
+priv fn below(mut d: Draw, n: u64) -> u64 {
+    d.state = std.u64.wrapping_add(std.u64.wrapping_mul(d.state, 6364136223846793005), 1442695040888963407)
+    (d.state >> 33) % n
+}
+
+/// A value of the test file: a null, a number in the smallest unit of its column, or a text.
+priv enum Plain {
+    Null,
+    Number(f64),
+    Word(str),
+}
+
+priv fn plain_cell(a: plasma.columnar.Array, i: u64) -> Plain {
+    match a {
+        .I32(x) => if x.view().get(i) is .Some(v) { .Number(v.to_f64()) } else { .Null },
+        .I64(x) => if x.view().get(i) is .Some(v) { .Number(v.to_f64()) } else { .Null },
+        .U32(x) => if x.view().get(i) is .Some(v) { .Number(v.to_f64()) } else { .Null },
+        .F64(x) => if x.view().get(i) is .Some(v) { .Number(v) } else { .Null },
+        .I128(x) => if x.view().get(i) is .Some(v) { .Number(v.lo.to_i64().to_f64()) } else { .Null },
+        .Offsets32(x) => if x.get(i) is .Some(v) { .Word(std.text.from_utf8_lossy(v)) } else { .Null },
+        _ => .Null,
+    }
+}
+
+priv fn literal_of(column: str, v: Plain) -> Option<Literal> {
+    match v {
+        .Null => .None,
+        .Word(text) => .Some(.Text(text.clone())),
+        .Number(x) => if column == "real" { .Some(.Double(x)) } else { .Some(.Exact { unscaled: plasma.columnar.Int128.from_i64(x.to_i64()), scale: if column == "price" { 2 } else { 0 } }) },
+    }
+}
+
+/// Whether the filter that the condition stands for keeps a row, worked out from the plain values.
+priv fn meets(comparison: Comparison, a: Plain, b: Plain) -> bool {
+    let (less, equal) = match (a, b) {
+        (.Number(x), .Number(y)) => (x < y || x == x && y != y, x == y || x != x && y != y),
+        (.Word(x), .Word(y)) => (x < y, x == y),
+        _ => return false,
+    }
+    match comparison {
+        .Equal => equal,
+        .NotEqual => !equal,
+        .Less => less,
+        .LessOrEqual => less || equal,
+        .Greater => !less && !equal,
+        .GreaterOrEqual => !less,
+    }
+}
+
+priv struct Wanted {
+    condition: Condition,
+    rows: Vec<bool>,
+}
+
+priv fn draw_condition(mut d: Draw, table: Vec<Vec<Plain>>, depth: u64) -> Wanted {
+    let n = table[0].len()
+    if depth < 2 && below(mut d, 3) == 0 {
+        let both = below(mut d, 2) == 0
+        let a = draw_condition(mut d, table, depth + 1)
+        let b = draw_condition(mut d, table, depth + 1)
+        let rows = [if both { a.rows[i] && b.rows[i] } else { a.rows[i] || b.rows[i] } for i in 0..n]
+        let parts: Vec<Condition> = [move a.condition, move b.condition]
+        return Wanted { condition: if both { .All { parts } } else { .Any { parts } }, rows }
+    }
+    let c = below(mut d, FLAT.len())
+    let name = FLAT[c].clone()
+    let row = below(mut d, n)
+    let literal = literal_of(name, table[c][row]) ?? return Wanted { condition: .IsNull { column: name }, rows: [v is .Null for v in table[c]] }
+    if below(mut d, 12) == 0 { return Wanted { condition: .IsNotNull { column: name }, rows: [!(v is .Null) for v in table[c]] } }
+    if below(mut d, 4) == 0 {
+        let other = below(mut d, n)
+        if literal_of(name, table[c][other]) is .Some(second) {
+            let rows = [meets(.Equal, v, table[c][row]) || meets(.Equal, v, table[c][other]) for v in table[c]]
+            return Wanted { condition: .In { column: name, values: [literal, second] }, rows }
+        }
+    }
+    let comparisons: [Comparison; 8] = [.Equal, .Equal, .Equal, .NotEqual, .Less, .LessOrEqual, .Greater, .GreaterOrEqual]
+    let comparison = comparisons[below(mut d, 8)]
+    Wanted { condition: .Compare { column: name, comparison, value: literal }, rows: [meets(comparison, v, table[c][row]) for v in table[c]] }
+}
+
+test "reading with random conditions loses no row that meets them" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let rows = all_rows(file, metadata)?
+        let r = Reader.new(file, metadata, ReadOptions { columns: .Some([n.clone() for n in FLAT]) })?
+        let table: Vec<Vec<Plain>> = [[] for _ in FLAT]
+        while r.next_batch()? is .Some(batch) {
+            for c in 0..FLAT.len() {
+                for i in 0..batch.rows() { table[c].push(plain_cell(batch.column(c), i)) }
+            }
+        }
+        let d = Draw { state: 98 }
+        let skipped = ReadCounts {}
+        for round in 0..400u64 {
+            let wanted = draw_condition(mut d, table, 0)
+            let (text, counts) = first_rows(file, metadata, FLAT, move wanted.condition, 1 + below(mut d, 300))?
+            let at: u64 = 0
+            for row in text.split(";") {
+                if row.len() == 0 { continue }
+                while rows[at] != row {
+                    if wanted.rows[at] { fail malformed("round $round loses row $at") }
+                    at += 1
+                }
+                at += 1
+            }
+            for i in at..wanted.rows.len() {
+                if wanted.rows[i] { fail malformed("round $round loses row $i") }
+            }
+            skipped.row_groups_skipped_by_statistics += counts.row_groups_skipped_by_statistics
+            skipped.row_groups_skipped_by_page_index += counts.row_groups_skipped_by_page_index
+            skipped.pages_skipped += counts.pages_skipped
+        }
+        assert skipped.row_groups_skipped_by_statistics > 100
+        assert skipped.row_groups_skipped_by_page_index > 0 && skipped.pages_skipped > 1000
+    }
+}
