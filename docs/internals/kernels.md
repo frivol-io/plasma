@@ -28,3 +28,11 @@ sorts above every other value.
 
 `and`, `or` and `not` use three-valued logic: `false AND NULL` is `false`, `true OR NULL` is `true`,
 and every other combination with a null is null. `is_null` and `is_not_null` never return null.
+
+## Filter and take
+
+`SelectionVector.from_mask` turns a boolean mask into the row numbers to keep; a null in the mask
+drops the row, as in `WHERE`. Operators can pass a selection vector along and copy rows only when a
+later step needs contiguous data. `take` copies the chosen rows of any `Array` (rows may repeat or
+come in any order), `filter` is `take` of a mask's selection, and `take_batch` / `filter_batch` do
+the same for every column of a `RecordBatch`.
