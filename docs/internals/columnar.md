@@ -46,3 +46,13 @@ index and an offset into one of the data buffers. The builder starts a new data 
 
 UTF-8 types validate every value when the array is built. `to_view` and `to_offsets` convert
 between the two layouts.
+
+## Schemas and record batches
+
+`Array` wraps any array, one variant per physical layout (`I32` also holds `Date32` and `Time32`;
+`Offsets32` holds `Utf8` and `Binary`). `Array.data_type()` gives the logical type.
+
+A `Schema` is a list of `Field`s (name, type, nullability, metadata). `RecordBatch.new` checks that
+there is one column per field, that all columns have the same length, that each column's type
+matches its field, and that non-nullable columns have no nulls. `RecordBatch.project` moves the
+chosen columns into a new batch without copying them.
