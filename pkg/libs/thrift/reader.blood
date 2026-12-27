@@ -1,0 +1,379 @@
+namespace thrift
+
+@derive(Copy)
+pub struct Limits {
+    pub max_depth: u64 = 64,
+    pub max_alloc: u64 = 268435456,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Field {
+    pub id: i16,
+    pub kind: Type,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ListHeader {
+    pub len: u64,
+    pub elem: Option<Type>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct MapHeader {
+    pub len: u64,
+    pub key: Option<Type>,
+    pub value: Option<Type>,
+}
+
+pub struct Reader {
+    priv src: [u8],
+    priv pos: u64,
+    priv limits: Limits,
+    priv allocated: u64,
+    priv stack: Vec<Frame>,
+    priv pending: Option<Type>,
+    priv flag: bool,
+}
+
+pub fn Reader.new(src: [u8]) -> Reader {
+    Reader.with_limits(src, Limits {})
+}
+
+pub fn Reader.with_limits(src: [u8], limits: Limits) -> Reader {
+    Reader { src, pos: 0, limits, allocated: 0, stack: Vec.new<Frame>(), pending: .None, flag: false }
+}
+
+pub fn Reader.position(r: Reader) -> u64 {
+    r.pos
+}
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.src.len() - r.pos
+}
+
+pub fn Reader.charge(mut r: Reader, bytes: u64) fails { Error } {
+    let left = r.limits.max_alloc - r.allocated
+    if bytes > left {
+        fail Error {
+            kind: .LimitExceeded,
+            offset: r.pos,
+            message: "decoding needs $bytes more bytes of memory but $left of ${r.limits.max_alloc} are left; raise Limits.max_alloc if you trust this input",
+        }
+    }
+    r.allocated = r.allocated + bytes
+}
+
+pub fn Reader.new_vec<T>(mut r: Reader, len: u64) -> Vec<T> fails { Error } {
+    let width = std.num.max(std.mem.size_of<T>(), 1u64)
+    r.charge(std.u64.checked_mul(len, width) catch { std.Overflow { .. } => std.u64.MAX })?
+    Vec.with_capacity<T>(len)
+}
+
+pub fn Reader.begin_struct(mut r: Reader) fails { Error } {
+    r.begin(.Struct)?
+    r.push(Frame { shape: .Struct })?
+}
+
+pub fn Reader.next_field(mut r: Reader) -> Option<Field> fails { Error } {
+    if r.pending is .Some(_) {
+        r.skip()?
+    }
+    r.field_header()?
+}
+
+pub fn Reader.begin_union(mut r: Reader) -> Field fails { Error } {
+    let at = r.pos
+    r.begin_struct()?
+    if r.next_field()? is .Some(field) {
+        return field
+    }
+    fail Error { kind: .Malformed, offset: at, message: "union has no field set; exactly one is required" }
+}
+
+pub fn Reader.end_union(mut r: Reader) fails { Error } {
+    if r.next_field()? is .Some(field) {
+        fail Error { kind: .Malformed, offset: r.pos, message: "union has a second field, ${field.id}; exactly one is allowed" }
+    }
+}
+
+pub fn Reader.begin_list(mut r: Reader) -> ListHeader fails { Error } {
+    r.sequence(.List)?
+}
+
+pub fn Reader.begin_set(mut r: Reader) -> ListHeader fails { Error } {
+    r.sequence(.Set)?
+}
+
+pub fn Reader.begin_map(mut r: Reader) -> MapHeader fails { Error } {
+    r.begin(.Map)?
+    let at = r.pos
+    let len = r.varint(32)?
+    if len == 0 {
+        pop_finished(mut r.stack)
+        return MapHeader { len, key: .None, value: .None }
+    }
+    let types = r.byte()?
+    let key = type_of_code(types >> 4u8) ?? return r.bad_type(at, types >> 4u8)?
+    let value = type_of_code(types & 15u8) ?? return r.bad_type(at, types & 15u8)?
+    r.check_size(at, "map", len, min_width(key) + min_width(value))?
+    r.push(Frame { shape: .Map, key, value, left: len * 2 })?
+    MapHeader { len, key: .Some(key), value: .Some(value) }
+}
+
+pub fn Reader.read_bool(mut r: Reader) -> bool fails { Error } {
+    let in_field = r.pending is .Some(_)
+    r.begin(.Bool)?
+    if in_field {
+        return r.flag
+    }
+    let at = r.pos
+    let b = r.byte()?
+    if b > 2 {
+        fail Error { kind: .Malformed, offset: at, message: "boolean byte is $b; expected 1 for true, or 2 or 0 for false" }
+    }
+    pop_finished(mut r.stack)
+    b == 1
+}
+
+pub fn Reader.read_i8(mut r: Reader) -> i8 fails { Error } {
+    r.begin(.I8)?
+    let b = r.byte()?
+    pop_finished(mut r.stack)
+    b.to_i8()
+}
+
+pub fn Reader.read_i16(mut r: Reader) -> i16 fails { Error } {
+    r.integer(.I16, 16)?.to_i16()
+}
+
+pub fn Reader.read_i32(mut r: Reader) -> i32 fails { Error } {
+    r.integer(.I32, 32)?.to_i32()
+}
+
+pub fn Reader.read_i64(mut r: Reader) -> i64 fails { Error } {
+    r.integer(.I64, 64)?
+}
+
+pub fn Reader.read_double(mut r: Reader) -> f64 fails { Error } {
+    r.begin(.Double)?
+    let start = r.take("double", 8)?
+    let bits: u64 = 0
+    for i in 0..8u64 {
+        bits = bits | (r.src[start + i].to_u64() << (8 * i))
+    }
+    pop_finished(mut r.stack)
+    std.f64.from_bits(bits)
+}
+
+pub fn Reader.read_binary(mut r: Reader) -> [u8] fails { Error } {
+    let len = r.binary()?
+    r.src[r.pos - len..r.pos]
+}
+
+pub fn Reader.read_string(mut r: Reader) -> str fails { Error } {
+    let len = r.binary()?
+    r.charge(len)?
+    let start = r.pos - len
+    std.text.from_utf8_slice(r.src[start..r.pos]) catch {
+        std.Malformed { at, .. } => fail Error {
+            kind: .Malformed,
+            offset: start + at,
+            message: "string is not valid UTF-8; use read_binary for raw bytes",
+        }
+    }
+}
+
+pub fn Reader.read_uuid(mut r: Reader) -> [u8] fails { Error } {
+    r.begin(.Uuid)?
+    let start = r.take("uuid", 16)?
+    pop_finished(mut r.stack)
+    r.src[start..start + 16]
+}
+
+pub fn Reader.skip(mut r: Reader) fails { Error } {
+    let depth = r.stack.len()
+    r.skip_start()?
+    while r.stack.len() > depth {
+        if r.stack[r.stack.len() - 1].shape is .Struct {
+            if r.field_header()? is .Some(_) {
+                r.skip_start()?
+            }
+        } else {
+            r.skip_start()?
+        }
+    }
+}
+
+priv fn Reader.skip_start(mut r: Reader) fails { Error } {
+    match r.expected()? {
+        .Bool => { let _ = r.read_bool()? },
+        .I8 => { let _ = r.read_i8()? },
+        .I16 => { let _ = r.read_i16()? },
+        .I32 => { let _ = r.read_i32()? },
+        .I64 => { let _ = r.read_i64()? },
+        .Double => { let _ = r.read_double()? },
+        .Binary => { let _ = r.read_binary()? },
+        .Uuid => { let _ = r.read_uuid()? },
+        .List => { let _ = r.begin_list()? },
+        .Set => { let _ = r.begin_set()? },
+        .Map => { let _ = r.begin_map()? },
+        .Struct => r.begin_struct()?,
+    }
+}
+
+priv fn Reader.expected(r: Reader) -> Type fails { Error } {
+    if r.pending is .Some(kind) {
+        return kind
+    }
+    if r.stack.len() == 0 {
+        fail Error { kind: .Misuse, offset: r.pos, message: "a top-level value has no type on the wire; call the read or begin method for the type you expect" }
+    }
+    let top = r.stack[r.stack.len() - 1]
+    if top.shape is .Struct {
+        fail Error { kind: .Misuse, offset: r.pos, message: "no field value to read; call next_field first" }
+    }
+    if top.left == 0 {
+        fail Error { kind: .Misuse, offset: r.pos, message: "an earlier read failed inside this container; stop at the first error" }
+    }
+    next_type(top)
+}
+
+priv fn Reader.begin(mut r: Reader, want: Type) fails { Error } {
+    if r.stack.len() == 0 {
+        return
+    }
+    let have = r.expected()?
+    let last = r.stack.len() - 1
+    if have != want {
+        let top = r.stack[last]
+        let place = if top.shape is .Struct { "field ${top.last_id}" } else { "element" }
+        fail Error { kind: .WrongType, offset: r.pos, message: "$place has type ${have.name()}, expected ${want.name()}; the input does not match the expected schema" }
+    }
+    r.pending = .None
+    if !(r.stack[last].shape is .Struct) {
+        r.stack[last].left = r.stack[last].left - 1
+    }
+}
+
+priv fn Reader.push(mut r: Reader, frame: Frame) fails { Error } {
+    if r.stack.len() >= r.limits.max_depth {
+        fail Error {
+            kind: .LimitExceeded,
+            offset: r.pos,
+            message: "values nest deeper than ${r.limits.max_depth} levels; raise Limits.max_depth if you trust this input",
+        }
+    }
+    r.stack.push(frame)
+}
+
+priv fn Reader.field_header(mut r: Reader) -> Option<Field> fails { Error } {
+    if r.stack.len() == 0 || !(r.stack[r.stack.len() - 1].shape is .Struct) {
+        fail Error { kind: .Misuse, offset: r.pos, message: "next_field needs an open struct; call begin_struct first and read every element of an open list, set or map" }
+    }
+    let last = r.stack.len() - 1
+    let at = r.pos
+    let header = r.byte()?
+    if header == 0 {
+        r.stack.truncate(last)
+        pop_finished(mut r.stack)
+        return .None
+    }
+    let code = header & 15u8
+    let kind = type_of_code(code) ?? return r.bad_type(at, code)?
+    let delta = (header >> 4u8).to_i64()
+    let id = if delta == 0 { unzigzag(r.varint(16)?) } else { r.stack[last].last_id.to_i64() + delta }
+    if id > 32767 {
+        fail Error { kind: .Malformed, offset: at, message: "field id $id is above the maximum of 32767" }
+    }
+    r.stack[last].last_id = id.to_i16()
+    r.pending = .Some(kind)
+    r.flag = code == 1
+    .Some(Field { id: id.to_i16(), kind })
+}
+
+priv fn Reader.sequence(mut r: Reader, kind: Type) -> ListHeader fails { Error } {
+    r.begin(kind)?
+    let at = r.pos
+    let header = r.byte()?
+    let short = (header >> 4u8).to_u64()
+    let len = if short == 15 { r.varint(32)? } else { short }
+    let elem = type_of_code(header & 15u8)
+    if len == 0 {
+        pop_finished(mut r.stack)
+        return ListHeader { len, elem }
+    }
+    let value = elem ?? return r.bad_type(at, header & 15u8)?
+    r.check_size(at, kind.name(), len, min_width(value))?
+    r.push(Frame { shape: .List, value, left: len })?
+    ListHeader { len, elem }
+}
+
+priv fn Reader.check_size(r: Reader, at: u64, name: str, len: u64, width: u64) fails { Error } {
+    if len > MAX_SIZE {
+        fail Error { kind: .Malformed, offset: at, message: "$name claims $len elements; the maximum is $MAX_SIZE" }
+    }
+    if len * width > r.remaining() {
+        fail Error { kind: .Truncated, offset: at, message: "$name claims $len elements, which need at least ${len * width} bytes, but ${r.remaining()} remain; the input is cut off or corrupt" }
+    }
+}
+
+priv fn Reader.bad_type<T>(r: Reader, at: u64, code: u8) -> T fails { Error } {
+    fail Error { kind: .Malformed, offset: at, message: "unknown type code $code; the input is corrupt or not Thrift compact protocol" }
+}
+
+priv fn Reader.byte(mut r: Reader) -> u8 fails { Error } {
+    if r.pos >= r.src.len() {
+        fail Error { kind: .Truncated, offset: r.pos, message: "input ends in the middle of a value; it is cut off or corrupt" }
+    }
+    let b = r.src[r.pos]
+    r.pos = r.pos + 1
+    b
+}
+
+priv fn Reader.take(mut r: Reader, name: str, len: u64) -> u64 fails { Error } {
+    if len > r.remaining() {
+        fail Error { kind: .Truncated, offset: r.pos, message: "$name needs $len bytes but ${r.remaining()} remain; the input is cut off or corrupt" }
+    }
+    let start = r.pos
+    r.pos = start + len
+    start
+}
+
+priv fn Reader.binary(mut r: Reader) -> u64 fails { Error } {
+    r.begin(.Binary)?
+    let len = r.varint(32)?
+    let _ = r.take("binary value", len)?
+    pop_finished(mut r.stack)
+    len
+}
+
+priv fn Reader.integer(mut r: Reader, kind: Type, bits: u64) -> i64 fails { Error } {
+    r.begin(kind)?
+    let raw = r.varint(bits)?
+    pop_finished(mut r.stack)
+    unzigzag(raw)
+}
+
+priv fn Reader.varint(mut r: Reader, bits: u64) -> u64 fails { Error } {
+    let at = r.pos
+    let value: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = r.byte()?
+        let part = (b & 127u8).to_u64()
+        if shift >= bits || (bits - shift < 7 && (part >> (bits - shift)) != 0) {
+            fail Error { kind: .Malformed, offset: at, message: "varint does not fit in $bits bits; the input is corrupt" }
+        }
+        value = value | (part << shift)
+        if b < 128 {
+            break
+        }
+        shift = shift + 7
+    }
+    value
+}
+
+priv fn unzigzag(raw: u64) -> i64 {
+    let half = (raw >> 1).to_i64()
+    if raw & 1 == 0 { half } else { half ^ -1 }
+}
