@@ -18,4 +18,5 @@ functions
 joins
 lexical-structure
 select
+string-functions
 ```

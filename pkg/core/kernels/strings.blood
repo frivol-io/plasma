@@ -1,0 +1,270 @@
+namespace plasma.kernels
+
+pub struct StringError {
+    message: str,
+}
+
+/// Collects the strings of a result in one buffer, whatever the layout of the result.
+struct TextOut {
+    data: Vec<u8>,
+    ends: Vec<u64>,
+    validity: plasma.columnar.BitmapBuilder,
+    nulls: bool = false,
+}
+
+pub fn TextOut.with_capacity(rows: u64) -> TextOut {
+    TextOut { data: [], ends: Vec.with_capacity<u64>(rows), validity: plasma.columnar.BitmapBuilder.with_capacity(rows) }
+}
+
+/// Ends the string whose bytes were added to `data`.
+pub fn TextOut.end(mut out: TextOut) {
+    out.ends.push(out.data.len())
+    out.validity.push(true)
+}
+
+pub fn TextOut.push(mut out: TextOut, text: [u8]) {
+    out.data.push_bytes(text)
+    out.end()
+}
+
+pub fn TextOut.push_null(mut out: TextOut) {
+    out.ends.push(out.data.len())
+    out.validity.push(false)
+    out.nulls = true
+}
+
+pub fn TextOut.finish(move out: TextOut, data_type: plasma.columnar.DataType) -> plasma.columnar.Array fails { StringError } {
+    let TextOut { data, ends, validity, nulls } = move out
+    let bits: Option<plasma.columnar.Bitmap> = if nulls { .Some(validity.finish()) } else { .None }
+    match data_type {
+        .Utf8 => .Offsets32(finish_offsets(move data, ends, move bits, data_type.clone())?),
+        .LargeUtf8 => .Offsets64(finish_offsets(move data, ends, move bits, data_type.clone())?),
+        .Utf8View => .Views(finish_views(data, ends, bits)?),
+        _ => fail not_text(data_type),
+    }
+}
+
+priv fn finish_offsets<O: plasma.columnar.Offset + Copy>(move data: Vec<u8>, ends: [u64], move bits: Option<plasma.columnar.Bitmap>, move data_type: plasma.columnar.DataType) -> plasma.columnar.VarBinaryArray<O> fails { StringError } {
+    if plasma.columnar.Offset.from_index<O>(data.len()) is .None {
+        fail StringError { message: "the result has ${data.len()} bytes, more than $data_type can hold; cast the column to LargeUtf8 or Utf8View" }
+    }
+    let offsets = Vec.with_capacity<O>(ends.len() + 1)
+    offsets.push(plasma.columnar.Offset.zero<O>())
+    for end in ends {
+        offsets.push(plasma.columnar.Offset.from_index<O>(end) ?? plasma.columnar.Offset.zero<O>())
+    }
+    plasma.columnar.VarBinaryArray.new(move data_type, plasma.columnar.Buffer.from_vec(move offsets), plasma.columnar.Buffer.from_vec(move data), move bits) catch {
+        plasma.columnar.InvalidArray { message } => fail StringError { message },
+    }
+}
+
+priv fn finish_views(data: [u8], ends: [u64], bits: Option<plasma.columnar.Bitmap>) -> plasma.columnar.ViewArray fails { StringError } {
+    let out = plasma.columnar.ViewBuilder.with_capacity(ends.len())
+    let from: u64 = 0
+    for i in 0..ends.len() {
+        let valid = if bits is .Some(b) { b.view().get(i) } else { true }
+        if valid { out.push(data[from..ends[i]]) } else { out.push_null() }
+        from = ends[i]
+    }
+    out.finish(.Utf8View) catch { plasma.columnar.InvalidArray { message } => fail StringError { message } }
+}
+
+priv fn not_text(data_type: plasma.columnar.DataType) -> StringError {
+    StringError { message: "string functions need a string column, not $data_type; cast it to Utf8 first" }
+}
+
+/// Calls `f` with every row of a string column.
+priv fn each_text(a: plasma.columnar.Array, f: |u64, Option<[u8]>| -> () fails E) fails E {
+    match a {
+        .Offsets32(x) => {
+            for i in 0..x.len() {
+                f(i, x.get(i))?
+            }
+        },
+        .Offsets64(x) => {
+            for i in 0..x.len() {
+                f(i, x.get(i))?
+            }
+        },
+        .Views(x) => {
+            for i in 0..x.len() {
+                f(i, x.get(i))?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn check_text(a: plasma.columnar.Array) fails { StringError } {
+    if !a.data_type().is_utf8() { fail not_text(a.data_type()) }
+}
+
+priv fn check_constant(text: [u8]) fails { StringError } {
+    if !std.bytes.is_valid_utf8(text) { fail StringError { message: "a string constant is not valid UTF-8" } }
+}
+
+priv const LOW_BITS: u64 = 0x0101010101010101
+
+/// Characters that start in the 8 bytes of `word`.
+priv fn starts_in(word: u64) -> u64 {
+    8 - ((word >> 7) & (word >> 6 ^ LOW_BITS) & LOW_BITS).popcount()
+}
+
+priv fn is_start(byte: u8) -> bool {
+    byte & 0xc0 != 0x80
+}
+
+priv fn count_chars(text: [u8]) -> u64 {
+    let at = std.bytes.find_non_ascii(text, 0, text.len())
+    let n = at
+    while at + 8 <= text.len() {
+        n += starts_in(std.bytes.load_u64_le(text, at))
+        at += 8
+    }
+    while at < text.len() {
+        if is_start(text[at]) { n += 1 }
+        at += 1
+    }
+    n
+}
+
+/// The offset `n` characters after the character at `at`, or nothing when fewer follow.
+priv fn skip_chars(text: [u8], at: u64, n: u64) -> Option<u64> {
+    if n == 0 { return .Some(at) }
+    let left = n
+    let i = at
+    while i + 8 <= text.len() {
+        let starts = starts_in(std.bytes.load_u64_le(text, i))
+        if starts > left { break }
+        left -= starts
+        i += 8
+    }
+    while i < text.len() {
+        if is_start(text[i]) {
+            if left == 0 { return .Some(i) }
+            left -= 1
+        }
+        i += 1
+    }
+    if left == 0 { .Some(i) } else { .None }
+}
+
+priv fn skip_chars_back(text: [u8], at: u64, n: u64) -> Option<u64> {
+    let left = n
+    let i = at
+    while left > 0 {
+        if i == 0 { return .None }
+        i -= 1
+        if is_start(text[i]) { left -= 1 }
+    }
+    .Some(i)
+}
+
+priv fn counts(move values: Vec<i32>, move validity: plasma.columnar.BitmapBuilder, nulls: bool) -> plasma.columnar.PrimitiveArray<i32> fails { StringError } {
+    let bits: Option<plasma.columnar.Bitmap> = if nulls { .Some(validity.finish()) } else { .None }
+    plasma.columnar.PrimitiveArray.new(.Int32, plasma.columnar.Buffer.from_vec(move values), move bits) catch {
+        plasma.columnar.InvalidArray { message } => fail StringError { message },
+    }
+}
+
+priv fn to_integer(n: u64) -> i32 fails { StringError } {
+    if n > std.i32.MAX.to_u64() { fail StringError { message: "a string of $n characters is too long to count in an Int32" } }
+    n.to_i32()
+}
+
+/// The number of characters in each string.
+pub fn length(a: plasma.columnar.Array) -> plasma.columnar.PrimitiveArray<i32> fails { StringError } {
+    let out = Vec.with_capacity<i32>(a.len())
+    let validity = plasma.columnar.BitmapBuilder.with_capacity(a.len())
+    let nulls = false
+    check_text(a)?
+    each_text(a) { _, row =>
+        validity.push(row.is_some())
+        if row is .Some(text) {
+            out.push(to_integer(count_chars(text))?)
+        } else {
+            out.push(0)
+            nulls = true
+        }
+    }?
+    counts(move out, move validity, nulls)?
+}
+
+/// The position in characters of the first `needles` in `a`, starting at 1, or 0 if there is none.
+pub fn position(a: plasma.columnar.Array, needles: plasma.columnar.Array) -> plasma.columnar.PrimitiveArray<i32> fails { StringError } requires a.len() == needles.len() {
+    check_text(needles)?
+    match needles {
+        .Offsets32(x) => positions(a) { i => x.get(i) }?,
+        .Offsets64(x) => positions(a) { i => x.get(i) }?,
+        .Views(x) => positions(a) { i => x.get(i) }?,
+        _ => fail not_text(needles.data_type()),
+    }
+}
+
+pub fn position_scalar(a: plasma.columnar.Array, needle: [u8]) -> plasma.columnar.PrimitiveArray<i32> fails { StringError } {
+    check_constant(needle)?
+    positions(a) { _ => .Some(needle) }?
+}
+
+priv fn positions(a: plasma.columnar.Array, needle: u64 -> Option<[u8]>) -> plasma.columnar.PrimitiveArray<i32> fails { StringError } {
+    let out = Vec.with_capacity<i32>(a.len())
+    let validity = plasma.columnar.BitmapBuilder.with_capacity(a.len())
+    let nulls = false
+    check_text(a)?
+    each_text(a) { i, row =>
+        if row is .Some(text) && needle(i) is .Some(want) {
+            out.push(to_integer(find_char(text, want))?)
+            validity.push(true)
+        } else {
+            out.push(0)
+            validity.push(false)
+            nulls = true
+        }
+    }?
+    counts(move out, move validity, nulls)?
+}
+
+priv fn find_char(text: [u8], want: [u8]) -> u64 {
+    if want.len() == 0 { return 1 }
+    let at = std.bytes.find(text, 0, text.len(), want)
+    if at == text.len() { 0 } else { count_chars(text[..at]) + 1 }
+}
+
+/// Characters `start` to `start + length`, counted from 1, or to the end without `length`. Positions
+/// before the string count towards `length`.
+pub fn substring(a: plasma.columnar.Array, start: plasma.columnar.PrimitiveView<i64>, length: Option<plasma.columnar.PrimitiveView<i64>>) -> plasma.columnar.Array fails { StringError } requires a.len() == start.len() {
+    if length is .Some(n) {
+        if n.len() != a.len() { fail StringError { message: "substring got ${a.len()} strings but ${n.len()} lengths" } }
+    }
+    let out = TextOut.with_capacity(a.len())
+    check_text(a)?
+    each_text(a) { i, row =>
+        let known = if length is .Some(n) { n.is_valid(i) } else { true }
+        if known && start.is_valid(i) && row is .Some(text) {
+            out.push(cut(text, start.values[i], if length is .Some(n) { .Some(n.values[i]) } else { .None })?)
+        } else {
+            out.push_null()
+        }
+    }?
+    out.finish(a.data_type())?
+}
+
+pub fn substring_scalar(a: plasma.columnar.Array, start: i64, length: Option<i64>) -> plasma.columnar.Array fails { StringError } {
+    let out = TextOut.with_capacity(a.len())
+    check_text(a)?
+    each_text(a) { _, row =>
+        if row is .Some(text) { out.push(cut(text, start, length)?) } else { out.push_null() }
+    }?
+    out.finish(a.data_type())?
+}
+
+priv fn cut(text: [u8], start: i64, length: Option<i64>) -> [u8] fails { StringError } {
+    let first = std.num.max(start, 1)
+    let from = skip_chars(text, 0, first.to_u64() - 1) ?? text.len()
+    let Some(n) = length else { return text[from..] }
+    if n < 0 { fail StringError { message: "substring length is $n; it must not be negative" } }
+    let stop = start.checked_add(n) catch { std.Overflow { .. } => return text[from..] }
+    if stop <= first { return text[..0] }
+    let to = skip_chars(text, from, (stop - first).to_u64()) ?? text.len()
+    text[from..to]
+}
