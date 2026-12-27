@@ -1,0 +1,183 @@
+namespace plasma.bench.tpch
+
+@derive(cli.Command)
+priv struct Arguments {
+    @cli.Command(positional: true, help: "Folder made by bench/tpch/prepare.py")
+    folder: str,
+    @cli.Command(help: "parquet or csv", default: "parquet")
+    format: str,
+    @cli.Command(help: "Queries to run, such as 1,3,6; all 22 if empty", default: "")
+    queries: str,
+    @cli.Command(help: "Timed runs per query, after one that is not timed", default: "5")
+    runs: u64,
+    @cli.Command(help: "Worker threads; 0 uses every core", default: "0")
+    workers: u64,
+}
+
+priv struct Query {
+    number: u64,
+    source: str,
+    answer: Answer,
+    refused: Option<str>,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = cli.parse<Arguments>(std.os.args())?
+        provide { std.tasks.PoolTasks } { if run_queries(a)? { 0 } else { 1 } }
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            2
+        },
+        std.sys.IoError { .. } => 2,
+        usage => cli.report(usage),
+    }
+}
+
+// Returns whether every query gave the right answer.
+priv fn run_queries(a: Arguments) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    if a.format != "parquet" && a.format != "csv" { fail Failure { message: "unknown format ${a.format}; use parquet or csv" } }
+    if a.runs == 0 { fail Failure { message: "--runs is 0; use at least 1" } }
+    let all = relations() catch { plasma.types.TypeError { message } => fail Failure { message } }
+    let whole = new_catalog(all)?
+    let queries: Vec<Query> = []
+    let plans: Vec<plasma.plan.Plan> = []
+    for number in chosen(a.queries)? {
+        let source = read_text(std.path.join(a.folder, "queries/$number.sql"))?
+        let answer = parse_answer(read_text(std.path.join(a.folder, "answers/$number.txt"))?)
+        let refused: Option<str> = .None
+        plans.push(planned(source, whole) catch { Failure { message } => {
+            refused = .Some(message)
+            queries.push(Query { number, source, answer, refused })
+            continue
+        } })
+        queries.push(Query { number, source, answer, refused })
+    }
+    let used = used_relations(all, plans)
+    let catalog = new_catalog(used)?
+    let started = std.perf.now_ns()
+    let loaded = load_tables(a.folder, a.format, used)?
+    std.sys.Stdio.write_out("Read ${used.len()} tables from ${a.format} in ${milliseconds(std.perf.now_ns() - started)} ms. This time is not part of the results.\n\n")?
+    std.sys.Stdio.write_out("| Query | Result | Median (ms) | Fastest (ms) | Slowest (ms) | Rows |\n|---|---|---|---|---|---|\n")?
+    let settings = plasma.exec.scheduler.Settings { workers: a.workers, morsel_rows: plasma.exec.scheduler.DEFAULT_MORSEL_ROWS }
+    let right: u64 = 0
+    let notes: Vec<str> = []
+    for q in queries {
+        // Printed before the query runs, so that a crash shows which one it was.
+        std.sys.Stdio.write_out("| ${q.number} ")?
+        match measured(q, catalog, loaded.tables, settings, a.runs) {
+            .Right { times, rows } => {
+                right += 1
+                std.sys.Stdio.write_out("| ok | ${milliseconds(median(times))} | ${milliseconds(times[0])} | ${milliseconds(times[times.len() - 1])} | $rows |\n")?
+            },
+            .Wrong(note) => {
+                std.sys.Stdio.write_out("| WRONG | | | | |\n")?
+                notes.push("Query ${q.number} gave a wrong answer: $note")
+            },
+            .Failed(note) => {
+                std.sys.Stdio.write_out("| failed | | | | |\n")?
+                notes.push("Query ${q.number} failed: $note")
+            },
+        }
+    }
+    std.sys.Stdio.write_out("\n$right of ${queries.len()} queries gave the right answer.\n")?
+    for n in notes { std.sys.Stdio.write_out("- $n\n")? }
+    right == queries.len()
+}
+
+priv enum Outcome {
+    // From the fastest run to the slowest, in nanoseconds.
+    Right { times: Vec<u64>, rows: u64 },
+    Wrong(str),
+    Failed(str),
+}
+
+// Every run is checked, also the first one, whose time does not count.
+priv fn measured<C: plasma.plan.Catalog>(q: Query, catalog: C, tables: plasma.exec.operators.Tables, settings: plasma.exec.scheduler.Settings, runs: u64) -> Outcome needs { std.sys.Env, std.tasks.Tasks } {
+    if q.refused is .Some(note) { return .Failed(note.clone()) }
+    let times: Vec<u64> = []
+    for run in 0..runs + 1 {
+        let started = std.perf.now_ns()
+        let batches = answered(q.source, catalog, tables, settings) catch { Failure { message } => return .Failed(message) }
+        let elapsed = std.perf.now_ns() - started
+        let got = answer_of(batches, q.answer.columns) catch { Failure { message } => return .Failed(message) }
+        if difference(got, q.answer, promise_of(q.number)) is .Some(note) { return .Wrong(note) }
+        if run > 0 { times.push(elapsed) }
+    }
+    times.sort()
+    .Right { times, rows: q.answer.rows.len() }
+}
+
+priv fn planned<C: plasma.plan.Catalog>(source: str, catalog: C) -> plasma.plan.Plan fails { Failure } {
+    let plan = plasma.sql.plan_query(source, catalog) catch {
+        plasma.sql.SyntaxError { message, .. } => fail Failure { message },
+        plasma.sql.BindError { message, .. } => fail Failure { message },
+    }
+    let better = plasma.optimizer.optimize(move plan, plasma.optimizer.default_rules(), false) catch { plasma.optimizer.Error { message } => fail Failure { message } }
+    better.plan.clone()
+}
+
+priv fn answered<C: plasma.plan.Catalog>(source: str, catalog: C, tables: plasma.exec.operators.Tables, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.sys.Env, std.tasks.Tasks } fails { Failure } {
+    let plan = planned(source, catalog)?
+    try {
+        plasma.exec.operators.execute(plasma.exec.operators.plan_pipelines(move plan)?, tables, settings)?
+    } catch { plasma.exec.operators.Error { message } => fail Failure { message } }
+}
+
+// `columns` is only for a result without batches, which does not say how many columns it has.
+priv fn answer_of(batches: [plasma.columnar.RecordBatch], columns: u64) -> Answer fails { Failure } {
+    let out = Answer { columns, rows: [] }
+    for b in batches {
+        out.columns = b.column_count()
+        let texts: Vec<plasma.columnar.Array> = []
+        for c in 0..b.column_count() {
+            texts.push(plasma.kernels.cast(b.column(c), .Utf8View) catch { plasma.kernels.CastError { message } => fail Failure { message: "cannot print column ${c + 1}: $message" } })
+        }
+        for r in 0..b.rows() {
+            let row: Vec<Option<str>> = []
+            for t in texts {
+                let cell: Option<str> = .None
+                if t is .Views(v) && v.get(r) is .Some(bytes) { cell = .Some(std.text.from_utf8_lossy(bytes)) }
+                row.push(move cell)
+            }
+            out.rows.push(move row)
+        }
+    }
+    out
+}
+
+priv fn new_catalog(tables: [Relation]) -> plasma.plan.MemoryCatalog fails { Failure } {
+    catalog_of(tables) catch { plasma.plan.NameError { message, .. } => fail Failure { message } }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot read $path; make it with bench/tpch/prepare.py" },
+        std.Malformed { .. } => fail Failure { message: "$path is not UTF-8" },
+    }
+}
+
+priv fn chosen(list: str) -> Vec<u64> fails { Failure } {
+    if list.is_empty() { return [n for n in 1..23] }
+    let out: Vec<u64> = []
+    for part in list.split(",") {
+        let number = std.num.parse_u64(part.trim()) catch {
+            std.Malformed { .. } => 0,
+            std.Overflow {} => 0,
+        }
+        if number == 0 || number > 22 { fail Failure { message: "'$part' is not a TPC-H query; use numbers from 1 to 22, such as 1,3,6" } }
+        out.push(number)
+    }
+    out
+}
+
+priv fn median(sorted: [u64]) -> u64 requires sorted.len() > 0 {
+    let half = sorted.len() / 2
+    if sorted.len() % 2 == 1 { sorted[half] } else { (sorted[half - 1] + sorted[half]) / 2 }
+}
+
+priv fn milliseconds(ns: u64) -> str {
+    let tenths = (ns + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10}"
+}

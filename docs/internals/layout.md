@@ -65,6 +65,6 @@ repository without changes (see [the design notes](design.md#generic-blood-libra
 |---|---|
 | `python/` | the `blood-plasma` Python package, its `ctypes` binding to `libplasma` and tests |
 | `tests/` | sqllogictest files, golden files and test data |
-| `bench/` | benchmark harness |
+| `bench/` | benchmark harness. `bench/tpch` is a Blood package that may use any layer; nothing depends on it |
 | `docs/` | this documentation |
 | `skills/plasma/` | Agent Skill for Plasma users |

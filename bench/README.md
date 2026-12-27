@@ -5,9 +5,49 @@ Plasma is measured against other leading engines on the same machine, with the s
 | Suite | Scale | Status |
 |---|---|---|
 | Micro-benchmarks (`bench_*` in `pkg/**`) | n/a | `blood bench` |
-| TPC-H | SF1, SF10, SF100 | planned (M1: SF1) |
+| [TPC-H](#tpc-h) | SF1, SF10, SF100 | runs; queries Plasma cannot run yet are listed as failed |
 | ClickBench | full | planned (M2) |
 | H2O db-benchmark (groupby, join) | 0.5 GB to 50 GB | planned (M2) |
+
+## TPC-H
+
+You need [uv](https://docs.astral.sh/uv/) and the Blood compiler.
+
+```sh
+uv run --script bench/tpch/prepare.py --scale 1   # data, queries and answers in bench/data/tpch/sf1
+bench/tpch/run.py --scale 1                       # run, check and time the 22 queries
+```
+
+Add `--format csv` to both for CSV files; the default is Parquet. `--scale` can be any scale factor, such
+as 0.01 for a quick check, or 10 and 100. `run.py --queries 1,6` runs only those two, and
+`run.py --help` lists the other options.
+
+`run.py` prints the machine, OS, Plasma commit and scale above the results, so copy its whole output
+when you share numbers. Each query runs once as a warm-up and then five times. The times cover everything from
+the SQL text to the result, but not reading the files: the tables are in memory before the first query
+starts. Reading a whole table into memory also means that a large scale needs a lot of it. SF10 and SF100
+have not been run yet.
+
+**Checks.** Every run is compared with the expected answer, including the warm-up:
+
+- Exact numbers, dates and texts must be equal. Averages and ratios may differ by one in the last digit that
+  Plasma prints. This is stricter than the TPC-H specification.
+- Rows must come in the order that `ORDER BY` asks for. Rows that tie may come in any order.
+- A query that Plasma refuses is `failed` and a wrong result is `WRONG`. Both get a line with the reason, and
+  `run.py` then exits with 1.
+
+**Sources.** `prepare.py` downloads two pinned tools into uv's cache. Neither is a dependency of
+Plasma, and git ignores everything they write to `bench/data`:
+
+| What | From |
+|---|---|
+| Data | [tpchgen-cli](https://pypi.org/project/tpchgen-cli/) 4.0.0 |
+| Queries, with the validation parameters of the specification | the `tpch` extension of [DuckDB](https://duckdb.org) 2.0.1 |
+| Answers for SF 0.01, 0.1 and 1 | the same extension |
+| Answers for any other scale | computed by DuckDB from the same data files |
+
+The query texts and answers are not in this repository, because their terms have not been checked. These runs are
+not audited TPC results.
 
 ## Kernel baseline
 
@@ -26,5 +66,7 @@ macOS 15, Blood 0.0.25. "Before" is the row-by-row code these fast paths replace
 These loops are written without branches so the compiler vectorizes them, rather than with
 `std.simd`, which has no 64-bit integer vectors yet (anomalyco/blood#740).
 
-Rules: report median of several runs after a warm-up, publish hardware and versions with every
+## Rules
+
+Report median of several runs after a warm-up, publish hardware and versions with every
 result, and never compare numbers from different machines. Results are published in the docs.
