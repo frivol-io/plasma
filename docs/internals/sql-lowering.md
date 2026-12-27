@@ -12,6 +12,7 @@ A full query becomes these nodes, from the input up. Clauses that are not there 
 | Node | From |
 |---|---|
 | `Scan`, `Join` | `FROM`. Scans read every column, and projection pushdown removes the unused ones |
+| `Project` above the plan of the subquery | a subquery in `FROM`. It gives the columns their new names |
 | `Filter` | `WHERE` |
 | `Aggregate` | `GROUP BY`, and all aggregates in the query |
 | `Filter` | `HAVING` |
@@ -45,6 +46,12 @@ are different, as in PostgreSQL.
 Bound expressions do not keep how a column was written, so output names come from the syntax tree.
 [SELECT](../sql/select.md) describes them, and which names `GROUP BY` and `ORDER BY` accept.
 
+## Subqueries in FROM
+
+`from_clause` in `sources.blood` builds the names and the plan of `FROM` together. For a subquery it calls
+`lower_query`, so lowering recurses once per level of nesting. The parser allows 50 levels, because a deeper
+query would run out of stack.
+
 ## Limits
 
 Short text can ask for a large plan, so these are errors:
@@ -57,6 +64,6 @@ Short text can ask for a large plan, so these are errors:
 
 ## TPC-H
 
-`tpch_tests.blood` lowers the eight queries that have no subquery, derived table or view: 1, 3, 5, 6, 10,
-12, 14 and 19. Queries 5, 6, 10, 12 and 14 add an interval of months or years to a date, which the binder
+`tpch_tests.blood` lowers the queries that need nothing Plasma lacks: 1, 3, 5, 6, 10, 12, 13, 14
+and 19. Queries 5, 6, 10, 12 and 14 add an interval of months or years to a date, which the binder
 refuses, so the tests write the resulting date.

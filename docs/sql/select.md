@@ -34,7 +34,7 @@ or an empty text is an error.
 
 ## FROM
 
-A source is a table or a [join](joins.md). Write a table as `name`, `schema.name` or
+A source is a table, a [subquery](subqueries.md) or a [join](joins.md). Write a table as `name`, `schema.name` or
 `catalog.schema.name`, with an optional alias: `lineitem AS l` or `lineitem l`. An alias can also rename the
 columns: `lineitem AS l (order_key, part_key)`.
 
@@ -151,8 +151,8 @@ SELECT a FROM t UNION SELECT 10 ORDER BY 1 LIMIT 3;
 
 ## Not supported yet
 
-These give an error that names the feature: subqueries, `EXISTS`,
-`ANY` and `ALL`; `WITH`; `INTERSECT` and `EXCEPT`; window functions; `GROUPING SETS`, `ROLLUP`
+These give an error that names the feature: subqueries outside `FROM`,
+`EXISTS`, `ANY` and `ALL`; `WITH`; `INTERSECT` and `EXCEPT`; window functions; `GROUPING SETS`, `ROLLUP`
 and `CUBE`; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words; and functions with their own syntax, such as
