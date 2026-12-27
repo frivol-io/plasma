@@ -138,8 +138,8 @@ Reviewers ask for comments like these to be removed.
 | Python | `python/tests/` | `pytest` |
 | Benchmarks | `bench/`, `bench_*` functions | none; `ci:bench` label |
 
-Every pull request runs one CI job per platform (Linux x86_64, Linux arm64, macOS arm64) that runs
-the `commit-msg` hooks on each commit, then `prek run --all-files` for the `pre-commit` and
+Every pull request runs one CI job per platform (Linux x86_64, Linux arm64; macOS is out of CI
+for now, see #199) that runs the `commit-msg` hooks on each commit, then `prek run --all-files` for the `pre-commit` and
 `pre-push` stages. Benchmarks run only when a
 maintainer adds the `ci:bench` label. A benchmark regression above 5% blocks merging unless a
 maintainer adds `perf:accepted` with a reason.
