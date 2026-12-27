@@ -1,0 +1,307 @@
+namespace plasma.exec.operators
+
+// Two small interpreters, one for logical and one for physical plans, over nullable integers. A physical
+// plan is right if both give the same rows. Conditions are 1, 0 or null.
+@derive(Eq)
+priv struct Row {
+    cells: Vec<Option<i64>>,
+}
+
+priv fn row(cells: [Option<i64>]) -> Row {
+    Row { cells: cells.to_vec() }
+}
+
+priv fn joined(a: Row, b: Row) -> Row {
+    let cells = a.cells.clone()
+    for c in b.cells { cells.push(c) }
+    Row { cells }
+}
+
+priv fn nulls(count: u64) -> Row {
+    Row { cells: Vec.filled(count, .None) }
+}
+
+priv fn row_text(r: Row) -> str {
+    std.text.join([if c is .Some(n) { "$n" } else { "null" } for c in r.cells], " ")
+}
+
+priv fn texts(rows: [Row]) -> Vec<str> {
+    [row_text(r) for r in rows]
+}
+
+priv fn table_rows(name: str) -> Vec<Row> {
+    match name {
+        "a" => [row([.Some(1), .Some(10)]), row([.Some(2), .Some(20)]), row([.Some(2), .Some(5)]), row([.None, .Some(7)]), row([.Some(4), .None])],
+        "b" => [row([.Some(2), .Some(6)]), row([.Some(2), .Some(30)]), row([.None, .Some(7)]), row([.Some(1), .None]), row([.Some(9), .Some(1)])],
+        _ => [],
+    }
+}
+
+priv fn truth(b: bool) -> Option<i64> {
+    .Some(if b { 1 } else { 0 })
+}
+
+priv fn cell(e: plasma.plan.BoundExpr, r: Row) -> Option<i64> {
+    if e.op() is .Column(c) { return r.cells[c.index] }
+    if e.op() is .Literal(l) { return (try std.num.parse_i64(l.to_sql())).ok() }
+    let x = cell(e.args()[0], r)
+    let y: Option<i64> = if e.args().len() > 1 { cell(e.args()[1], r) } else { .None }
+    let .Binary(op) = e.op() else { return x }
+    if op is .Comparison(.IsNotDistinctFrom) { return truth(x == y) }
+    if op is .And {
+        if x == .Some(0) || y == .Some(0) { return .Some(0) }
+        return if x.is_none() || y.is_none() { .None } else { .Some(1) }
+    }
+    match (x, y) {
+        (.Some(m), .Some(n)) => match op {
+            .Comparison(.Eq) => truth(m == n),
+            .Comparison(.Lt) => truth(m < n),
+            .Arithmetic(_) => .Some(m + n),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn holds(e: plasma.plan.BoundExpr, r: Row) -> bool {
+    cell(e, r) == .Some(1)
+}
+
+priv fn holds_if_any(e: Option<plasma.plan.BoundExpr>, r: Row) -> bool {
+    match e {
+        .Some(condition) => holds(condition, r),
+        .None => true,
+    }
+}
+
+priv fn projected(exprs: [plasma.plan.NamedExpr], r: Row) -> Row {
+    Row { cells: [cell(e.expr, r) for e in exprs] }
+}
+
+priv fn limited(rows: [Row], count: Option<u64>, offset: u64) -> Vec<Row> {
+    let start = std.num.min(offset, rows.len())
+    let end = if count is .Some(n) { start + std.num.min(n, rows.len() - start) } else { rows.len() }
+    rows[start..end].to_vec()
+}
+
+// Every aggregate is count(*).
+priv fn counted(rows: [Row], groups: [plasma.plan.NamedExpr], aggregates: u64) -> Vec<Row> {
+    let keys: Vec<Row> = if groups.is_empty() { [row([])] } else { [] }
+    let counts: Vec<i64> = if groups.is_empty() { [0] } else { [] }
+    for r in rows {
+        let key = projected(groups, r)
+        let at = keys.len()
+        for i in 0..keys.len() {
+            if keys[i] == key { at = i }
+        }
+        if at == keys.len() {
+            keys.push(move key)
+            counts.push(0)
+        }
+        counts[at] += 1
+    }
+    [joined(keys[i], Row { cells: Vec.filled(aggregates, .Some(counts[i])) }) for i in 0..keys.len()]
+}
+
+priv fn comes_before(a: Row, b: Row, keys: [plasma.plan.SortKey]) -> bool {
+    for k in keys {
+        let x = cell(k.expr, a)
+        let y = cell(k.expr, b)
+        if x == y { continue }
+        match (x, y) {
+            (.Some(m), .Some(n)) => return (m < n) != k.descending,
+            _ => return x.is_none() == k.nulls_first,
+        }
+    }
+    false
+}
+
+priv fn sorted_rows(rows: [Row], keys: [plasma.plan.SortKey]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for r in rows {
+        out.push(r.clone())
+        let at = out.len() - 1
+        while at > 0 && comes_before(out[at], out[at - 1], keys) {
+            out.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    out
+}
+
+priv fn logical_rows(p: plasma.plan.Plan) -> Vec<Row> {
+    let below = [logical_rows(i) for i in p.inputs()]
+    match p.op() {
+        .Scan { source, columns, .. } => [Row { cells: [r.cells[c] for c in columns] } for r in table_rows(source)],
+        .Values { rows, .. } => [Row { cells: [cell(e, row([])) for e in r] } for r in rows],
+        .Filter { condition } => [r.clone() for r in below[0] if holds(condition, r)],
+        .Project { exprs } => [projected(exprs, r) for r in below[0]],
+        .Aggregate { groups, aggregates } => counted(below[0], groups, aggregates.len()),
+        .Sort { keys } => sorted_rows(below[0], keys),
+        .Limit { count, offset } => limited(below[0], count, offset),
+        .Union => {
+            let out: Vec<Row> = []
+            for rows in below { out.append_move(rows.clone()) }
+            out
+        },
+        .Join { kind, condition } => {
+            let out: Vec<Row> = []
+            let used: Vec<bool> = Vec.filled(below[1].len(), false)
+            for l in below[0] {
+                let found = false
+                for i in 0..below[1].len() {
+                    let pair = joined(l, below[1][i])
+                    if !holds_if_any(condition, pair) { continue }
+                    found = true
+                    used[i] = true
+                    if !(kind is .Semi | .Anti) { out.push(move pair) }
+                }
+                let alone = !found && kind is .Left | .Full
+                if alone { out.push(joined(l, nulls(p.inputs()[1].schema().len()))) }
+                let only_left = (found && kind == .Semi) || (!found && kind == .Anti)
+                if only_left { out.push(l.clone()) }
+            }
+            for i in 0..below[1].len() {
+                let alone = !used[i] && kind is .Right | .Full
+                if alone { out.push(joined(nulls(p.inputs()[0].schema().len()), below[1][i])) }
+            }
+            out
+        },
+    }
+}
+
+priv fn keys_match(a: Row, a_keys: [JoinKey], b: Row, b_keys: [JoinKey]) -> bool {
+    assert a_keys.len() == b_keys.len()
+    for i in 0..a_keys.len() {
+        assert a_keys[i].nulls_equal == b_keys[i].nulls_equal
+        let x = cell(a_keys[i].expr, a)
+        if x != cell(b_keys[i].expr, b) || (x.is_none() && !a_keys[i].nulls_equal) { return false }
+    }
+    true
+}
+
+priv struct Model {
+    kept: Vec<Vec<Row>>,
+    matched: Vec<Vec<bool>>,
+}
+
+priv fn probed(rows: [Row], probe: Probe, plan: PhysicalPlan, mut m: Model) -> Vec<Row> {
+    let .HashTable { keys } = plan.pipelines[probe.build].sink else { return [] }
+    let build = m.kept[probe.build].clone()
+    let width = plan.pipelines[probe.build].output().len()
+    let out: Vec<Row> = []
+    for r in rows {
+        let found = false
+        for i in 0..build.len() {
+            let pair = if probe.kind == .Right { joined(build[i], r) } else { joined(r, build[i]) }
+            if !keys_match(r, probe.keys, build[i], keys) || !holds_if_any(probe.leftover, pair) { continue }
+            found = true
+            m.matched[probe.build][i] = true
+            if !(probe.kind is .Semi | .Anti) { out.push(move pair) }
+        }
+        match probe.kind {
+            .Left | .Full if !found => out.push(joined(r, nulls(width))),
+            .Right if !found => out.push(joined(nulls(width), r)),
+            .Semi if found => out.push(r.clone()),
+            .Anti if !found => out.push(r.clone()),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn physical_rows(plan: PhysicalPlan) -> Vec<Row> {
+    let m = Model { kept: Vec.filled(plan.pipelines.len(), []), matched: Vec.filled(plan.pipelines.len(), []) }
+    let result: Vec<Row> = []
+    for at in 0..plan.pipelines.len() {
+        let p = plan.pipelines[at]
+        let rows = match p.source {
+            .Scan { source, columns, .. } => [Row { cells: [r.cells[c] for c in columns] } for r in table_rows(source)],
+            .Values { rows: given } => [Row { cells: [cell(e, row([])) for e in r] } for r in given],
+            .Union { .. } => m.kept[at].clone(),
+            .Aggregated { of } | .Sorted { of } => m.kept[of].clone(),
+            .Unmatched { build } => {
+                let padding = nulls(p.input.len() - plan.pipelines[build].output().len())
+                [joined(padding, m.kept[build][i]) for i in 0..m.kept[build].len() if !m.matched[build][i]]
+            },
+        }
+        for op in p.operators {
+            rows = match op {
+                .Filter { condition } => [r.clone() for r in rows if holds(condition, r)],
+                .Project { exprs } => [projected(exprs, r) for r in rows],
+                .Limit { count, offset } => limited(rows, count, offset),
+                .HashProbe(probe) => probed(rows, probe, plan, mut m),
+            }
+        }
+        for r in rows { assert r.cells.len() == p.output().len() }
+        match p.sink {
+            .Result => result = move rows,
+            .Union { into } => m.kept[into].append_move(move rows),
+            .Aggregate { groups, aggregates } => m.kept[at] = counted(rows, groups, aggregates.len()),
+            .Sort { keys, first } => m.kept[at] = limited(sorted_rows(rows, keys), first, 0),
+            .HashTable { .. } => {
+                m.matched[at] = Vec.filled(rows.len(), false)
+                m.kept[at] = move rows
+            },
+        }
+    }
+    result
+}
+
+// Checks what a driver relies on: every pipeline can run in its place in the list.
+priv fn check_order(plan: PhysicalPlan) {
+    let readers: Vec<u64> = Vec.filled(plan.pipelines.len(), 0)
+    for at in 0..plan.pipelines.len() {
+        let p = plan.pipelines[at]
+        for d in p.depends_on { assert d < at }
+        for i in 1..p.depends_on.len() { assert p.depends_on[i - 1] < p.depends_on[i] }
+        let reached = at
+        while plan.pipelines[reached].sink is .Union { into } {
+            reached = into
+            for d in plan.pipelines[reached].depends_on { assert d < at }
+        }
+        for op in p.operators {
+            if op is .HashProbe(probe) {
+                assert p.depends_on.contains(probe.build)
+                assert plan.pipelines[probe.build].sink is .HashTable { .. }
+                readers[probe.build] += 1
+            }
+        }
+        match p.source {
+            .Scan { .. } | .Values { .. } => {},
+            .Union { inputs } => {
+                assert inputs.len() > 1
+                for i in inputs {
+                    assert i < at
+                    assert plan.pipelines[i].sink is .Union { into } && into == at
+                    readers[i] += 1
+                }
+            },
+            .Aggregated { of } => {
+                assert p.depends_on.contains(of) && plan.pipelines[of].sink is .Aggregate { .. }
+                readers[of] += 1
+            },
+            .Sorted { of } => {
+                assert p.depends_on.contains(of) && plan.pipelines[of].sink is .Sort { .. }
+                readers[of] += 1
+            },
+            .Unmatched { build } => assert p.depends_on.contains(build) && p.depends_on.len() == 2,
+        }
+        assert (p.sink is .Result) == (at == plan.pipelines.len() - 1)
+    }
+    for i in 0..readers.len() - 1 { assert readers[i] == 1 }
+}
+
+priv fn check(p: plasma.plan.Plan, ordered: bool) needs { std.test.Asserts } fails { Error } {
+    let physical = plan_pipelines(p.clone())?
+    check_order(physical)
+    assert physical.pipelines[physical.pipelines.len() - 1].output().types() == p.schema().types()
+    let want = texts(logical_rows(p))
+    let got = texts(physical_rows(physical))
+    if !ordered {
+        want.sort()
+        got.sort()
+    }
+    let shown = std.text.join(got, "\n")
+    std.test.assert_eq("${physical.outline(9)}\nreturned:\n$shown", shown, std.text.join(want, "\n"))
+}
