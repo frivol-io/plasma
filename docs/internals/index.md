@@ -7,6 +7,7 @@ How Plasma works inside. Start here before changing the engine.
 
 layout
 design
+columnar
 ```
 
 ## Query lifecycle
