@@ -27,6 +27,14 @@ Booleans, signed and unsigned integers, floats, dates, times, timestamps (with o
 zone), durations, strings and binary in all three layouts (`u`/`z`, `U`/`Z` and the `vu`/`vz` views),
 and record batches. Decimal128, nested types and dictionaries raise an error that names the format.
 
+## ABI version
+
+`plasma_abi_version()` returns the version of the C API. The Python package refuses to load a
+`libplasma` whose version differs from its own `ABI_VERSION`. `pkg/bindings/capi/abi/v<N>.h` holds
+the `plasma_` declarations of version N, and the `capi` check fails when the generated `plasma.h`
+no longer matches them. Changing an exported function means bumping the version in
+`pkg/bindings/capi/lib.blood` and `python/plasma/_native.py` and adding the next `v<N>.h`.
+
 ## Limits
 
 Data is copied in both directions, because Blood can't yet hand its own memory to C
