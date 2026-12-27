@@ -1,0 +1,134 @@
+namespace plasma.formats.csv
+
+priv const MAX_EXACT_IN_F64: i64 = 9007199254740992
+
+@derive(Copy, Eq, Show)
+priv enum Guess {
+    Null,
+    Boolean,
+    Integer,
+    WideInteger,
+    Float,
+    Date,
+    Timestamp,
+    ZonedTimestamp,
+    Text,
+}
+
+priv fn infer_types(data: [u8], move scanner: Scanner, start: u64, names: [str], options: ReadOptions) -> Vec<plasma.columnar.DataType> fails { Fault } {
+    let null_text: [u8] = options.dialect.null_text
+    let quote = scanner.quote
+    let guesses = Vec.filled<Guess>(names.len(), .Null)
+    let cells = Vec.new<Cell>()
+    let scratch = Vec.new<u8>()
+    let at = start
+    for _ in 0..options.sample_rows {
+        if guesses.len() != 1 || scanner.trailing {
+            at = skip_blank_lines(mut scanner, data, at)
+        }
+        if at == data.len() {
+            break
+        }
+        cells.clear()
+        at = scan_record(mut scanner, data, at, guesses.len(), mut cells)?
+        while guesses.len() < cells.len() {
+            guesses.push(.Null)
+        }
+        for i in 0..cells.len() {
+            let cell = cells[i]
+            let raw = data[cell.start..cell.end]
+            std.bytes.validate_utf8(raw) catch { std.Malformed { .. } => fail Fault { at: outer_start(cell), message: bad_utf8(column_name(names, i)) } }
+            if guesses[i] == .Text || (!cell.quoted && raw == null_text) {
+                continue
+            }
+            if cell.escaped {
+                unescape(raw, quote, mut scratch)
+            }
+            let guess = if cell.escaped { guess_value(scratch) } else { guess_value(raw) }
+            guesses[i] = merge_guesses(guesses[i], guess)
+        }
+    }
+    if guesses.len() == 0 {
+        fail Fault { at, message: "there are no rows to infer a schema from; give a schema" }
+    }
+    let types = Vec.with_capacity<plasma.columnar.DataType>(guesses.len())
+    for g in guesses {
+        types.push(guessed_type(g))
+    }
+    types
+}
+
+priv fn column_name(names: [str], i: u64) -> str {
+    if names.len() > 0 { names[i].clone() } else { "column_${i + 1}" }
+}
+
+// Whether a value past the sample has the form that made inference choose `data_type`.
+priv fn fits_inferred(b: [u8], data_type: plasma.columnar.DataType) -> bool {
+    match data_type {
+        .Boolean => guess_value(b) == .Boolean,
+        .Int64 => guess_number(b) is .Integer | .WideInteger,
+        .Float64 => guess_number(b) is .Integer | .Float,
+        _ => true,
+    }
+}
+
+priv fn guess_value(b: [u8]) -> Guess {
+    if b.len() == 0 {
+        return .Text
+    }
+    let c = b[0]
+    if digit(c) > 9 && c != '-' && c != '+' && c != '.' {
+        return if equals_ignore_case(b, "true") || equals_ignore_case(b, "false") { .Boolean } else { .Text }
+    }
+    if parse_instant(b) is .Some(t) {
+        if t.nanos % 1000 != 0 {
+            return .Text
+        }
+        return if b.len() == 10 { .Date } else if t.zoned { .ZonedTimestamp } else { .Timestamp }
+    }
+    guess_number(b)
+}
+
+priv fn guess_number(b: [u8]) -> Guess {
+    let first: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if first == b.len() || (digit(b[first]) > 9 && b[first] != '.') {
+        return .Text
+    }
+    if b[first] == '0' && first + 1 < b.len() && digit(b[first + 1]) <= 9 {
+        return .Text
+    }
+    if parse_signed(b, std.i64.MIN, std.i64.MAX) is .Some(v) {
+        return if v > MAX_EXACT_IN_F64 || v < -MAX_EXACT_IN_F64 { .WideInteger } else { .Integer }
+    }
+    for i in first..b.len() {
+        if digit(b[i]) > 9 {
+            return if parse_f64(b).is_some() { .Float } else { .Text }
+        }
+    }
+    .Text
+}
+
+priv fn merge_guesses(a: Guess, b: Guess) -> Guess {
+    if a == b || b == .Null {
+        return a
+    }
+    match (a, b) {
+        (.Null, _) => b,
+        (.Integer, .WideInteger) | (.WideInteger, .Integer) => .WideInteger,
+        (.Integer, .Float) | (.Float, .Integer) => .Float,
+        (.Date, .Timestamp) | (.Timestamp, .Date) => .Timestamp,
+        _ => .Text,
+    }
+}
+
+priv fn guessed_type(g: Guess) -> plasma.columnar.DataType {
+    match g {
+        .Null | .Text => .Utf8,
+        .Boolean => .Boolean,
+        .Integer | .WideInteger => .Int64,
+        .Float => .Float64,
+        .Date => .Date32,
+        .Timestamp => .Timestamp { unit: .Microsecond, timezone: .None },
+        .ZonedTimestamp => .Timestamp { unit: .Microsecond, timezone: .Some("UTC") },
+    }
+}

@@ -1,0 +1,257 @@
+namespace plasma.formats.csv
+
+priv const BATCH_BYTES: u64 = 1 << 26
+
+@derive(Eq, Show)
+pub struct Error {
+    source: str,
+    line: u64,
+    column: u64,
+    message: str,
+}
+
+pub struct Reader {
+    priv source: str,
+    priv data: Vec<u8>,
+    priv start: u64,
+    priv schema: plasma.columnar.Schema,
+    priv options: ReadOptions,
+    priv inferred: bool,
+    priv scanner: Scanner,
+    priv at: u64,
+    priv cells: Vec<Cell>,
+}
+
+pub fn Error.to_text(e: Error) -> str {
+    "${e.source}:${e.line}:${e.column}: ${e.message}"
+}
+
+pub fn Reader.open(path: str, move schema: Option<plasma.columnar.Schema>, move options: ReadOptions) -> Reader needs { std.sys.Fs } fails { std.sys.IoError, InvalidOptions, Error } {
+    options.validate()?
+    let data = std.sys.Fs.read(path)?
+    Reader.new(path.clone(), move data, move schema, move options)?
+}
+
+pub fn Reader.new(move source: str, move data: Vec<u8>, move schema: Option<plasma.columnar.Schema>, move options: ReadOptions) -> Reader fails { InvalidOptions, Error } {
+    options.validate()?
+    if schema is .Some(given) {
+        check_schema(given)?
+    }
+    let start: u64 = if data.view_of().starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }
+    let prepared = prepare(data, start, move schema, options) catch { Fault { at, message } => fail locate(source, data, start, at, move message) }
+    let Prepared { schema: resolved, inferred, scanner, at } = move prepared
+    Reader { source, data, start, schema: resolved, options, inferred, scanner, at, cells: Vec.new<Cell>() }
+}
+
+pub fn Reader.schema(r: Reader) -> view plasma.columnar.Schema {
+    r.schema
+}
+
+pub fn Reader.next_batch(mut r: Reader) -> Option<plasma.columnar.RecordBatch> fails { Error } {
+    let batch = r.decode_batch() catch { Fault { at, message } => fail locate(r.source, r.data, r.start, at, move message) }
+    batch
+}
+
+priv struct Prepared {
+    schema: plasma.columnar.Schema,
+    inferred: bool,
+    scanner: Scanner,
+    at: u64,
+}
+
+priv fn prepare(data: [u8], start: u64, move schema: Option<plasma.columnar.Schema>, options: ReadOptions) -> Prepared fails { Fault } {
+    let scanner = new_scanner(options.dialect, data, start)
+    let at = start
+    let cells = Vec.new<Cell>()
+    let width = if schema is .Some(given) { given.len() } else { 0u64 }
+    let names = Vec.new<str>()
+    if options.dialect.header {
+        at = skip_blank_lines(mut scanner, data, at)
+        if at == data.len() {
+            fail Fault { at, message: "the header row is missing; set header to false if the data has none" }
+        }
+        at = scan_record(mut scanner, data, at, width, mut cells)?
+        names = header_names(data, cells, scanner.quote)?
+        width = names.len()
+    }
+    if move schema is .Some(given) {
+        for i in 0..names.len() {
+            if names[i] != given.fields[i].name {
+                fail Fault { at: outer_start(cells[i]), message: "the header names this column `${names[i]}`, but the schema names it `${given.fields[i].name}`" }
+            }
+        }
+        return Prepared { schema: given, inferred: false, scanner, at }
+    }
+    let types = infer_types(data, scanner, at, names, options)?
+    let fields = Vec.with_capacity<plasma.columnar.Field>(types.len())
+    for i in 0..types.len() {
+        fields.push(plasma.columnar.Field { name: column_name(names, i), data_type: types[i].clone() })
+    }
+    Prepared { schema: plasma.columnar.Schema { fields }, inferred: true, scanner, at }
+}
+
+priv fn header_names(data: [u8], cells: [Cell], quote: u8) -> Vec<str> fails { Fault } {
+    let names = Vec.with_capacity<str>(cells.len())
+    let scratch = Vec.new<u8>()
+    for cell in cells {
+        let raw = data[cell.start..cell.end]
+        if cell.escaped {
+            unescape(raw, quote, mut scratch)
+        } else {
+            scratch.clear()
+            scratch.push_bytes(raw)
+        }
+        names.push(std.text.from_utf8_slice(scratch) catch { std.Malformed { .. } => fail Fault { at: outer_start(cell), message: "the column name is not valid UTF-8" } })
+    }
+    names
+}
+
+priv fn Reader.decode_batch(mut r: Reader) -> Option<plasma.columnar.RecordBatch> fails { Fault } {
+    let width = r.schema.len()
+    let data: [u8] = r.data
+    let scanner = r.scanner
+    let at = r.at
+    let rows: u64 = 0
+    let broken: Option<Fault> = .None
+    r.cells.clear()
+    while rows < r.options.batch_rows && at - r.at < BATCH_BYTES {
+        if width > 1 || scanner.trailing {
+            at = skip_blank_lines(mut scanner, data, at)
+        }
+        if at == data.len() {
+            break
+        }
+        at = scan_record(mut scanner, data, at, width, mut r.cells) catch { Fault { at: bad, message } => {
+            broken = .Some(Fault { at: bad, message })
+            break
+        } }
+        rows = rows + 1
+    }
+    let columns = r.decode_columns(rows)?
+    if move broken is .Some(fault) {
+        fail fault
+    }
+    r.at = at
+    r.scanner = scanner
+    if rows == 0 {
+        return .None
+    }
+    .Some(plasma.columnar.RecordBatch.new(r.schema.clone(), move columns) catch { plasma.columnar.InvalidBatch { message } => fail Fault { at, message } })
+}
+
+// Reports the first bad value in file order, although columns are decoded one at a time.
+priv fn Reader.decode_columns(r: Reader, rows: u64) -> Vec<plasma.columnar.Array> fails { Fault } {
+    let width = r.schema.len()
+    let columns = Vec.with_capacity<plasma.columnar.Array>(width)
+    let limit = rows
+    let first: Option<Fault> = .None
+    for index in 0..width {
+        let field = r.schema.fields[index]
+        let column = Column {
+            data: r.data,
+            cells: r.cells,
+            width,
+            index,
+            rows: limit,
+            null_text: r.options.dialect.null_text,
+            quote: r.scanner.quote,
+            nullable: field.nullable,
+            inferred: r.inferred,
+        }
+        let built = build_column(column, field.data_type) catch { BadCell { row, problem } => {
+            limit = row
+            first = .Some(r.explain(r.cells[row * width + index], field, problem))
+            continue
+        } }
+        if first.is_none() {
+            columns.push(built)
+        }
+    }
+    if move first is .Some(fault) {
+        fail fault
+    }
+    columns
+}
+
+@cold
+priv fn Reader.explain(r: Reader, cell: Cell, field: plasma.columnar.Field, problem: Problem) -> Fault {
+    let name = field.name
+    let at = outer_start(cell)
+    match problem {
+        .Null => Fault { at, message: "column `$name` is not nullable, but this field is null" },
+        .Utf8 => Fault { at, message: bad_utf8(name) },
+        .Size => Fault { at, message: "column `$name`: the text is too long for ${field.data_type}; use LargeUtf8" },
+        .Value => {
+            let shown = excerpt(r.data.view_of()[cell.start..cell.end])
+            let hint = if r.inferred { r.inference_hint() } else { "" }
+            Fault { at, message: "column `$name`: `$shown` is not ${expected(field.data_type)}$hint" }
+        },
+        .NotInferred => {
+            let shown = excerpt(r.data.view_of()[cell.start..cell.end])
+            let kind = match field.data_type {
+                .Boolean => "Boolean",
+                .Int64 => "Int64",
+                _ => "Float64",
+            }
+            Fault { at, message: "column `$name`: `$shown` is not a value that inference reads as $kind${r.inference_hint()}" }
+        },
+    }
+}
+
+priv fn Reader.inference_hint(r: Reader) -> str {
+    "; the type was inferred from the first ${r.options.sample_rows} rows, so give a schema or raise sample_rows"
+}
+
+priv fn bad_utf8(name: str) -> str {
+    "column `$name`: the text is not valid UTF-8; convert the file to UTF-8"
+}
+
+priv fn excerpt(raw: [u8]) -> str {
+    let end = std.num.min(raw.len(), 40)
+    let text = std.text.from_utf8_lossy(raw[0..end])
+    if end < raw.len() { "$text..." } else { text }
+}
+
+priv fn expected(t: plasma.columnar.DataType) -> str {
+    match t {
+        .Boolean => "a Boolean (true, false, t, f, 1 or 0)",
+        .Int8 => "an Int8 (-128 to 127)",
+        .Int16 => "an Int16 (-32768 to 32767)",
+        .Int32 => "an Int32 (-2147483648 to 2147483647)",
+        .Int64 => "an Int64 (-9223372036854775808 to 9223372036854775807)",
+        .UInt8 => "a UInt8 (0 to 255)",
+        .UInt16 => "a UInt16 (0 to 65535)",
+        .UInt32 => "a UInt32 (0 to 4294967295)",
+        .UInt64 => "a UInt64 (0 to 18446744073709551615)",
+        .Float32 => "a Float32 in range",
+        .Float64 => "a Float64 in range",
+        .Decimal128 { precision, scale } => "a number that Decimal128($precision, $scale) holds exactly",
+        .Date32 | .Date64 => "a date like 2024-01-31",
+        .Timestamp { unit, timezone } => {
+            let example = if timezone.is_some() { "2024-01-31T12:30:00Z" } else { "2024-01-31 12:30:00" }
+            "a timestamp like $example that fits $unit"
+        },
+        _ => "a valid $t",
+    }
+}
+
+@cold
+priv fn locate(source: str, data: [u8], start: u64, at: u64, move message: str) -> Error {
+    let line: u64 = 1
+    let line_start = start
+    while true {
+        let newline = std.bytes.find_byte(data, line_start, at, '\n')
+        if newline == at {
+            break
+        }
+        line = line + 1
+        line_start = newline + 1
+    }
+    let column: u64 = 1
+    for i in line_start..at {
+        if (data[i] & 0xc0) != 0x80 {
+            column = column + 1
+        }
+    }
+    Error { source: source.clone(), line, column, message }
+}
