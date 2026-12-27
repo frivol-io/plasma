@@ -1,0 +1,198 @@
+namespace avro
+
+priv const BASE: str = r#"{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"b","type":"string"}]}"#
+priv const ROW: [u8; 3] = b"\x02\x02x"
+
+priv fn row_as(fields: str) -> str {
+    read_as(BASE, 1, ROW, "{\"type\":\"record\",\"name\":\"R\",\"fields\":[$fields]}")
+}
+
+test "fields match by name in the reader's order" {
+    assert row_as(r#"{"name":"b","type":"string"},{"name":"a","type":"int"}"#) == "('x' 1)"
+    assert row_as(r#"{"name":"b","type":"string"}"#) == "('x')"
+    assert row_as("") == "()"
+}
+
+test "missing fields take the reader's default" {
+    assert row_as(r#"{"name":"n","type":["null","long"],"default":null},{"name":"a","type":"int"}"#) == "(null 1)"
+    let error = row_as(r#"{"name":"n","type":"long"}"#)
+    assert error.contains("Incompatible: ")
+    assert error.contains("the writer has no field 'n' for record 'R'")
+}
+
+test "defaults of every type" {
+    let row = row_as(r#"{"name":"b1","type":"boolean","default":true},
+        {"name":"i","type":"int","default":-3},
+        {"name":"l","type":"long","default":9223372036854775807},
+        {"name":"f","type":"float","default":1.5},
+        {"name":"d","type":"double","default":2},
+        {"name":"s","type":"string","default":"é"},
+        {"name":"y","type":"bytes","default":"\u00ff\u0000"},
+        {"name":"x","type":{"type":"fixed","name":"X","size":1},"default":"a"},
+        {"name":"e","type":{"type":"enum","name":"E","symbols":["A","B"]},"default":"B"},
+        {"name":"xs","type":{"type":"array","items":{"type":"array","items":"int"}},"default":[[1],[],[2,3]]},
+        {"name":"m","type":{"type":"map","values":"int"},"default":{"k":1}},
+        {"name":"r","type":{"type":"record","name":"S","fields":[{"name":"p","type":"int"},{"name":"q","type":"int","default":7}]},"default":{"p":5}},
+        {"name":"u","type":["int","string"],"default":"text"}"#)
+    assert row == "(true -3 9223372036854775807 1.5 2.0 'é' xff00 x61 B [[1] [] [2 3]] {k:1} (5 7) 'text')"
+}
+
+test "invalid defaults are refused when they are needed" {
+    assert row_as(r#"{"name":"n","type":"int","default":"x"}"#).contains("default of field 'n' of record 'R': \"x\" is not a valid int")
+    assert row_as(r#"{"name":"n","type":"int","default":2147483648}"#).contains("not a valid int")
+    assert row_as(r#"{"name":"n","type":"bytes","default":"漢"}"#).contains("not a valid bytes")
+    assert row_as(r#"{"name":"n","type":{"type":"fixed","name":"X","size":2},"default":"a"}"#).contains("not a valid fixed 'X'")
+    assert row_as(r#"{"name":"n","type":{"type":"enum","name":"E","symbols":["A"]},"default":"Z"}"#).contains("not a valid enum 'E'")
+    assert row_as(r#"{"name":"n","type":["null","int"],"default":"x"}"#).contains("not a valid union")
+    assert row_as(r#"{"name":"n","type":{"type":"record","name":"S","fields":[{"name":"p","type":"int"}]},"default":{}}"#).contains("the object has no field 'p'")
+    assert row_as(r#"{"name":"a","type":"int","default":"unused"}"#) == "(1)"
+    let endless = r#"{"name":"n","type":{"type":"record","name":"S","fields":[{"name":"next","type":"S","default":{}}]},"default":{}}"#
+    assert row_as(endless).contains("max_value_depth")
+}
+
+test "a wide reader schema over tiny rows is bounded" {
+    let fields = r#"{"name":"a","type":"int"}"#
+    for i in 0..1_000u64 {
+        fields.push(",{\"name\":\"f$i\",\"type\":\"int\",\"default\":0}")
+    }
+    let reader = "{\"type\":\"record\",\"name\":\"R\",\"fields\":[$fields]}"
+    let writer = r#"{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}"#
+    let file = file_of(writer, 5_000, Vec.filled<u8>(5_000, 2))
+    let r = Reader.open_as(file, Schema.parse(reader, LIMITS)?, LIMITS)?
+    let before = std.perf.heap_bytes()
+    let result = try r.next_block()
+    assert result.is_err()
+    assert std.perf.heap_bytes() - before < 300_000_000
+    assert read_with(file, .Some(reader), LIMITS).contains("max_values (4194304)")
+}
+
+test "a large default cannot be repeated without end" {
+    let text = std.text.from_utf8_slice(Vec.filled<u8>(1_000, 'x'))?
+    let types = "{\"name\":\"t0\",\"type\":{\"type\":\"record\",\"name\":\"T0\",\"fields\":[{\"name\":\"s\",\"type\":\"string\",\"default\":\"$text\"}]},\"default\":{}}"
+    for i in 1..14u64 {
+        let below = i - 1
+        types.push(",{\"name\":\"t$i\",\"type\":{\"type\":\"record\",\"name\":\"T$i\",\"fields\":[{\"name\":\"p\",\"type\":\"T$below\",\"default\":{}},{\"name\":\"q\",\"type\":\"T$below\",\"default\":{}}]},\"default\":{}}")
+    }
+    assert types.len() < 10_000
+    assert row_as(types).contains("max_schema_bytes (1048576) once expanded")
+    let small = Limits { max_values: 3 }
+    let reader = r#"{"type":"record","name":"R","fields":[{"name":"xs","type":{"type":"array","items":"int"},"default":[1,2,3]}]}"#
+    assert read_with(file_of(BASE, 1, ROW), .Some(reader), small).contains("max_values (3)")
+}
+
+test "an enum shared by the branches of a union default keeps its symbols" {
+    let row = row_as(r#"{"name":"u","type":[
+        {"type":"record","name":"P","fields":[{"name":"e","type":{"type":"enum","name":"E","symbols":["LEFT","RIGHT"]}},{"name":"n","type":"int"}]},
+        {"type":"record","name":"Q","fields":[{"name":"e","type":"E"},{"name":"n","type":"string"}]}],"default":{"e":"RIGHT","n":"text"}}"#)
+    assert row == "((RIGHT 'text'))"
+}
+
+test "aliases rename fields and types" {
+    assert row_as(r#"{"name":"c","aliases":["z","b"],"type":"string"}"#) == "('x')"
+    let taken = row_as(r#"{"name":"c","aliases":["b"],"type":"string","default":"own"},{"name":"b","type":"string"}"#)
+    assert taken == "('own' 'x')"
+    let writer = r#"{"type":"fixed","name":"ns.Old","size":1}"#
+    assert read_as(writer, 1, b"a", r#"{"type":"fixed","name":"ns.New","aliases":["Old"],"size":1}"#) == "x61"
+    assert read_as(writer, 1, b"a", r#"{"type":"fixed","name":"New","aliases":["Old"],"size":1}"#).contains("cannot be read as fixed 'New'")
+    assert read_as(writer, 1, b"a", r#"{"type":"fixed","name":"other.Old","size":1}"#) == "x61"
+}
+
+test "an alias repairs an illegal name in the file" {
+    let writer = r#"{"type":"record","name":"my-rec","fields":[{"name":"a b","type":"int"}]}"#
+    assert read(writer, 1, b"\x02") == "(1)"
+    assert read_as(writer, 1, b"\x02", r#"{"type":"record","name":"Rec","aliases":["my-rec"],"fields":[{"name":"a_b","aliases":["a b"],"type":"int"}]}"#) == "(1)"
+}
+
+test "primitives promote as the specification allows" {
+    assert read_as(r#""int""#, 1, b"\x02", r#""long""#) == "1"
+    assert read_as(r#""int""#, 1, b"\x02", r#""float""#) == "1.0"
+    assert read_as(r#""int""#, 1, b"\x02", r#""double""#) == "1.0"
+    assert read_as(r#""long""#, 1, b"\x02", r#""float""#) == "1.0"
+    assert read_as(r#""long""#, 1, b"\x02", r#""double""#) == "1.0"
+    assert read_as(r#""float""#, 1, b"\x00\x00\xc0\x3f", r#""double""#) == "1.5"
+    assert read_as(r#""string""#, 1, b"\x02a", r#""bytes""#) == "x61"
+    assert read_as(r#""bytes""#, 1, b"\x02a", r#""string""#) == "'a'"
+    assert read_as(r#""bytes""#, 1, b"\x02\xff", r#""string""#).contains("not valid UTF-8")
+    let file = file_of(r#""int""#, 1, b"\x02")
+    let r = Reader.open_as(file, Schema.parse(r#""double""#, LIMITS)?, LIMITS)?
+    assert r.next_block()?
+    assert r.row(0).kind() == .Double
+}
+
+test "other conversions are refused when the file is opened" {
+    assert read_as(r#""long""#, 0, b"", r#""int""#).contains("the writer's long cannot be read as int")
+    assert read_as(r#""double""#, 0, b"", r#""float""#).contains("cannot be read as float")
+    assert read_as(r#""string""#, 0, b"", r#""int""#).contains("cannot be read as int")
+    assert read_as(r#"{"type":"fixed","name":"F","size":1}"#, 0, b"", r#"{"type":"fixed","name":"F","size":2}"#).contains("cannot be read")
+    let nested = row_as(r#"{"name":"a","type":["null","boolean"]}"#)
+    assert nested.contains("field 'a' of record 'R': no branch of the reader's union accepts the writer's int")
+}
+
+test "decimals match only with the same precision and scale" {
+    let writer = r#"{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}"#
+    assert read_as(writer, 1, b"\x02\x7b", writer) == "x7b"
+    assert read_as(writer, 1, b"\x02\x7b", r#"{"type":"bytes","logicalType":"decimal","precision":4,"scale":1}"#).contains("cannot be read")
+    assert read_as(writer, 1, b"\x02\x7b", r#""bytes""#) == "x7b"
+}
+
+test "unions resolve branch by branch" {
+    let writer = r#"["null","int","string"]"#
+    assert read_as(writer, 2, b"\x00\x02\x02", r#"["string","long","null"]"#) == "null; 1"
+    assert read_as(writer, 1, b"\x02\x02", r#""long""#) == "1"
+    let late = read_as(writer, 2, b"\x02\x02\x00", r#""long""#)
+    assert late.contains("Incompatible: block 0")
+    assert late.contains("row 1")
+    assert late.contains("the writer's null cannot be read as long")
+    assert read_as(r#""int""#, 1, b"\x02", r#"["null","int"]"#) == "1"
+}
+
+test "a union picks the first branch that matches" {
+    let file = file_of(r#""int""#, 1, b"\x02")
+    let r = Reader.open_as(file, Schema.parse(r#"["double","int"]"#, LIMITS)?, LIMITS)?
+    assert r.next_block()?
+    assert r.row(0).kind() == .Double
+}
+
+test "enum symbols map by name and fall back to the default" {
+    let writer = r#"{"type":"enum","name":"E","symbols":["A","B","C"]}"#
+    let file = file_of(writer, 3, b"\x00\x02\x04")
+    let r = Reader.open_as(file, Schema.parse(r#"{"type":"enum","name":"E","symbols":["C","U","A"],"default":"U"}"#, LIMITS)?, LIMITS)?
+    assert r.next_block()?
+    assert render(r.row(0)) == "A"
+    assert r.row(0).enum_index() == .Some(2)
+    assert render(r.row(1)) == "U"
+    assert render(r.row(2)) == "C"
+    let bare = r#"{"type":"enum","name":"E","symbols":["A"]}"#
+    assert read_as(writer, 1, b"\x00", bare) == "A"
+    assert read_as(writer, 1, b"\x02", bare).contains("neither symbol 1 of the writer's enum nor a default")
+}
+
+test "fields the reader leaves out are skipped whatever their type" {
+    let writer = r#"{"type":"record","name":"R","fields":[
+        {"name":"r","type":{"type":"record","name":"S","fields":[{"name":"x","type":"int"},{"name":"y","type":"boolean"}]}},
+        {"name":"xs","type":{"type":"array","items":"string"}},
+        {"name":"m","type":{"type":"map","values":"double"}},
+        {"name":"u","type":["null","bytes"]},
+        {"name":"f","type":{"type":"fixed","name":"F","size":3}},
+        {"name":"e","type":{"type":"enum","name":"E","symbols":["A"]}},
+        {"name":"keep","type":"int"}]}"#
+    let reader = r#"{"type":"record","name":"R","fields":[{"name":"keep","type":"long"}]}"#
+    let row = b"\x02\x01\x03\x08\x02a\x02b\x02\x02c\x00\x02\x02k\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x02zabc\x00\x0a"
+    assert read_as(writer, 1, row, reader) == "(5)"
+    assert read(writer, 1, row) == "((1 true) ['a' 'b' 'c'] {k:0.0} x7a x616263 A 5)"
+}
+
+test "recursive types resolve" {
+    let writer = r#"{"type":"record","name":"Node","fields":[{"name":"v","type":"int"},{"name":"next","type":["null","Node"]}]}"#
+    let reader = r#"{"type":"record","name":"Node","fields":[{"name":"next","type":["null","Node"]},{"name":"v","type":"long"},{"name":"tag","type":"string","default":"t"}]}"#
+    assert read_as(writer, 1, b"\x02\x02\x04\x00", reader) == "((null 2 't') 1 't')"
+}
+
+test "same-named defaults and symbols stay valid across blocks" {
+    let file = header(BASE, "null")
+    put_block(mut file, 1, ROW)
+    put_block(mut file, 0, b"")
+    put_block(mut file, 2, b"\x04\x02y\x06\x02z")
+    let reader = r#"{"type":"record","name":"R","fields":[{"name":"xs","type":{"type":"array","items":"string"},"default":["p","q"]},{"name":"b","type":"string"}]}"#
+    assert read_with(file, .Some(reader), LIMITS) == "(['p' 'q'] 'x'); (['p' 'q'] 'y'); (['p' 'q'] 'z')"
+}
