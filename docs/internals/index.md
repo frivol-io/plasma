@@ -11,6 +11,7 @@ columnar
 kernels
 execution
 expressions
+binder
 logical-plan
 optimizer
 ```

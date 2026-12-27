@@ -27,7 +27,7 @@ Other SQL constructs are combinations of these nodes:
 |---|---|
 | `SELECT DISTINCT`, `UNION` without `ALL` | `Plan.distinct`: an `Aggregate` with every column as a group |
 | `CROSS JOIN` | `Join` of kind `Inner` without a condition |
-| `USING`, `NATURAL` | `Join` with a condition, then a `Project` that merges the columns |
+| `USING`, `NATURAL` | `Join` with a condition; a merged column is an [expression over both sides](binder.md#scopes) |
 | `FROM (...) AS t (a, b)` | `Plan.rename`: a `Project` that renames the columns |
 | `HAVING` | `Filter` above the `Aggregate` |
 | `sum(a) + 1` | `Project` above the `Aggregate`, which only holds the calls themselves |

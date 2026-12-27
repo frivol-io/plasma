@@ -4,6 +4,12 @@
 Status: design only. Pages are added as features land (milestone M1 onward).
 :::
 
+```{toctree}
+:maxdepth: 1
+
+errors
+```
+
 Planned chapters:
 
 - Lazy queries: `scan_*`, expressions, `collect()`

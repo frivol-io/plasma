@@ -1,0 +1,145 @@
+namespace plasma.sql
+
+priv const MAX_INTEGER_DIGITS: u64 = 38
+priv const MICROSECONDS_PER_SECOND: i64 = 1000000
+
+priv const TYPE_NAMES: [(str, plasma.types.SqlType); 18] = [
+    ("bigint", .BigInt), ("bool", .Boolean), ("bytea", .Bytea), ("date", .Date), ("float4", .Real),
+    ("float8", .Double), ("int2", .SmallInt), ("int4", .Integer), ("int8", .BigInt), ("integer", .Integer),
+    ("text", .Text), ("tinyint", .TinyInt), ("ubigint", .UBigInt), ("uinteger", .UInteger),
+    ("usmallint", .USmallInt), ("utinyint", .UTinyInt), ("varchar", .Text), ("smallint", .SmallInt),
+]
+
+/// The type that a name in `CAST`, `::` or a typed literal stands for.
+pub fn bind_type(ty: TypeName) -> plasma.types.SqlType fails { BindError } {
+    let m = ty.modifiers
+    match ty.base {
+        .Named(name) => named_type(name, m, ty.span)?,
+        .Boolean => .Boolean,
+        .SmallInt => .SmallInt,
+        .Integer => .Integer,
+        .BigInt => .BigInt,
+        .Real => .Real,
+        .DoublePrecision => .Double,
+        .Float => {
+            let bits = if m.is_empty() { 53 } else { m[0] }
+            if bits < 1 || bits > 53 {
+                fail BindError { message: "float($bits) does not exist; use 1 to 24 for real or 25 to 53 for double precision", span: ty.span }
+            }
+            if bits <= 24 { .Real } else { .Double }
+        },
+        .Numeric => decimal_type(m, ty.span)?,
+        .Varchar => {
+            if !m.is_empty() {
+                fail BindError { message: "varchar with a length is not supported, because Plasma does not limit text; write text", span: ty.span }
+            }
+            .Text
+        },
+        .Char => fail BindError { message: "char is not supported, because Plasma does not pad or limit text; write text", span: ty.span },
+        .Bit | .BitVarying => fail BindError { message: "bit strings are not supported yet; use bytea or an integer type", span: ty.span },
+        .Time { with_time_zone } => {
+            if with_time_zone {
+                fail BindError { message: "time with time zone is not supported; use timestamp with time zone, or time", span: ty.span }
+            }
+            .Time { unit: fraction_unit(m, ty.span)? }
+        },
+        .Timestamp { with_time_zone } => .Timestamp { unit: fraction_unit(m, ty.span)?, timezone: if with_time_zone { .Some("UTC") } else { .None } },
+        .Interval(fields) => {
+            if fields is .Some(f) && f != .DayToSecond {
+                fail BindError { message: "an interval type with these fields is not supported yet; use interval, which holds days to seconds", span: ty.span }
+            }
+            .Interval { unit: fraction_unit(m, ty.span)? }
+        },
+    }
+}
+
+priv fn named_type(name: [Name], modifiers: [i64], span: Span) -> plasma.types.SqlType fails { BindError } {
+    let word = name[name.len() - 1].text.clone()
+    if name.len() == 1 {
+        if word == "timestamptz" { return .Timestamp { unit: fraction_unit(modifiers, span)?, timezone: .Some("UTC") } }
+        for i in 0..TYPE_NAMES.len() {
+            if TYPE_NAMES[i].0 == word {
+                if !modifiers.is_empty() {
+                    fail BindError { message: "type $word takes no size or precision; remove the parentheses", span }
+                }
+                return TYPE_NAMES[i].1.clone()
+            }
+        }
+    }
+    let shown = plasma.plan.ColumnName.qualified(texts(name[0..name.len() - 1]), word).to_sql()
+    if shown.len() > 60 { shown = "with this name" }
+    fail BindError { message: "type $shown does not exist or is not supported yet; use a type such as integer, decimal(18, 2), text, date or timestamp", span }
+}
+
+priv fn decimal_type(modifiers: [i64], span: Span) -> plasma.types.SqlType fails { BindError } {
+    if modifiers.is_empty() {
+        fail BindError { message: "decimal needs a precision and a scale; write them, as in decimal(18, 2) for 18 digits with 2 after the point", span }
+    }
+    let scale = if modifiers.len() > 1 { modifiers[1] } else { 0 }
+    if modifiers[0] < 0 || scale < 0 {
+        fail BindError { message: "decimal takes a precision from 1 to 38 and a scale from 0 to the precision; write them as in decimal(18, 2)", span }
+    }
+    with_type_span(try plasma.types.SqlType.decimal(modifiers[0].to_u64(), scale.to_u64()), span)?
+}
+
+priv fn fraction_unit(modifiers: [i64], span: Span) -> plasma.columnar.TimeUnit fails { BindError } {
+    if modifiers.is_empty() { return .Microsecond }
+    match modifiers[0] {
+        0 => .Second,
+        3 => .Millisecond,
+        6 => .Microsecond,
+        9 => .Nanosecond,
+        n => fail BindError { message: "$n digits after the second are not supported; use 0, 3, 6 or 9", span },
+    }
+}
+
+priv fn typed_literal(ty: TypeName, text: str, span: Span) -> plasma.plan.BoundExpr fails { BindError } {
+    if ty.base is .Interval(.Some(fields)) { return interval_literal(fields, ty.modifiers, text, span)? }
+    if ty.base is .Interval(.None) {
+        fail BindError { message: "an interval needs its unit after the text; write it as in INTERVAL '90' DAY", span }
+    }
+    let target = bind_type(ty)?
+    with_type_span(try plasma.plan.BoundExpr.cast(plasma.plan.BoundExpr.literal(plasma.plan.Literal.quoted(text)), target, false), span)?
+}
+
+priv fn interval_literal(fields: IntervalFields, modifiers: [i64], text: str, span: Span) -> plasma.plan.BoundExpr fails { BindError } {
+    let seconds: i64 = match fields {
+        .Day => 86400,
+        .Hour => 3600,
+        .Minute => 60,
+        .Second if modifiers.is_empty() => 1,
+        .Year | .Month | .YearToMonth => fail BindError { message: "intervals of months and years are not supported yet, because their length in days varies; use DAY", span },
+        _ => fail BindError { message: "this kind of interval is not supported yet; use one of DAY, HOUR, MINUTE and SECOND", span },
+    }
+    let count = std.text.parse_i64(text.trim()) catch {
+        _ => fail BindError { message: "an interval needs a whole number that fits in a bigint, as in INTERVAL '90' DAY; fractions and other forms are not supported yet", span },
+    }
+    let unit = seconds * MICROSECONDS_PER_SECOND
+    let most = std.i64.MAX / unit
+    if count > most || count < -most {
+        fail BindError { message: "this interval is too long; use at most $most of this unit", span }
+    }
+    plasma.plan.BoundExpr.literal(plasma.plan.Literal.interval(count * unit, .Microsecond))
+}
+
+// Stops once the number has more digits than any type holds, so that a long number costs little.
+priv fn decimal_digits(digits: str, radix: u8) -> str {
+    let out: Vec<u8> = [0]
+    let source: [u8] = digits
+    for digit in source {
+        let carry = hex_value(digit).to_u64()
+        for i in 0..out.len() {
+            let value = out[i].to_u64() * radix.to_u64() + carry
+            out[i] = (value % 10).to_u8()
+            carry = value / 10
+        }
+        while carry > 0 {
+            out.push((carry % 10).to_u8())
+            carry = carry / 10
+        }
+        if out.len() > MAX_INTEGER_DIGITS { break }
+    }
+    let text = ""
+    for i in 0..out.len() { std.text.push_scalar(mut text, '0' + out[out.len() - 1 - i].to_u32()) }
+    text
+}
