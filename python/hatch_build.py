@@ -1,0 +1,37 @@
+import pathlib
+import shutil
+import subprocess
+import sys
+import sysconfig
+
+from hatchling.builders.hooks.plugin.interface import BuildHookInterface
+
+LIBRARY = "libplasma.dylib" if sys.platform == "darwin" else "libplasma.so"
+
+
+class BloodBuildHook(BuildHookInterface):
+    def initialize(self, version, build_data):
+        package = pathlib.Path(self.root)
+        workspace = package.parent
+        if not (workspace / "workspace.blood").exists():
+            raise RuntimeError(
+                f"{workspace} is not the Plasma repository; build blood-plasma from a checkout of "
+                "https://github.com/frivol-io/plasma"
+            )
+        blood = shutil.which("blood")
+        if blood is None:
+            raise RuntimeError(
+                "blood is not on PATH; install the toolchain pinned in workspace.blood "
+                "(see CONTRIBUTING.md) and build again"
+            )
+        out = package / "plasma" / "_lib" / LIBRARY
+        out.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [blood, "build", "plasma.capi", "--emit", "cdylib", "-o", str(out)],
+            cwd=workspace,
+            check=True,
+        )
+        build_data["artifacts"].append(f"plasma/_lib/{LIBRARY}")
+        build_data["pure_python"] = False
+        platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+        build_data["tag"] = f"py3-none-{platform}"

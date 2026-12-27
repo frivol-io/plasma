@@ -59,7 +59,7 @@ repository without changes (see [the design notes](design.md#generic-blood-libra
 
 | Path | What lives there |
 |---|---|
-| `python/` | the `blood-plasma` Python package, its C extension and tests |
+| `python/` | the `blood-plasma` Python package, its `ctypes` binding to `libplasma` and tests |
 | `tests/` | sqllogictest files, golden files and test data |
 | `bench/` | benchmark harness |
 | `docs/` | this documentation |

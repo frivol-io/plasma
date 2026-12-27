@@ -61,10 +61,11 @@ force spilling with a tiny budget.
 (design-python)=
 ## Python through a stable C API
 
-`pkg/bindings/capi` exports a C API (`libplasma` plus a generated `plasma.h`). A small C extension written
-against CPython's Limited API (abi3, Python 3.11+) wraps it: one wheel per platform covers every
-supported Python version. Data crosses as Arrow C Data Interface, the GIL is released while the
-engine runs, and Blood traps become Python exceptions. The same C API will serve ADBC, R, Node and
+`pkg/bindings/capi` exports a C API (`libplasma` plus a generated `plasma.h`). The Python package
+loads `libplasma` with `ctypes` instead of a compiled extension module: building a wheel needs only
+Blood, not a C compiler, and the wheel (`py3-none-<platform>`) works on every supported Python
+version. `ctypes` releases the GIL during each call, and a call that traps raises
+`plasma._native.EngineError`. Data crosses as Arrow C Data Interface. The same C API will serve ADBC, R, Node and
 Java bindings. Tier-1 platforms: Linux x86_64 and arm64, macOS arm64.
 
 For now, data is copied at the boundary and every C API call is self-contained, because Blood can't
