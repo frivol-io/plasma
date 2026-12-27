@@ -1,0 +1,302 @@
+namespace plasma.plan
+
+priv fn field(name: str, t: plasma.types.SqlType, nullable: bool) -> Field {
+    Field { name: ColumnName.qualified(["t"], name), data_type: t.clone(), nullable }
+}
+
+priv fn table() -> Plan fails { plasma.types.TypeError } {
+    let fields: Vec<Field> = [field("id", .Integer, false), field("price", plasma.types.SqlType.decimal(10, 2)?, true), field("ok", .Boolean, false)]
+    Plan.scan("orders", move fields, [0, 1, 2])?
+}
+
+priv fn other() -> Plan fails { plasma.types.TypeError } {
+    let fields: Vec<Field> = [Field { name: ColumnName.qualified(["u"], "id"), data_type: .BigInt, nullable: false }]
+    Plan.scan("users", move fields, [0])?
+}
+
+priv fn schema_text(p: Plan) -> str {
+    let columns = ["${f.name.to_sql()} ${f.data_type.name()}${if f.nullable { "" } else { " not null" }}" for f in p.schema().fields]
+    std.text.join(columns, ", ")
+}
+
+priv fn plan_refusal(built: Result<Plan, plasma.types.TypeError>) -> str {
+    match built {
+        .Ok(p) => "accepted (${schema_text(p)})",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn call(name: str, t: plasma.types.SqlType, nulls: NullRule, move args: Vec<BoundExpr>) -> BoundExpr fails { plasma.types.TypeError } {
+    BoundExpr.aggregate(BoundFunction { name: name.clone(), returns: t.clone(), nulls }, move args, false, .None)?
+}
+
+priv fn constant(text: str) -> BoundExpr fails { plasma.types.TypeError } {
+    BoundExpr.literal(Literal.number(text)?)
+}
+
+priv fn same_id(left: Plan, right: Plan) -> BoundExpr fails { plasma.types.TypeError } {
+    let id = right.schema().column(0)?
+    let .Column(c) = id.op() else { return id }
+    let shifted = BoundColumn { index: c.index + left.schema().len(), name: c.name.clone(), data_type: c.data_type.clone(), nullable: c.nullable }
+    BoundExpr.binary(.Comparison(.Eq), left.schema().column(0)?, BoundExpr.column(move shifted))?
+}
+
+test "a scan returns the chosen columns in the chosen order" {
+    assert schema_text(table()?) == "t.id integer not null, t.price decimal(10, 2), t.ok boolean not null"
+    let fields: Vec<Field> = [field("a", .Text, true), field("b", .Date, false)]
+    assert schema_text(Plan.scan("x", fields.clone(), [1, 0])?) == "t.b date not null, t.a text"
+    assert schema_text(Plan.scan("x", fields.clone(), [])?) == ""
+    assert plan_refusal(try Plan.scan("x", move fields, [2])).starts_with("column at position 2 does not exist in an input with 2 columns")
+}
+
+test "filter, sort and limit keep the schema" {
+    let p = table()?
+    let want = schema_text(p)
+    let ok = p.schema().column(2)?
+    let key = SortKey { expr: p.schema().column(1)?, descending: true, nulls_first: false }
+    let filtered = Plan.filter(move p, move ok)?
+    assert schema_text(filtered) == want
+    let sorted = Plan.sort(move filtered, [move key])?
+    assert schema_text(sorted) == want
+    assert schema_text(Plan.limit(sorted.clone(), .Some(0), 0)?) == want
+    let limited = Plan.limit(move sorted, .None, std.u64.MAX)?
+    assert schema_text(limited) == want
+    assert limited.op() == .Limit { count: .None, offset: std.u64.MAX }
+    assert limited.inputs().len() == 1
+}
+
+test "a NULL condition is typed as boolean" {
+    let p = Plan.filter(table()?, BoundExpr.literal(Literal.null(.Unknown)))?
+    assert p.op() is .Filter { condition } && condition.to_sql() == "CAST(NULL AS boolean)"
+}
+
+// PostgreSQL 16 gives these select items the same names, apart from calling decimal numeric.
+test "a projection names and types its columns" {
+    let p = table()?
+    let id = p.schema().column(0)?
+    let sum = BoundExpr.binary(.Arithmetic(.Add), id.clone(), p.schema().column(1)?)?
+    let upper = BoundFunction { name: "upper", returns: .Text, nulls: .AnyArgument }
+    let when = p.schema().column(2)?
+    let exprs: Vec<BoundExpr> = [
+        id.clone(),
+        BoundExpr.alias(sum.clone(), "Total")?,
+        move sum,
+        BoundExpr.function(move upper, [BoundExpr.literal(Literal.text("x"))])?,
+        BoundExpr.cast(id.clone(), .Text, false)?,
+        BoundExpr.cast(constant("1")?, plasma.types.SqlType.decimal(4, 1)?, false)?,
+        BoundExpr.case(.None, [(when.clone(), constant("1")?)], .Some(id.clone()))?,
+        BoundExpr.case(.None, [(when.clone(), id.clone())], .Some(constant("1")?))?,
+        BoundExpr.case(.None, [(move when, move id)], .None)?,
+    ]
+    let want: Vec<str> = [
+        "t.id integer not null",
+        "\"Total\" decimal(13, 2)",
+        "\"?column?\" decimal(13, 2)",
+        "upper text not null",
+        "id text not null",
+        "decimal decimal(4, 1) not null",
+        "id integer not null",
+        "\"case\" integer not null",
+        "\"case\" integer",
+    ]
+    assert schema_text(Plan.project(move p, move exprs)?) == std.text.join(want, ", ")
+    assert schema_text(Plan.project(table()?, [])?) == ""
+}
+
+test "a derived table renames its columns" {
+    assert schema_text(Plan.rename(other()?, "U2", [])?) == "\"U2\".id bigint not null"
+    assert schema_text(Plan.rename(table()?, "x", ["a", "b"])?) == "x.a integer not null, x.b decimal(10, 2), x.ok boolean not null"
+    let message = plan_refusal(try Plan.rename(other()?, "x", ["a", "b"]))
+    assert message == "x has 1 columns, but 2 column names were given; remove the extra names"
+}
+
+test "a global aggregate can see no rows, a group cannot" {
+    let p = table()?
+    let id = p.schema().column(0)?
+    let largest = call("max", .Integer, .AnyArgument, [id.clone()])?
+    let count = call("count", .BigInt, .Never, [])?
+    let aggregates: Vec<BoundExpr> = [move largest, BoundExpr.alias(move count, "n")?]
+    let grouped = Plan.aggregate(p.clone(), [p.schema().column(2)?], aggregates.clone())?
+    assert schema_text(grouped) == "t.ok boolean not null, max integer not null, n bigint not null"
+    let global = Plan.aggregate(move p, [], move aggregates)?
+    assert schema_text(global) == "max integer, n bigint not null"
+}
+
+test "aggregates over a nullable column or a filter can be null" {
+    let p = table()?
+    let price = p.schema().column(1)?
+    let id = p.schema().column(0)?
+    let f = BoundFunction { name: "max", returns: .Integer, nulls: .AnyArgument }
+    let filtered = BoundExpr.aggregate(move f, [id.clone()], false, .Some(p.schema().column(2)?))?
+    let plain = call("min", plasma.types.SqlType.decimal(10, 2)?, .AnyArgument, [move price])?
+    let grouped = Plan.aggregate(move p, [move id], [move plain, move filtered])?
+    assert schema_text(grouped) == "t.id integer not null, min decimal(10, 2), max integer"
+}
+
+test "distinct groups by every column" {
+    let p = Plan.distinct(table()?)?
+    assert schema_text(p) == schema_text(table()?)
+    assert p.op() is .Aggregate { groups, aggregates } && groups.len() == 3 && aggregates.is_empty()
+}
+
+test "every join kind derives its columns" {
+    let id = "t.id integer"
+    let price = "t.price decimal(10, 2)"
+    let ok = "t.ok boolean"
+    let user = "u.id bigint"
+    let cases: Vec<(JoinKind, str)> = [
+        (.Inner, "$id not null, $price, $ok not null, $user not null"),
+        (.Left, "$id not null, $price, $ok not null, $user"),
+        (.Right, "$id, $price, $ok, $user not null"),
+        (.Full, "$id, $price, $ok, $user"),
+        (.Semi, "$id not null, $price, $ok not null"),
+        (.Anti, "$id not null, $price, $ok not null"),
+    ]
+    for (kind, want) in cases {
+        let left = table()?
+        let right = other()?
+        let condition = same_id(left, right)?
+        let p = Plan.join(move left, move right, kind, .Some(move condition))?
+        std.test.assert_eq("$kind", schema_text(p), want)
+        assert p.op() is .Join { condition: .Some(c), .. } && c.to_sql() == "CAST(t.id AS bigint) = u.id"
+        std.test.assert_eq("$kind", schema_text(Plan.join(table()?, other()?, kind, .None)?), want)
+    }
+}
+
+test "a union takes the common type and either side's nulls" {
+    let fields: Vec<Field> = [field("n", .BigInt, false), field("s", .Unknown, true)]
+    let a = Plan.scan("a", move fields, [0, 1])?
+    let b = Plan.scan("b", [field("m", .SmallInt, true), field("d", .Date, false)], [0, 1])?
+    let p = Plan.union([a.clone(), b.clone()])?
+    assert schema_text(p) == "n bigint, s date"
+    assert schema_text(p.inputs()[0]) == "t.n bigint not null, t.s date"
+    assert schema_text(p.inputs()[1]) == "t.m bigint, t.d date not null"
+    let same = Plan.union([b.clone(), b.clone()])?
+    assert same.inputs()[0] == b
+    assert schema_text(Plan.union([table()?])?).starts_with("id integer not null")
+    let unknown = Plan.scan("c", [field("x", .Unknown, true)], [0])?
+    assert schema_text(Plan.union([unknown.clone(), move unknown])?) == "x text"
+}
+
+test "values take the common type of each column" {
+    let null = BoundExpr.literal(Literal.null(.Unknown))
+    let quoted = BoundExpr.literal(Literal.quoted("x"))
+    let p = Plan.values([[constant("1")?, move quoted], [constant("2.5")?, move null]])?
+    assert schema_text(p) == "column1 decimal(11, 1) not null, column2 text"
+    assert p.op() is .Values { rows, .. } && rows[0][0].to_sql() == "CAST(1 AS decimal(11, 1))"
+}
+
+test "no columns and no rows are both valid" {
+    let one_row: Vec<Vec<BoundExpr>> = [[]]
+    assert schema_text(Plan.values(move one_row)?) == ""
+    let none = Plan.empty([field("a", .Text, false)])
+    assert schema_text(none) == "t.a text not null"
+    let (op, inputs) = none.clone().into_parts()
+    assert Plan.from_parts(move op, move inputs)? == none
+}
+
+test "invalid plans are refused with a way out" {
+    let p = table()?
+    let id = p.schema().column(0)?
+    let ok = p.schema().column(2)?
+    let sum = call("sum", .BigInt, .Possible, [id.clone()])?
+    let positive = BoundExpr.binary(.Comparison(.Gt), sum.clone(), constant("0")?)?
+    let wide = BoundExpr.column(BoundColumn { index: 9, name: ColumnName.new("z"), data_type: .Boolean, nullable: false })
+    let wrong = BoundExpr.column(BoundColumn { index: 0, name: ColumnName.new("id"), data_type: .Boolean, nullable: false })
+    let cases: Vec<(str, str)> = [
+        (plan_refusal(try Plan.filter(p.clone(), id.clone())), "WHERE needs a boolean, not integer; write a comparison, for example x <> 0"),
+        (plan_refusal(try Plan.filter(p.clone(), move positive)), "aggregate functions are not allowed in WHERE; compute the aggregate first and use its result"),
+        (plan_refusal(try Plan.filter(p.clone(), move wide)), "column at position 9 does not exist in an input with 3 columns, counting from 0; bind the expression to this input"),
+        (plan_refusal(try Plan.filter(p.clone(), BoundExpr.not(move wrong)?)), "column id is integer in the input, not boolean; bind the expression to this input"),
+        (plan_refusal(try Plan.join(p.clone(), other()?, .Left, .Some(id.clone()))), "ON needs a boolean, not integer; write a comparison, for example x <> 0"),
+        (plan_refusal(try Plan.project(p.clone(), [sum.clone()])), "aggregate functions are not allowed in SELECT; compute the aggregate first and use its result"),
+        (plan_refusal(try Plan.aggregate(p.clone(), [move sum], [])), "aggregate functions are not allowed in GROUP BY; compute the aggregate first and use its result"),
+        (plan_refusal(try Plan.aggregate(p.clone(), [], [move id])), "t.id is not an aggregate call; compute it in a projection above or below the aggregation"),
+        (plan_refusal(try Plan.aggregate(p.clone(), [], [])), "an aggregation needs at least one group or aggregate; add one"),
+        (plan_refusal(try Plan.sort(p.clone(), [])), "ORDER BY needs at least one key; leave out the sort instead"),
+        (plan_refusal(try Plan.union([p.clone(), other()?])), "UNION inputs have 3 and 1 columns; select the same number of columns in each"),
+        (plan_refusal(try Plan.union([])), "plan node has 0 inputs but needs 1; give it 1"),
+        (plan_refusal(try Plan.from_parts(.Filter { condition: move ok }, [])), "plan node has 0 inputs but needs 1; give it 1"),
+        (plan_refusal(try Plan.values([[constant("1")?], []])), "a VALUES row has 0 values but the first has 1; give every row the same number"),
+        (plan_refusal(try Plan.values([])), "VALUES needs at least one row; use an empty relation if there are none"),
+        (plan_refusal(try Plan.values([[p.schema().column(0)?]])), "column at position 0 does not exist in an input with 0 columns, counting from 0; bind the expression to this input"),
+    ]
+    for (got, want) in cases { std.test.assert_eq(want, got, want) }
+    let text = Plan.scan("s", [field("s", .Text, false)], [0])?
+    assert plan_refusal(try Plan.union([other()?, move text])).starts_with("column 1: ")
+}
+
+test "walk and contains visit plans" {
+    let left = table()?
+    let right = other()?
+    let p = Plan.limit(Plan.join(move left, move right, .Inner, .None)?, .Some(1), 0)?
+    let sources: Vec<str> = []
+    let nodes: u64 = 0
+    walk(p) { n =>
+        nodes += 1
+        if n.op() is .Scan { source, .. } { sources.push(source.clone()) }
+        .Continue
+    }
+    assert nodes == 4
+    assert sources == ["orders", "users"]
+    assert contains(p, { n => n.op() is .Join { .. } })
+    assert !contains(p, { n => n.op() is .Union })
+}
+
+test "a rewrite below updates the nullability above" {
+    let left = table()?
+    let right = other()?
+    let join = Plan.join(move left, move right, .Left, .None)?
+    let user = join.schema().column(3)?
+    let p = Plan.project(move join, [BoundExpr.binary(.Arithmetic(.Add), move user, constant("1")?)?])?
+    assert schema_text(p) == "\"?column?\" bigint"
+    let out = rewrite(move p) { move n =>
+        if n.op() is .Join { .. } {
+            let (_, inputs) = n.into_parts()
+            Plan.from_parts(.Join { kind: .Inner, condition: .None }, move inputs)?
+        } else {
+            move n
+        }
+    }?
+    assert schema_text(out) == "\"?column?\" bigint not null"
+}
+
+test "a rewrite must keep the columns of a plan" {
+    let p = Plan.limit(table()?, .Some(1), 0)?
+    let message = plan_refusal(try rewrite(move p) { move n => if n.op() is .Scan { .. } { other()? } else { move n } })
+    assert message == "a rewrite changed the columns of a plan from (integer, decimal(10, 2), boolean) to (bigint); keep their number, order and types"
+}
+
+test "plans are equal when their nodes are" {
+    assert table()? == table()?
+    assert table()? != other()?
+    assert Plan.limit(table()?, .Some(1), 0)? != Plan.limit(table()?, .Some(2), 0)?
+    assert Plan.join(table()?, other()?, .Semi, .None)? != Plan.join(table()?, other()?, .Anti, .None)?
+}
+
+test "plans nested 50000 deep do not overflow the stack" {
+    let row: Vec<Vec<BoundExpr>> = [[]]
+    let unit = Plan.values(move row)?
+    for shape in 0..5 {
+        let p = other()?
+        for _ in 0..50000 {
+            let id = p.schema().column(0)?
+            p = match shape {
+                0 => Plan.filter(move p, BoundExpr.is_null(move id, true)?)?,
+                1 => Plan.rename(move p, "x", [])?,
+                2 => Plan.join(move p, unit.clone(), .Inner, .None)?,
+                3 => Plan.join(unit.clone(), move p, .Inner, .None)?,
+                _ => Plan.union([move p, other()?])?,
+            }
+        }
+        let copy = p.clone()
+        assert p == copy
+        let nodes: u64 = 0
+        walk(p) { _ =>
+            nodes += 1
+            .Continue
+        }
+        assert nodes == 50000 * (if shape < 2 { 1 } else { 2 }) + 1
+        assert rewrite(move copy) { move n => move n }? == p
+    }
+}
