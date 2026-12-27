@@ -1,0 +1,133 @@
+namespace plasma.formats.parquet
+
+priv const MAX_MINIBLOCKS: u64 = 512
+
+/// Decodes DELTA_BINARY_PACKED integers onto `out` and returns where they end in `src`. The values
+/// wrap at `bits` bits.
+priv fn read_delta(src: [u8], bits: u64, max_values: u64, mut memory: Memory, mut out: Vec<u64>) -> u64 fails { Error } {
+    let at: u64 = 0
+    let block = delta_varint(src, mut at)?
+    let miniblocks = delta_varint(src, mut at)?
+    let total = delta_varint(src, mut at)?
+    let value = unzigzag(delta_varint(src, mut at)?)
+    if block == 0 || block % 128 != 0 || miniblocks == 0 || miniblocks > MAX_MINIBLOCKS || block % miniblocks != 0 || block / miniblocks % 32 != 0 {
+        fail malformed("the delta encoding declares blocks of $block values in $miniblocks parts, which the format does not allow")
+    }
+    if total > max_values {
+        fail malformed("the delta encoding holds $total values but the page has room for $max_values")
+    }
+    if total == 0 { return at }
+    grow(mut memory, 8 * total)?
+    out.reserve(total)
+    let size = block / miniblocks
+    out.push(value)
+    let left = total - 1
+    while left > 0 {
+        let smallest = unzigzag(delta_varint(src, mut at)?)
+        if miniblocks > src.len() - at { fail delta_cut() }
+        let widths = src[at..at + miniblocks]
+        at += miniblocks
+        for w in widths {
+            if left == 0 { break }
+            let width = w.to_u64()
+            if width > bits { fail malformed("the delta encoding packs $bits-bit integers into $width bits") }
+            let bytes = std.u64.checked_mul(size / 8, width) catch { std.Overflow { .. } => fail delta_cut() }
+            let step = std.num.min(left, size)
+            if bytes > src.len() - at {
+                if (step * width + 7) / 8 > src.len() - at { fail delta_cut() }
+                bytes = src.len() - at
+            }
+            value = add_deltas(src, 8 * at, width, step, smallest, value, mut out)
+            at += bytes
+            left -= step
+        }
+    }
+    at
+}
+
+priv fn delta_cut() -> Error {
+    malformed("the delta-encoded integers are cut off")
+}
+
+priv fn delta_varint(src: [u8], mut at: u64) -> u64 fails { Error } {
+    read_varint(src, mut at) ?? fail delta_cut()
+}
+
+@overflow(wrap)
+priv fn add_deltas(src: [u8], at: u64, width: u64, n: u64, smallest: u64, start: u64, mut out: Vec<u64>) -> u64 {
+    let value = start
+    let bit = at
+    for _ in 0..n {
+        value = value + smallest + load_wide(src, bit, width)
+        out.push(value)
+        bit += width
+    }
+    value
+}
+
+/// Turns DELTA_BINARY_PACKED integers into PLAIN ones.
+priv fn delta_integers(src: [u8], width: u64, max_values: u64, mut memory: Memory, mut out: Vec<u8>) fails { Error } {
+    let values: Vec<u64> = []
+    let _ = read_delta(src, 8 * width, max_values, mut memory, mut values)?
+    grow(mut memory, width * values.len())?
+    out.reserve(width * values.len())
+    if width == 4 {
+        for v in values {
+            out.push_u32_le(v.to_u32())
+        }
+    } else {
+        for v in values {
+            out.push_u64_le(v)
+        }
+    }
+    release(mut memory, 8 * values.len())
+}
+
+/// Turns DELTA_LENGTH_BYTE_ARRAY strings into PLAIN ones.
+priv fn delta_length_strings(src: [u8], max_values: u64, mut memory: Memory, mut out: Vec<u8>) fails { Error } {
+    let lengths: Vec<u64> = []
+    let at = read_delta(src, 32, max_values, mut memory, mut lengths)?
+    grow(mut memory, 4 * lengths.len() + src.len() - at)?
+    out.reserve(4 * lengths.len() + src.len() - at)
+    for v in lengths {
+        let len = v & 0xffffffff
+        if len > src.len() - at { fail malformed("a string of $len bytes runs past the end of the page") }
+        out.push_u32_le(len.to_u32())
+        out.push_bytes(src[at..at + len])
+        at += len
+    }
+    release(mut memory, 8 * lengths.len())
+}
+
+/// Turns DELTA_BYTE_ARRAY strings into PLAIN ones. `width` is the length of fixed-length values, or
+/// 0 for strings.
+priv fn delta_strings(src: [u8], width: u64, max_values: u64, mut memory: Memory, mut out: Vec<u8>) fails { Error } {
+    let prefixes: Vec<u64> = []
+    let suffixes: Vec<u64> = []
+    let at = read_delta(src, 32, max_values, mut memory, mut prefixes)?
+    at += read_delta(src[at..], 32, max_values, mut memory, mut suffixes)?
+    if prefixes.len() != suffixes.len() {
+        fail malformed("the page has ${prefixes.len()} prefix lengths but ${suffixes.len()} suffix lengths")
+    }
+    let header: u64 = if width == 0 { 4 } else { 0 }
+    let previous: u64 = 0
+    for i in 0..prefixes.len() {
+        let prefix = prefixes[i] & 0xffffffff
+        let suffix = suffixes[i] & 0xffffffff
+        if prefix > previous { fail malformed("value $i shares $prefix bytes with the one before it, which has $previous") }
+        if suffix > src.len() - at { fail malformed("a string suffix of $suffix bytes runs past the end of the page") }
+        let len = prefix + suffix
+        if width > 0 && len != width { fail malformed("value $i has $len bytes but the column has fixed-length values of $width") }
+        if len > std.i32.MAX.to_u64() { fail malformed("value $i has $len bytes; the format allows ${std.i32.MAX}") }
+        grow(mut memory, header + len)?
+        let from = out.len() - previous
+        if width == 0 { out.push_u32_le(len.to_u32()) }
+        let start = out.len()
+        out.resize_u8(start + prefix, 0)
+        out.copy_within(start, from, prefix)
+        out.push_bytes(src[at..at + suffix])
+        at += suffix
+        previous = len
+    }
+    release(mut memory, 16 * prefixes.len())
+}
