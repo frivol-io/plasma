@@ -82,6 +82,11 @@ come in any order), `filter` is `take` of a mask's selection, `slice` is `take` 
 `take_batch` / `filter_batch` do the same for every column of a `RecordBatch`. Nested arrays take the
 child rows their lists or structs use, recursively.
 
+`take_nullable(array, rows, valid)` is `take` where row `i` of the result is null when `valid` is
+unset there. It does not read those rows, so they may hold any number; decoding a dictionary uses
+it for null keys, and joins can use it for rows without a match. A dictionary array takes only its
+keys and keeps its values.
+
 ## Hashing
 
 `hash_column` hashes one column into a `Vec<u64>`, one hash per row; calling it again for another
@@ -91,7 +96,8 @@ treats as equal hash the same:
 - strings hash their bytes, so offset and view layouts agree;
 - signed integers hash the same at every width (`-5i32` and `-5i64`);
 - `-0.0` and `0.0` match, and so does every `NaN`;
-- every null hashes to `NULL_HASH`, so nulls group together.
+- every null hashes to `NULL_HASH`, so nulls group together;
+- a dictionary hashes like its decoded values.
 
 ## Casts
 

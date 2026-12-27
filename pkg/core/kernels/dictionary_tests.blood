@@ -1,0 +1,138 @@
+namespace plasma.kernels
+
+priv fn texts_of(a: plasma.columnar.Array) -> str {
+    let out = ""
+    for i in 0..a.len() {
+        if i > 0 { out.push(" ") }
+        out.push(text_at(a, i))
+    }
+    out
+}
+
+priv fn mask_of(values: [bool]) -> plasma.columnar.Bitmap {
+    let b = plasma.columnar.BitmapBuilder.with_capacity(values.len())
+    for v in values {
+        b.push(v)
+    }
+    b.finish()
+}
+
+test "strings encode to a dictionary and decode back" {
+    let out = try {
+        let plain = text_column([.Some("a"), .Some("b"), .None, .Some("a"), .Some("c"), .Some("b")])?
+        let d = encode_dictionary(plain, .UInt8)?
+        let decoded = decode_dictionary(d)?
+        "${d.values().len()} ${d.null_count()} ${d.data_type() == plasma.columnar.DataType.dictionary(.UInt8, .Utf8)} | ${texts_of(decoded)}"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "3 1 true | a b <null> a c b"
+}
+
+test "every integer key type round-trips" {
+    let keys: Vec<plasma.columnar.DataType> = [.Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64]
+    for k in keys {
+        let out = try {
+            let d = encode_dictionary(nested_longs([.Some(7), .None, .Some(7), .Some(-3)])?, k)?
+            "${d.keys().data_type() == k} ${lists_text(decode_dictionary(d)?)}"
+        } catch { plasma.columnar.InvalidArray { message } => message }
+        assert out == "true 7 null 7 -3"
+    }
+}
+
+test "null keys decode to nulls even with no values" {
+    let out = try {
+        let d = plasma.columnar.DictionaryArray.new(nested_longs([.None, .None])?, nested_longs([])?)?
+        lists_text(decode_dictionary(d)?)
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "null null"
+}
+
+test "keys too narrow for the distinct values are refused" {
+    let values = Vec.with_capacity<Option<i64>>(200)
+    for i in 0..200 {
+        values.push(.Some(i.to_i64()))
+    }
+    let out = try {
+        encode_dictionary(nested_longs(values.view_of())?, .Int8)?
+        "<no error>"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "the column has 200 distinct values, too many for Int8 keys; use a wider key type"
+    let wide = try {
+        let d = encode_dictionary(nested_longs(values.view_of())?, .UInt8)?
+        "${d.values().len()}"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert wide == "200"
+}
+
+test "dictionaries from different batches unify to shared values" {
+    let out = try {
+        let first = encode_dictionary(text_column([.Some("a"), .Some("b"), .None])?, .Int32)?
+        let second = encode_dictionary(text_column([.Some("c"), .Some("b")])?, .Int32)?
+        let both: Vec<plasma.columnar.DictionaryArray> = [move first, move second]
+        let unified = unify_dictionaries(both.view_of())?
+        let a = unified[0]
+        let b = unified[1]
+        "${texts_of(a.values())} | ${texts_of(b.values())} | ${texts_of(decode_dictionary(a)?)} | ${texts_of(decode_dictionary(b)?)} | ${b.key(1) == a.key(1)}"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "a b c | a b c | a b <null> | c b | true"
+}
+
+test "unify refuses dictionaries of different value types" {
+    let out = try {
+        let both: Vec<plasma.columnar.DictionaryArray> = [encode_dictionary(text_column([.Some("a")])?, .Int32)?, encode_dictionary(nested_longs([.Some(1)])?, .Int32)?]
+        unify_dictionaries(both.view_of())?
+        "<no error>"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "cannot unify dictionaries of Utf8 and Int64; cast them to one type first"
+}
+
+test "a dictionary hashes like its decoded column" {
+    let ok = try {
+        let plain = text_column([.Some("x"), .None, .Some("y"), .Some("x")])?
+        let d: plasma.columnar.Array = .Dictionary(encode_dictionary(plain, .UInt16)?)
+        let want = Vec.new<u64>()
+        let got = Vec.new<u64>()
+        hash_column(plain, mut want)
+        hash_column(d, mut got)
+        want == got
+    } catch { plasma.columnar.InvalidArray { .. } => false }
+    assert ok
+}
+
+test "take keeps dictionaries encoded and casts decode them" {
+    let out = try {
+        let d: plasma.columnar.Array = .Dictionary(encode_dictionary(nested_longs([.Some(5), .None, .Some(6)])?, .Int8)?)
+        let rows: Vec<u32> = [2, 1, 0, 2]
+        let taken = take(d, rows.view_of())?
+        let still = taken.data_type() == d.data_type()
+        let plain = if taken is .Dictionary(x) { lists_text(decode_dictionary(x)?) } else { "?" }
+        let text = cast(d, .Utf8) catch { CastError { message } => return assert false }
+        "$still $plain | ${texts_of(text)}"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "true 6 null 5 6 | 5 <null> 6"
+}
+
+test "take_nullable emits nulls without reading masked rows" {
+    let out = try {
+        let rows: Vec<u32> = [0, 99, 1]
+        let valid = mask_of([true, false, true])
+        let longs = lists_text(take_nullable(nested_longs([.Some(1), .Some(2)])?, rows.view_of(), valid.view())?)
+        let texts = texts_of(take_nullable(text_column([.Some("p"), .None])?, rows.view_of(), valid.view())?)
+        let lists = lists_text(take_nullable(list_of(nested_longs([.Some(1), .Some(2)])?, [0, 2, 2], .None)?, rows.view_of(), valid.view())?)
+        "$longs | $texts | $lists"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "1 null 2 | p <null> <null> | [1,2] null []"
+}
+
+test "take_nullable still checks rows that are kept" {
+    let out = try {
+        let rows: Vec<u32> = [5]
+        let valid = mask_of([true])
+        take_nullable(nested_longs([.Some(1)])?, rows.view_of(), valid.view())?
+        "<no error>"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "row 5 is out of range for an array of 1 rows"
+}
+
+test "dictionary types are named" {
+    assert type_label(plasma.columnar.DataType.dictionary(.Int32, .Utf8)) == "Dictionary(Int32, Utf8)"
+}
