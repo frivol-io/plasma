@@ -105,9 +105,39 @@ def test_record_batches_round_trip(lib):
     assert out.schema.field("id").nullable is False
 
 
+POINT = pa.struct([pa.field("x", pa.int64(), nullable=False), ("label", pa.string())])
+
+NESTED = [
+    pa.array([[1, 2], None, [], [None, 4]], pa.list_(pa.int64())),
+    pa.array([["a"], None, ["b", "c"]], pa.large_list(pa.string())),
+    pa.array([[1, 2], None, [3, None]], pa.list_(pa.int32(), 2)),
+    pa.array([{"x": 1, "label": "a"}, None, {"x": 3, "label": None}], POINT),
+    pa.array([[("a", 1), ("b", None)], None, []], pa.map_(pa.string(), pa.int64())),
+    pa.array([[{"x": 1, "label": "p"}], [], None], pa.list_(POINT)),
+    pa.array([[[[1]], [[2, 3], []]], None], pa.list_(pa.list_(pa.list_(pa.int64())))),
+    pa.array([], pa.list_(pa.int64())),
+]
+
+
+@pytest.mark.parametrize("array", NESTED, ids=lambda a: str(a.type))
+def test_nested_arrays_round_trip(lib, array):
+    out = roundtrip(lib, array)
+    assert out.type == array.type
+    assert out.equals(array)
+
+
+def test_nested_slices_round_trip(lib):
+    lists = pa.array([[i] * (i % 4) if i % 5 else None for i in range(60)], pa.list_(pa.int64()))
+    assert roundtrip(lib, lists.slice(11, 30)).equals(lists.slice(11, 30))
+    points = pa.array([{"x": i, "label": str(i)} if i % 3 else None for i in range(40)], POINT)
+    assert roundtrip(lib, points.slice(5, 20)).equals(points.slice(5, 20))
+
+
 def test_unsupported_types_raise_a_clear_error(lib):
-    with pytest.raises(ValueError, match="Arrow format '\\+l' is not supported yet"):
-        roundtrip(lib, pa.array([[1]], pa.list_(pa.int64())))
+    with pytest.raises(ValueError, match="Arrow format 'd:5,2' is not supported yet"):
+        roundtrip(lib, pa.array([1], pa.decimal128(5, 2)))
+    with pytest.raises(ValueError, match="dictionary-encoded arrays are not supported yet"):
+        roundtrip(lib, pa.array(["a", "b", "a"]).dictionary_encode())
 
 
 def test_nan_survives(lib):
