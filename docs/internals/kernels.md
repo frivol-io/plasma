@@ -205,8 +205,9 @@ heads into `RunRow { run, row }` pairs. On equal keys the earlier run comes firs
 of consecutive morsels in order gives exactly the order of one stable sort over all the rows.
 Runs must have the same key types and orders.
 
-Each row's keys are encoded into bytes that compare in the right order with a plain byte
-comparison: a null marker, then big-endian integers with the sign bit flipped, floats mapped so
-that `NaN` is the largest value and `-0.0` equals `0.0`, and strings with an end marker so that a
-prefix sorts first. Descending keys invert their bytes. Sorting compares an 8-byte prefix of each
-encoding first and falls back to the full bytes on ties.
+Each row's keys are encoded into bytes that compare in the right order with a plain byte comparison:
+a null marker, then big-endian integers with the sign bit flipped (16 bytes for a decimal, whose
+scale is the same in every row), floats mapped so that `NaN` is the largest value and `-0.0` equals
+`0.0`, and strings with an end marker so that a prefix sorts first. Descending keys invert their
+bytes. Sorting compares an 8-byte prefix of each encoding first and falls back to the full bytes on
+ties.
