@@ -1,0 +1,120 @@
+namespace plasma.optimizer
+
+priv fn push_filters() -> Rule {
+    Rule.node("push_filters", { move p => try push_filter_down(move p) })
+}
+
+priv fn push_filter_down(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let .Filter { condition } = p.op() else { return .Unchanged(move p) }
+    let input = p.inputs()[0]
+    let targets = match input.op() {
+        .Sort { .. } | .Union => places(condition, { _ => Place.Left }),
+        .Filter { .. } => places(condition, { c => if may_fail(c) { Place.Stay } else { Place.Left } }),
+        .Project { exprs } => places(condition, { c => if stays_small(c, exprs) { Place.Left } else { Place.Stay } }),
+        .Aggregate { groups, .. } => places(condition, { c => if depends_on_group(c, groups) && stays_small(c, groups) { Place.Left } else { Place.Stay } }),
+        .Join { kind, condition: on } => join_places(condition, kind, on.is_none(), input.inputs()[0].schema().len()),
+        .Scan { .. } | .Values { .. } | .Limit { .. } => return .Unchanged(move p),
+    }
+    if !moves_any(targets) { return .Unchanged(move p) }
+    let parts = place_parts(condition.clone(), targets)
+    let (op, inputs) = into_input(move p)?.into_parts()
+    let Placed { stay, left, right, on } = move parts
+    let below = match op {
+        .Union => {
+            let out = Vec.with_capacity<plasma.plan.Plan>(inputs.len())
+            for branch in move inputs {
+                let own = on_input([c.clone() for c in left], branch, 0)?
+                out.push(filtered(move branch, move own)?)
+            }
+            plasma.plan.Plan.from_parts(.Union, move out)?
+        },
+        .Join { kind, condition } => {
+            let second = taken(mut inputs, 1)?
+            let first = taken(mut inputs, 0)?
+            let width = first.schema().len()
+            let kept: Vec<plasma.plan.BoundExpr> = []
+            if condition is .Some(c) { kept.push(c.clone()) }
+            kept.append_move(move on)
+            let own = on_input(move right, second, width)?
+            let new_right = filtered(move second, move own)?
+            plasma.plan.Plan.join(filtered(move first, move left)?, move new_right, kind, all_of(move kept)?)?
+        },
+        .Filter { condition } => {
+            let input = taken(mut inputs, 0)?
+            if may_fail_in_part(condition) {
+                plasma.plan.Plan.filter(filtered(move input, move left)?, condition.clone())?
+            } else {
+                let all: Vec<plasma.plan.BoundExpr> = [condition.clone()]
+                all.append_move(move left)
+                filtered(move input, move all)?
+            }
+        },
+        .Project { exprs } | .Aggregate { groups: exprs, .. } => {
+            let input = filtered(taken(mut inputs, 0)?, on_items(move left, exprs)?)?
+            plasma.plan.Plan.from_parts(op.clone(), [move input])?
+        },
+        _ => {
+            let input = filtered(taken(mut inputs, 0)?, move left)?
+            plasma.plan.Plan.from_parts(op.clone(), [move input])?
+        },
+    }
+    .Changed(filtered(move below, move stay)?)
+}
+
+// Where the parts of a filter above a join go. A side that the join fills with nulls accepts none, and a
+// part that may fail only goes where it sees rows that it saw before.
+priv fn join_places(condition: plasma.plan.BoundExpr, kind: plasma.plan.JoinKind, crossed: bool, left_width: u64) -> Vec<Place> {
+    let out = places(condition) { c =>
+        let side = reads(c, left_width)
+        let safe = !may_fail(c)
+        match kind {
+            .Left => if side is .Left | .Nothing { .Left } else { .Stay },
+            .Right => if side is .Right | .Nothing { .Right } else { .Stay },
+            .Semi | .Anti => if safe { .Left } else { .Stay },
+            .Full => .Stay,
+            .Inner => match side {
+                _ if !safe => .Stay,
+                .Left | .Nothing => .Left,
+                .Right => .Right,
+                .Both => .On,
+            },
+        }
+    }
+    if !(kind == .Inner && crossed) { return out }
+    // Without a condition this join compares every pair of rows. An equality that may fail saw every pair
+    // too, so it can become the condition if there is no better one.
+    let equalities: Vec<bool> = []
+    each_conjunct(condition) { c => equalities.push(is_join_key(c, left_width)) }
+    for i in 0..out.len() {
+        if equalities[i] && out[i] == .On { return out }
+    }
+    for i in 0..out.len() {
+        if equalities[i] { out[i] = .On }
+    }
+    out
+}
+
+priv fn is_join_key(e: plasma.plan.BoundExpr, left_width: u64) -> bool {
+    let .Binary(op) = e.op() else { return false }
+    if !(op is .Comparison(.Eq) | .Comparison(.IsNotDistinctFrom)) { return false }
+    let (a, b) = (reads(e.args()[0], left_width), reads(e.args()[1], left_width))
+    (a == .Left && b == .Right) || (a == .Right && b == .Left)
+}
+
+// Whether a part gives one result for all rows of a group. Rows with 0.0 and -0.0 share a group, and so
+// do different NaNs, but text and arithmetic tell them apart. Comparisons do not.
+priv fn depends_on_group(e: plasma.plan.BoundExpr, groups: [plasma.plan.NamedExpr]) -> bool {
+    if groups.is_empty() { return false }
+    let same = true
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Column(c) && c.index >= groups.len() { same = false }
+        let compares = n.op() is .Binary(.Comparison(_)) | .Between { .. } | .InList { .. } | .IsNull { .. }
+        if !compares {
+            for arg in n.args() {
+                if arg.op() is .Column(_) && arg.data_type() is .Real | .Double { same = false }
+            }
+        }
+        if same { .Continue } else { .Stop }
+    }
+    same
+}

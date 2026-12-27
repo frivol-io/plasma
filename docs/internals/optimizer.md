@@ -42,6 +42,7 @@ These rules make expressions cheaper before other rules look at them:
 | `simplify_booleans` | `x AND TRUE`, `x = TRUE`, `NOT (a < b)`, `IS NULL` on a column that is never null |
 | `simplify_cases` | leaves out `CASE` branches that no row takes, and those after one that every row takes |
 | `remove_redundant_casts` | leaves out casts to the type a value already has, including precision, scale and time zone, and casts to a wider integer type inside another cast |
+| `factor_conditions` | takes parts that both sides of an `OR` share out of it: `(a AND b) OR (a AND c)` becomes `a AND (b OR c)` |
 | `simplify_conditions` | removes filters that are always true, and makes a filter or inner join that is never true an empty relation |
 
 They follow these principles:
@@ -53,9 +54,9 @@ They follow these principles:
 - **Errors are not hidden.** An operand that could raise stays, even when the result is known:
   `1 / x > 0 AND FALSE`, `1 / x + NULL`. PostgreSQL drops both. `may_fail` lists the operations
   that never raise; anything else counts as one that could, and so does an expression of more than 100
-  nodes.
-- **Rows nobody reads are not computed.** An empty relation replaces a filter together with its input, so
-  an error in the input does not appear. PostgreSQL does the same.
+  nodes. `factor_conditions` changes the order of the parts, so it only runs if none of them can raise.
+- **Rows nobody reads are not computed.** An empty relation replaces a filter together with its
+  input, so an error in the input does not appear. PostgreSQL does the same.
 - **Only what holds for every value.** `x = x` and `x * 0` stay because of nulls and `NaN`.
 
 Outer joins with a condition that is never true stay, because they still return rows. So does an
@@ -65,6 +66,62 @@ These have no kernel yet, so expressions with them stay as they are: a minus sig
 `LIKE`, functions, date and interval arithmetic, comparing decimals or booleans, and casts from or to
 decimals, times, intervals and `timestamp with time zone`. An operation on a `NULL` literal does not need
 a kernel and becomes null. When one of these gets a kernel, add it to `evaluate.blood`.
+
+## Moving filters down
+
+`push_filters` splits a condition at its `AND`s and moves each part as far down as it can go.
+`push_join_conditions` does the same for the parts of a join's condition that read only one input.
+
+| Node below the filter | What moves below it |
+|---|---|
+| `Sort`, `Union` | everything |
+| `Project` | everything, with columns replaced by their expressions. A condition that would grow past 200 nodes stays |
+| `Filter` | parts that cannot raise. If neither filter can raise, they become one |
+| `Aggregate` | parts that read only the groups |
+| `Join` | see below |
+| `Limit` | nothing, because it would pick other rows |
+
+A `real` or `double precision` group only moves as a direct operand of a comparison, `BETWEEN`, `IN` or
+`IS NULL`. `0.0` and `-0.0` are one group, but `CAST(x AS text)` tells them apart.
+
+For a join it depends on the kind. "Left" means parts that read only the left input:
+
+| Join | From a filter above it | From its own condition |
+|---|---|---|
+| inner | left, right, and the rest into the join's condition | left, right |
+| left | left | right |
+| right | right | left |
+| full | nothing | nothing |
+| semi | left | left, right |
+| anti | left | right |
+
+A side that the join fills with nulls accepts nothing from above, because the filter also has to see those
+nulls. A side whose rows are returned without a match accepts nothing from the join's condition, because
+the condition only decides what matches.
+
+`FROM a, b WHERE a.x = b.x` therefore becomes a join on `a.x = b.x`, and each equality ends up in the lowest
+join that has both sides. The order of the tables does not change. `FROM a, b, c WHERE a.x = c.x AND b.y = c.y`
+still joins `a` and `b` without a condition, which the physical planner refuses.
+
+### Conditions that can raise an error
+
+A moved condition must not see rows it did not see before, or `WHERE a.n <> 0 AND 1 / a.n > 0` could fail
+in a query that worked. A part that `may_fail` therefore stays above joins and other filters, with these
+exceptions:
+
+- It moves below a `Sort`, `Union`, `Project` or, if it reads only the groups, an `Aggregate`. It sees the same
+  values there.
+- It moves to the left input of a left join and the right input of a right join, which return every row.
+- `a.x = b.y + 1` above a join without a condition becomes that join's condition if there is no other
+  equality. It was already computed for every pair. A hash join computes `b.y + 1` once per row, so it can
+  also raise when the other input is empty.
+
+Moving a filter down can hide an error, because an expression above it gets fewer rows.
+
+### Scans
+
+A `Scan` has no field for a condition. A filter that reaches one stays directly above it, and that is where a
+file reader can find what it may skip.
 
 ## Order
 

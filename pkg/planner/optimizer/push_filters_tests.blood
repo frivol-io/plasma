@@ -1,0 +1,201 @@
+namespace plasma.optimizer
+
+priv fn part(name: str) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let fields: Vec<plasma.plan.Field> = []
+    let types: [(str, plasma.types.SqlType); 4] = [("id", .Integer), ("n", .Integer), ("price", .Double), ("note", .Text)]
+    for (column, t) in types {
+        fields.push(plasma.plan.Field { name: plasma.plan.ColumnName { qualifier: [name.clone()], name: column.clone() }, data_type: t.clone(), nullable: true })
+    }
+    plasma.plan.Plan.scan(name, move fields, [0, 1, 2, 3])?
+}
+
+priv fn crossed(names: [str]) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let out = part(names[0])?
+    for i in 1..names.len() { out = plasma.plan.Plan.join(move out, part(names[i])?, .Inner, .None)? }
+    out
+}
+
+priv fn col(p: plasma.plan.Plan, name: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    for i in 0..p.schema().len() {
+        if p.schema().fields[i].name.to_sql() == name { return p.schema().column(i)? }
+    }
+    fail plasma.types.TypeError { message: "the test has no column $name" }
+}
+
+priv fn same(p: plasma.plan.Plan, a: str, b: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    comparing(.Eq, col(p, a)?, col(p, b)?)?
+}
+
+priv fn is_number(p: plasma.plan.Plan, column: str, value: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    comparing(.Eq, col(p, column)?, number(value)?)?
+}
+
+// Raises for rows where `column` is 0.
+priv fn risky(p: plasma.plan.Plan, column: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    comparing(.Gt, math(.Div, number("1")?, col(p, column)?)?, number("0")?)?
+}
+
+priv fn where_all(move p: plasma.plan.Plan, move parts: Vec<plasma.plan.BoundExpr>) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    filtered(move p, move parts)?
+}
+
+priv fn either_of(move a: Vec<plasma.plan.BoundExpr>, move b: Vec<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.binary(.Or, all_or_true(move a)?, all_or_true(move b)?)?
+}
+
+priv fn pushed(p: plasma.plan.Plan) -> str fails { Error } {
+    let out = optimize(p.clone(), default_rules(), false)?
+    assert out.unfinished.is_none()
+    out.plan.outline(20)
+}
+
+priv const A: str = "Scan a (id, n, price, note)"
+priv const B: str = "Scan b (id, n, price, note)"
+priv const C: str = "Scan c (id, n, price, note)"
+
+test "equalities in WHERE become the condition of the lowest join that has both sides" {
+    let p = crossed(["a", "b", "c"])?
+    let q = where_all(p.clone(), [same(p, "a.id", "b.id")?, same(p, "b.n", "c.id")?, is_number(p, "c.n", "5")?, is_number(p, "a.n", "7")?])?
+    assert pushed(q)? == "Join inner on b.n = c.id\n  Join inner on a.id = b.id\n    Filter a.n = 7\n      $A\n    $B\n  Filter c.n = 5\n    $C"
+}
+
+test "an order of tables without an equality leaves a cross join" {
+    let p = crossed(["a", "b", "c"])?
+    let q = where_all(p.clone(), [same(p, "a.id", "c.id")?, same(p, "b.id", "c.n")?])?
+    assert pushed(q)? == "Join inner on a.id = c.id AND b.id = c.n\n  Join inner\n    $A\n    $B\n  $C"
+}
+
+test "conditions shared by every side of an OR become join keys" {
+    let p = crossed(["a", "b"])?
+    let one: Vec<plasma.plan.BoundExpr> = [same(p, "a.id", "b.id")?, is_number(p, "a.n", "1")?, is_number(p, "b.n", "2")?]
+    let two: Vec<plasma.plan.BoundExpr> = [is_number(p, "a.n", "3")?, same(p, "a.id", "b.id")?]
+    let three: Vec<plasma.plan.BoundExpr> = [same(p, "a.id", "b.id")?, is_number(p, "b.n", "4")?]
+    let either = plasma.plan.BoundExpr.binary(.Or, either_of(move one, move two)?, all_or_true(move three)?)?
+    assert pushed(plasma.plan.Plan.filter(p.clone(), move either)?)? == "Join inner on a.id = b.id AND (a.n = 1 AND b.n = 2 OR a.n = 3 OR b.n = 4)\n  $A\n  $B"
+    let absorbed = either_of([is_number(p, "a.n", "1")?], [is_number(p, "a.n", "1")?, is_number(p, "b.n", "2")?])?
+    assert pushed(plasma.plan.Plan.filter(p.clone(), move absorbed)?)? == "Join inner\n  Filter a.n = 1\n    $A\n  $B"
+    let unsafe = either_of([risky(p, "a.n")?, same(p, "a.id", "b.id")?], [same(p, "a.id", "b.id")?])?
+    let kept = plasma.plan.Plan.filter(p.clone(), move unsafe)?
+    assert pushed(kept)? == kept.outline(20)
+}
+
+test "each join kind takes only the filters it can" {
+    let cases: Vec<(plasma.plan.JoinKind, str)> = [
+        (.Inner, "Join inner on a.id = b.id AND a.n < b.n\n  Filter a.n = 1\n    $A\n  Filter b.n = 2\n    $B"),
+        (.Left, "Filter b.n = 2 AND a.n < b.n\n  Join left on a.id = b.id\n    Filter a.n = 1\n      $A\n    $B"),
+        (.Right, "Filter a.n = 1 AND a.n < b.n\n  Join right on a.id = b.id\n    $A\n    Filter b.n = 2\n      $B"),
+        (.Full, "Filter a.n = 1 AND b.n = 2 AND a.n < b.n\n  Join full on a.id = b.id\n    $A\n    $B"),
+    ]
+    let p = crossed(["a", "b"])?
+    for (kind, want) in cases {
+        let joined = plasma.plan.Plan.join(part("a")?, part("b")?, kind, .Some(same(p, "a.id", "b.id")?))?
+        let between = comparing(.Lt, col(joined, "a.n")?, col(joined, "b.n")?)?
+        let q = where_all(joined.clone(), [is_number(joined, "a.n", "1")?, is_number(joined, "b.n", "2")?, move between])?
+        assert pushed(q)? == want
+    }
+    let kinds: [plasma.plan.JoinKind; 2] = [.Semi, .Anti]
+    for kind in kinds {
+        let joined = plasma.plan.Plan.join(part("a")?, part("b")?, kind, .Some(same(p, "a.id", "b.id")?))?
+        assert pushed(where_all(joined.clone(), [is_number(joined, "a.n", "1")?])?)? == "Join ${kind.name()} on a.id = b.id\n  Filter a.n = 1\n    $A\n  $B"
+    }
+}
+
+test "each join kind keeps the ON conditions of rows it returns without a match" {
+    let cases: Vec<(plasma.plan.JoinKind, bool, bool)> = [
+        (.Inner, true, true),
+        (.Semi, true, true),
+        (.Left, false, true),
+        (.Anti, false, true),
+        (.Right, true, false),
+        (.Full, false, false),
+    ]
+    let p = crossed(["a", "b"])?
+    for (kind, left, right) in cases {
+        let on = all_of([same(p, "a.id", "b.id")?, is_number(p, "a.n", "1")?, is_number(p, "b.n", "2")?])?
+        let q = plasma.plan.Plan.join(part("a")?, part("b")?, kind, move on)?
+        let kept = "${if left { "" } else { " AND a.n = 1" }}${if right { "" } else { " AND b.n = 2" }}"
+        let below = "${if left { "Filter a.n = 1\n    $A" } else { A }}\n  ${if right { "Filter b.n = 2\n    $B" } else { B }}"
+        assert pushed(q)? == "Join ${kind.name()} on a.id = b.id$kept\n  $below"
+    }
+}
+
+test "a condition that may raise stays above joins and other filters" {
+    let p = crossed(["a", "b"])?
+    let q = where_all(p.clone(), [risky(p, "a.n")?, same(p, "a.id", "b.id")?, is_number(p, "a.id", "3")?])?
+    assert pushed(q)? == "Filter 1 / a.n > 0\n  Join inner on a.id = b.id\n    Filter a.id = 3\n      $A\n    $B"
+    let guarded = where_all(where_all(part("a")?, [comparing(.NotEq, col(p, "a.n")?, number("0")?)?])?, [risky(p, "a.n")?])?
+    assert pushed(guarded)? == guarded.outline(20)
+    let late = where_all(where_all(part("a")?, [risky(p, "a.n")?])?, [is_number(p, "a.id", "3")?])?
+    assert pushed(late)? == "Filter 1 / a.n > 0\n  Filter a.id = 3\n    $A"
+}
+
+test "a condition that may raise moves where it sees the same rows" {
+    let p = crossed(["a", "b"])?
+    let left = plasma.plan.Plan.join(part("a")?, part("b")?, .Left, .Some(same(p, "a.id", "b.id")?))?
+    assert pushed(where_all(move left, [risky(p, "a.n")?])?)? == "Join left on a.id = b.id\n  Filter 1 / a.n > 0\n    $A\n  $B"
+    let sum = comparing(.Eq, col(p, "a.id")?, math(.Add, col(p, "b.id")?, number("1")?)?)?
+    assert pushed(where_all(p.clone(), [move sum])?)? == "Join inner on a.id = b.id + 1\n  $A\n  $B"
+    let sorted_rows = sorted(part("a")?)?
+    assert pushed(where_all(move sorted_rows, [risky(p, "a.n")?])?)? == "Sort a.id\n  Filter 1 / a.n > 0\n    $A"
+}
+
+test "a filter moves below a projection with the expressions it uses" {
+    let a = part("a")?
+    let double = plasma.plan.BoundExpr.alias(math(.Mul, col(a, "a.n")?, number("2")?)?, "twice")?
+    let p = plasma.plan.Plan.project(a.clone(), [move double, col(a, "a.id")?])?
+    let q = where_all(p.clone(), [is_number(p, "twice", "6")?, is_number(p, "a.id", "1")?])?
+    assert pushed(q)? == "Project a.n * 2 AS twice, a.id\n  Filter a.n * 2 = 6 AND a.id = 1\n    $A"
+}
+
+test "repeated use of a computed column does not make a condition grow without limit" {
+    let p = part("a")?
+    let width: u64 = 1
+    for _ in 0..40 {
+        let last = p.schema().column(if width == 1 { 1 } else { 0 })?
+        p = plasma.plan.Plan.project(move p, [plasma.plan.BoundExpr.alias(math(.Add, last.clone(), move last)?, "x")?])?
+        width = 2
+    }
+    let out = pushed(where_all(p.clone(), [is_number(p, "x", "8")?])?)?
+    assert out.len() < 20000 && out.contains("Filter")
+}
+
+test "only conditions on the groups move below an aggregate" {
+    let a = part("a")?
+    let count = plasma.plan.BoundExpr.aggregate(plasma.plan.BoundFunction { name: "count", returns: .BigInt, nulls: .Never }, [], false, .None)?
+    let p = plasma.plan.Plan.aggregate(a.clone(), [col(a, "a.n")?], [count.clone()])?
+    let q = where_all(p.clone(), [is_number(p, "a.n", "1")?, is_number(p, "count", "2")?])?
+    assert pushed(q)? == "Filter count = CAST(2 AS bigint)\n  Aggregate count(*) AS count by a.n\n    Filter a.n = 1\n      $A"
+    let total = plasma.plan.Plan.aggregate(move a, [], [count])?
+    let never = comparing(.Lt, number("2.5")?, number("1.5")?)?
+    assert pushed(where_all(move total, [move never])?)? == "Filter 2.5 < 1.5\n  Aggregate count(*) AS count\n    $A"
+}
+
+test "conditions that tell 0.0 from -0.0 stay above a group by both" {
+    let a = part("a")?
+    let p = plasma.plan.Plan.aggregate(a.clone(), [col(a, "a.price")?], [])?
+    let price = col(p, "a.price")?
+    let zero = plasma.plan.BoundExpr.literal(plasma.plan.Literal.double(0.0))
+    let text = plasma.plan.BoundExpr.cast(price.clone(), .Text, false)?
+    let shown = comparing(.Eq, move text, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("0")))?
+    assert pushed(where_all(p.clone(), [move shown])?)?.starts_with("Filter CAST(a.price AS text) = '0'\n  Aggregate")
+    assert pushed(where_all(p.clone(), [comparing(.Eq, move price, move zero)?])?)?.starts_with("Aggregate by a.price\n  Filter a.price = ")
+}
+
+test "a filter moves into every input of a union and never past a limit" {
+    let a = part("a")?
+    let p = plasma.plan.Plan.union([part("a")?, part("b")?])?
+    assert pushed(where_all(p.clone(), [is_number(p, "id", "1")?])?)? == "Union\n  Filter a.id = 1\n    $A\n  Filter b.id = 1\n    $B"
+    let first = plasma.plan.Plan.limit(sorted(move a)?, .Some(3), 0)?
+    let q = where_all(first.clone(), [is_number(first, "a.id", "1")?])?
+    assert pushed(q)? == q.outline(20)
+}
+
+test "many filters over many projections and joins finish" {
+    let p = part("a")?
+    for i in 0..150 {
+        p = where_all(p.clone(), [is_number(p, "a.id", "$i")?, risky(p, "a.n")?])?
+        p = plasma.plan.Plan.project(p.clone(), [col(p, "a.id")?, col(p, "a.n")?])?
+    }
+    let out = optimize(move p, default_rules(), false)?
+    assert out.unfinished.is_none()
+}

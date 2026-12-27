@@ -8,6 +8,7 @@ Status: design only. Pages are added as features land (milestone M1 onward).
 :maxdepth: 1
 
 data-types
+optimizing
 threads
 errors
 ```
