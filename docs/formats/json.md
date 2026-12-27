@@ -1,7 +1,7 @@
 # JSON
 
 :::{note}
-Status: `pkg/formats/json` reads NDJSON (one JSON object per line) into record batches with schema
+Status: `pkg/formats/json` reads NDJSON (one JSON object per line) or a top-level JSON array into record batches with schema
 inference from a sample, and writes record batches as NDJSON or a JSON array. Nested objects and
 arrays are currently read as raw JSON text; Struct and List columns arrive in a follow-up. There is
 no Python or SQL API yet.
@@ -11,6 +11,7 @@ no Python or SQL API yet.
 
 ```text
 let r = plasma.formats.json.Reader.new("events.ndjson", data, plasma.formats.json.ReadOptions {})?
+// For a top-level JSON array: ReadOptions { format: .Array, .. }
 while r.next_batch()? is .Some(batch) {
     ...
 }
