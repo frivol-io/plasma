@@ -99,3 +99,17 @@ non-null values are null. Integer `SUM` overflow raises an error. `NaN` is the l
 Strings compare byte by byte. Two choices differ from PostgreSQL, which uses exact `numeric`
 results: integer `AVG` is a `Float64`, and `SUM` of `Int64` raises on overflow.
 `COUNT(DISTINCT)` keeps a `GroupTable` of (group, value) pairs.
+
+## Sorting
+
+`sort_indices(keys, orders)` returns the row order for one or more key columns; `take` then
+reorders any column. Each `SortKey` sets the direction and where nulls go. `SortKey.asc()` puts
+nulls last and `SortKey.desc()` puts them first, as PostgreSQL does by default. Equal rows keep
+their input order. `top_n(keys, orders, limit)` returns the first `limit` rows of that order
+using a heap, without sorting everything, for `ORDER BY ... LIMIT`.
+
+Each row's keys are encoded into bytes that compare in the right order with a plain byte
+comparison: a null marker, then big-endian integers with the sign bit flipped, floats mapped so
+that `NaN` is the largest value and `-0.0` equals `0.0`, and strings with an end marker so that a
+prefix sorts first. Descending keys invert their bytes. Sorting compares an 8-byte prefix of each
+encoding first and falls back to the full bytes on ties.
