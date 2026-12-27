@@ -49,7 +49,8 @@ The binder resolves names, picks functions, and passes them arguments of the rig
 `BoundExpr.coerce` converts an argument in an implicit or assignment context.
 
 `nullable()` is false only if the expression can never be null. For functions it follows the
-`NullRule`: `Never`, `AnyArgument`, `EveryArgument` (such as `coalesce`) or `Possible`.
+`NullRule`: `Never`, `AnyArgument`, `EveryArgument` (such as `coalesce`) or `Possible`. An aggregate
+with a `FILTER` may see no rows, so it is nullable unless its rule is `Never`.
 
 ## Literals
 
