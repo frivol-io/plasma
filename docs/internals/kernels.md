@@ -36,3 +36,14 @@ drops the row, as in `WHERE`. Operators can pass a selection vector along and co
 later step needs contiguous data. `take` copies the chosen rows of any `Array` (rows may repeat or
 come in any order), `filter` is `take` of a mask's selection, and `take_batch` / `filter_batch` do
 the same for every column of a `RecordBatch`.
+
+## Hashing
+
+`hash_column` hashes one column into a `Vec<u64>`, one hash per row; calling it again for another
+column combines the hashes, so `hash_batch` hashes several key columns at once. Values that SQL
+treats as equal hash the same:
+
+- strings hash their bytes, so offset and view layouts agree;
+- signed integers hash the same at every width (`-5i32` and `-5i64`);
+- `-0.0` and `0.0` match, and so does every `NaN`;
+- every null hashes to `NULL_HASH`, so nulls group together.
