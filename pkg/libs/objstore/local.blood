@@ -1,0 +1,480 @@
+namespace objstore
+
+priv const RESERVED: str = ".objstore-"
+priv const NEW_FILE_MODE: u32 = 420
+priv const NEW_DIR_MODE: u32 = 493
+priv const COPY_CHUNK: u64 = 1048576
+
+pub struct LocalRoot {
+    priv path: str,
+}
+
+pub fn LocalRoot.open(path: str) -> LocalRoot needs { std.sys.Fs } fails { Error } {
+    let resolved = try { std.sys.Fs.resolve(path)? } catch { e => fail from_io(e, path) }
+    let stat = try { std.sys.Fs.stat(resolved)? } catch { e => fail from_io(e, path) }
+    if !(stat.kind is .Dir) {
+        fail .Failed { key: path.clone(), reason: "the store root is not a directory" }
+    }
+    LocalRoot { path: move resolved }
+}
+
+pub fn LocalRoot.path(r: LocalRoot) -> view str {
+    r.path
+}
+
+pub layer Local(move root: LocalRoot): ObjectStore needs { std.sys.Fs } {
+    fn get(key: str, limit: u64) -> Vec<u8> fails { Error } {
+        let _ = find_object(root.path, key)?
+        let fd = open_object(root.path, key)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = open_size(fd, key)?
+        if size > limit { fail .TooLarge { key: key.clone(), size, limit } }
+        read_span(fd, key, 0, size)?
+    }
+
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        let _ = find_object(root.path, key)?
+        let fd = open_object(root.path, key)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = open_size(fd, key)?
+        if offset > size || len > size - offset {
+            fail .InvalidRange { key: key.clone(), offset, len, size }
+        }
+        read_span(fd, key, offset, len)?
+    }
+
+    fn head(key: str) -> ObjectMeta fails { Error } {
+        let stat = find_object(root.path, key)?
+        ObjectMeta { key: key.clone(), size: stat.len, modified: .Some(stat.modified) }
+    }
+
+    fn put(key: str, bytes: [u8], mode: PutMode) fails { Error } {
+        let Staged { fd, path } = stage(root.path, key, mode)?
+        errdefer discard(path)
+        {
+            defer std.sys.Fs.close_quiet(move fd)
+            try {
+                std.sys.Fs.write_all(fd, bytes)?
+                std.sys.Fs.sync(fd, .Stable)?
+            } catch { e => fail from_io(e, key) }
+        }
+        publish(root.path, path, key, mode)?
+    }
+
+    fn delete(key: str) fails { Error } {
+        match try remove_object(root.path, key) {
+            .Ok(_) | .Err(.NotFound { .. }) => {},
+            .Err(e) => fail e,
+        }
+    }
+
+    fn list(prefix: str, depth: Depth, cursor: Option<str>, limit: u64) -> ListPage fails { Error } {
+        list_page(root.path, prefix, depth, cursor, limit)?
+    }
+
+    fn create_multipart(key: str) -> Upload fails { Error } {
+        let _ = find_target(root.path, key, .Overwrite)?
+        let seed = std.sys.Fs.temp_seed(RESERVED)
+        loop (attempt: u64 = seed.1) {
+            let id = "${RESERVED}upload-${seed.0}-$attempt"
+            try {
+                std.sys.Fs.create_dir_mode(join(root.path, id), 448)?
+                break Upload { key: key.clone(), id }
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => continue(next_attempt(attempt)),
+                e => fail from_io(e, key),
+            }
+        }
+    }
+
+    fn put_part(upload: Upload, number: u32, bytes: [u8]) -> Part fails { Error } {
+        if number == 0 || number > MAX_PARTS {
+            fail .InvalidUpload {
+                key: upload.key.clone(),
+                reason: "part number $number is not between 1 and $MAX_PARTS",
+            }
+        }
+        let dir = join(root.path, upload.id)
+        loop (attempt: u64 = std.sys.Fs.temp_seed(RESERVED).1) {
+            let tag = "$attempt"
+            let path = part_path(dir, number, tag)
+            let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch {
+                std.sys.IoError { kind: .Exists, .. } => continue(next_attempt(attempt)),
+                std.sys.IoError { kind: .NotFound, .. } => fail unknown_upload(upload),
+                e => fail from_io(e, upload.key),
+            }
+            errdefer discard(path)
+            defer std.sys.Fs.close_quiet(move fd)
+            try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail from_io(e, upload.key) }
+            break Part { number, tag }
+        }
+    }
+
+    fn complete_multipart(upload: Upload, parts: [Part], mode: PutMode) fails { Error } {
+        let dir = join(root.path, upload.id)
+        let present = try { std.sys.Fs.exists(dir)? } catch { e => fail from_io(e, upload.key) }
+        if !present { fail unknown_upload(upload) }
+        check_parts(upload, parts)?
+        let Staged { fd, path } = stage(root.path, upload.key, mode)?
+        errdefer discard(path)
+        {
+            defer std.sys.Fs.close_quiet(move fd)
+            let chunk = std.bytes.Bytes.new()
+            for p in parts {
+                append_part(fd, dir, upload, p, mut chunk)?
+            }
+            try { std.sys.Fs.sync(fd, .Stable)? } catch { e => fail from_io(e, upload.key) }
+        }
+        publish(root.path, path, upload.key, mode)?
+        discard(dir)
+    }
+
+    fn abort_multipart(upload: Upload) fails { Error } {
+        try { std.sys.Fs.remove_tree(join(root.path, upload.id))? } catch {
+            e => fail from_io(e, upload.key)
+        }
+    }
+}
+
+priv fn from_io(e: std.sys.IoError, key: str) -> Error {
+    from_kind(e.kind, key)
+}
+
+priv fn from_kind(kind: std.sys.IoKind, key: str) -> Error {
+    match kind {
+        .NotFound | .NotDir => .NotFound { key: key.clone() },
+        .Denied | .NotPermitted => .PermissionDenied { key: key.clone() },
+        .Exists => .AlreadyExists { key: key.clone() },
+        _ => .Failed { key: key.clone(), reason: kind.message() },
+    }
+}
+
+priv fn unknown_upload(upload: Upload) -> Error {
+    .InvalidUpload {
+        key: upload.key.clone(),
+        reason: "the upload was completed or aborted; start a new one",
+    }
+}
+
+priv fn join(root: str, key: str) -> str {
+    let path = root.clone()
+    if !path.ends_with("/") && !key.is_empty() { path.push("/") }
+    path.push(key)
+    path
+}
+
+priv fn next_attempt(n: u64) -> u64 {
+    if n == std.u64.MAX { 0 } else { n + 1 }
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn is_reserved(name: str) -> bool {
+    name.len() >= RESERVED.len() && std.bytes.eq_ignore_ascii_case(name, 0, RESERVED.len(), RESERVED)
+}
+
+priv fn check_segments(key: str, path: str) fails { Error } {
+    if path.starts_with("/") {
+        fail .InvalidKey { key: key.clone(), reason: "keys are relative to the store root and cannot start with `/`" }
+    }
+    for name in std.text.split_views(path, "/") {
+        if name.is_empty() {
+            fail .InvalidKey { key: key.clone(), reason: "keys cannot be empty, end with `/` or contain `//`" }
+        }
+        if name == "." || name == ".." {
+            fail .InvalidKey { key: key.clone(), reason: "keys cannot contain `.` or `..` segments" }
+        }
+        if is_reserved(name) {
+            fail .InvalidKey { key: key.clone(), reason: "names starting with `$RESERVED` are reserved for unfinished writes" }
+        }
+    }
+    if path.contains("\0") {
+        fail .InvalidKey { key: key.clone(), reason: "keys cannot contain NUL characters" }
+    }
+}
+
+priv fn link_error(key: str, link: str) -> Error {
+    .InvalidKey {
+        key: key.clone(),
+        reason: "`$link` is a symbolic link, which the local store does not follow; use the path it points to",
+    }
+}
+
+@derive(Copy)
+priv enum Parents {
+    Require,
+    Create,
+}
+
+priv fn walk_parents(root: str, key: str, path: str, parents: Parents) needs { std.sys.Fs } fails { Error } {
+    let bytes: [u8] = path
+    for at in 0..bytes.len() {
+        if bytes[at] != '/' { continue }
+        let dir = join(root, path[..at])
+        let kind = try { std.sys.Fs.stat(dir)?.kind } catch {
+            std.sys.IoError { kind: .NotFound, .. } if parents is .Create => {
+                make_dir(dir, key)?
+                try { std.sys.Fs.stat(dir)?.kind } catch { e => fail from_io(e, key) }
+            },
+            e => fail from_io(e, key),
+        }
+        match kind {
+            .Dir => {},
+            .Symlink => fail link_error(key, path[..at]),
+            _ => fail match parents {
+                .Require => Error.NotFound { key: key.clone() },
+                .Create => Error.Failed {
+                    key: key.clone(),
+                    reason: "`${path[..at]}` is a file, so nothing can be stored below it",
+                },
+            },
+        }
+    }
+}
+
+priv fn make_dir(dir: str, key: str) needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.create_dir_mode(dir, NEW_DIR_MODE) {
+        .Ok(_) => sync_parent(dir, key)?,
+        .Err(std.sys.IoError { kind: .Exists, .. }) => {},
+        .Err(e) => fail from_io(e, key),
+    }
+}
+
+priv fn sync_parent(path: str, key: str) needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.OsPath.from_str(std.path.parent(path) ?? "/")
+    try { std.sys.Fs.sync_dir_os(dir)? } catch { e => fail from_io(e, key) }
+}
+
+priv fn find_object(root: str, key: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    check_segments(key, key)?
+    walk_parents(root, key, key, .Require)?
+    let stat = try { std.sys.Fs.stat(join(root, key))? } catch { e => fail from_io(e, key) }
+    match stat.kind {
+        .File => stat,
+        .Dir => fail .NotFound { key: key.clone() },
+        .Symlink => fail link_error(key, key),
+        .Other => fail not_regular(key),
+    }
+}
+
+priv fn remove_object(root: str, key: str) needs { std.sys.Fs } fails { Error } {
+    let _ = find_object(root, key)?
+    try { std.sys.Fs.remove(join(root, key))? } catch { e => fail from_io(e, key) }
+}
+
+priv fn not_regular(key: str) -> Error {
+    .Failed { key: key.clone(), reason: "it is not a regular file" }
+}
+
+priv fn open_object(root: str, key: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.open(join(root, key), .ReadNonBlockNoFollow)? } catch { e => fail from_io(e, key) }
+}
+
+priv fn open_size(fd: std.os.Fd, key: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let stat = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail from_io(e, key) }
+    if !(stat.kind is .File) { fail not_regular(key) }
+    stat.len
+}
+
+priv fn read_span(fd: std.os.Fd, key: str, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    while out.len() < len {
+        let done = out.len()
+        let n = try { std.sys.Fs.read_at(fd, offset + done, len - done, mut out)? } catch {
+            e => fail from_io(e, key)
+        }
+        if n == 0 {
+            fail .Failed {
+                key: key.clone(),
+                reason: "the file shrank to ${offset + done} bytes while it was being read; read it again",
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn find_target(root: str, key: str, mode: PutMode) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    check_segments(key, key)?
+    try {
+        walk_parents(root, key, key, .Require)?
+        let stat = std.sys.Fs.stat(join(root, key))?
+        match stat.kind {
+            .File if mode is .Create => fail Error.AlreadyExists { key: key.clone() },
+            .File => .Some(stat),
+            .Dir => fail Error.Failed { key: key.clone(), reason: "a directory has this name" },
+            .Symlink => fail link_error(key, key),
+            .Other => fail not_regular(key),
+        }
+    } catch {
+        Error.NotFound { .. } => .None,
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind, .. } => fail from_kind(kind, key),
+        _ => ?,
+    }
+}
+
+priv linear struct Staged {
+    fd: std.os.Fd,
+    path: str,
+}
+
+priv fn stage(root: str, key: str, mode: PutMode) -> Staged needs { std.sys.Fs } fails { Error } {
+    let permissions = match find_target(root, key, mode)? {
+        .Some(old) if old.mode != 0 => old.mode.to_u32() & 511,
+        _ => NEW_FILE_MODE,
+    }
+    walk_parents(root, key, key, .Create)?
+    let dir = std.path.parent(join(root, key)) ?? root.clone()
+    let seed = std.sys.Fs.temp_seed(RESERVED)
+    loop (attempt: u64 = seed.1) {
+        let path = join(dir, "${RESERVED}put-${seed.0}-$attempt")
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, permissions)?
+            break Staged { fd, path }
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue(next_attempt(attempt)),
+            e => fail from_io(e, key),
+        }
+    }
+}
+
+priv fn publish(root: str, staged: str, key: str, mode: PutMode) needs { std.sys.Fs } fails { Error } {
+    let target = std.path.OsPath.from_str(join(root, key))
+    let from = std.path.OsPath.from_str(staged)
+    try {
+        match mode {
+            .Overwrite => std.sys.Fs.rename_os(from, target)?,
+            .Create => {
+                std.sys.Fs.link_os(from, target)?
+                discard(staged)
+            },
+        }
+    } catch { e => fail from_io(e, key) }
+    sync_parent(staged, key)?
+}
+
+priv fn part_path(dir: str, number: u32, tag: str) -> str {
+    join(dir, "$number-$tag")
+}
+
+priv fn check_parts(upload: Upload, parts: [Part]) fails { Error } {
+    if parts.len() == 0 {
+        fail .InvalidUpload { key: upload.key.clone(), reason: "it has no parts; use put for an empty object" }
+    }
+    for i in 1..parts.len() {
+        if parts[i].number <= parts[i - 1].number {
+            fail .InvalidUpload {
+                key: upload.key.clone(),
+                reason: "part ${parts[i].number} is listed after part ${parts[i - 1].number}; list each part once, in ascending order",
+            }
+        }
+    }
+}
+
+priv fn append_part(out: std.os.Fd, dir: str, upload: Upload, part: Part, mut chunk: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(part_path(dir, part.number, part.tag), .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .InvalidUpload {
+            key: upload.key.clone(),
+            reason: "part ${part.number} was not uploaded to it",
+        },
+        e => fail from_io(e, upload.key),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = 0u64
+    try {
+        while true {
+            chunk.clear()
+            let n = std.sys.Fs.read_at(fd, at, COPY_CHUNK, mut chunk)?
+            if n == 0 { break }
+            std.sys.Fs.write_all(out, chunk)?
+            at += n
+        }
+    } catch { e => fail from_io(e, upload.key) }
+}
+
+priv struct Frame {
+    dir: str,
+    entries: Vec<std.sys.DirEntry>,
+    next: u64,
+}
+
+priv fn read_frame(root: str, prefix: str, dir: str) -> Frame needs { std.sys.Fs } fails { Error } {
+    let path = join(root, dir)
+    let listing = try { std.sys.Fs.list_lossless(path)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } if !dir.is_empty() =>
+            return Frame { dir: dir.clone(), entries: [], next: 0 },
+        std.sys.IoError { kind: .NotFound, .. } => fail .Failed { key: prefix.clone(), reason: "the store root no longer exists" },
+        e => fail from_io(e, if dir.is_empty() { prefix } else { dir }),
+    }
+    let std.os.DirListing { entries, invalid } = move listing
+    if !invalid.is_empty() {
+        fail .Failed {
+            key: dir.clone(),
+            reason: "it holds a file name that is not valid UTF-8 (`${std.text.from_utf8_lossy(invalid[0])}`); rename the file",
+        }
+    }
+    entries.retain { e => (e.kind is .File | .Dir) && !is_reserved(e.name) }
+    for e in mut entries {
+        if e.kind is .Dir { e.name.push("/") }
+    }
+    entries.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) }
+    Frame { dir: dir.clone(), entries, next: 0 }
+}
+
+priv fn list_page(root: str, prefix: str, depth: Depth, cursor: Option<str>, limit: u64) -> ListPage
+    needs { std.sys.Fs } fails { Error } {
+    let page = ListPage { objects: [], prefixes: [], next: .None }
+    let bytes: [u8] = prefix
+    let split = bytes.len()
+    while split > 0 && bytes[split - 1] != '/' {
+        split -= 1
+    }
+    let dir = prefix[..split].clone()
+    if split > 0 {
+        check_segments(prefix, prefix[..split - 1])?
+        try { walk_parents(root, prefix, dir, .Require)? } catch {
+            Error.NotFound { .. } => return page,
+            _ => ?,
+        }
+    }
+    let after = cursor.clone() ?? ""
+    let last = after.clone()
+    let stack: Vec<Frame> = [read_frame(root, prefix, dir)?]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        if stack[top].next == stack[top].entries.len() {
+            stack.truncate(top)
+            continue
+        }
+        let at = stack[top].next
+        stack[top].next = at + 1
+        let is_dir = stack[top].entries[at].kind is .Dir
+        let key = "${stack[top].dir}${stack[top].entries[at].name}"
+        if !key.starts_with(prefix) { continue }
+        if key <= after && !(is_dir && depth is .Recursive && after.starts_with(key)) { continue }
+        if is_dir && depth is .Recursive {
+            stack.push(read_frame(root, prefix, key)?)
+            continue
+        }
+        if page.objects.len() + page.prefixes.len() >= std.num.max(limit, 1) {
+            page.next = .Some(last)
+            return page
+        }
+        if is_dir {
+            last = key.clone()
+            page.prefixes.push(key)
+            continue
+        }
+        let stat = try { std.sys.Fs.stat(join(root, key))? } catch {
+            std.sys.IoError { kind: .NotFound | .NotDir, .. } => continue,
+            e => fail from_io(e, key),
+        }
+        if !(stat.kind is .File) { continue }
+        last = key.clone()
+        page.objects.push(ObjectMeta { key, size: stat.len, modified: .Some(stat.modified) })
+    }
+    page
+}
