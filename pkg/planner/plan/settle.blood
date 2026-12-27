@@ -1,0 +1,168 @@
+namespace plasma.plan
+
+/// What a rule did with the node it was given.
+@derive(Copy)
+pub enum Rewrite<T> {
+    Unchanged(T),
+    Changed(T),
+}
+
+pub fn Rewrite.is_changed<T>(r: Rewrite<T>) -> bool {
+    r is .Changed(_)
+}
+
+pub fn Rewrite.into_node<T>(move r: Rewrite<T>) -> T {
+    match move r {
+        .Unchanged(node) | .Changed(node) => node,
+    }
+}
+
+// A node is settled once `settle` has nothing left to change in it or below it. Constructors make
+// unsettled nodes and moving a node keeps its mark, so after a change only the new nodes need a visit.
+priv trait SettlingNode {
+    fn restore_children(mut e: Self, move args: Vec<Self>)
+    fn is_settled(e: Self) -> bool
+    fn mark_settled(mut e: Self)
+}
+
+impl SettlingNode for BoundExpr {
+    fn restore_children(mut e: BoundExpr, move args: Vec<BoundExpr>) { e.args = move args }
+    fn is_settled(e: BoundExpr) -> bool { e.settled }
+    fn mark_settled(mut e: BoundExpr) { e.settled = true }
+}
+
+impl SettlingNode for Plan {
+    fn restore_children(mut p: Plan, move inputs: Vec<Plan>) { p.inputs = move inputs }
+    fn is_settled(p: Plan) -> bool { p.settled }
+    fn mark_settled(mut p: Plan) { p.settled = true }
+}
+
+priv struct SettleFrame<T> {
+    node: T,
+    pending: Vec<T>,
+    done: Vec<T>,
+    types: Vec<plasma.types.SqlType>,
+    all: bool,
+    changed: bool,
+    rebuild: bool,
+}
+
+priv fn settle_frame<T: TreeNode>(move node: T, all: bool) -> SettleFrame<T> {
+    let types = T.output_types(node)
+    let pending = T.take_children(mut node)
+    pending.reverse()
+    SettleFrame { node, pending, done: [], types, all, changed: false, rebuild: false }
+}
+
+/// Calls `step` on every node, arguments (a plan's inputs) first, and again on whatever `step` returns
+/// as `Changed`, until it leaves every node unchanged. `step` may look at everything below the node it
+/// gets, and must keep the node's type or column types.
+///
+/// With `all` unset, nodes that an earlier `settle` finished are skipped. Set it the first time, or when
+/// `step` applies other rules than before. The second argument of `step` tells if it sees a node of the
+/// original tree for the first time, with `all` set.
+pub fn settle<T: TreeNode + SettlingNode>(move root: T, all: bool, step: (move T, bool) -> Rewrite<T> fails E) -> Rewrite<T> fails { plasma.types.TypeError, E } {
+    if !all && SettlingNode.is_settled<T>(root) { return .Unchanged(move root) }
+    let parents: Vec<SettleFrame<T>> = []
+    let current = settle_frame(move root, all)
+    loop () {
+        if !current.pending.is_empty() {
+            let next = current.pending.pop() catch { NotFound => continue() }
+            if !current.all && SettlingNode.is_settled<T>(next) {
+                current.done.push(move next)
+                continue()
+            }
+            let inherited = current.all
+            parents.push(move current)
+            current = settle_frame(move next, inherited)
+            continue()
+        }
+        let SettleFrame { node, done, types, all: first, changed, rebuild, .. } = move current
+        let whole = if rebuild {
+            TreeNode.replace_children<T>(move node, move done)?
+        } else {
+            SettlingNode.restore_children<T>(mut node, move done)
+            move node
+        }
+        let result = step(move whole, first)?
+        let differs = changed || rebuild || result.is_changed()
+        if result is .Changed(next) {
+            let after = TreeNode.output_types<T>(next)
+            if after != types { fail TreeNode.changed_types<T>(types, after) }
+            if !SettlingNode.is_settled<T>(next) {
+                current = settle_frame(result.into_node(), false)
+                current.changed = true
+                continue()
+            }
+        }
+        let settled = result.into_node()
+        SettlingNode.mark_settled<T>(mut settled)
+        let parent = parents.pop() catch {
+            NotFound => break if differs { Rewrite.Changed(move settled) } else { Rewrite.Unchanged(move settled) },
+        }
+        current = move parent
+        current.rebuild = current.rebuild || differs
+        current.done.push(move settled)
+        continue()
+    }
+}
+
+/// Applies `change` to each expression of this node, but not of its inputs. A replacement must keep the
+/// expression's type.
+pub fn Plan.rewrite_exprs(move p: Plan, change: (move BoundExpr) -> Rewrite<BoundExpr> fails E) -> Rewrite<Plan> fails { plasma.types.TypeError, E } {
+    let Plan { op, inputs, schema, settled } = move p
+    let changed = false
+    let rewritten: Operation = match move op {
+        .Filter { condition } => .Filter { condition: noting(change(move condition)?, mut changed) },
+        .Join { kind, condition } => {
+            let on: Option<BoundExpr> = .None
+            if move condition is .Some(e) { on = .Some(noting(change(move e)?, mut changed)) }
+            .Join { kind, condition: move on }
+        },
+        .Project { exprs } => .Project { exprs: rewrite_items(move exprs, mut changed, change)? },
+        .Aggregate { groups, aggregates } => {
+            let keys = rewrite_items(move groups, mut changed, change)?
+            .Aggregate { groups: move keys, aggregates: rewrite_items(move aggregates, mut changed, change)? }
+        },
+        .Sort { keys } => {
+            let out = Vec.with_capacity<SortKey>(keys.len())
+            for key in move keys {
+                let SortKey { expr, descending, nulls_first } = move key
+                out.push(SortKey { expr: noting(change(move expr)?, mut changed), descending, nulls_first })
+            }
+            .Sort { keys: move out }
+        },
+        .Values { fields, rows } => {
+            let out = Vec.with_capacity<Vec<BoundExpr>>(rows.len())
+            for row in move rows {
+                let cells = Vec.with_capacity<BoundExpr>(row.len())
+                for cell in move row { cells.push(noting(change(move cell)?, mut changed)) }
+                out.push(move cells)
+            }
+            .Values { fields, rows: move out }
+        },
+        .Scan { source, table, columns } => .Scan { source, table, columns },
+        .Limit { count, offset } => .Limit { count, offset },
+        .Union => .Union,
+    }
+    if !changed { return .Unchanged(Plan { op: move rewritten, inputs, schema, settled }) }
+    let types = field_types(schema.fields)
+    let after = Plan.from_parts(move rewritten, move inputs)?
+    let after_types = field_types(after.schema.fields)
+    if after_types != types { fail Plan.changed_types(types, after_types) }
+    .Changed(move after)
+}
+
+priv fn rewrite_items(move items: Vec<NamedExpr>, mut changed: bool, change: (move BoundExpr) -> Rewrite<BoundExpr> fails E) -> Vec<NamedExpr> fails E {
+    let out = Vec.with_capacity<NamedExpr>(items.len())
+    for item in move items {
+        let NamedExpr { expr, name } = move item
+        out.push(NamedExpr { expr: noting(change(move expr)?, mut changed), name })
+    }
+    out
+}
+
+priv fn noting(move r: Rewrite<BoundExpr>, mut changed: bool) -> BoundExpr {
+    if r.is_changed() { changed = true }
+    r.into_node()
+}

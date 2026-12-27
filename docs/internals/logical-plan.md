@@ -74,4 +74,7 @@ columns therefore has to replace the parent and the child together.
 
 `into_parts` takes a node apart and `from_parts` puts one together.
 
+`settle` applies a change until nothing is left to change, and skips the parts it already finished.
+`rewrite_exprs` changes the expressions of one node.
+
 `outline` prints a plan or an expression down to a given depth.
