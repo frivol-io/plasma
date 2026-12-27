@@ -147,7 +147,8 @@ maintainer adds `perf:accepted` with a reason.
 ## Blood toolchain
 
 The compiler version is pinned in `workspace.blood` (`toolchain:`). Blood is pre-alpha and breaks
-compatibility between releases. Upgrade the pin only in a dedicated PR (`build: upgrade Blood to
+compatibility between releases. While it is, the `blood-latest` hook fails when the pin is behind the latest
+release, so upgrades happen promptly. Upgrade the pin only in a dedicated PR (`build: upgrade Blood to
 X.Y.Z`), using `blood rewrite --to X.Y.Z` and the upgrade guide shipped with the toolchain.
 Blood does not accept outside pull requests: report compiler bugs upstream with a minimal
 reproduction, and work around them here with a comment linking the upstream issue.
