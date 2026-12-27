@@ -47,3 +47,15 @@ treats as equal hash the same:
 - signed integers hash the same at every width (`-5i32` and `-5i64`);
 - `-0.0` and `0.0` match, and so does every `NaN`;
 - every null hashes to `NULL_HASH`, so nulls group together.
+
+## Casts
+
+`cast(array, type)` converts an `Array` to another type and raises `CastError` when a value doesn't
+fit. `try_cast` returns null for those values instead. Both still raise for pairs of types that
+can't convert at all, such as `Float64` to `Boolean`. The SQL rules are in the
+[CAST reference](../sql/cast.md).
+
+Numbers pass through the `CastNative` trait. Every value widens to an `i64`, `u64` or `f64`, then
+narrows to the target with a range check, so each type needs only one conversion each way.
+Strings, dates and timestamps convert through their text form. Dates and timestamps are held as
+seconds plus nanoseconds, which keeps every Arrow time unit exact.
