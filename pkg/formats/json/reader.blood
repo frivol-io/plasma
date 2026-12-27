@@ -12,7 +12,7 @@ pub fn Error.to_text(e: Error) -> str {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Guess {
+priv enum Flat {
     Null,
     Bool,
     Int,
@@ -20,7 +20,7 @@ priv enum Guess {
     Text,
 }
 
-priv fn widen(a: Guess, b: Guess) -> Guess {
+priv fn flat_widen(a: Flat, b: Flat) -> Flat {
     if a == b { return a }
     if a == .Null { return b }
     if b == .Null { return a }
@@ -28,7 +28,7 @@ priv fn widen(a: Guess, b: Guess) -> Guess {
     .Text
 }
 
-priv fn guess_of(v: Value) -> Guess {
+priv fn flat_of(v: Value) -> Flat {
     match v.kind {
         .Null => .Null,
         .Bool => .Bool,
@@ -39,13 +39,98 @@ priv fn guess_of(v: Value) -> Guess {
     }
 }
 
-priv fn guess_type(g: Guess) -> plasma.columnar.DataType {
-    match g {
+priv fn flat_type(f: Flat) -> plasma.columnar.DataType {
+    match f {
         .Null => .Utf8,
         .Bool => .Boolean,
         .Int => .Int64,
         .Float => .Float64,
         .Text => .Utf8,
+    }
+}
+
+@derive(Eq, Show)
+priv enum FieldGuess {
+    Flat { guess: Flat },
+    Struct { fields: Vec<(str, Flat)> },
+    List { item: Flat },
+}
+
+priv fn guess_of_value(data: [u8], v: Value) -> FieldGuess fails { ParseError } {
+    match v.kind {
+        .Object => {
+            let entries = object_keys(data, v)?
+            let fields: Vec<(str, Flat)> = []
+            for (key, val) in entries {
+                fields.push((key.clone(), flat_of(val)))
+            }
+            .Struct { fields }
+        },
+        .Array => {
+            let item = array_item_flat(data, v)?
+            .List { item }
+        },
+        _ => .Flat { guess: flat_of(v) },
+    }
+}
+
+priv fn array_item_flat(data: [u8], v: Value) -> Flat fails { ParseError } {
+    let elements = array_elements(data, v)?
+    let item = Flat.Null
+    for e in elements {
+        item = flat_widen(item, flat_of(e))
+    }
+    item
+}
+
+priv fn guess_widen(move a: FieldGuess, move b: FieldGuess) -> FieldGuess {
+    match (a, b) {
+        (.Flat { guess: .Null }, x) => x,
+        (x, .Flat { guess: .Null }) => x,
+        (.Flat { guess: fa }, .Flat { guess: fb }) => .Flat { guess: flat_widen(fa, fb) },
+        (.Struct { fields: fa }, .Struct { fields: fb }) => .Struct { fields: merge_struct_fields(fa, fb) },
+        (.List { item: ia }, .List { item: ib }) => .List { item: flat_widen(ia, ib) },
+        _ => .Flat { guess: .Text },
+    }
+}
+
+priv fn merge_struct_fields(a: [(str, Flat)], b: [(str, Flat)]) -> Vec<(str, Flat)> {
+    let result: Vec<(str, Flat)> = []
+    for (name, fa) in a {
+        let fb = Flat.Null
+        for (n2, f2) in b {
+            if n2 == name {
+                fb = f2
+                break
+            }
+        }
+        result.push((name.clone(), flat_widen(fa, fb)))
+    }
+    for (name, fb) in b {
+        let already = for (n, _) in result {
+            if n == name { break true }
+        } else { false }
+        if !already {
+            result.push((name.clone(), fb))
+        }
+    }
+    result
+}
+
+priv fn guess_to_type(g: FieldGuess) -> plasma.columnar.DataType {
+    match g {
+        .Flat { guess } => flat_type(guess),
+        .Struct { fields } => {
+            let struct_fields: Vec<plasma.columnar.Field> = []
+            for (name, f) in fields {
+                struct_fields.push(plasma.columnar.Field { name: name.clone(), data_type: flat_type(f), nullable: true })
+            }
+            .Struct { fields: struct_fields }
+        },
+        .List { item } => {
+            let item_field = plasma.columnar.Field { name: "item", data_type: flat_type(item), nullable: true }
+            .List { field: Box.new(item_field) }
+        },
     }
 }
 
@@ -68,7 +153,7 @@ pub fn Reader.new(move source: str, move data: Vec<u8>, move options: ReadOption
     let at = 0u64
     let line = 1u64
     let schema = infer_schema(data, at, line, options) catch { ParseError { at: pos, message } =>
-        fail Error { source: source.clone(), line: line_of(data, pos), message }
+        fail Error { source, line: line_of(data, pos), message }
     }
     Reader { source, data, schema, options, at, line }
 }
@@ -129,7 +214,7 @@ priv fn line_of(data: [u8], pos: u64) -> u64 {
 
 priv fn infer_schema(data: [u8], at: u64, line: u64, options: ReadOptions) -> plasma.columnar.Schema fails { ParseError } {
     let names: Vec<str> = []
-    let guesses: Vec<Guess> = []
+    let guesses: Vec<FieldGuess> = []
     let sampled = 0u64
     let pos = at
     let ln = line
@@ -148,9 +233,10 @@ priv fn infer_schema(data: [u8], at: u64, line: u64, options: ReadOptions) -> pl
         }
         let fields = object_keys(data, value)?
         for (key, val) in fields {
+            let guess = guess_of_value(data, val)?
             let found = for i in 0..names.len() {
                 if names[i] == key {
-                    guesses[i] = widen(guesses[i], guess_of(val))
+                    guesses[i] = guess_widen(guesses[i].clone(), guess.clone())
                     break true
                 }
             } else {
@@ -158,7 +244,7 @@ priv fn infer_schema(data: [u8], at: u64, line: u64, options: ReadOptions) -> pl
             }
             if !found {
                 names.push(key.clone())
-                guesses.push(guess_of(val))
+                guesses.push(guess)
             }
         }
         sampled += 1
@@ -171,7 +257,7 @@ priv fn infer_schema(data: [u8], at: u64, line: u64, options: ReadOptions) -> pl
     }
     let fields: Vec<plasma.columnar.Field> = []
     for i in 0..names.len() {
-        fields.push(plasma.columnar.Field { name: names[i].clone(), data_type: guess_type(guesses[i]), nullable: true })
+        fields.push(plasma.columnar.Field { name: names[i].clone(), data_type: guess_to_type(guesses[i]), nullable: true })
     }
     plasma.columnar.Schema { fields, metadata: [] }
 }
@@ -192,6 +278,8 @@ priv fn build_column(data: [u8], values: [Value], lines: [u64], field: plasma.co
         .Boolean => build_bool(data, values, lines, name, source)?,
         .Int64 => build_int(data, values, lines, name, source)?,
         .Float64 => build_float(data, values, lines, name, source)?,
+        .Struct { fields } => build_struct(data, values, lines, name, fields, source)?,
+        .List { field: item_field } => build_list(data, values, lines, name, item_field.view().data_type.clone(), source)?,
         _ => build_text(data, values, lines, name, source)?,
     }
 }
@@ -318,4 +406,259 @@ priv fn build_text(data: [u8], values: [Value], lines: [u64], name: str, source:
         fail Error { source: source.clone(), line: 0, message }
     }
     .Offsets32 { array: arr }
+}
+
+priv fn build_struct(data: [u8], values: [Value], lines: [u64], name: str, fields: [plasma.columnar.Field], source: str) -> plasma.columnar.Array fails { Error } {
+    let n = values.len()
+    let children: Vec<plasma.columnar.Array> = []
+    for f in fields {
+        let child = build_flat_child(data, values, lines, name, f.name, f.data_type, source)?
+        children.push(child)
+    }
+    let validity = plasma.columnar.BitmapBuilder.with_capacity(n)
+    let has_nulls = false
+    for i in 0..n {
+        let fv = find_field(data, values[i], name) catch { ParseError { at: pos, message } =>
+            fail Error { source: source.clone(), line: lines[i], message }
+        }
+        if fv is .None || (fv ?? Value { kind: .Null, start: 0, end: 0 }).kind == .Null {
+            validity.push(false)
+            has_nulls = true
+        } else {
+            validity.push(true)
+        }
+    }
+    let bits: Option<plasma.columnar.Bitmap> = if has_nulls { .Some(validity.finish()) } else { .None }
+    let data_type = plasma.columnar.DataType.Struct { fields: fields.to_vec() }
+    let arr = plasma.columnar.StructArray.new(data_type, n, move children, bits) catch { plasma.columnar.InvalidArray { message } =>
+        fail Error { source: source.clone(), line: 0, message }
+    }
+    .Struct { array: arr }
+}
+
+priv fn build_flat_child(data: [u8], values: [Value], lines: [u64], parent_name: str, child_name: str, child_type: plasma.columnar.DataType, source: str) -> plasma.columnar.Array fails { Error } {
+    let n = values.len()
+    match child_type {
+        .Boolean => {
+            let b = plasma.columnar.BooleanBuilder.with_capacity(n)
+            for i in 0..n {
+                let sv = struct_child_value(data, values[i], parent_name, child_name, lines, source)?
+                if sv is .None { b.push_null(); continue }
+                let v = sv ?? Value { kind: .Null, start: 0, end: 0 }
+                if v.kind == .Null { b.push_null(); continue }
+                if v.kind != .Bool {
+                    fail Error { source: source.clone(), line: lines[i], message: "field `${parent_name}.${child_name}` expected a boolean, got ${v.kind}" }
+                }
+                b.push(v.bool_value)
+            }
+            .Boolean { array: b.finish() }
+        },
+        .Int64 => {
+            let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+            for i in 0..n {
+                let sv = struct_child_value(data, values[i], parent_name, child_name, lines, source)?
+                if sv is .None { b.push_null(); continue }
+                let v = sv ?? Value { kind: .Null, start: 0, end: 0 }
+                if v.kind == .Null { b.push_null(); continue }
+                if v.kind == .Int { b.push(v.int_value) }
+                else if v.kind == .Float { b.push(v.float_value.to_i64()) }
+                else { fail Error { source: source.clone(), line: lines[i], message: "field `${parent_name}.${child_name}` expected an integer, got ${v.kind}" } }
+            }
+            let arr = b.finish(.Int64) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: 0, message } }
+            .I64 { array: arr }
+        },
+        .Float64 => {
+            let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            for i in 0..n {
+                let sv = struct_child_value(data, values[i], parent_name, child_name, lines, source)?
+                if sv is .None { b.push_null(); continue }
+                let v = sv ?? Value { kind: .Null, start: 0, end: 0 }
+                if v.kind == .Null { b.push_null(); continue }
+                if v.kind == .Int { b.push(v.int_value.to_f64()) }
+                else if v.kind == .Float { b.push(v.float_value) }
+                else { fail Error { source: source.clone(), line: lines[i], message: "field `${parent_name}.${child_name}` expected a number, got ${v.kind}" } }
+            }
+            let arr = b.finish(.Float64) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: 0, message } }
+            .F64 { array: arr }
+        },
+        _ => {
+            let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n)
+            for i in 0..n {
+                let sv = struct_child_value(data, values[i], parent_name, child_name, lines, source)?
+                if sv is .None { b.push_null(); continue }
+                let v = sv ?? Value { kind: .Null, start: 0, end: 0 }
+                if v.kind == .Null { b.push_null(); continue }
+                if v.kind == .Text {
+                    let s = parse_string(data, v) catch { ParseError { at: pos, message } => fail Error { source: source.clone(), line: lines[i], message } }
+                    b.push(std.bytes.of_str(s).view_of()) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: lines[i], message } }
+                } else {
+                    let raw = data[v.start..v.end]
+                    b.push(raw) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: lines[i], message } }
+                }
+            }
+            let arr = b.finish(.Utf8) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: 0, message } }
+            .Offsets32 { array: arr }
+        },
+    }
+}
+
+priv fn struct_child_value(data: [u8], row: Value, parent_name: str, child_name: str, lines: [u64], source: str) -> Option<Value> fails { Error } {
+    let fv = find_field(data, row, parent_name) catch { ParseError { at: pos, message } =>
+        fail Error { source: source.clone(), line: lines[0], message }
+    }
+    if fv is .None { return .None }
+    let obj = fv ?? Value { kind: .Null, start: 0, end: 0 }
+    if obj.kind != .Object { return .None }
+    let entries = object_keys(data, obj) catch { ParseError { at: pos, message } =>
+        fail Error { source: source.clone(), line: lines[0], message }
+    }
+    for (k, v) in entries {
+        if k == child_name { return .Some(v) }
+    }
+    .None
+}
+
+priv fn build_list(data: [u8], values: [Value], lines: [u64], name: str, move item_type: plasma.columnar.DataType, source: str) -> plasma.columnar.Array fails { Error } {
+    let n = values.len()
+    let offsets: Vec<i32> = []
+    offsets.push(0)
+    let validity = plasma.columnar.BitmapBuilder.with_capacity(n)
+    let has_nulls = false
+    match item_type {
+        .Boolean => {
+            let count = 0u64
+            let vb = plasma.columnar.BooleanBuilder.with_capacity(64)
+            for i in 0..n {
+                let fv = find_field(data, values[i], name) catch { ParseError { at: pos, message } =>
+                    fail Error { source: source.clone(), line: lines[i], message }
+                }
+                if fv is .None || (fv ?? Value { kind: .Null, start: 0, end: 0 }).kind == .Null {
+                    validity.push(false)
+                    has_nulls = true
+                    offsets.push(offsets[offsets.len() - 1])
+                    continue
+                }
+                validity.push(true)
+                let arr_val = fv ?? Value { kind: .Null, start: 0, end: 0 }
+                let elements = array_elements(data, arr_val) catch { ParseError { at: pos, message } =>
+                    fail Error { source: source.clone(), line: lines[i], message }
+                }
+                for e in elements {
+                    if e.kind == .Null { vb.push_null(); count += 1; continue }
+                    if e.kind != .Bool {
+                        fail Error { source: source.clone(), line: lines[i], message: "array `${name}` expected booleans, got ${e.kind}" }
+                    }
+                    vb.push(e.bool_value)
+                    count += 1
+                }
+                offsets.push(count.to_i32())
+            }
+            let vals: plasma.columnar.Array = plasma.columnar.Array.Boolean { array: vb.finish() }
+            finish_list(move offsets, move vals, move item_type, n, has_nulls, move validity, source)?
+        },
+        .Int64 => {
+            let count = 0u64
+            let vb = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(64)
+            for i in 0..n {
+                let fv = find_field(data, values[i], name) catch { ParseError { at: pos, message } =>
+                    fail Error { source: source.clone(), line: lines[i], message }
+                }
+                if fv is .None || (fv ?? Value { kind: .Null, start: 0, end: 0 }).kind == .Null {
+                    validity.push(false)
+                    has_nulls = true
+                    offsets.push(offsets[offsets.len() - 1])
+                    continue
+                }
+                validity.push(true)
+                let arr_val = fv ?? Value { kind: .Null, start: 0, end: 0 }
+                let elements = array_elements(data, arr_val) catch { ParseError { at: pos, message } =>
+                    fail Error { source: source.clone(), line: lines[i], message }
+                }
+                for e in elements {
+                    if e.kind == .Null { vb.push_null(); count += 1; continue }
+                    if e.kind == .Int { vb.push(e.int_value); count += 1 }
+                    else if e.kind == .Float { vb.push(e.float_value.to_i64()); count += 1 }
+                    else { fail Error { source: source.clone(), line: lines[i], message: "array `${name}` expected integers, got ${e.kind}" } }
+                }
+                offsets.push(count.to_i32())
+            }
+            let arr = vb.finish(.Int64) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: 0, message } }
+            let vals: plasma.columnar.Array = plasma.columnar.Array.I64 { array: arr }
+            finish_list(move offsets, move vals, move item_type, n, has_nulls, move validity, source)?
+        },
+        .Float64 => {
+            let count = 0u64
+            let vb = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(64)
+            for i in 0..n {
+                let fv = find_field(data, values[i], name) catch { ParseError { at: pos, message } =>
+                    fail Error { source: source.clone(), line: lines[i], message }
+                }
+                if fv is .None || (fv ?? Value { kind: .Null, start: 0, end: 0 }).kind == .Null {
+                    validity.push(false)
+                    has_nulls = true
+                    offsets.push(offsets[offsets.len() - 1])
+                    continue
+                }
+                validity.push(true)
+                let arr_val = fv ?? Value { kind: .Null, start: 0, end: 0 }
+                let elements = array_elements(data, arr_val) catch { ParseError { at: pos, message } =>
+                    fail Error { source: source.clone(), line: lines[i], message }
+                }
+                for e in elements {
+                    if e.kind == .Null { vb.push_null(); count += 1; continue }
+                    if e.kind == .Int { vb.push(e.int_value.to_f64()); count += 1 }
+                    else if e.kind == .Float { vb.push(e.float_value); count += 1 }
+                    else { fail Error { source: source.clone(), line: lines[i], message: "array `${name}` expected numbers, got ${e.kind}" } }
+                }
+                offsets.push(count.to_i32())
+            }
+            let arr = vb.finish(.Float64) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: 0, message } }
+            let vals: plasma.columnar.Array = plasma.columnar.Array.F64 { array: arr }
+            finish_list(move offsets, move vals, move item_type, n, has_nulls, move validity, source)?
+        },
+        _ => {
+            let count = 0u64
+            let vb = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(64)
+            for i in 0..n {
+                let fv = find_field(data, values[i], name) catch { ParseError { at: pos, message } =>
+                    fail Error { source: source.clone(), line: lines[i], message }
+                }
+                if fv is .None || (fv ?? Value { kind: .Null, start: 0, end: 0 }).kind == .Null {
+                    validity.push(false)
+                    has_nulls = true
+                    offsets.push(offsets[offsets.len() - 1])
+                    continue
+                }
+                validity.push(true)
+                let arr_val = fv ?? Value { kind: .Null, start: 0, end: 0 }
+                let elements = array_elements(data, arr_val) catch { ParseError { at: pos, message } =>
+                    fail Error { source: source.clone(), line: lines[i], message }
+                }
+                for e in elements {
+                    if e.kind == .Null { vb.push_null(); count += 1; continue }
+                    if e.kind == .Text {
+                        let s = parse_string(data, e) catch { ParseError { at: pos, message } => fail Error { source: source.clone(), line: lines[i], message } }
+                        vb.push(std.bytes.of_str(s).view_of()) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: lines[i], message } }
+                    } else {
+                        let raw = data[e.start..e.end]
+                        vb.push(raw) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: lines[i], message } }
+                    }
+                }
+                offsets.push(count.to_i32())
+            }
+            let arr = vb.finish(.Utf8) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: 0, message } }
+            let vals: plasma.columnar.Array = plasma.columnar.Array.Offsets32 { array: arr }
+            finish_list(move offsets, move vals, move item_type, n, has_nulls, move validity, source)?
+        },
+    }
+}
+
+priv fn finish_list(move offsets: Vec<i32>, move vals: plasma.columnar.Array, move item_type: plasma.columnar.DataType, n: u64, has_nulls: bool, move validity: plasma.columnar.BitmapBuilder, source: str) -> plasma.columnar.Array fails { Error } {
+    let bits: Option<plasma.columnar.Bitmap> = if has_nulls { .Some(validity.finish()) } else { .None }
+    let item_field = plasma.columnar.Field { name: "item", data_type: item_type, nullable: true }
+    let data_type = plasma.columnar.DataType.List { field: Box.new(item_field) }
+    let arr = plasma.columnar.ListArray.new(data_type, plasma.columnar.Buffer.from_vec(move offsets), move vals, bits) catch { plasma.columnar.InvalidArray { message } =>
+        fail Error { source: source.clone(), line: 0, message }
+    }
+    .List { array: arr }
 }
