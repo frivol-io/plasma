@@ -89,8 +89,8 @@ Pipeline 3, after 2
 default). It starts `settings.workers` workers on `std.tasks`. `0`, the default, means one worker
 per core; the count never exceeds the number of morsels. `PLASMA_MAX_THREADS` caps it,
 explicit worker counts included, and an invalid value makes `run` fail with `SettingsError`.
-Each worker takes the next morsel from a shared atomic cursor, so fast workers simply take more morsels and no worker idles while work is
-left.
+Each worker takes the next morsel from a shared atomic cursor, so fast workers simply take more
+morsels and no worker idles while work is left.
 
 A job implements `MorselWork<S>`. `start` builds one state per worker, and `step` processes one
 morsel into that state. `run` returns the states, and the caller merges them: partial sums, hash
@@ -101,6 +101,35 @@ workers give the same result.
 `step` returns `Flow.Stop` to end the run early, for example when `LIMIT` is reached or a value
 fails. Other workers finish the morsel they hold and take no more. Cancelling the enclosing task
 scope stops the run the same way.
+
+### Running pipelines
+
+`execute(plan, tables, settings)` runs a `PhysicalPlan` over in-memory `Tables` and returns the
+result batches. It runs the pipelines in list order. For each one it cuts the source into units of
+at most `settings.morsel_rows` rows, and the scheduler hands one unit to a worker at a time. The
+worker pushes the unit through the pipeline's operators:
+
+- **Scan** reads the planned columns of a registered table and casts each one to the type the plan
+  gives it, so text is `Utf8View` from here on.
+- **Values** evaluates each row into a one-row batch. **Union** passes on the batches of its inputs.
+- **Filter** evaluates its condition and keeps the rows where it is true; null drops the row.
+- **Project** evaluates each expression into a new column. `evaluate(expr, batch)` handles columns,
+  literals, `NOT`, negation, arithmetic, comparisons, `AND`/`OR` with SQL's three-valued logic,
+  `IS [NOT] NULL`, `BETWEEN`, `IN`, `LIKE` and casts. `CASE` and function calls fail with a message
+  for now.
+
+The results are put back in unit order, so the rows come out in input order with any number of
+workers.
+
+A `Limit` splits the pipeline into phases. The operators before it run on all workers. Each unit
+stops after `offset + count` rows, and an atomic counter stops the run once enough rows have come
+through. The scheduler hands out units in order and every unit it hands out finishes, so the units
+that ran are always the first ones. Applying the offset and count to their rows in order therefore
+gives exactly the rows one worker would return, and later units are never read. The operators after
+the `Limit` then run as the next phase.
+
+Aggregate, sort and hash table sinks, and the sources that read them, are not wired up yet (#68,
+#69, #70). Plans that need them fail with a message that names the ticket.
 
 ### Pipeline breakers
 

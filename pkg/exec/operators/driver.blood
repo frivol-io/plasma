@@ -1,0 +1,315 @@
+namespace plasma.exec.operators
+
+pub struct Tables {
+    priv names: Vec<str>,
+    priv data: Vec<Vec<plasma.columnar.RecordBatch>>,
+}
+
+pub fn Tables.new() -> Tables {
+    Tables { names: Vec.new<str>(), data: Vec.new<Vec<plasma.columnar.RecordBatch>>() }
+}
+
+pub fn Tables.add(mut t: Tables, name: str, move batches: Vec<plasma.columnar.RecordBatch>) {
+    t.names.push(name.clone())
+    t.data.push(move batches)
+}
+
+priv fn find_table(t: Tables, name: str) -> Option<u64> {
+    for i in 0..t.names.len() {
+        if t.names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct Piece {
+    index: u64,
+    batch: plasma.columnar.RecordBatch,
+}
+
+priv struct PhaseState {
+    pieces: Vec<Piece>,
+    error: Option<str>,
+}
+
+priv struct PhaseJob {
+    units: Vec<plasma.columnar.RecordBatch>,
+    operators: Vec<Operator>,
+    needed: u64,
+    emitted: std.sync.Atomic<u64>,
+}
+
+impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
+    fn start(job: PhaseJob, worker: u64) -> PhaseState {
+        PhaseState { pieces: Vec.new<Piece>(), error: .None }
+    }
+
+    fn step(job: PhaseJob, mut state: PhaseState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let out = run_operators(job.operators, job.units[m.index], job.needed) catch {
+            Error { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        let rows = out.rows()
+        state.pieces.push(Piece { index: m.index, batch: out })
+        if job.needed != std.u64.MAX && job.emitted.fetch_add(rows, .AcqRel) + rows >= job.needed {
+            return .Stop
+        }
+        .Continue
+    }
+}
+
+pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if settings.morsel_rows == 0 {
+        fail Error { message: "morsel_rows must be above 0" }
+    }
+    let outputs = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(plan.pipelines.len())
+    let result = Vec.new<plasma.columnar.RecordBatch>()
+    for i in 0..plan.pipelines.len() {
+        let p = plan.pipelines[i]
+        let units = source_units(p, tables, outputs, settings.morsel_rows)?
+        let batches = run_pipeline(p.operators, move units, settings)?
+        match p.sink {
+            .Result => {
+                result = copy_batches(batches)?
+                outputs.push(move batches)
+            },
+            .Union { .. } => outputs.push(move batches),
+            .Aggregate { .. } => fail Error { message: "GROUP BY and aggregates can't run yet (#68)" },
+            .Sort { .. } => fail Error { message: "ORDER BY can't run yet (#70)" },
+            .HashTable { .. } => fail Error { message: "joins can't run yet (#69)" },
+        }
+    }
+    result
+}
+
+priv fn run_pipeline(operators: [Operator], move units: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let start: u64 = 0
+    let batches = move units
+    for i in 0..operators.len() {
+        if operators[i] is .Limit { count, offset } {
+            let phase = clone_operators(operators[start..i])
+            let needed = if count is .Some(c) { offset + c } else { std.u64.MAX }
+            batches = limit_rows(run_phase(move phase, move batches, needed, settings)?, count, offset)?
+            start = i + 1
+        }
+    }
+    run_phase(clone_operators(operators[start..operators.len()]), move batches, std.u64.MAX, settings)?
+}
+
+priv fn run_phase(move operators: Vec<Operator>, move units: Vec<plasma.columnar.RecordBatch>, needed: u64, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if units.len() == 0 {
+        return units
+    }
+    let count = units.len()
+    let job = PhaseJob { units, operators, needed, emitted: std.sync.Atomic.new(0u64) }
+    let unit_settings = plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }
+    let states = plasma.exec.scheduler.run(job, unit_settings, count) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let slots = Vec.with_capacity<Option<plasma.columnar.RecordBatch>>(count)
+    for _ in 0..count {
+        slots.push(.None)
+    }
+    for s in 0..states.len() {
+        if states[s].error is .Some(message) {
+            fail Error { message: message.clone() }
+        }
+        let pieces = std.mem.take(mut states[s].pieces)
+        while pieces.len() > 0 {
+            let piece = pieces.pop() catch { std.NotFound { .. } => break }
+            let Piece { index, batch } = move piece
+            slots[index] = .Some(move batch)
+        }
+    }
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(count)
+    for i in 0..count {
+        if std.mem.take(mut slots[i]) is .Some(b) {
+            out.push(b)
+        }
+    }
+    out
+}
+
+priv fn run_operators(operators: [Operator], input: plasma.columnar.RecordBatch, needed: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let batch = copy_batch(input)?
+    for op in operators {
+        batch = match op {
+            .Filter { condition } => {
+                let mask = evaluate(condition, batch)?
+                if mask is .Boolean(m) {
+                    plasma.kernels.filter_batch(batch, m.view()) catch {
+                        plasma.columnar.InvalidArray { message } => fail Error { message },
+                        plasma.columnar.InvalidBatch { message } => fail Error { message },
+                    }
+                } else {
+                    fail Error { message: "WHERE needs a boolean condition" }
+                }
+            },
+            .Project { exprs } => {
+                let fields = Vec.with_capacity<plasma.columnar.Field>(exprs.len())
+                let columns = Vec.with_capacity<plasma.columnar.Array>(exprs.len())
+                for e in exprs {
+                    let a = evaluate(e.expr, batch)?
+                    fields.push(plasma.columnar.Field { name: e.name.name.clone(), data_type: a.data_type(), nullable: e.expr.nullable() })
+                    columns.push(move a)
+                }
+                new_batch(move fields, move columns)?
+            },
+            .Limit { .. } => batch,
+            .HashProbe(_) => fail Error { message: "joins can't run yet (#69)" },
+        }
+    }
+    if batch.rows() > needed {
+        return slice_batch(batch, 0, needed)?
+    }
+    batch
+}
+
+priv fn limit_rows(move batches: Vec<plasma.columnar.RecordBatch>, count: Option<u64>, offset: u64) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    let skip = offset
+    let left = count ?? std.u64.MAX
+    for b in batches {
+        if left == 0 {
+            break
+        }
+        let n = b.rows()
+        if skip >= n {
+            skip = skip - n
+            continue
+        }
+        let take = if n - skip < left { n - skip } else { left }
+        out.push(slice_batch(b, skip, take)?)
+        left = left - take
+        skip = 0
+    }
+    out
+}
+
+priv fn source_units(p: Pipeline, tables: Tables, outputs: [Vec<plasma.columnar.RecordBatch>], morsel_rows: u64) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    match p.source {
+        .Scan { source, table, columns } => {
+            let t = find_table(tables, source) ?? fail Error { message: "table \"$source\" is not registered; register it before running the query" }
+            let units = Vec.new<plasma.columnar.RecordBatch>()
+            for b in tables.data[t] {
+                let scanned = scan_columns(b, table, columns)?
+                split_into(mut units, scanned, morsel_rows)?
+            }
+            units
+        },
+        .Values { rows } => {
+            let units = Vec.with_capacity<plasma.columnar.RecordBatch>(rows.len())
+            let none = new_batch(Vec.new<plasma.columnar.Field>(), Vec.new<plasma.columnar.Array>())?
+            for row in rows {
+                let fields = Vec.with_capacity<plasma.columnar.Field>(row.len())
+                let columns = Vec.with_capacity<plasma.columnar.Array>(row.len())
+                for c in 0..row.len() {
+                    let a = eval_rows(row[c], none, 1)?
+                    fields.push(plasma.columnar.Field { name: p.input.fields[c].name.name.clone(), data_type: a.data_type(), nullable: p.input.fields[c].nullable })
+                    columns.push(move a)
+                }
+                units.push(new_batch(move fields, move columns)?)
+            }
+            units
+        },
+        .Union { inputs } => {
+            let units = Vec.new<plasma.columnar.RecordBatch>()
+            for i in inputs {
+                for b in outputs[i] {
+                    units.push(copy_batch(b)?)
+                }
+            }
+            units
+        },
+        .Aggregated { .. } => fail Error { message: "GROUP BY and aggregates can't run yet (#68)" },
+        .Sorted { .. } => fail Error { message: "ORDER BY can't run yet (#70)" },
+        .Unmatched { .. } => fail Error { message: "joins can't run yet (#69)" },
+    }
+}
+
+priv fn scan_columns(b: plasma.columnar.RecordBatch, table: [plasma.plan.Field], columns: [u64]) -> plasma.columnar.RecordBatch fails { Error } {
+    if b.column_count() != table.len() {
+        fail Error { message: "a batch has ${b.column_count()} columns but the table has ${table.len()}" }
+    }
+    let fields = Vec.with_capacity<plasma.columnar.Field>(columns.len())
+    let out = Vec.with_capacity<plasma.columnar.Array>(columns.len())
+    for c in columns {
+        let want = table[c].data_type.to_arrow()
+        let a = b.column(c)
+        let column = if a.data_type() == want { copied(a)? } else {
+            plasma.kernels.cast(a, want) catch { plasma.kernels.CastError { message } => fail Error { message: "column ${table[c].name.name}: $message" } }
+        }
+        fields.push(plasma.columnar.Field { name: table[c].name.name.clone(), data_type: want, nullable: table[c].nullable })
+        out.push(move column)
+    }
+    if columns.len() == 0 {
+        return count_only(b.rows())?
+    }
+    new_batch(move fields, move out)?
+}
+
+priv fn count_only(n: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let b = plasma.columnar.BooleanBuilder.with_capacity(n)
+    for _ in 0..n {
+        b.push_null()
+    }
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "", data_type: .Boolean }]
+    let columns: Vec<plasma.columnar.Array> = [.Boolean(b.finish())]
+    new_batch(move fields, move columns)?
+}
+
+priv fn split_into(mut units: Vec<plasma.columnar.RecordBatch>, move b: plasma.columnar.RecordBatch, morsel_rows: u64) fails { Error } {
+    let n = b.rows()
+    if n <= morsel_rows {
+        if n > 0 {
+            units.push(move b)
+        }
+        return
+    }
+    let at: u64 = 0
+    while at < n {
+        let len = if n - at < morsel_rows { n - at } else { morsel_rows }
+        units.push(slice_batch(b, at, len)?)
+        at = at + len
+    }
+}
+
+priv fn slice_batch(b: plasma.columnar.RecordBatch, offset: u64, len: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let rows = Vec.with_capacity<u32>(len)
+    for r in offset..offset + len {
+        rows.push(r.to_u32())
+    }
+    plasma.kernels.take_batch(b, rows.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+}
+
+priv fn copy_batch(b: plasma.columnar.RecordBatch) -> plasma.columnar.RecordBatch fails { Error } {
+    slice_batch(b, 0, b.rows())?
+}
+
+priv fn copy_batches(batches: [plasma.columnar.RecordBatch]) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(batches.len())
+    for b in batches {
+        out.push(copy_batch(b)?)
+    }
+    out
+}
+
+priv fn new_batch(move fields: Vec<plasma.columnar.Field>, move columns: Vec<plasma.columnar.Array>) -> plasma.columnar.RecordBatch fails { Error } {
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns) catch {
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+}
+
+priv fn clone_operators(ops: [Operator]) -> Vec<Operator> {
+    let out = Vec.with_capacity<Operator>(ops.len())
+    for op in ops {
+        out.push(op.clone())
+    }
+    out
+}
