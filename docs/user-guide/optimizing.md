@@ -5,7 +5,7 @@ Status: the optimizer exists, but you cannot run a query with it yet. The Parque
 row groups yet either.
 :::
 
-Plasma rewrites a query before it runs. The result stays the same, but fewer rows are read. You do
+Plasma rewrites a query before it runs. The result stays the same, but fewer rows and columns are read. You do
 not have to turn anything on.
 
 ## Filters run early
@@ -29,6 +29,11 @@ Both tables are filtered before the join, so the join has fewer rows to match.
 Plasma joins tables in the order you write them. When you list tables with commas, put each table after one it
 has an equality with.
 
+## Only the columns you use are read
+
+A query on a table with 100 columns that uses three of them reads three. This also works through joins, `GROUP
+BY` and subqueries, so a `SELECT *` in a subquery costs nothing extra. `count(*)` on a table reads no columns.
+
 ## Constants are computed once
 
 `price > 10 * 2` becomes `price > 20`. Conditions that are always true disappear. If a condition can never be
@@ -38,4 +43,4 @@ true, its input is not read at all.
 
 An error such as division by zero can depend on which rows are computed. A condition that can
 fail, such as `1 / n > 0`, does not move ahead of the filters and joins below it, so it does not see rows they
-remove.
+remove. A column that nobody uses is not computed, so an error in it does not appear.
