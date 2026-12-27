@@ -1,0 +1,123 @@
+namespace plasma.kernels
+
+priv const EVERY_ORDER: [SortKey; 4] = [
+    SortKey { descending: false, nulls_first: false },
+    SortKey { descending: false, nulls_first: true },
+    SortKey { descending: true, nulls_first: false },
+    SortKey { descending: true, nulls_first: true },
+]
+
+priv fn key_order(a: Option<plasma.columnar.Int128>, b: Option<plasma.columnar.Int128>, key: SortKey) -> i64 {
+    let .Some(x) = a else {
+        return if b is .None { 0 } else if key.nulls_first { -1 } else { 1 }
+    }
+    let .Some(y) = b else { return if key.nulls_first { 1 } else { -1 } }
+    let order: i64 = if x.hi < y.hi || x.hi == y.hi && x.lo < y.lo { -1 } else if x == y { 0 } else { 1 }
+    if key.descending { -order } else { order }
+}
+
+priv fn insertion_sort(keys: [Vec<Option<plasma.columnar.Int128>>], orders: [SortKey]) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for r in 0..keys[0].len() {
+        let at = rows.len()
+        rows.push(r)
+        while at > 0 {
+            let above = rows[at - 1]
+            let o = key_order(keys[0][above], keys[0][r], orders[0])
+            if o == 0 { o = key_order(keys[1][above], keys[1][r], orders[1]) }
+            if o <= 0 { break }
+            rows[at] = above
+            at -= 1
+        }
+        rows[at] = r
+    }
+    rows
+}
+
+priv fn random_decimals(mut state: u64, n: u64) -> Vec<Option<plasma.columnar.Int128>> {
+    let edges = [NINES, "-$NINES", "0", "-1", "18446744073709551615", "18446744073709551616", "-18446744073709551616", "-18446744073709551617"]
+    let out: Vec<Option<plasma.columnar.Int128>> = []
+    for _ in 0..n {
+        out.push(match next(mut state) % 6 {
+            0 => .None,
+            1 => .Some(parse(edges[next(mut state) % edges.len()])),
+            2 => .Some(plasma.columnar.Int128 { lo: next(mut state), hi: 3 }),
+            3 => .Some(plasma.columnar.Int128 { lo: 7, hi: (next(mut state) % 1000).to_i64() - 500 }),
+            4 => .Some(plasma.columnar.Int128.from_i64((next(mut state) % 5).to_i64() - 2)),
+            _ => {
+                let v = random_value(mut state, 38)
+                .Some(to_int128(v.digits, v.negative))
+            },
+        })
+    }
+    out
+}
+
+test "decimals sort by value across all 128 bits" {
+    let sorted = ["-$NINES", "-18446744073709551617", "-18446744073709551616", "-18446744073709551615", "-256", "-1", "0", "1", "255", "256", "18446744073709551615", "18446744073709551616", "18446744073709551617", NINES]
+    let n = sorted.len()
+    let shuffled: Vec<Option<plasma.columnar.Int128>> = [.Some(parse(sorted[i * 5 % n])) for i in 0..n]
+    let a: plasma.columnar.Array = .I128(column(shuffled)?)
+    let up = sort_indices([a.clone()], [SortKey.asc()])?
+    let down = sort_indices([a], [SortKey.desc()])?
+    for i in 0..n {
+        assert up[i] * 5 % n == i
+        assert down[i] * 5 % n == n - 1 - i
+    }
+}
+
+test "decimal nulls, ties and empty input" {
+    let values: Vec<Option<plasma.columnar.Int128>> = [.Some(parse("5")), .None, .Some(parse("-5")), .Some(parse("5")), .None]
+    let a: plasma.columnar.Array = .I128(column(values)?)
+    let want: Vec<Vec<u64>> = [[2, 0, 3, 1, 4], [1, 4, 2, 0, 3], [0, 3, 2, 1, 4], [1, 4, 0, 3, 2]]
+    for i in 0..4 {
+        assert sort_indices([a.clone()], [EVERY_ORDER[i]])? == want[i]
+    }
+    let none: plasma.columnar.Array = .I128(column([])?)
+    assert sort_indices([none.clone()], [SortKey.asc()])?.len() == 0
+    assert top_n([none], [SortKey.asc()], 3)?.len() == 0
+}
+
+test "decimal sorts, top rows and merged runs agree with a simple sort" (seed: u64) {
+    let state = seed
+    let n = next(mut state) % 80
+    let values = random_decimals(mut state, n)
+    let ids: Vec<Option<i64>> = [if next(mut state) % 5 == 0 { .None } else { .Some((next(mut state) % 3).to_i64()) } for _ in 0..n]
+    let a: plasma.columnar.Array = .I128(column(values)?)
+    let b = sort_i64(ids)?
+    let wide_ids: Vec<Option<plasma.columnar.Int128>> = []
+    for i in ids { wide_ids.push(if i is .Some(v) { .Some(plasma.columnar.Int128.from_i64(v)) } else { .None }) }
+    let limit = next(mut state) % (n + 2)
+    let cuts: Vec<u64> = [0, n / 3, n / 3, n]
+    for order in EVERY_ORDER {
+        for id_order in EVERY_ORDER {
+            for id_first in [false, true] {
+                let keys = if id_first { [b.clone(), a.clone()] } else { [a.clone(), b.clone()] }
+                let orders = if id_first { [id_order, order] } else { [order, id_order] }
+                let all = sort_indices(keys, orders)?
+                let plain = if id_first { [wide_ids.clone(), values.clone()] } else { [values.clone(), wide_ids.clone()] }
+                assert all == insertion_sort(plain, orders)
+                let kept = if limit < n { limit } else { n }
+                assert top_n(keys, orders, limit)? == all[0..kept]
+                let runs: Vec<SortedRun> = []
+                for c in 0..cuts.len() - 1 {
+                    let part = [slice(k, cuts[c], cuts[c + 1] - cuts[c])? for k in keys]
+                    runs.push(if limit % 2 == 0 { sort_run(part, orders)? } else { top_n_run(part, orders, limit)? })
+                }
+                let merged = [cuts[m.run] + m.row for m in merge_runs(runs, limit)?]
+                assert merged == all[0..kept]
+            }
+        }
+    }
+}
+
+test "runs of decimals with different scales do not merge" {
+    let runs: Vec<SortedRun> = []
+    for scale in [0i8, 2] {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(1)
+        b.push(parse("100"))
+        runs.push(sort_run([.I128(b.finish(.Decimal128 { precision: 10, scale })?)], [SortKey.asc()])?)
+    }
+    let message = try { let _ = merge_runs(runs, 1)?; "merged" } catch { SortError { message } => message }
+    assert message == "sorted run 1 has different sort columns or orders than run 0"
+}
