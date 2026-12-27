@@ -1,0 +1,335 @@
+namespace plasma.kernels
+
+priv const PAR_ROWS: u64 = 1000
+
+priv struct WorkerAgg {
+    table: GroupTable,
+    accs: Vec<Accumulator>,
+}
+
+priv fn par_column(n: u64, cell: u64 -> Option<i64>) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+    for i in 0..n {
+        b.push_option(cell(i))
+    }
+    .I64(b.finish(.Int64)?)
+}
+
+priv fn par_floats(n: u64) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+    for i in 0..n {
+        if i % 11 == 0 { b.push_null() } else { b.push(((i * 3) % 17).to_f64() - 8.0) }
+    }
+    .F64(b.finish(.Float64)?)
+}
+
+priv fn par_texts(n: u64) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n)
+    for i in 0..n {
+        if i % 17 == 0 { b.push_null() } else { b.push(std.bytes.of_str("t${(i * 13) % 29}").view_of())? }
+    }
+    .Offsets32(b.finish(.Utf8)?)
+}
+
+priv fn par_keys(n: u64) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    par_column(n, { i => if i % 50 == 0 { .None } else { .Some((i % 37).to_i64()) } })?
+}
+
+priv fn par_values(n: u64) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    par_column(n, { i => if i % 13 == 0 { .None } else { .Some(((i * 7) % 101).to_i64() - 50) } })?
+}
+
+priv fn par_accumulators() -> Vec<Accumulator> fails { AggregateError } {
+    [
+        Accumulator.new(.CountStar, .Int64)?,
+        Accumulator.new(.Sum, .Int64)?,
+        Accumulator.new(.Count, .Int64)?,
+        Accumulator.new(.CountDistinct, .Int64)?,
+        Accumulator.new(.Min, .Utf8)?,
+        Accumulator.new(.Max, .Float64)?,
+        Accumulator.new(.Avg, .Float64)?,
+    ]
+}
+
+priv fn par_aggregate(offset: u64, len: u64) -> WorkerAgg fails { plasma.columnar.InvalidArray, GroupError, AggregateError } {
+    let keys = slice(par_keys(PAR_ROWS)?, offset, len)?
+    let values = slice(par_values(PAR_ROWS)?, offset, len)?
+    let texts = slice(par_texts(PAR_ROWS)?, offset, len)?
+    let floats = slice(par_floats(PAR_ROWS)?, offset, len)?
+    let types: Vec<plasma.columnar.DataType> = [.Int64]
+    let table = GroupTable.new(move types)?
+    let columns: Vec<plasma.columnar.Array> = [move keys]
+    let ids = Vec.new<u64>()
+    table.insert(columns.view_of(), mut ids)?
+    let accs = par_accumulators()?
+    let n = table.len()
+    accs[0].update_rows(ids.view_of(), n)
+    accs[1].update(ids.view_of(), n, values)?
+    accs[2].update(ids.view_of(), n, values)?
+    accs[3].update(ids.view_of(), n, values)?
+    accs[4].update(ids.view_of(), n, texts)?
+    accs[5].update(ids.view_of(), n, floats)?
+    accs[6].update(ids.view_of(), n, floats)?
+    WorkerAgg { table, accs }
+}
+
+priv fn par_cell(a: plasma.columnar.Array, i: u64) -> str {
+    if !a.is_valid(i) {
+        return "null"
+    }
+    match a {
+        .I64(x) => "${x.values()[i]}",
+        .F64(x) => "${x.values()[i]}",
+        _ => text_at(a, i),
+    }
+}
+
+priv fn par_rows(mut w: WorkerAgg, mut out: Vec<str>) fails { GroupError, AggregateError } {
+    let keys = w.table.keys()?
+    let n = w.table.len()
+    let columns = Vec.new<plasma.columnar.Array>()
+    for k in 0..w.accs.len() {
+        columns.push(w.accs[k].finish(n)?)
+    }
+    for g in 0..n {
+        let line = par_cell(keys[0], g)
+        for c in columns {
+            line.push(" ")
+            line.push(par_cell(c, g))
+        }
+        out.push(line)
+    }
+}
+
+priv fn par_merge(workers: [WorkerAgg], partitions: u64) -> Vec<str> fails { GroupError, AggregateError } requires partitions > 0 && partitions <= 0xffffffff {
+    let lines = Vec.new<str>()
+    for p in 0..partitions {
+        par_append(mut lines, par_merge_one(workers, p, partitions)?)
+    }
+    std.slice.sort(mut lines)
+    lines
+}
+
+priv fn par_append(mut out: Vec<str>, lines: Vec<str>) {
+    for l in lines {
+        out.push(l.clone())
+    }
+}
+
+priv fn par_merge_one(workers: [WorkerAgg], p: u64, partitions: u64) -> Vec<str> fails { GroupError, AggregateError } requires p < partitions && partitions <= 0xffffffff {
+    let lines = Vec.new<str>()
+    let types: Vec<plasma.columnar.DataType> = [.Int64]
+    let merged = WorkerAgg { table: GroupTable.new(move types)?, accs: par_accumulators()? }
+    let ids = Vec.new<u64>()
+    for w in workers {
+        merged.table.merge_partition(w.table, p, partitions, mut ids)?
+        let n = merged.table.len()
+        for k in 0..w.accs.len() {
+            merged.accs[k].merge(w.accs[k], ids.view_of(), n)?
+        }
+    }
+    par_rows(mut merged, mut lines)?
+    lines
+}
+
+priv fn par_try_aggregate(offset: u64, len: u64) -> Option<WorkerAgg> {
+    let w = par_aggregate(offset, len) catch {
+        plasma.columnar.InvalidArray { .. } => return .None,
+        GroupError { .. } => return .None,
+        AggregateError { .. } => return .None,
+    }
+    .Some(w)
+}
+
+priv fn par_try_merge(workers: [WorkerAgg], p: u64) -> Option<Vec<str>> {
+    let lines = par_merge_one(workers, p, 4) catch {
+        GroupError { .. } => return .None,
+        AggregateError { .. } => return .None,
+    }
+    .Some(lines)
+}
+
+priv fn par_cuts() -> Vec<u64> {
+    [0, 250, 250, 251, 700, PAR_ROWS]
+}
+
+test "partitioned merge of worker aggregates matches one table" {
+    let out = try {
+        let whole = par_aggregate(0, PAR_ROWS)?
+        let alone: Vec<WorkerAgg> = [move whole]
+        let want = par_merge(alone.view_of(), 1)?
+        let cuts = par_cuts()
+        let workers = Vec.new<WorkerAgg>()
+        for i in 0..cuts.len() - 1 {
+            workers.push(par_aggregate(cuts[i], cuts[i + 1] - cuts[i])?)
+        }
+        let three = par_merge(workers.view_of(), 3)?
+        let one = par_merge(workers.view_of(), 1)?
+        "${want.len()} ${three == want} ${one == want}"
+    } catch {
+        plasma.columnar.InvalidArray { message } => message,
+        GroupError { message } => message,
+        AggregateError { message } => message,
+    }
+    assert out == "38 true true"
+}
+
+test "every group lands in exactly one partition" {
+    let out = try {
+        let w = par_aggregate(0, PAR_ROWS)?
+        let seen = Vec.filled<u64>(w.table.len(), 0)
+        for p in 0..4u64 {
+            let types: Vec<plasma.columnar.DataType> = [.Int64]
+            let t = GroupTable.new(move types)?
+            let ids = Vec.new<u64>()
+            t.merge_partition(w.table, p, 4, mut ids)?
+            for g in 0..ids.len() {
+                if ids[g] != NOT_IN_PARTITION {
+                    seen[g] = seen[g] + 1
+                }
+            }
+        }
+        let ok = true
+        for s in seen {
+            ok = ok && s == 1
+        }
+        "$ok"
+    } catch {
+        plasma.columnar.InvalidArray { message } => message,
+        GroupError { message } => message,
+        AggregateError { message } => message,
+    }
+    assert out == "true"
+}
+
+test "merging accumulators of different functions is refused" {
+    let out = try {
+        let a = Accumulator.new(.Sum, .Int64)?
+        let b = Accumulator.new(.Min, .Int64)?
+        let ids: Vec<u64> = []
+        a.merge(b, ids.view_of(), 0)?
+        "<no error>"
+    } catch { AggregateError { message } => message }
+    assert out == "cannot merge MIN of Int64 into SUM of Int64"
+}
+
+priv fn par_sort_keys(offset: u64, len: u64) -> Vec<plasma.columnar.Array> fails { plasma.columnar.InvalidArray } {
+    let a = par_column(PAR_ROWS, { i => if i % 23 == 0 { .None } else { .Some((i % 10).to_i64()) } })?
+    [slice(a, offset, len)?, slice(par_texts(PAR_ROWS)?, offset, len)?]
+}
+
+priv fn par_global(merged: [RunRow], cuts: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(merged.len())
+    for m in merged {
+        out.push(cuts[m.run] + m.row)
+    }
+    out
+}
+
+test "merged sorted runs equal one stable sort" {
+    let out = try {
+        let orders: Vec<SortKey> = [SortKey.desc(), SortKey.asc()]
+        let all = par_sort_keys(0, PAR_ROWS)?
+        let want = sort_indices(all.view_of(), orders.view_of())?
+        let want_top = top_n(all.view_of(), orders.view_of(), 15)?
+        let cuts = par_cuts()
+        let runs = Vec.new<SortedRun>()
+        let tops = Vec.new<SortedRun>()
+        for i in 0..cuts.len() - 1 {
+            let keys = par_sort_keys(cuts[i], cuts[i + 1] - cuts[i])?
+            runs.push(sort_run(keys.view_of(), orders.view_of())?)
+            tops.push(top_n_run(keys.view_of(), orders.view_of(), 15)?)
+        }
+        let merged = par_global(merge_runs(runs.view_of(), std.u64.MAX)?.view_of(), cuts.view_of())
+        let top = par_global(merge_runs(tops.view_of(), 15)?.view_of(), cuts.view_of())
+        "${merged.len()} ${merged == want} ${top == want_top}"
+    } catch {
+        plasma.columnar.InvalidArray { message } => message,
+        SortError { message } => message,
+    }
+    assert out == "1000 true true"
+}
+
+test "runs with different sort columns are refused" {
+    let out = try {
+        let a: Vec<plasma.columnar.Array> = [nested_longs([.Some(1)])?]
+        let b: Vec<plasma.columnar.Array> = [text_column([.Some("x")])?]
+        let orders: Vec<SortKey> = [SortKey.asc()]
+        let runs: Vec<SortedRun> = [sort_run(a.view_of(), orders.view_of())?, sort_run(b.view_of(), orders.view_of())?]
+        merge_runs(runs.view_of(), 10)?
+        "<no error>"
+    } catch {
+        plasma.columnar.InvalidArray { message } => message,
+        SortError { message } => message,
+    }
+    assert out == "sorted run 1 has different sort columns or orders than run 0"
+}
+
+test "aggregates built and merged on worker threads match one table" {
+    let whole = par_try_aggregate(0, PAR_ROWS)
+    let want = Vec.new<str>()
+    if whole is .Some(w) {
+        let alone: Vec<WorkerAgg> = [w]
+        want = par_merge(alone.view_of(), 1) catch {
+            GroupError { .. } => return assert false,
+            AggregateError { .. } => return assert false,
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        let cuts = par_cuts()
+        let workers = scope {
+            std.tasks.for_n_bounded(cuts.len() - 1, 4, { i => par_try_aggregate(cuts[i], cuts[i + 1] - cuts[i]) })
+        }
+        let built = Vec.new<WorkerAgg>()
+        for i in 0..workers.len() {
+            if std.mem.take(mut workers[i]) is .Some(x) { built.push(x) }
+        }
+        assert built.len() == cuts.len() - 1
+        let parts = scope {
+            std.tasks.for_n_bounded(4, 4, { p => par_try_merge(built.view_of(), p) })
+        }
+        let lines = Vec.new<str>()
+        for part in parts {
+            if part is .Some(l) { par_append(mut lines, l) } else { assert false }
+        }
+        std.slice.sort(mut lines)
+        assert lines.len() == 38
+        assert lines == want
+    }
+}
+
+priv fn par_try_run(offset: u64, len: u64) -> Option<SortedRun> {
+    let orders: Vec<SortKey> = [SortKey.desc(), SortKey.asc()]
+    let run = try {
+        let keys = par_sort_keys(offset, len)?
+        sort_run(keys.view_of(), orders.view_of())?
+    } catch {
+        plasma.columnar.InvalidArray { .. } => return .None,
+        SortError { .. } => return .None,
+    }
+    .Some(run)
+}
+
+test "runs sorted on worker threads merge to one stable sort" {
+    let orders: Vec<SortKey> = [SortKey.desc(), SortKey.asc()]
+    let want = try {
+        let all = par_sort_keys(0, PAR_ROWS)?
+        sort_indices(all.view_of(), orders.view_of())?
+    } catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        SortError { .. } => return assert false,
+    }
+    provide { std.tasks.PoolTasks } {
+        let cuts = par_cuts()
+        let results = scope {
+            std.tasks.for_n_bounded(cuts.len() - 1, 4, { i => par_try_run(cuts[i], cuts[i + 1] - cuts[i]) })
+        }
+        let runs = Vec.new<SortedRun>()
+        for i in 0..results.len() {
+            if std.mem.take(mut results[i]) is .Some(r) { runs.push(r) }
+        }
+        assert runs.len() == cuts.len() - 1
+        let merged = merge_runs(runs.view_of(), std.u64.MAX) catch { SortError { .. } => return assert false }
+        assert par_global(merged.view_of(), cuts.view_of()) == want
+    }
+}

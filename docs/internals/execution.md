@@ -101,5 +101,21 @@ workers give the same result.
 fails. Other workers finish the morsel they hold and take no more. Cancelling the enclosing task
 scope stops the run the same way.
 
+### Pipeline breakers
+
+Aggregates and sorts collect all their input before they emit anything, so each worker keeps its
+own state while the morsels stream through, and the states are merged at the end:
+
+- **Hash aggregate.** Each worker builds its own `GroupTable` and accumulators without locks. The
+  merge is split into as many hash partitions as there are workers. Worker `p` merges partition `p`
+  of every worker's table with `GroupTable.merge_partition` and `Accumulator.merge`, so the merge
+  runs on all cores too and no group is merged twice. The output is the partitions one after another.
+- **Sort.** Workers sort each morsel into a `SortedRun`, and `merge_runs` merges the runs ordered
+  by morsel index. Equal keys then keep their input order, as with one worker. `ORDER BY ... LIMIT`
+  keeps only the top rows of each run with `top_n_run`.
+
+These kernels are described on the [kernels page](kernels.md). Tests run them on real worker
+threads and check that the result matches one worker.
+
 Blood benchmarks can't use threads yet ([#201](https://github.com/frivol-io/plasma/issues/201)),
 so scaling is measured end to end.
