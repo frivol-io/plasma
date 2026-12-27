@@ -56,7 +56,8 @@ one of the columns you read.
 Other rows that do not meet it still come back. The reader uses, in this order:
 
 1. The statistics of each column chunk, to skip row groups.
-2. The page index, to skip pages. All columns skip the same rows. A column without an offset index is
+2. Bloom filters, to skip row groups. They only help with `Equal` and `In`.
+3. The page index, to skip pages. All columns skip the same rows. A column without an offset index is
    walked page by page, and the pages it does not need are not decompressed.
 
 `Reader.counts()` tells how many row groups each step skipped, and how many data pages of the columns
@@ -75,11 +76,12 @@ When in doubt, the reader keeps the data. It does so for:
   signed integers. Those are wrong for unsigned numbers, strings and some decimals in old files;
 - bounds that the type cannot hold, a minimum above the maximum, and null counts outside the row group;
 - floats that may include NaN, if NaN meets the condition;
+- Bloom filters for zeros, 16-bit floats, decimals in BYTE_ARRAY and values the column cannot store;
 - pages, if the read includes a nested column.
 
-A damaged index is ignored if the damage shows. A page that does not have the rows the index gives it is
-an error. Otherwise the reader has to believe what the file says about its data, and it does not check
-data that it skips.
+A damaged index or Bloom filter is ignored if the damage shows. A page that does not have the rows the
+index gives it is an error. Otherwise the reader has to believe what the file says about its data, and it
+does not check data that it skips.
 
 ## Types
 

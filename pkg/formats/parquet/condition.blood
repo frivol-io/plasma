@@ -38,8 +38,9 @@ pub enum Literal {
 priv enum Check {
     /// Any row may meet it.
     Open,
-    /// The column compares like this with one of `values`.
-    Compare { column: u64, comparison: Comparison, values: Vec<Key> },
+    /// The column compares like this with one of `values`. For a Bloom filter, `hashes` has the hash of
+    /// each value, or nothing if one of them has none.
+    Compare { column: u64, comparison: Comparison, values: Vec<Key>, hashes: Vec<u64> },
     IsNull { column: u64 },
     IsNotNull { column: u64 },
     All { parts: Vec<Check> },
@@ -57,7 +58,7 @@ priv fn compile(c: Condition, metadata: FileMetadata, mut columns: Vec<CheckedCo
         .Compare { column, comparison, value } => {
             let i = checked_column(metadata, column, mut columns) ?? return .Open
             let key = literal_key(columns[i].leaf, value) ?? return .Open
-            .Compare { column: i, comparison, values: [key] }
+            compare_check(columns[i].leaf, i, comparison, [key])
         },
         .In { column, values } => {
             let i = checked_column(metadata, column, mut columns) ?? return .Open
@@ -65,13 +66,24 @@ priv fn compile(c: Condition, metadata: FileMetadata, mut columns: Vec<CheckedCo
             for value in values {
                 keys.push(literal_key(columns[i].leaf, value) ?? return .Open)
             }
-            .Compare { column: i, comparison: .Equal, values: keys }
+            compare_check(columns[i].leaf, i, .Equal, move keys)
         },
         .IsNull { column } => .IsNull { column: checked_column(metadata, column, mut columns) ?? return .Open },
         .IsNotNull { column } => .IsNotNull { column: checked_column(metadata, column, mut columns) ?? return .Open },
         .All { parts } => .All { parts: [compile(p, metadata, mut columns) for p in parts] },
         .Any { parts } => .Any { parts: [compile(p, metadata, mut columns) for p in parts] },
     }
+}
+
+priv fn compare_check(leaf: Leaf, column: u64, comparison: Comparison, move values: Vec<Key>) -> Check {
+    let hashes = Vec.with_capacity<u64>(values.len())
+    if comparison is .Equal {
+        for v in values {
+            hashes.push(filter_hash(leaf, v) ?? break)
+        }
+    }
+    if hashes.len() < values.len() { hashes.clear() }
+    .Compare { column, comparison, values, hashes }
 }
 
 priv fn checked_column(metadata: FileMetadata, name: str, mut columns: Vec<CheckedColumn>) -> Option<u64> {
@@ -85,23 +97,33 @@ priv fn checked_column(metadata: FileMetadata, name: str, mut columns: Vec<Check
 }
 
 /// Whether some row may meet the condition. `known` has one entry per checked column.
-priv fn may_match(check: Check, known: Vec<Facts>) -> bool {
+priv fn may_match(file: [u8], check: Check, known: Vec<Facts>) -> bool {
     match check {
         .Open => true,
-        .Compare { column, .. } | .IsNull { column } | .IsNotNull { column } => row_may_match(check, known[column]),
-        .All { parts } => parts.all { p => may_match(p, known) },
-        .Any { parts } => parts.any { p => may_match(p, known) },
+        .Compare { column, .. } | .IsNull { column } | .IsNotNull { column } => row_may_match(file, check, known[column]),
+        .All { parts } => parts.all { p => may_match(file, p, known) },
+        .Any { parts } => parts.any { p => may_match(file, p, known) },
     }
 }
 
 /// Like `may_match`, for a condition on a single column.
-priv fn row_may_match(check: Check, f: Facts) -> bool {
+priv fn row_may_match(file: [u8], check: Check, f: Facts) -> bool {
     match check {
-        .Compare { comparison, values, .. } => values.any { v => may_compare(comparison, v, f) },
+        .Compare { comparison, values, hashes, .. } => {
+            for i in 0..values.len() {
+                if may_compare(comparison, values[i], f) && (hashes.len() == 0 || may_contain(file, f.filter, hashes[i])) { return true }
+            }
+            false
+        },
         .IsNull { .. } => f.nulls,
         .IsNotNull { .. } => f.values,
         .Open | .All { .. } | .Any { .. } => true,
     }
+}
+
+priv fn may_contain(file: [u8], filter: Option<Span>, hash: u64) -> bool {
+    let s = filter ?? return true
+    filter_has(file[s.start..s.end], hash)
 }
 
 priv fn may_compare(comparison: Comparison, value: Key, f: Facts) -> bool {

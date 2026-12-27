@@ -1,0 +1,98 @@
+namespace plasma.formats.parquet
+
+priv const BLOCK_BYTES: u64 = 32
+priv const MAX_FILTER_HEADER_MEMORY: u64 = 1 << 10
+
+/// One odd multiplier per 32-bit word of a block, from the format.
+priv const SALT: [u32; 8] = [0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31]
+
+/// Returns where the blocks of the Bloom filter of `chunk` are, if it has one that Plasma can use.
+priv fn find_filter(file: [u8], chunk: ColumnChunk) -> Option<Span> {
+    let offset = chunk.bloom_filter ?? return .None
+    if offset < 4 || offset.to_u64() > file.len() { return .None }
+    let at = offset.to_u64()
+    let end = file.len()
+    if chunk.bloom_filter_bytes is .Some(bytes) {
+        if bytes <= 0 || bytes.to_u64() > end - at { return .None }
+        end = at + bytes.to_u64()
+    }
+    let (bytes, len) = read_filter_header(file[at..end]) catch { thrift.Error { .. } => return .None }
+    if bytes <= 0 || bytes.to_u64() % BLOCK_BYTES != 0 || bytes.to_u64() > end - at - len { return .None }
+    .Some(Span { start: at + len, end: at + len + bytes.to_u64() })
+}
+
+/// Returns the size of the filter and of its header. The size is 0 if the filter is not a split block
+/// filter of xxHash64 without compression, the only kind that the format has.
+priv fn read_filter_header(src: [u8]) -> (i32, u64) fails { thrift.Error } {
+    let r = thrift.Reader.with_limits(src, thrift.Limits { max_alloc: MAX_FILTER_HEADER_MEMORY })
+    let bytes: i32 = 0
+    let known: u64 = 0
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => bytes = r.read_i32()?,
+            2 | 3 | 4 => {
+                if r.begin_union()?.id == 1 { known += 1 }
+                r.end_union()?
+            },
+            _ => {},
+        }
+    }
+    (if known == 3 { bytes } else { 0 }, r.position())
+}
+
+priv fn filter_has(blocks: [u8], hash: u64) -> bool requires blocks.len() >= BLOCK_BYTES {
+    let block = ((hash >> 32) * (blocks.len() / BLOCK_BYTES)) >> 32
+    let low = (hash & 0xffffffff).to_u32()
+    for i in 0..8u64 {
+        let bit = std.u32.wrapping_mul(low, SALT[i]) >> 27
+        if std.bytes.load_u32_le(blocks, BLOCK_BYTES * block + 4 * i) >> bit & 1 == 0 { return false }
+    }
+    true
+}
+
+/// The hash that a Bloom filter has for `value`, or `.None` if equal values of the column can be
+/// stored in different ways or the column cannot store this one exactly.
+priv fn filter_hash(leaf: Leaf, value: Key) -> Option<u64> {
+    let plain = plain_key(leaf, value) ?? return .None
+    let h = std.hash.Xxh64.new(0)
+    h.update(plain)
+    .Some(h.finish())
+}
+
+priv fn plain_key(leaf: Leaf, value: Key) -> Option<Vec<u8>> {
+    match value {
+        .Real(v) => {
+            if v != v || v == 0.0 || leaf.logical is .Some(.Float16) { return .None }
+            if leaf.physical is .Float && v.to_f32().to_f64() != v { return .None }
+            .Some(plain_float(leaf, v))
+        },
+        .Bytes(v) => if leaf.physical is .ByteArray || v.len() == leaf.width { .Some(v.clone()) } else { .None },
+        .Exact { unscaled, scale } => {
+            let v = unscaled
+            if scale > scale_of(leaf) { return .None }
+            for _ in scale..scale_of(leaf) { v = times_ten(v) ?? return .None }
+            if leaf.physical is .FixedLenByteArray { return big_endian(v, leaf.width) }
+            if !(leaf.physical is .Int32 | .Int64) { return .None }
+            let plain = plain_word(leaf, v.lo)
+            let back = stored_key(leaf, plain) ?? return .None
+            if back is .Exact { unscaled: same, .. } && same == v { .Some(plain) } else { .None }
+        },
+    }
+}
+
+priv fn big_endian(v: plasma.columnar.Int128, width: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for i in 0..width {
+        let shift = width - 1 - i
+        out.push(if shift >= 16 {
+            if v.hi < 0 { 255 } else { 0 }
+        } else if shift >= 8 {
+            (v.hi.to_u64() >> (8 * (shift - 8))).to_u8()
+        } else {
+            (v.lo >> (8 * shift)).to_u8()
+        })
+    }
+    let back = decimal(out) catch { Error { .. } => return .None }
+    if back == v { .Some(out) } else { .None }
+}
