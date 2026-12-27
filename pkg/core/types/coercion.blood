@@ -1,0 +1,186 @@
+namespace plasma.types
+
+@derive(Copy, Eq, Show)
+pub enum CastContext {
+    Implicit,
+    Assignment,
+    Explicit,
+}
+
+/// The least permissive context in which `from` may be cast to `to`; `None` when no cast exists.
+pub fn cast_context(from: SqlType, to: SqlType) -> Option<CastContext> {
+    if from == to {
+        return .Some(.Implicit)
+    }
+    if from.is_numeric() && to.is_numeric() {
+        return .Some(numeric_cast(from, to))
+    }
+    match (from, to) {
+        (_, .Unknown) => .None,
+        (.Unknown, _) => .Some(.Implicit),
+        (.Text, _) => .Some(.Explicit),
+        (_, .Text) => .Some(.Assignment),
+        (.Boolean, _) => if to.is_integer() { .Some(.Explicit) } else { .None },
+        (_, .Boolean) => if from.is_integer() { .Some(.Explicit) } else { .None },
+        (.Date, .Timestamp { .. }) => .Some(.Implicit),
+        (.Timestamp { .. }, .Date) => .Some(.Assignment),
+        (.Timestamp { .. }, .Time { .. }) => .Some(.Assignment),
+        (.Timestamp { unit: a, timezone: x }, .Timestamp { unit: b, timezone: y }) => {
+            if x.is_some() && y.is_none() { .Some(.Assignment) } else { .Some(unit_cast(a, b)) }
+        },
+        (.Time { unit: a }, .Time { unit: b }) => .Some(unit_cast(a, b)),
+        (.Time { unit: a }, .Interval { unit: b }) => .Some(unit_cast(a, b)),
+        (.Interval { .. }, .Time { .. }) => .Some(.Assignment),
+        (.Interval { unit: a }, .Interval { unit: b }) => .Some(unit_cast(a, b)),
+        _ => .None,
+    }
+}
+
+pub fn require_cast(from: SqlType, to: SqlType, context: CastContext) fails { TypeError } {
+    let .Some(needed) = cast_context(from, to) else {
+        fail TypeError { message: "cannot cast ${from.name()} to ${to.name()}; no such cast exists, so cast through another type such as text: CAST(CAST(... AS text) AS ${to.name()})" }
+    }
+    if strictness(needed) > strictness(context) {
+        let action = if context == .Assignment { "assign" } else { "implicitly convert" }
+        fail TypeError { message: "cannot $action ${from.name()} to ${to.name()}; write CAST(... AS ${to.name()}) to convert it explicitly" }
+    }
+}
+
+pub fn common_supertype(a: SqlType, b: SqlType) -> SqlType fails { TypeError } {
+    if a == b || b is .Unknown {
+        return a.clone()
+    }
+    if a is .Unknown {
+        return b.clone()
+    }
+    if a.is_numeric() && b.is_numeric() {
+        return numeric_supertype(a, b)
+    }
+    match (a, b) {
+        (.Date, .Timestamp { .. }) => b.clone(),
+        (.Timestamp { .. }, .Date) => a.clone(),
+        (.Timestamp { unit: x, timezone: p }, .Timestamp { unit: y, timezone: q }) => .Timestamp { unit: finer(x, y), timezone: common_timezone(p, q) },
+        (.Time { unit: x }, .Time { unit: y }) => .Time { unit: finer(x, y) },
+        (.Interval { unit: x }, .Interval { unit: y }) => .Interval { unit: finer(x, y) },
+        _ => fail TypeError { message: "${a.name()} and ${b.name()} have no common type; ${cast_hint(a, b)}" },
+    }
+}
+
+/// The result type of CASE, COALESCE, UNION, VALUES and similar constructs.
+pub fn common_type(types: [SqlType]) -> SqlType fails { TypeError } {
+    if types.is_empty() {
+        fail TypeError { message: "cannot find a common type for an empty list; pass at least one type" }
+    }
+    let out: SqlType = .Unknown
+    // Integers first: a signed and unsigned pair widens, so the order would otherwise change the digits
+    // of a decimal result.
+    for t in types {
+        if t.is_integer() { out = common_supertype(out, t)? }
+    }
+    for t in types {
+        if !t.is_integer() { out = common_supertype(out, t)? }
+    }
+    if out is .Unknown { .Text } else { out }
+}
+
+/// The type both operands of `=`, `<` and other comparisons are cast to.
+pub fn comparison_type(a: SqlType, b: SqlType) -> SqlType fails { TypeError } {
+    if a != b && a.is_numeric() && b.is_numeric() && (is_approximate(a) || is_approximate(b)) {
+        return .Double
+    }
+    match (a, b) {
+        (.Unknown, .Unknown) => .Text,
+        (.Time { unit: x }, .Interval { unit: y }) => .Interval { unit: finer(x, y) },
+        (.Interval { unit: x }, .Time { unit: y }) => .Interval { unit: finer(x, y) },
+        _ => common_supertype(a, b)?,
+    }
+}
+
+priv fn numeric_cast(from: SqlType, to: SqlType) -> CastContext {
+    if to is .Double {
+        return .Implicit
+    }
+    if to is .Real {
+        return if from is .Double { .Assignment } else { .Implicit }
+    }
+    if is_approximate(from) {
+        return .Assignment
+    }
+    if to is .Decimal { spec } {
+        let .Some(source) = exact_format(from) else { return .Assignment }
+        let digits_fit = spec.precision() == 38 || source.integer_digits() <= spec.integer_digits()
+        return if source.scale() <= spec.scale() && digits_fit { .Implicit } else { .Assignment }
+    }
+    match (integer_format(from), integer_format(to)) {
+        (.Some(x), .Some(y)) => if integer_fits(x, y) { .Implicit } else { .Assignment },
+        _ => .Assignment,
+    }
+}
+
+priv fn integer_fits(from: IntegerFormat, to: IntegerFormat) -> bool {
+    if from.signed == to.signed { from.bits <= to.bits } else { to.signed && from.bits < to.bits }
+}
+
+priv fn numeric_supertype(a: SqlType, b: SqlType) -> SqlType {
+    if is_approximate(a) || is_approximate(b) {
+        return if a is .Double || b is .Double { .Double } else { .Real }
+    }
+    if integer_format(a) is .Some(x) && integer_format(b) is .Some(y) {
+        if integer_fits(x, y) {
+            return b.clone()
+        }
+        if integer_fits(y, x) {
+            return a.clone()
+        }
+        let widest = std.num.max(x.bits, y.bits)
+        if widest < 64 {
+            return if widest == 8 { .SmallInt } else if widest == 16 { .Integer } else { .BigInt }
+        }
+    }
+    match (exact_format(a), exact_format(b)) {
+        (.Some(x), .Some(y)) => {
+            let scale = std.num.max(x.scale(), y.scale())
+            .Decimal { spec: capped_decimal(std.num.max(x.integer_digits(), y.integer_digits()) + scale, scale) }
+        },
+        _ => .Double,
+    }
+}
+
+priv fn capped_decimal(precision: u64, scale: u64) -> DecimalType requires scale <= 38 && scale <= precision && precision > 0 {
+    DecimalType { precision: std.num.min(precision, 38).to_u8(), scale: scale.to_u8() }
+}
+
+priv fn common_timezone(a: Option<str>, b: Option<str>) -> Option<str> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => if x == y { .Some(x.clone()) } else { .Some("UTC") },
+        (.Some(x), .None) => .Some(x.clone()),
+        (.None, .Some(y)) => .Some(y.clone()),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn unit_cast(from: plasma.columnar.TimeUnit, to: plasma.columnar.TimeUnit) -> CastContext {
+    if fraction_digits(from) <= fraction_digits(to) { .Implicit } else { .Assignment }
+}
+
+priv fn strictness(c: CastContext) -> u64 {
+    match c {
+        .Implicit => 0,
+        .Assignment => 1,
+        .Explicit => 2,
+    }
+}
+
+priv fn cast_hint(a: SqlType, b: SqlType) -> str {
+    if !(b is .Text) && cast_context(a, b).is_some() {
+        return cast_example(a, b)
+    }
+    if !(a is .Text) && cast_context(b, a).is_some() {
+        return cast_example(b, a)
+    }
+    "cast both sides to one type, for example CAST(... AS text)"
+}
+
+priv fn cast_example(from: SqlType, to: SqlType) -> str {
+    "add an explicit cast, for example CAST(<${from.name()} value> AS ${to.name()})"
+}
