@@ -46,8 +46,8 @@ worker threads take morsels from a shared atomic cursor and push each one throug
 pipeline, so the same code runs on one core or many and balances load by itself
 (Leis et al., "Morsel-Driven Parallelism", SIGMOD 2014). There is no JIT compiler.
 
-Priority while building the proof of concept: single-core speed first, then multi-core, then
-streaming and out-of-core.
+Multi-core is the default: Plasma runs one worker per core unless the caller asks for fewer.
+The proof of concept is multi-core from the start, then adds streaming and out-of-core.
 
 (design-memory)=
 ## Streaming and spilling
