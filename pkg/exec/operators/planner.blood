@@ -11,14 +11,13 @@ priv struct Task {
 pub fn plan_pipelines(move plan: plasma.plan.Plan) -> PhysicalPlan fails { Error } {
     let drafts = draft_pipelines(move plan) catch {
         plasma.types.TypeError { message } => fail Error { message },
-        Error { message } => fail Error { message },
     }
     in_run_order(move drafts)
 }
 
 // Goes from the result down to the tables, so operators are collected last one first and pipelines get
 // their position only in `in_run_order`.
-priv fn draft_pipelines(move plan: plasma.plan.Plan) -> Vec<Pipeline> fails { Error, plasma.types.TypeError } {
+priv fn draft_pipelines(move plan: plasma.plan.Plan) -> Vec<Pipeline> fails { plasma.types.TypeError } {
     let drafts: Vec<Pipeline> = []
     let root = open_pipeline(mut drafts, .Result)
     let tasks: Vec<Task> = [Task { node: move plan, pipeline: root, first: .None }]
@@ -77,10 +76,11 @@ priv fn draft_pipelines(move plan: plasma.plan.Plan) -> Vec<Pipeline> fails { Er
     drafts
 }
 
-priv fn add_join(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, move left: plasma.plan.Plan, move right: plasma.plan.Plan, move output: plasma.plan.Schema) fails { Error, plasma.types.TypeError } {
+priv fn add_join(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, move left: plasma.plan.Plan, move right: plasma.plan.Plan, move output: plasma.plan.Schema) fails { plasma.types.TypeError } {
     let JoinCondition { left: left_keys, right: right_keys, leftover } = split_condition(move condition, left.schema().len())?
     if left_keys.is_empty() {
-        fail Error { message: "Plasma cannot run a ${kind.name()} join whose condition has no equality between the two sides; add one, such as a.id = b.id. To compare every pair of rows, give both sides a column with the same constant and join on that" }
+        add_nested_loop(mut drafts, mut tasks, at, kind, move leftover, move left, move right, move output)?
+        return
     }
     let build_left = kind == .Right
     let (probe_keys, build_keys) = if build_left { (move right_keys, move left_keys) } else { (move left_keys, move right_keys) }
@@ -99,6 +99,20 @@ priv fn add_join(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind:
     drafts[probe].depends_on.push(build)
     tasks.push(Task { node: move build_side, pipeline: build, first: .None })
     tasks.push(Task { node: move probe_side, pipeline: probe, first: .None })
+}
+
+// Unlike a full hash join, this needs no pipeline for the kept rows without a match: the driver sends them
+// through the operators above once every row has been compared.
+priv fn add_nested_loop(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, move left: plasma.plan.Plan, move right: plasma.plan.Plan, move output: plasma.plan.Schema) fails { plasma.types.TypeError } {
+    let width = left.schema().len()
+    let build_left = kind == .Right
+    let (row_condition, rest) = split_row_condition(move condition, width, build_left)?
+    let (probe_side, build_side) = if build_left { (move right, move left) } else { (move left, move right) }
+    let build = open_pipeline(mut drafts, .KeepRows)
+    drafts[at].operators.push(.NestedLoop(NestedLoop { build, kind, row_condition, condition: rest, output }))
+    drafts[at].depends_on.push(build)
+    tasks.push(Task { node: move build_side, pipeline: build, first: .None })
+    tasks.push(Task { node: move probe_side, pipeline: at, first: .None })
 }
 
 priv fn open_pipeline(mut drafts: Vec<Pipeline>, move sink: Sink) -> u64 {
@@ -162,6 +176,10 @@ priv fn renumbered(move p: Pipeline, positions: [u64]) -> Pipeline {
             .HashProbe(probe) => {
                 let Probe { build, kind, keys, leftover, output } = move probe
                 Operator.HashProbe(Probe { build: positions[build], kind, keys, leftover, output })
+            },
+            .NestedLoop(spec) => {
+                let NestedLoop { build, kind, row_condition, condition, output } = move spec
+                Operator.NestedLoop(NestedLoop { build: positions[build], kind, row_condition, condition, output })
             },
             other => move other,
         })

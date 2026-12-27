@@ -8,7 +8,7 @@ rows and no driver that runs a pipeline.
 
 `plan_pipelines(plan)` (`pkg/exec/operators`) returns a `PhysicalPlan`. Each `Pipeline` has a source, a list of
 operators and a sink, and rows go through it without waiting for the rest. A sink that needs all rows
-before another pipeline can go on is a breaker: a hash table, an aggregate or a sort.
+before another pipeline can go on is a breaker: a hash table, kept rows, an aggregate or a sort.
 
 | Logical node | Physical plan |
 |---|---|
@@ -17,7 +17,7 @@ before another pipeline can go on is a breaker: a hash table, an aggregate or a 
 | `Aggregate` | an `Aggregate` sink, and an `Aggregated` source in the next pipeline |
 | `Sort` | a `Sort` sink, and a `Sorted` source in the next pipeline |
 | `Union` | a pipeline per input, which pass their rows to one with a `Union` source |
-| `Join` | a `HashTable` sink for one side and a `HashProbe` operator for the other |
+| `Join` | a `HashTable` sink for one side and a `HashProbe` operator for the other, or without an equality `KeepRows` and `NestedLoop` |
 
 - **Limit.** The operator stops its pipeline once it has enough rows. That includes the inputs of a union
   that feeds it.
@@ -51,8 +51,12 @@ The choice does not depend on the size of the tables. Left columns always come b
 A full join needs a pipeline of its own for the right rows without a match (`Unmatched`). It runs after
 the lookups, and a union combines the two.
 
-A join without any key, such as a cross join or `ON a.x < b.x`, is refused with an error, because no
-operator for it is planned yet.
+A join without any key, such as a cross join or `ON a.x < b.x`, compares every pair of rows. A `KeepRows`
+sink holds the side that would be in the hash table, and a `NestedLoop` operator compares each row of the
+other side with all of it. The parts at the start of the condition that do not read the kept side become
+`row_condition`, which is computed once per row. If it is not true, the row is compared with nothing, so
+`ON FALSE` costs no comparisons. Later parts stay in `condition`, because an earlier part can guard them against
+an error.
 
 ### Run order
 
@@ -164,6 +168,23 @@ When the condition has a `leftover`, it runs on those pairs, and only pairs wher
 
 A key with `nulls_equal` (`IS NOT DISTINCT FROM`) matches null to null; with `=` a row with a null
 key matches nothing.
+
+A **KeepRows** sink puts its rows side by side in one batch, at most 2^32 rows.
+
+A **NestedLoop** operator makes at most `morsel_rows` pairs at a time and evaluates the condition on them. Each
+batch of results goes through the operators above it into the sink before the next pairs are made. The pairs
+of a unit are therefore never in memory together, also with several nested loops above each other.
+
+- Units are cut to about 1,048,576 pairs each, but into no more than about 4,096 units on top of those the
+  source gave. That gives all workers something to do when a few rows meet many, and it limits how long
+  a `LIMIT`, an error or a cancelled scope waits for the other workers.
+- A unit stops as soon as it has the rows that a `LIMIT` needs. A row of a semi or anti join stops at the
+  end of the pairs that hold its first match.
+- For `Full`, the kept rows without a match go through the operators above once all units are done. They
+  need no pipeline of their own.
+
+What the pairs become can still be large: a result, a full sort, a hash table and the inputs of a union
+are held in memory. A sort with `first` keeps at most about twice that many rows per unit.
 
 ### Pipeline breakers
 

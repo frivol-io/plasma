@@ -101,7 +101,7 @@ the condition only decides what matches.
 
 `FROM a, b WHERE a.x = b.x` therefore becomes a join on `a.x = b.x`, and each equality ends up in the lowest
 join that has both sides. The order of the tables does not change. `FROM a, b, c WHERE a.x = c.x AND b.y = c.y`
-still joins `a` and `b` without a condition, which the physical planner refuses.
+still joins `a` and `b` without a condition, which compares every row of `a` with every row of `b`.
 
 ### Conditions that can raise an error
 
