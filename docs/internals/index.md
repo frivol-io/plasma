@@ -10,6 +10,7 @@ design
 columnar
 kernels
 execution
+interop
 expressions
 binder
 logical-plan

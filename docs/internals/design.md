@@ -67,6 +67,10 @@ supported Python version. Data crosses as Arrow C Data Interface, the GIL is rel
 engine runs, and Blood traps become Python exceptions. The same C API will serve ADBC, R, Node and
 Java bindings. Tier-1 platforms: Linux x86_64 and arm64, macOS arm64.
 
+For now, data is copied at the boundary and every C API call is self-contained, because Blood can't
+yet lend its memory to C ([#179](https://github.com/frivol-io/plasma/issues/179)) or keep values
+between calls ([#222](https://github.com/frivol-io/plasma/issues/222)). See [interop](interop.md).
+
 (design-sql)=
 ## SQL dialect
 

@@ -1,0 +1,507 @@
+namespace plasma.capi
+
+extern service Heap {
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn free(p: u64) = "free"
+}
+
+pub struct CDataError {
+    message: str,
+}
+
+pub const SCHEMA_BYTES: u64 = 72
+pub const ARRAY_BYTES: u64 = 80
+
+priv const FLAG_NULLABLE: u64 = 2
+
+priv const S_FORMAT: u64 = 0
+priv const S_NAME: u64 = 1
+priv const S_METADATA: u64 = 2
+priv const S_FLAGS: u64 = 3
+priv const S_N_CHILDREN: u64 = 4
+priv const S_CHILDREN: u64 = 5
+priv const S_DICTIONARY: u64 = 6
+priv const S_RELEASE: u64 = 7
+priv const S_PRIVATE: u64 = 8
+
+priv const A_LENGTH: u64 = 0
+priv const A_NULL_COUNT: u64 = 1
+priv const A_OFFSET: u64 = 2
+priv const A_N_BUFFERS: u64 = 3
+priv const A_N_CHILDREN: u64 = 4
+priv const A_BUFFERS: u64 = 5
+priv const A_CHILDREN: u64 = 6
+priv const A_DICTIONARY: u64 = 7
+priv const A_RELEASE: u64 = 8
+priv const A_PRIVATE: u64 = 9
+
+@derive(Copy)
+pub struct Callbacks {
+    release_schema: u64,
+    release_array: u64,
+}
+
+pub fn format_of(t: plasma.columnar.DataType) -> str fails { CDataError } {
+    match t {
+        .Boolean => "b",
+        .Int8 => "c",
+        .Int16 => "s",
+        .Int32 => "i",
+        .Int64 => "l",
+        .UInt8 => "C",
+        .UInt16 => "S",
+        .UInt32 => "I",
+        .UInt64 => "L",
+        .Float32 => "f",
+        .Float64 => "g",
+        .Date32 => "tdD",
+        .Date64 => "tdm",
+        .Time32 { unit } => "tt${unit_code(unit)}",
+        .Time64 { unit } => "tt${unit_code(unit)}",
+        .Timestamp { unit, timezone } => "ts${unit_code(unit)}:${timezone ?? ""}",
+        .Duration { unit } => "tD${unit_code(unit)}",
+        .Utf8 => "u",
+        .LargeUtf8 => "U",
+        .Binary => "z",
+        .LargeBinary => "Z",
+        .Utf8View => "vu",
+        .BinaryView => "vz",
+        .Decimal128 { .. } => fail CDataError { message: "exporting Decimal128 is not supported yet" },
+    }
+}
+
+pub fn type_of(format: str) -> plasma.columnar.DataType fails { CDataError } {
+    match format {
+        "b" => .Boolean,
+        "c" => .Int8,
+        "s" => .Int16,
+        "i" => .Int32,
+        "l" => .Int64,
+        "C" => .UInt8,
+        "S" => .UInt16,
+        "I" => .UInt32,
+        "L" => .UInt64,
+        "f" => .Float32,
+        "g" => .Float64,
+        "tdD" => .Date32,
+        "tdm" => .Date64,
+        "tts" => .Time32 { unit: .Second },
+        "ttm" => .Time32 { unit: .Millisecond },
+        "ttu" => .Time64 { unit: .Microsecond },
+        "ttn" => .Time64 { unit: .Nanosecond },
+        "tDs" => .Duration { unit: .Second },
+        "tDm" => .Duration { unit: .Millisecond },
+        "tDu" => .Duration { unit: .Microsecond },
+        "tDn" => .Duration { unit: .Nanosecond },
+        "u" => .Utf8,
+        "U" => .LargeUtf8,
+        "z" => .Binary,
+        "Z" => .LargeBinary,
+        "vu" => .Utf8View,
+        "vz" => .BinaryView,
+        _ => timestamp_of(format)?,
+    }
+}
+
+priv fn timestamp_of(format: str) -> plasma.columnar.DataType fails { CDataError } {
+    if format.len() >= 4 && format.byte(0) == 116 && format.byte(1) == 115 && format.byte(3) == 58 {
+        let unit = unit_of(format.byte(2)) ?? fail unsupported_format(format)
+        let tz = text_range(format, 4, format.len())
+        return .Timestamp { unit, timezone: if tz.len() == 0 { .None } else { .Some(tz) } }
+    }
+    fail unsupported_format(format)
+}
+
+priv fn unsupported_format(format: str) -> CDataError {
+    CDataError { message: "Arrow format '${format}' is not supported yet" }
+}
+
+priv fn unit_code(u: plasma.columnar.TimeUnit) -> str {
+    match u {
+        .Second => "s",
+        .Millisecond => "m",
+        .Microsecond => "u",
+        .Nanosecond => "n",
+    }
+}
+
+priv fn unit_of(b: u8) -> Option<plasma.columnar.TimeUnit> {
+    match b {
+        115 => .Some(.Second),
+        109 => .Some(.Millisecond),
+        117 => .Some(.Microsecond),
+        110 => .Some(.Nanosecond),
+        _ => .None,
+    }
+}
+
+priv fn text_range(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to {
+        std.text.push_byte(mut out, s.byte(i) & 127)
+    }
+    out
+}
+
+priv fn put(addr: u64, slot: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(addr).write_at(slot, v)
+}
+
+priv fn get(addr: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(addr).read_at(slot)
+}
+
+priv fn alloc(n: u64) -> u64 needs { Heap } {
+    Heap.malloc(if n == 0 { 8 } else { n })
+}
+
+priv fn copy_out(bytes: [u8]) -> u64 needs { std.Unsafe, Heap } {
+    let p = alloc(bytes.len())
+    let out = std.ffi.MutPtr.from_raw<u8>(p)
+    for i in 0..bytes.len() {
+        out.write_at(i, bytes[i])
+    }
+    p
+}
+
+priv fn copy_values_out<T: Copy>(values: [T], width: u64) -> u64 needs { std.Unsafe, Heap } {
+    let p = alloc(values.len() * width)
+    let out = std.ffi.MutPtr.from_raw<T>(p)
+    for i in 0..values.len() {
+        out.write_at(i, values[i].clone())
+    }
+    p
+}
+
+priv fn copy_in(addr: u64, from: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let src = std.ffi.Ptr.from_raw<u8>(addr)
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(src.read_at(from + i))
+    }
+    out
+}
+
+priv fn c_string(s: str) -> u64 needs { std.Unsafe, Heap } {
+    let p = alloc(s.len() + 1)
+    let out = std.ffi.MutPtr.from_raw<u8>(p)
+    for i in 0..s.len() {
+        out.write_at(i, s.byte(i))
+    }
+    out.write_at(s.len(), 0)
+    p
+}
+
+priv fn read_c_string(addr: u64) -> str needs { std.Unsafe } {
+    if addr == 0 {
+        return ""
+    }
+    let src = std.ffi.Ptr.from_raw<u8>(addr)
+    let bytes = Vec.new<u8>()
+    let i = 0u64
+    loop {
+        let b = src.read_at(i)
+        if b == 0 {
+            break
+        }
+        bytes.push(b)
+        i = i + 1
+    }
+    let out = ""
+    std.text.push_utf8(mut out, bytes.view_of()) catch { std.Malformed { .. } => return "" }
+    out
+}
+
+pub fn export_field(name: str, t: plasma.columnar.DataType, nullable: bool, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
+    let format = format_of(t)?
+    write_schema(out, format, name, if nullable { FLAG_NULLABLE } else { 0 }, 0, 0, cb)
+}
+
+pub fn export_batch_schema(schema: plasma.columnar.Schema, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
+    let n = schema.len()
+    let children = alloc(8 * n)
+    for i in 0..n {
+        let f = schema.fields[i]
+        let child = alloc(SCHEMA_BYTES)
+        put(children, i, child)
+        export_field(f.name, f.data_type, f.nullable, child, cb)?
+    }
+    write_schema(out, "+s", "", 0, n, children, cb)
+}
+
+priv fn write_schema(out: u64, format: str, name: str, flags: u64, n_children: u64, children: u64, cb: Callbacks) needs { std.Unsafe, Heap } {
+    put(out, S_FORMAT, c_string(format))
+    put(out, S_NAME, c_string(name))
+    put(out, S_METADATA, 0)
+    put(out, S_FLAGS, flags)
+    put(out, S_N_CHILDREN, n_children)
+    put(out, S_CHILDREN, children)
+    put(out, S_DICTIONARY, 0)
+    put(out, S_RELEASE, cb.release_schema)
+    put(out, S_PRIVATE, 0)
+}
+
+pub fn export_array(a: plasma.columnar.Array, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
+    let buffers = Vec.new<u64>()
+    match a {
+        .Boolean(x) => {
+            let v = x.view()
+            buffers.push(validity_out(v.validity, v.len()))
+            buffers.push(bits_out(v.values))
+        },
+        .I8(x) => primitive_out(x, 1, mut buffers),
+        .I16(x) => primitive_out(x, 2, mut buffers),
+        .I32(x) => primitive_out(x, 4, mut buffers),
+        .I64(x) => primitive_out(x, 8, mut buffers),
+        .U8(x) => primitive_out(x, 1, mut buffers),
+        .U16(x) => primitive_out(x, 2, mut buffers),
+        .U32(x) => primitive_out(x, 4, mut buffers),
+        .U64(x) => primitive_out(x, 8, mut buffers),
+        .F32(x) => primitive_out(x, 4, mut buffers),
+        .F64(x) => primitive_out(x, 8, mut buffers),
+        .I128(_) => fail CDataError { message: "exporting Decimal128 is not supported yet" },
+        .Offsets32(x) => {
+            buffers.push(validity_out(x.validity(), x.len()))
+            buffers.push(copy_values_out(x.offsets(), 4))
+            buffers.push(copy_out(x.data()))
+        },
+        .Offsets64(x) => {
+            buffers.push(validity_out(x.validity(), x.len()))
+            buffers.push(copy_values_out(x.offsets(), 8))
+            buffers.push(copy_out(x.data()))
+        },
+        .Views(x) => {
+            buffers.push(validity_out(x.validity(), x.len()))
+            buffers.push(copy_out(x.views()))
+            let sizes = Vec.with_capacity<i64>(x.buffer_count())
+            for i in 0..x.buffer_count() {
+                buffers.push(copy_out(x.buffer(i)))
+                sizes.push(x.buffer(i).len().to_i64())
+            }
+            buffers.push(copy_values_out(sizes.view_of(), 8))
+        },
+    }
+    write_array(out, a.len(), a.null_count(), buffers.view_of(), 0, 0, cb)
+}
+
+pub fn export_batch(b: plasma.columnar.RecordBatch, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
+    let n = b.column_count()
+    let children = alloc(8 * n)
+    for i in 0..n {
+        let child = alloc(ARRAY_BYTES)
+        put(children, i, child)
+        export_array(b.column(i), child, cb)?
+    }
+    let no_validity: Vec<u64> = [0]
+    write_array(out, b.rows(), 0, no_validity.view_of(), n, children, cb)
+}
+
+priv fn write_array(out: u64, length: u64, null_count: u64, buffers: [u64], n_children: u64, children: u64, cb: Callbacks) needs { std.Unsafe, Heap } {
+    let table = alloc(8 * buffers.len())
+    for i in 0..buffers.len() {
+        put(table, i, buffers[i])
+    }
+    put(out, A_LENGTH, length)
+    put(out, A_NULL_COUNT, null_count)
+    put(out, A_OFFSET, 0)
+    put(out, A_N_BUFFERS, buffers.len())
+    put(out, A_N_CHILDREN, n_children)
+    put(out, A_BUFFERS, table)
+    put(out, A_CHILDREN, children)
+    put(out, A_DICTIONARY, 0)
+    put(out, A_RELEASE, cb.release_array)
+    put(out, A_PRIVATE, 0)
+}
+
+priv fn primitive_out<T: plasma.columnar.Native + Copy>(a: plasma.columnar.PrimitiveArray<T>, width: u64, mut buffers: Vec<u64>) needs { std.Unsafe, Heap } {
+    buffers.push(validity_out(a.validity(), a.len()))
+    buffers.push(copy_values_out(a.values(), width))
+}
+
+priv fn validity_out(v: Option<plasma.columnar.BitmapView>, len: u64) -> u64 needs { std.Unsafe, Heap } {
+    if v is .Some(bits) {
+        if bits.count_unset() > 0 {
+            return bits_out(bits)
+        }
+    }
+    0
+}
+
+priv fn bits_out(bits: plasma.columnar.BitmapView) -> u64 needs { std.Unsafe, Heap } {
+    let bytes = Vec.filled<u8>(plasma.columnar.byte_len(bits.len), 0)
+    for i in 0..bits.len {
+        if bits.get(i) {
+            bytes[i / 8] = bytes[i / 8] | (1u8 << (i % 8).to_u8())
+        }
+    }
+    copy_out(bytes.view_of())
+}
+
+pub fn release_schema(s: u64) needs { std.Unsafe, Heap } {
+    if s == 0 || get(s, S_RELEASE) == 0 {
+        return
+    }
+    Heap.free(get(s, S_FORMAT))
+    Heap.free(get(s, S_NAME))
+    let children = get(s, S_CHILDREN)
+    for i in 0..get(s, S_N_CHILDREN) {
+        let child = get(children, i)
+        release_schema(child)
+        Heap.free(child)
+    }
+    if children != 0 {
+        Heap.free(children)
+    }
+    put(s, S_RELEASE, 0)
+}
+
+pub fn release_array(a: u64) needs { std.Unsafe, Heap } {
+    if a == 0 || get(a, A_RELEASE) == 0 {
+        return
+    }
+    let buffers = get(a, A_BUFFERS)
+    for i in 0..get(a, A_N_BUFFERS) {
+        let b = get(buffers, i)
+        if b != 0 {
+            Heap.free(b)
+        }
+    }
+    Heap.free(buffers)
+    let children = get(a, A_CHILDREN)
+    for i in 0..get(a, A_N_CHILDREN) {
+        let child = get(children, i)
+        release_array(child)
+        Heap.free(child)
+    }
+    if children != 0 {
+        Heap.free(children)
+    }
+    put(a, A_RELEASE, 0)
+}
+
+pub struct ImportedField {
+    name: str,
+    data_type: plasma.columnar.DataType,
+    nullable: bool,
+}
+
+pub fn import_field(s: u64) -> ImportedField needs { std.Unsafe } fails { CDataError } {
+    let format = read_c_string(get(s, S_FORMAT))
+    ImportedField {
+        name: read_c_string(get(s, S_NAME)),
+        data_type: type_of(format)?,
+        nullable: (get(s, S_FLAGS) & FLAG_NULLABLE) != 0,
+    }
+}
+
+pub fn is_batch(s: u64) -> bool needs { std.Unsafe } {
+    read_c_string(get(s, S_FORMAT)) == "+s"
+}
+
+pub fn import_batch(s: u64, a: u64) -> plasma.columnar.RecordBatch needs { std.Unsafe } fails { CDataError } {
+    if !is_batch(s) {
+        fail CDataError { message: "expected a struct array for a record batch, got format '${read_c_string(get(s, S_FORMAT))}'" }
+    }
+    if get(a, A_NULL_COUNT) != 0 {
+        fail CDataError { message: "record batch rows cannot be null" }
+    }
+    let n = get(s, S_N_CHILDREN)
+    let fields = Vec.with_capacity<plasma.columnar.Field>(n)
+    let columns = Vec.with_capacity<plasma.columnar.Array>(n)
+    let offset = get(a, A_OFFSET)
+    let length = get(a, A_LENGTH)
+    for i in 0..n {
+        let cs = get(get(s, S_CHILDREN), i)
+        let ca = get(get(a, A_CHILDREN), i)
+        let f = import_field(cs)?
+        columns.push(import_slice(f.data_type, ca, offset + get(ca, A_OFFSET), length)?)
+        fields.push(plasma.columnar.Field { name: f.name, data_type: f.data_type, nullable: f.nullable })
+    }
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns) catch {
+        plasma.columnar.InvalidBatch { message } => fail CDataError { message },
+    }
+}
+
+pub fn import_array(s: u64, a: u64) -> plasma.columnar.Array needs { std.Unsafe } fails { CDataError } {
+    let f = import_field(s)?
+    import_slice(f.data_type, a, get(a, A_OFFSET), get(a, A_LENGTH))?
+}
+
+priv fn import_slice(t: plasma.columnar.DataType, a: u64, offset: u64, length: u64) -> plasma.columnar.Array needs { std.Unsafe } fails { CDataError } {
+    let buffers = get(a, A_BUFFERS)
+    let validity = bits_in(get(buffers, 0), offset, length, get(a, A_NULL_COUNT) != 0)
+    let data = if get(a, A_N_BUFFERS) > 1 { get(buffers, 1) } else { 0 }
+    try {
+        match t {
+            .Boolean => {
+                let values = bits_in(data, offset, length, true) ?? plasma.columnar.Bitmap.filled(length, false)
+                .Boolean(plasma.columnar.BooleanArray.new(move values, move validity)?)
+            },
+            .Int8 => .I8(values_in<i8>(t, data, offset, length, move validity)?),
+            .Int16 => .I16(values_in<i16>(t, data, offset, length, move validity)?),
+            .Int32 | .Date32 | .Time32 { .. } => .I32(values_in<i32>(t, data, offset, length, move validity)?),
+            .Int64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => .I64(values_in<i64>(t, data, offset, length, move validity)?),
+            .UInt8 => .U8(values_in<u8>(t, data, offset, length, move validity)?),
+            .UInt16 => .U16(values_in<u16>(t, data, offset, length, move validity)?),
+            .UInt32 => .U32(values_in<u32>(t, data, offset, length, move validity)?),
+            .UInt64 => .U64(values_in<u64>(t, data, offset, length, move validity)?),
+            .Float32 => .F32(values_in<f32>(t, data, offset, length, move validity)?),
+            .Float64 => .F64(values_in<f64>(t, data, offset, length, move validity)?),
+            .Utf8 | .Binary => .Offsets32(offsets_in<i32>(t, data, get(buffers, 2), offset, length, move validity)?),
+            .LargeUtf8 | .LargeBinary => .Offsets64(offsets_in<i64>(t, data, get(buffers, 2), offset, length, move validity)?),
+            .Utf8View | .BinaryView => .Views(views_in(t, a, offset, length, move validity)?),
+            .Decimal128 { .. } => fail CDataError { message: "importing Decimal128 is not supported yet" },
+        }
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail CDataError { message },
+        CDataError { message } => fail CDataError { message },
+    }
+}
+
+priv fn bits_in(addr: u64, offset: u64, length: u64, present: bool) -> Option<plasma.columnar.Bitmap> needs { std.Unsafe } {
+    if addr == 0 || !present {
+        return .None
+    }
+    let src = std.ffi.Ptr.from_raw<u8>(addr)
+    let b = plasma.columnar.BitmapBuilder.with_capacity(length)
+    for i in 0..length {
+        let bit = offset + i
+        b.push((src.read_at(bit / 8) >> (bit % 8).to_u8()) & 1 == 1)
+    }
+    .Some(b.finish())
+}
+
+priv fn values_in<T: plasma.columnar.Native + Copy>(t: plasma.columnar.DataType, addr: u64, offset: u64, length: u64, move validity: Option<plasma.columnar.Bitmap>) -> plasma.columnar.PrimitiveArray<T> needs { std.Unsafe } fails { plasma.columnar.InvalidArray } {
+    let src = std.ffi.Ptr.from_raw<T>(addr)
+    let values = Vec.with_capacity<T>(length)
+    for i in 0..length {
+        values.push(src.read_at(offset + i))
+    }
+    plasma.columnar.PrimitiveArray.new(t.clone(), plasma.columnar.Buffer.from_vec(move values), move validity)?
+}
+
+priv fn offsets_in<O: plasma.columnar.Offset + Copy>(t: plasma.columnar.DataType, offsets: u64, data: u64, offset: u64, length: u64, move validity: Option<plasma.columnar.Bitmap>) -> plasma.columnar.VarBinaryArray<O> needs { std.Unsafe } fails { plasma.columnar.InvalidArray } {
+    let src = std.ffi.Ptr.from_raw<O>(offsets)
+    let base = plasma.columnar.Offset.to_index<O>(src.read_at(offset))
+    let rebased = Vec.with_capacity<O>(length + 1)
+    for i in 0..length + 1 {
+        let o = plasma.columnar.Offset.to_index<O>(src.read_at(offset + i)) - base
+        rebased.push(plasma.columnar.Offset.from_index<O>(o) ?? plasma.columnar.Offset.zero<O>())
+    }
+    let end = plasma.columnar.Offset.to_index<O>(src.read_at(offset + length))
+    let bytes = copy_in(data, base, end - base)
+    plasma.columnar.VarBinaryArray.new(t.clone(), plasma.columnar.Buffer.from_vec(move rebased), plasma.columnar.Buffer.from_vec(move bytes), move validity)?
+}
+
+priv fn views_in(t: plasma.columnar.DataType, a: u64, offset: u64, length: u64, move validity: Option<plasma.columnar.Bitmap>) -> plasma.columnar.ViewArray needs { std.Unsafe } fails { plasma.columnar.InvalidArray } {
+    let buffers = get(a, A_BUFFERS)
+    let n_buffers = get(a, A_N_BUFFERS)
+    let views = copy_in(get(buffers, 1), 16 * offset, 16 * length)
+    let variadic = if n_buffers >= 3 { n_buffers - 3 } else { 0 }
+    let sizes = std.ffi.Ptr.from_raw<i64>(get(buffers, n_buffers - 1))
+    let data = Vec.with_capacity<plasma.columnar.Buffer<u8>>(variadic)
+    for i in 0..variadic {
+        data.push(plasma.columnar.Buffer.from_vec(copy_in(get(buffers, 2 + i), 0, sizes.read_at(i).to_u64())))
+    }
+    plasma.columnar.ViewArray.new(t.clone(), plasma.columnar.Buffer.from_vec(move views), move data, move validity)?
+}
