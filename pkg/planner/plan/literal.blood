@@ -1,0 +1,395 @@
+namespace plasma.plan
+
+priv const MAX_DIGITS: u64 = 38
+
+pub enum Value {
+    Null,
+    Boolean(bool),
+    /// An integer, or a decimal without its point: `1.50` is 150 with scale 2 in the type.
+    Exact(plasma.columnar.Int128),
+    Real(f32),
+    Double(f64),
+    Text(str),
+    Bytea(Vec<u8>),
+    /// Days since 1970-01-01.
+    Date(i32),
+    /// Since midnight, in the type's unit.
+    Time(i64),
+    /// Since 1970-01-01 00:00:00, in UTC if the type has a time zone, in the type's unit.
+    Timestamp(i64),
+    Interval(i64),
+}
+
+pub struct Literal {
+    priv value: Value,
+    priv data_type: plasma.types.SqlType,
+}
+
+pub fn Literal.value(l: Literal) -> view Value {
+    l.value
+}
+
+pub fn Literal.data_type(l: Literal) -> view plasma.types.SqlType {
+    l.data_type
+}
+
+/// A bare `NULL` has type `Unknown`.
+pub fn Literal.null(data_type: plasma.types.SqlType) -> Literal {
+    Literal { value: .Null, data_type: data_type.clone() }
+}
+
+pub fn Literal.boolean(v: bool) -> Literal {
+    Literal { value: .Boolean(v), data_type: .Boolean }
+}
+
+/// A quoted string whose type comes from its context, as in `'2024-01-31'`.
+pub fn Literal.quoted(v: str) -> Literal {
+    Literal { value: .Text(v.clone()), data_type: .Unknown }
+}
+
+pub fn Literal.text(v: str) -> Literal {
+    Literal { value: .Text(v.clone()), data_type: .Text }
+}
+
+pub fn Literal.bytea(v: [u8]) -> Literal {
+    Literal { value: .Bytea(v.to_vec()), data_type: .Bytea }
+}
+
+pub fn Literal.real(v: f32) -> Literal {
+    Literal { value: .Real(v), data_type: .Real }
+}
+
+pub fn Literal.double(v: f64) -> Literal {
+    Literal { value: .Double(v), data_type: .Double }
+}
+
+pub fn Literal.date(days: i32) -> Literal {
+    Literal { value: .Date(days), data_type: .Date }
+}
+
+pub fn Literal.interval(v: i64, unit: plasma.columnar.TimeUnit) -> Literal {
+    Literal { value: .Interval(v), data_type: .Interval { unit } }
+}
+
+pub fn Literal.time(v: i64, unit: plasma.columnar.TimeUnit) -> Literal fails { plasma.types.TypeError } {
+    if v < 0 || v >= 86400 * per_second(unit) {
+        fail plasma.types.TypeError { message: "time literal $v is outside a day; use 0 to ${86400 * per_second(unit) - 1}" }
+    }
+    Literal { value: .Time(v), data_type: .Time { unit } }
+}
+
+pub fn Literal.timestamp(v: i64, unit: plasma.columnar.TimeUnit, timezone: Option<str>) -> Literal fails { plasma.types.TypeError } {
+    let (day, _) = floor_div(v, 86400 * per_second(unit))
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY {
+        fail plasma.types.TypeError { message: "timestamp literal is $v seconds from 1970, which is beyond the calendar; use a value closer to 1970" }
+    }
+    Literal { value: .Timestamp(v), data_type: .Timestamp { unit, timezone: timezone.clone() } }
+}
+
+/// An integer or decimal of the given type. `unscaled` is the value without its decimal point.
+pub fn Literal.exact(unscaled: plasma.columnar.Int128, data_type: plasma.types.SqlType) -> Literal fails { plasma.types.TypeError } {
+    let digits = digits_of(unscaled)
+    let fits = match data_type {
+        .TinyInt => in_range(unscaled, -128, 127),
+        .SmallInt => in_range(unscaled, -32768, 32767),
+        .Integer => in_range(unscaled, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()),
+        .BigInt => in_range(unscaled, std.i64.MIN, std.i64.MAX),
+        .UTinyInt => in_range(unscaled, 0, 255),
+        .USmallInt => in_range(unscaled, 0, 65535),
+        .UInteger => in_range(unscaled, 0, 4294967295),
+        .UBigInt => unscaled.hi == 0,
+        .Decimal { spec } => digits.len() <= spec.precision(),
+        _ => fail plasma.types.TypeError { message: "${data_type.name()} is not an integer or decimal type; choose one, or use the constructor for ${data_type.name()} literals" },
+    }
+    if !fits {
+        let scale = scale_of(data_type)
+        fail plasma.types.TypeError { message: "${decimal_text(unscaled, scale)} is out of range for ${data_type.name()}; use a wider type" }
+    }
+    Literal { value: .Exact(unscaled), data_type: data_type.clone() }
+}
+
+/// Reads a number as SQL does: the smallest of `integer`, `bigint` and `decimal` that holds a whole
+/// number, and the smallest `decimal` with every written digit when there is a point or an exponent.
+pub fn Literal.number(text: str) -> Literal fails { plasma.types.TypeError } {
+    let bytes: [u8] = text
+    let negative = bytes.len() > 0 && bytes[0] == '-'
+    let at: u64 = if negative { 1 } else { 0 }
+    let digits: Vec<u8> = []
+    let written: u64 = 0
+    let fraction: u64 = 0
+    let point = false
+    while at < bytes.len() && (is_digit(bytes[at]) || (bytes[at] == '.' && !point)) {
+        if bytes[at] == '.' {
+            point = true
+        } else {
+            written += 1
+            if point { fraction += 1 }
+            if !digits.is_empty() || bytes[at] != '0' {
+                if digits.len() == MAX_DIGITS { fail too_long() }
+                digits.push(bytes[at])
+            }
+        }
+        at += 1
+    }
+    if written == 0 { fail not_a_number() }
+    let has_exponent = at < bytes.len()
+    let raise: u64 = 0
+    if has_exponent {
+        let (up, amount) = parse_exponent(bytes, at)?
+        if up {
+            raise = if amount > fraction { amount - fraction } else { 0 }
+            fraction = if amount > fraction { 0 } else { fraction - amount }
+        } else {
+            fraction += amount
+        }
+    }
+    if fraction > MAX_DIGITS || (!digits.is_empty() && digits.len() + raise > MAX_DIGITS) { fail too_long() }
+    if !digits.is_empty() {
+        for _ in 0..raise { digits.push('0') }
+    }
+    let unscaled = int128_of(digits, negative)
+    if !point && !has_exponent {
+        if in_range(unscaled, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()) { return Literal.exact(unscaled, .Integer)? }
+        if in_range(unscaled, std.i64.MIN, std.i64.MAX) { return Literal.exact(unscaled, .BigInt)? }
+    }
+    Literal.exact(unscaled, smallest_decimal(digits.len(), fraction)?)?
+}
+
+priv fn smallest_decimal(digits: u64, scale: u64) -> plasma.types.SqlType fails { plasma.types.TypeError } {
+    plasma.types.SqlType.decimal(std.num.max(std.num.max(digits, scale), 1), scale)?
+}
+
+priv fn parse_exponent(bytes: [u8], from: u64) -> (bool, u64) fails { plasma.types.TypeError } {
+    if bytes[from] != 'e' && bytes[from] != 'E' { fail not_a_number() }
+    let at = from + 1
+    let up = true
+    if at < bytes.len() && (bytes[at] == '-' || bytes[at] == '+') {
+        up = bytes[at] == '+'
+        at += 1
+    }
+    if at == bytes.len() { fail not_a_number() }
+    let amount: u64 = 0
+    while at < bytes.len() {
+        if !is_digit(bytes[at]) { fail not_a_number() }
+        amount = std.num.min(amount * 10 + (bytes[at] - '0').to_u64(), 1000000000)
+        at += 1
+    }
+    (up, amount)
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn not_a_number() -> plasma.types.TypeError {
+    plasma.types.TypeError { message: "not a number; write digits with an optional sign, decimal point and exponent, for example -12.50 or 1.5e3" }
+}
+
+priv fn too_long() -> plasma.types.TypeError {
+    plasma.types.TypeError { message: "number needs more than $MAX_DIGITS digits, the most decimal can hold; write it as an approximate value, for example CAST('1e100' AS double precision)" }
+}
+
+impl Eq for Literal {
+    fn eq(a: Literal, b: Literal) -> bool {
+        a.data_type == b.data_type && match (a.value, b.value) {
+            (.Null, .Null) => true,
+            (.Boolean(x), .Boolean(y)) => x == y,
+            (.Exact(x), .Exact(y)) => x == y,
+            (.Real(x), .Real(y)) => x.to_bits() == y.to_bits(),
+            (.Double(x), .Double(y)) => x.to_bits() == y.to_bits(),
+            (.Text(x), .Text(y)) => x == y,
+            (.Bytea(x), .Bytea(y)) => x == y,
+            (.Date(x), .Date(y)) => x == y,
+            (.Time(x), .Time(y)) => x == y,
+            (.Timestamp(x), .Timestamp(y)) => x == y,
+            (.Interval(x), .Interval(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+pub fn Literal.to_sql(l: Literal) -> str {
+    match l.value {
+        .Null => if l.data_type is .Unknown { "NULL" } else { cast_text("NULL", l.data_type) },
+        .Boolean(v) => if v { "TRUE" } else { "FALSE" },
+        .Exact(v) => {
+            let text = decimal_text(v, scale_of(l.data_type))
+            if reads_back(v, l.data_type) { text } else { cast_text(text, l.data_type) }
+        },
+        .Real(v) => cast_text(quote_text(float_text(v.to_f64(), "$v")), l.data_type),
+        .Double(v) => cast_text(quote_text(float_text(v, "$v")), l.data_type),
+        .Text(v) => quote_text(v),
+        .Bytea(v) => {
+            let hex = "'\\x"
+            for b in v { push_hex_byte(mut hex, b) }
+            hex.push("'")
+            cast_text(hex, l.data_type)
+        },
+        .Date(v) => cast_text(quote_text(date_text(v.to_i64(), "")), l.data_type),
+        .Time(v) => cast_text(quote_text(clock_text(v.to_u64(), unit_of(l.data_type))), l.data_type),
+        .Timestamp(v) => {
+            let unit = unit_of(l.data_type)
+            let (day, rest) = floor_div(v, 86400 * per_second(unit))
+            let zone = if l.data_type is .Timestamp { timezone: .Some(_), .. } { "+00" } else { "" }
+            cast_text(quote_text(date_text(day, " ${clock_text(rest.to_u64(), unit)}$zone")), l.data_type)
+        },
+        .Interval(v) => {
+            let sign = if v < 0 { "-" } else { "" }
+            cast_text(quote_text("$sign${clock_text(magnitude(v), unit_of(l.data_type))}"), l.data_type)
+        },
+    }
+}
+
+// Whether SQL gives the bare number this very type, so that it needs no CAST. The lowest `integer` and
+// `bigint` get one: without its sign, the number belongs to the next wider type.
+priv fn reads_back(v: plasma.columnar.Int128, t: plasma.types.SqlType) -> bool {
+    let int_min = std.i32.MIN.to_i64()
+    let int_max = std.i32.MAX.to_i64()
+    match t {
+        .Integer => in_range(v, -int_max, int_max),
+        .BigInt => in_range(v, -std.i64.MAX, std.i64.MAX) && !in_range(v, int_min, int_max),
+        .Decimal { spec } => {
+            let smallest = spec.precision() == std.num.max(digits_of(v).len(), spec.scale())
+            smallest && (spec.scale() > 0 || !in_range(v, std.i64.MIN, std.i64.MAX))
+        },
+        _ => false,
+    }
+}
+
+priv fn prints_minus(l: Literal) -> bool {
+    if l.value is .Exact(v) { v.hi < 0 && reads_back(v, l.data_type) } else { false }
+}
+
+priv fn cast_text(value: str, t: plasma.types.SqlType) -> str {
+    "CAST($value AS ${t.name()})"
+}
+
+priv fn scale_of(t: plasma.types.SqlType) -> u64 {
+    if t is .Decimal { spec } { spec.scale() } else { 0 }
+}
+
+priv fn in_range(v: plasma.columnar.Int128, low: i64, high: i64) -> bool {
+    let small = v.lo.to_i64()
+    v == plasma.columnar.Int128.from_i64(small) && small >= low && small <= high
+}
+
+// Four 32-bit limbs, most significant first.
+priv fn limbs_of(lo: u64, hi: u64) -> [u64; 4] {
+    [hi >> 32, hi & 0xffffffff, lo >> 32, lo & 0xffffffff]
+}
+
+@overflow(wrap)
+priv fn negate_bits(lo: u64, hi: u64) -> (u64, u64) {
+    (~lo + 1, if lo == 0 { ~hi + 1 } else { ~hi })
+}
+
+/// The decimal digits of the magnitude, most significant first, with none for zero.
+priv fn digits_of(v: plasma.columnar.Int128) -> Vec<u8> {
+    let (lo, hi) = if v.hi < 0 { negate_bits(v.lo, v.hi.to_u64()) } else { (v.lo, v.hi.to_u64()) }
+    let limbs = limbs_of(lo, hi)
+    let out: Vec<u8> = []
+    while limbs[0] | limbs[1] | limbs[2] | limbs[3] != 0 {
+        let rest: u64 = 0
+        for i in 0..4 {
+            let part = (rest << 32) | limbs[i]
+            limbs[i] = part / 10
+            rest = part % 10
+        }
+        out.push('0' + rest.to_u8())
+    }
+    out.reverse()
+    out
+}
+
+priv fn int128_of(digits: [u8], negative: bool) -> plasma.columnar.Int128 requires digits.len() <= MAX_DIGITS {
+    let limbs: [u64; 4] = [0, 0, 0, 0]
+    for d in digits {
+        let carry = (d - '0').to_u64()
+        for k in 0..4 {
+            let i = 3 - k
+            let part = limbs[i] * 10 + carry
+            limbs[i] = part & 0xffffffff
+            carry = part >> 32
+        }
+    }
+    let lo = (limbs[2] << 32) | limbs[3]
+    let hi = (limbs[0] << 32) | limbs[1]
+    let (lo, hi) = if negative { negate_bits(lo, hi) } else { (lo, hi) }
+    plasma.columnar.Int128 { lo, hi: hi.to_i64() }
+}
+
+priv fn decimal_text(v: plasma.columnar.Int128, scale: u64) -> str {
+    let digits = digits_of(v)
+    let out = if v.hi < 0 { "-" } else { "" }
+    let whole = if digits.len() > scale { digits.len() - scale } else { 0 }
+    if whole == 0 { out.push("0") }
+    for i in 0..whole { std.text.push_scalar(mut out, digits[i].to_u32()) }
+    if scale > 0 {
+        out.push(".")
+        for _ in digits.len() - whole..scale { out.push("0") }
+        for i in whole..digits.len() { std.text.push_scalar(mut out, digits[i].to_u32()) }
+    }
+    out
+}
+
+priv fn float_text(v: f64, finite: str) -> str {
+    if v.is_nan() {
+        "NaN"
+    } else if v.is_infinite() {
+        if v > 0.0 { "Infinity" } else { "-Infinity" }
+    } else {
+        finite.clone()
+    }
+}
+
+priv fn per_second(unit: plasma.columnar.TimeUnit) -> i64 {
+    match unit {
+        .Second => 1,
+        .Millisecond => 1000,
+        .Microsecond => 1000000,
+        .Nanosecond => 1000000000,
+    }
+}
+
+priv fn unit_of(t: plasma.types.SqlType) -> plasma.columnar.TimeUnit {
+    if t is .Time { unit } | .Timestamp { unit, .. } | .Interval { unit } { unit } else { .Second }
+}
+
+priv fn floor_div(a: i64, b: i64) -> (i64, i64) requires b > 0 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { (q - 1, r + b) } else { (q, r) }
+}
+
+@overflow(wrap)
+priv fn magnitude(v: i64) -> u64 {
+    if v < 0 { 0u64 - v.to_u64() } else { v.to_u64() }
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in std.num.min(digits.len(), width)..width { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn date_text(day: i64, rest: str) -> str {
+    let d = std.time.civil_from_days(day)
+    let year = d.year.to_i64()
+    let shown = if year > 0 { year } else { 1 - year }
+    let era = if year > 0 { "" } else { " BC" }
+    "${padded(shown.to_u64(), 4)}-${padded(d.month.to_u64(), 2)}-${padded(d.day.to_u64(), 2)}$rest$era"
+}
+
+priv fn clock_text(v: u64, unit: plasma.columnar.TimeUnit) -> str {
+    let per = per_second(unit).to_u64()
+    let seconds = v / per
+    let fraction = v % per
+    let out = "${padded(seconds / 3600, 2)}:${padded(seconds / 60 % 60, 2)}:${padded(seconds % 60, 2)}"
+    if fraction > 0 {
+        out.push(".")
+        out.push(padded(fraction, "$per".len() - 1))
+    }
+    out
+}
