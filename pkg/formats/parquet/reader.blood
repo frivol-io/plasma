@@ -15,10 +15,12 @@ pub struct ReadOptions {
     pub wide_timestamp_unit: Option<plasma.columnar.TimeUnit> = .None,
 }
 
-@derive(Copy)
 priv struct Selected {
-    leaf_index: u64,
-    leaf: Leaf,
+    first_chunk: u64,
+    specs: Vec<NestedLeaf>,
+    optional: bool,
+    nested: bool,
+    cursor_at: u64,
 }
 
 /// Reads record batches from a file in memory. A batch never spans row groups.
@@ -48,14 +50,34 @@ pub fn Reader.new(file: [u8], metadata: FileMetadata, options: ReadOptions) -> R
     let selected = Vec.with_capacity<Selected>(positions.len())
     for i in positions {
         let column = metadata.columns[i]
-        let leaf = leaf_to_read(column)?
-        fields.push(plasma.columnar.Field {
-            name: column.name.clone(),
-            data_type: arrow_type(column.name, leaf, options.wide_timestamp_unit)?,
-            nullable: leaf.optional,
-            metadata: field_metadata(column),
-        })
-        selected.push(Selected { leaf_index: column.leaf, leaf })
+        match column.shape {
+            .Flat { leaf } => {
+                fields.push(plasma.columnar.Field {
+                    name: column.name.clone(),
+                    data_type: arrow_type(column.name, leaf, options.wide_timestamp_unit)?,
+                    nullable: leaf.optional,
+                    metadata: field_metadata(column),
+                })
+                let max_def = if leaf.optional { 1u32 } else { 0 }
+                selected.push(Selected {
+                    first_chunk: column.leaf,
+                    specs: [NestedLeaf { leaf, max_def, max_rep: 0 }],
+                    optional: leaf.optional,
+                    nested: false,
+                    cursor_at: 0,
+                })
+            },
+            .Nested { leaves, data_type, optional } => {
+                fields.push(plasma.columnar.Field {
+                    name: column.name.clone(),
+                    data_type: data_type.clone(),
+                    nullable: optional,
+                    metadata: field_metadata(column),
+                })
+                selected.push(Selected { first_chunk: column.leaf, specs: leaves.clone(), optional, nested: true, cursor_at: 0 })
+            },
+            .Unreadable { reason } => fail Error { kind: reason.kind, message: reason.message.clone() },
+        }
     }
     Reader {
         file,
@@ -100,14 +122,6 @@ priv fn column_names(metadata: FileMetadata) -> str {
     out
 }
 
-priv fn leaf_to_read(column: Column) -> Leaf fails { Error } {
-    match column.shape {
-        .Flat { leaf } => leaf,
-        .Nested { .. } => fail unsupported("the column `${column.name}` is nested or repeated, which Plasma cannot read yet; select the other columns"),
-        .Unreadable { reason } => fail Error { kind: reason.kind, message: reason.message.clone() },
-    }
-}
-
 priv fn field_metadata(column: Column) -> Vec<(str, str)> {
     if column.field_id is .Some(id) { [("PARQUET:field_id", "$id")] } else { [] }
 }
@@ -138,12 +152,27 @@ pub fn Reader.next_batch(mut r: Reader) -> Option<plasma.columnar.RecordBatch> f
     }
     let rows = std.num.min(r.rows_left, r.batch_rows)
     let columns = Vec.with_capacity<plasma.columnar.Array>(r.selected.len())
+    let cursors = std.mem.take(mut r.cursors)
     for i in 0..r.selected.len() {
-        let array = read_array(r.file, r.schema.fields[i].data_type, rows, mut r.cursors[i], mut r.indices, mut r.memory) catch {
-            Error { kind, message } => fail Error { kind, message: "${r.place(i)}, page at byte ${r.cursors[i].page_at}: $message" }
+        let at = r.selected[i].cursor_at
+        let nested = r.selected[i].nested
+        let optional = r.selected[i].optional
+        let specs = r.selected[i].specs.clone()
+        let array = if nested {
+            let page_at = cursors[at].page_at
+            let (array, cs) = read_nested(r.file, r.schema.fields[i].data_type, optional, specs, move cursors, at, rows, mut r.indices, r.memory) catch {
+                Error { kind, message } => fail Error { kind, message: "${r.place(i)}, page at byte $page_at: $message" }
+            }
+            cursors = move cs
+            array
+        } else {
+            read_array(r.file, r.schema.fields[i].data_type, rows, mut cursors[at], mut r.indices, mut r.memory) catch {
+                Error { kind, message } => fail Error { kind, message: "${r.place(i)}, page at byte ${cursors[at].page_at}: $message" }
+            }
         }
         columns.push(move array)
     }
+    r.cursors = move cursors
     r.rows_left -= rows
     r.memory.used = held(r.cursors)
     let batch = plasma.columnar.RecordBatch.new(r.schema.clone(), move columns) catch { e => fail malformed(e.message.clone()) }
@@ -162,12 +191,21 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
     r.cursors.clear()
     r.memory.used = 0
     if rows == 0 { return }
+    let at = 0u64
     for i in 0..r.selected.len() {
-        let Selected { leaf_index, leaf } = r.selected[i]
-        let cursor = open_chunk(r.file, leaf, r.metadata.row_groups[g].chunks[leaf_index], rows, r.verify) catch {
-            Error { kind, message } => fail Error { kind, message: "${r.place(i)}: $message" }
+        let first_chunk = r.selected[i].first_chunk
+        let nested = r.selected[i].nested
+        let specs = r.selected[i].specs.clone()
+        r.selected[i].cursor_at = at
+        for k in 0..specs.len() {
+            let spec = specs[k]
+            let check: Option<u64> = if !nested { .Some(rows) } else { .None }
+            let cursor = open_chunk(r.file, spec.leaf, r.metadata.row_groups[g].chunks[first_chunk + k], spec.max_def, spec.max_rep, check, r.verify) catch {
+                Error { kind, message } => fail Error { kind, message: "${r.place(i)}: $message" }
+            }
+            r.cursors.push(move cursor)
+            at += 1
         }
-        r.cursors.push(move cursor)
     }
     r.rows_left = rows
 }

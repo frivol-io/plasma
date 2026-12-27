@@ -1,0 +1,135 @@
+namespace plasma.formats.parquet
+
+/// One node in the Parquet schema tree, kept with its children so nested
+/// columns can be mapped to Arrow List/Struct/Map types.
+priv struct SchemaNode {
+    element: SchemaElement,
+    children: Vec<SchemaNode>,
+}
+
+priv fn build_tree(elements: Vec<SchemaElement>, mut at: u64) -> (SchemaNode, u64) fails { Error } {
+    let e = elements[at].clone()
+    at += 1
+    let count = child_count(e)?
+    let children: Vec<SchemaNode> = []
+    for _ in 0..count {
+        let (child, next) = build_tree(elements, mut at)?
+        children.push(child)
+        at = next
+    }
+    (SchemaNode { element: e, children }, at)
+}
+
+/// Maps a schema subtree to an Arrow DataType. Supports one level of nesting:
+/// LIST-annotated groups become List, other groups become Struct.
+priv fn arrow_type_of(node: SchemaNode) -> plasma.columnar.DataType fails { Error } {
+    let e = node.element
+    if e.physical.is_some() {
+        if e.repetition == .Some(REPEATED) {
+            let leaf = leaf_of_repeated(e)?
+            let item = arrow_type(e.name, leaf, .None)?
+            let item_field = plasma.columnar.Field { name: "item", data_type: item, nullable: false }
+            return .List { field: Box.new(item_field) }
+        }
+        let leaf = leaf_of(e)?
+        return arrow_type(e.name, leaf, .None)?
+    }
+    if node.children.len() == 0 {
+        fail malformed("the group `${e.name}` has no fields")
+    }
+    if e.converted == .Some(3) {
+        return list_type_of(node)?
+    }
+    struct_type_of(node)?
+}
+
+priv fn list_type_of(node: SchemaNode) -> plasma.columnar.DataType fails { Error } {
+    let e = node.element
+    if node.children.len() != 1 {
+        fail unsupported("the list `${e.name}` does not use the standard 3-level encoding; Plasma reads only `repeated group list { element }`")
+    }
+    let inner = node.children[0].clone()
+    if inner.element.repetition != .Some(REPEATED) {
+        fail unsupported("the list `${e.name}` does not have a repeated inner group")
+    }
+    if inner.children.len() != 1 {
+        fail unsupported("the list `${e.name}` has a repeated group with ${inner.children.len()} fields; Plasma reads only one element field")
+    }
+    let element = inner.children[0].clone()
+    let item_type = arrow_type_of(element)?
+    let item_field = plasma.columnar.Field { name: element.element.name.clone(), data_type: item_type, nullable: element.element.repetition == .Some(OPTIONAL) }
+    .List { field: Box.new(item_field) }
+}
+
+priv fn struct_type_of(node: SchemaNode) -> plasma.columnar.DataType fails { Error } {
+    let fields: Vec<plasma.columnar.Field> = []
+    for child in node.children {
+        let child_type = arrow_type_of(child)?
+        fields.push(plasma.columnar.Field {
+            name: child.element.name.clone(),
+            data_type: child_type,
+            nullable: child.element.repetition == .Some(OPTIONAL),
+        })
+    }
+    .Struct { fields }
+}
+
+/// Like `leaf_of`, but also accepts repeated leaves (two-level lists).
+priv fn leaf_of_repeated(e: SchemaElement) -> Leaf fails { Error } {
+    let code = e.physical ?? fail malformed("the column `${e.name}` has no type and no fields")
+    let repetition = e.repetition ?? fail malformed("the column `${e.name}` does not say whether it is optional")
+    if repetition != REQUIRED && repetition != OPTIONAL && repetition != REPEATED {
+        fail malformed("the column `${e.name}` has the unknown repetition $repetition")
+    }
+    let physical = physical_type(code) ?? fail unsupported("the column `${e.name}` has the unknown physical type $code")
+    if physical is .FixedLenByteArray && e.width <= 0 {
+        fail malformed("the column `${e.name}` has fixed-length values of ${e.width} bytes")
+    }
+    let width = if physical is .FixedLenByteArray { e.width.to_u64() } else { 0 }
+    Leaf { physical, width, logical: logical_type(e, physical, width)?, optional: repetition == OPTIONAL }
+}
+
+/// The leaf column chunks of a subtree, in file order, with their level bounds. The bounds are
+/// derived from the repetition types on the path, as the format defines them.
+pub fn leaf_specs_of(node: SchemaNode) -> Vec<NestedLeaf> fails { Error } {
+    collect_specs(node, 0, 0, [])?
+}
+
+priv fn collect_specs(node: SchemaNode, d: u32, r: u32, move out: Vec<NestedLeaf>) -> Vec<NestedLeaf> fails { Error } {
+    let e = node.element
+    let (nd, nr) = match e.repetition {
+        .Some(REQUIRED) => (d, r),
+        .Some(OPTIONAL) => (d + 1, r),
+        .Some(REPEATED) => (d + 1, r + 1),
+        _ => fail malformed("the column `${e.name}` does not say whether it is optional"),
+    }
+    if e.physical.is_some() {
+        let leaf = if e.repetition == .Some(REPEATED) { leaf_of_repeated(e)? } else { leaf_of(e)? }
+        out.push(NestedLeaf { leaf, max_def: nd, max_rep: nr })
+        return out
+    }
+    for child in node.children {
+        out = collect_specs(child, nd, nr, move out)?
+    }
+    out
+}
+
+/// Builds the full schema tree from the footer elements (skipping the root).
+priv fn build_schema_tree(elements: Vec<SchemaElement>) -> Vec<SchemaNode> fails { Error } {
+    if elements.len() == 0 {
+        fail malformed("the footer has no schema")
+    }
+    let root = elements[0]
+    let count = child_count(root)?
+    let nodes: Vec<SchemaNode> = []
+    let at = 1u64
+    for _ in 0..count {
+        let (node, next) = build_tree(elements, mut at)?
+        nodes.push(node)
+        at = next
+    }
+    if at != elements.len() {
+        fail malformed("the schema has ${elements.len()} elements but its tree uses $at")
+    }
+    nodes
+}
