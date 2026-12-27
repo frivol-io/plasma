@@ -119,7 +119,8 @@ can't convert at all, such as `Float64` to `Boolean`. The SQL rules are in the
 
 Numbers pass through the `CastNative` trait. Every value widens to an `i64`, `u64` or `f64`, then
 narrows to the target with a range check, so each type needs only one conversion each way.
-Strings, dates and timestamps convert through their text form. Dates and timestamps are held as
+Decimals have their own path with exact 128 and 256-bit arithmetic. Strings, dates and timestamps convert
+through their text form. Dates and timestamps are held as
 seconds plus nanoseconds, which keeps every Arrow time unit exact.
 
 ## Grouping

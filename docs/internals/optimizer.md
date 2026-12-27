@@ -62,10 +62,10 @@ They follow these principles:
 Outer joins with a condition that is never true stay, because they still return rows. So does an
 `Aggregate` above an empty relation.
 
-These have no kernel yet, so expressions with them stay as they are: a minus sign in front of a value,
+These are not folded yet, so expressions with them stay as they are: a minus sign in front of a value,
 `LIKE`, functions, date and interval arithmetic, comparing decimals or booleans, and casts from or to
-decimals, times, intervals and `timestamp with time zone`. An operation on a `NULL` literal does not need
-a kernel and becomes null. When one of these gets a kernel, add it to `evaluate.blood`.
+times, intervals and `timestamp with time zone`. An operation on a `NULL` literal does not need a kernel
+and becomes null. Add an operation to `evaluate.blood` once it has a kernel.
 
 ## Moving filters down
 

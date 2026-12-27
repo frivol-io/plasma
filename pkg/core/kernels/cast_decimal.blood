@@ -1,0 +1,313 @@
+namespace plasma.kernels
+
+priv fn num_to_decimal<S: CastNative + plasma.columnar.Native + Copy>(v: plasma.columnar.PrimitiveView<S>, from: plasma.columnar.DataType, to: plasma.columnar.DataType, safe: bool) -> plasma.columnar.Array fails { CastError } {
+    // Dates and times share the storage of integers.
+    if is_temporal(from) { fail unsupported(from, to) }
+    let t = decimal_type_of(to)?
+    let plan = plan_for(t)
+    let digits: u64 = if from == .Float32 { 6 } else { 15 }
+    let text = ""
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(v.len())
+    for i in 0..v.len() {
+        if !v.is_valid(i) {
+            b.push_null()
+            continue
+        }
+        let w = CastNative.widen<S>(v.values[i])
+        let x = match w {
+            .Signed(n) => with_scale(plan, .{ hi: 0, lo: n.unsigned_abs() }, t.scale(), n < 0),
+            .Unsigned(n) => with_scale(plan, .{ hi: 0, lo: n }, t.scale(), false),
+            .Float(n) => float_to_decimal(plan, n, digits, t.scale(), mut text),
+        }
+        if x is .Some(y) {
+            b.push(y)
+        } else if safe {
+            b.push_null()
+        } else {
+            fail CastError { message: failure(wide_text(w), to) }
+        }
+    }
+    .I128(primitive(move b, to)?)
+}
+
+priv fn text_to_decimal(v: plasma.columnar.ViewArray, to: plasma.columnar.DataType, safe: bool) -> plasma.columnar.Array fails { CastError } {
+    let t = decimal_type_of(to)?
+    let plan = plan_for(t)
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(v.len())
+    for i in 0..v.len() {
+        let .Some(s) = v.get(i) else {
+            b.push_null()
+            continue
+        }
+        if parse_decimal(plan, trim(s), t.scale()) is .Some(x) {
+            b.push(x)
+        } else if safe {
+            b.push_null()
+        } else {
+            fail CastError { message: failure(quoted(s), to) }
+        }
+    }
+    .I128(primitive(move b, to)?)
+}
+
+priv fn from_decimal(v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, from: plasma.columnar.DataType, to: plasma.columnar.DataType, safe: bool) -> plasma.columnar.Array fails { CastError } {
+    let scale = decimal_type_of(from)?.scale()
+    match to {
+        .Int8 => .I8(decimal_to_int<i8>(v, scale, to, safe)?),
+        .Int16 => .I16(decimal_to_int<i16>(v, scale, to, safe)?),
+        .Int32 => .I32(decimal_to_int<i32>(v, scale, to, safe)?),
+        .Int64 => .I64(decimal_to_int<i64>(v, scale, to, safe)?),
+        .UInt8 => .U8(decimal_to_int<u8>(v, scale, to, safe)?),
+        .UInt16 => .U16(decimal_to_int<u16>(v, scale, to, safe)?),
+        .UInt32 => .U32(decimal_to_int<u32>(v, scale, to, safe)?),
+        .UInt64 => .U64(decimal_to_int<u64>(v, scale, to, safe)?),
+        .Float32 => {
+            let text: Vec<u8> = []
+            .F32(convert_decimals<f32>(v, scale, to, safe) { x => .Some(decimal_to_f32(x, scale, mut text)) }?)
+        },
+        .Float64 => {
+            let text: Vec<u8> = []
+            .F64(convert_decimals<f64>(v, scale, to, safe) { x => .Some(decimal_to_f64(x, scale, mut text)) }?)
+        },
+        .Decimal128 { .. } => {
+            let t = decimal_type_of(to)?
+            let plan = plan_for(t)
+            let more = std.num.max(t.scale(), scale) - scale
+            let fewer = std.num.max(t.scale(), scale) - t.scale()
+            .I128(convert_decimals<plasma.columnar.Int128>(v, scale, to, safe) { x => with_scale(plan, without_digits(magnitude(x), fewer), more, x.hi < 0) }?)
+        },
+        .Utf8 | .LargeUtf8 | .Utf8View => {
+            let b = plasma.columnar.ViewBuilder.with_capacity(v.len())
+            let text: Vec<u8> = []
+            for i in 0..v.len() {
+                if v.is_valid(i) {
+                    text.clear()
+                    push_decimal(mut text, v.values[i], scale)
+                    b.push(text)
+                } else {
+                    b.push_null()
+                }
+            }
+            strings(move b, to)?
+        },
+        _ => fail unsupported(from, to),
+    }
+}
+
+priv fn decimal_to_int<D: CastNative + plasma.columnar.Native + Copy>(v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, scale: u64, to: plasma.columnar.DataType, safe: bool) -> plasma.columnar.PrimitiveArray<D> fails { CastError } {
+    convert_decimals<D>(v, scale, to, safe) { x =>
+        let whole = without_digits(magnitude(x), scale)
+        if whole.hi != 0 {
+            .None
+        } else if x.hi >= 0 {
+            CastNative.narrow<D>(.Unsigned(whole.lo))
+        } else if whole.lo <= 1 << 63 {
+            CastNative.narrow<D>(.Signed(whole.lo.wrapping_neg().to_i64()))
+        } else {
+            .None
+        }
+    }?
+}
+
+@inline(always)
+priv fn convert_decimals<D: plasma.columnar.Native + Copy>(v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, scale: u64, to: plasma.columnar.DataType, safe: bool, convert: |plasma.columnar.Int128| -> Option<D>) -> plasma.columnar.PrimitiveArray<D> fails { CastError } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<D>(v.len())
+    for i in 0..v.len() {
+        if !v.is_valid(i) {
+            b.push_null()
+        } else if convert(v.values[i]) is .Some(y) {
+            b.push(y)
+        } else if safe {
+            b.push_null()
+        } else {
+            let text: Vec<u8> = []
+            push_decimal(mut text, v.values[i], scale)
+            fail CastError { message: failure(std.text.from_utf8_lossy(text), to) }
+        }
+    }
+    primitive(move b, to)?
+}
+
+/// `m * 10^digits`, or nothing when it does not fit the type of the plan.
+@inline(always)
+priv fn with_scale(p: DecimalPlan, m: std.u64.Wide, digits: u64, negative: bool) -> Option<plasma.columnar.Int128> {
+    if m.hi == 0 && digits <= 19 { return signed(p, std.u64.mul_wide(m.lo, POW10[digits]), negative) }
+    signed(p, scaled_wide(m, digits)?, negative)
+}
+
+/// `m / 10^digits`, rounded half up.
+@inline(always)
+priv fn without_digits(m: std.u64.Wide, digits: u64) -> std.u64.Wide {
+    if digits == 0 { return m }
+    if digits <= 19 {
+        let (quotient, rest) = divide_by_u64(m, POW10[digits])
+        return if rest >= POW10[digits] - rest { next_up(quotient) } else { quotient }
+    }
+    let unit = pow10_wide(digits)
+    let d = divide([m.lo, m.hi, 0, 0], unit)
+    let quotient = std.u64.Wide { hi: d.quotient[1], lo: d.quotient[0] }
+    if less(d.remainder, minus(unit, d.remainder)) { quotient } else { next_up(quotient) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn next_up(x: std.u64.Wide) -> std.u64.Wide {
+    .{ hi: x.hi + if x.lo == std.u64.MAX { 1 } else { 0 }, lo: x.lo + 1 }
+}
+
+/// Keeps 15 significant digits of a double and 6 of a real, as PostgreSQL does.
+priv fn float_to_decimal(p: DecimalPlan, x: f64, digits: u64, scale: u64, mut text: str) -> Option<plasma.columnar.Int128> {
+    if !std.f64.is_finite(x) { return .None }
+    if x == 0.0 { return .Some(plasma.columnar.Int128 { lo: 0, hi: 0 }) }
+    let (longer, exponent) = leading_digits(x, digits + 1, mut text)
+    let (kept, unit) = if longer % 10 == 5 && is_exactly(x, longer, exponent) {
+        // C rounds an exact tie to the even digit.
+        (longer / 10 + longer / 10 % 2, exponent + 1)
+    } else {
+        leading_digits(x, digits, mut text)
+    }
+    let shift = unit + scale.to_i64()
+    if shift > 38 { return .None }
+    if shift >= 0 { return with_scale(p, .{ hi: 0, lo: kept }, shift.to_u64(), x < 0.0) }
+    if shift < -19 { return .Some(plasma.columnar.Int128 { lo: 0, hi: 0 }) }
+    signed(p, without_digits(.{ hi: 0, lo: kept }, (-shift).to_u64()), x < 0.0)
+}
+
+/// `(m, e)` where `m * 10^e` is the size of `x` rounded to `digits` significant digits.
+priv fn leading_digits(x: f64, digits: u64, mut text: str) -> (u64, i64) requires digits >= 2 && digits <= 19 {
+    text.clear()
+    std.text.push_f64_sci(mut text, x, (digits - 1).to_u8())
+    let bytes = std.bytes.of_str(text)
+    let m: u64 = 0
+    let at: u64 = 0
+    while bytes[at] != 'e' {
+        if is_digit(bytes[at]) { m = 10 * m + (bytes[at] - '0').to_u64() }
+        at += 1
+    }
+    let e: i64 = 0
+    for b in bytes.view_of()[at + 2..] {
+        e = 10 * e + (b - '0').to_i64()
+    }
+    (m, if bytes[at + 1] == '-' { -e } else { e } - (digits - 1).to_i64())
+}
+
+/// Whether the size of `x` is `m * 10^e`, for `m` from 1 to 10^16 and `x` not 0.
+priv fn is_exactly(x: f64, m: u64, e: i64) -> bool {
+    // 5^23 is more than 10^16 and more than a double holds exactly.
+    if e.abs() > 22 { return false }
+    let bits = x.to_bits()
+    let field = (bits >> 52 & 0x7ff).to_i64()
+    let fraction = bits & ((1 << 52) - 1)
+    let binary = if field == 0 { fraction } else { fraction | (1 << 52) }
+    // Both sides become an odd number times a power of 2.
+    let left = binary >> binary.trailing_zeros()
+    let right = m >> m.trailing_zeros()
+    let twos = std.num.max(field, 1) - 1075 + binary.trailing_zeros().to_i64()
+    for _ in 0..e.abs() {
+        let side = if e < 0 { left } else { right }
+        if side > std.u64.MAX / 5 { return false }
+        if e < 0 { left = 5 * left } else { right = 5 * right }
+    }
+    left == right && twos == m.trailing_zeros().to_i64() + e
+}
+
+/// Reads `[+-]digits[.digits][e[+-]digits]` and rounds half away from zero to `scale`.
+priv fn parse_decimal(p: DecimalPlan, s: [u8], scale: u64) -> Option<plasma.columnar.Int128> {
+    let at: u64 = 0
+    let negative = s.len() > 0 && s[0] == '-'
+    if s.len() > 0 && (s[0] == '-' || s[0] == '+') { at = 1 }
+    let start = at
+    let point = s.len()
+    let digits: u64 = 0
+    while at < s.len() && (is_digit(s[at]) || (s[at] == '.' && point == s.len())) {
+        if s[at] == '.' { point = at } else { digits += 1 }
+        at += 1
+    }
+    if digits == 0 { return .None }
+    let end = at
+    let exponent = if at == s.len() { 0i64 } else { parse_exponent(s[at..])? }
+    // The number of written digits that count, and the zeros that are missing after them.
+    let whole = if point < end { point - start } else { digits }
+    let wanted = whole.to_i64() + exponent + scale.to_i64()
+    let m = std.u64.Wide { hi: 0, lo: 0 }
+    let seen: i64 = 0
+    let up = false
+    for b in s[start..end] {
+        if b == '.' { continue }
+        if seen == wanted {
+            up = b >= '5'
+            break
+        }
+        if seen > wanted { break }
+        m = append_digit(m, (b - '0').to_u64())?
+        seen += 1
+    }
+    if m.lo == 0 && m.hi == 0 { return signed(p, .{ hi: 0, lo: if up { 1 } else { 0 } }, negative) }
+    if wanted - seen > 38 { return .None }
+    if wanted > seen { return with_scale(p, m, (wanted - seen).to_u64(), negative) }
+    rounded(p, m, up, negative)
+}
+
+@inline
+priv fn append_digit(m: std.u64.Wide, digit: u64) -> Option<std.u64.Wide> {
+    if m.hi == 0 && m.lo < 1_000_000_000_000_000_000 { return .Some(.{ hi: 0, lo: 10 * m.lo + digit }) }
+    // One more digit makes 39, which fits no decimal type.
+    if !less(m, pow10_wide(37)) { return .None }
+    let low = std.u64.mul_wide(m.lo, 10)
+    let (lo, carry) = std.u64.carrying_add(low.lo, digit, false)
+    .Some(.{ hi: 10 * m.hi + low.hi + if carry { 1 } else { 0 }, lo })
+}
+
+/// Exponents beyond a billion count as a billion, which is far outside every decimal type.
+priv fn parse_exponent(s: [u8]) -> Option<i64> {
+    if s[0] != 'e' && s[0] != 'E' { return .None }
+    let at: u64 = if s.len() > 1 && (s[1] == '-' || s[1] == '+') { 2 } else { 1 }
+    if at == s.len() { return .None }
+    let e: i64 = 0
+    for b in s[at..] {
+        if !is_digit(b) { return .None }
+        e = std.num.min(10 * e + (b - '0').to_i64(), 1_000_000_000)
+    }
+    .Some(if s[1] == '-' { -e } else { e })
+}
+
+priv fn push_decimal(mut out: Vec<u8>, x: plasma.columnar.Int128, scale: u64) {
+    let digits: [u8; 40] = [0; 40]
+    let n: u64 = 0
+    let left = magnitude(x)
+    while left.hi != 0 || left.lo != 0 {
+        let (quotient, rest) = if left.hi == 0 { (std.u64.Wide { hi: 0, lo: left.lo / 10 }, left.lo % 10) } else { divide_by_u64(left, 10) }
+        digits[n] = rest.to_u8()
+        left = quotient
+        n += 1
+    }
+    n = std.num.max(n, scale + 1)
+    if x.hi < 0 { out.push('-') }
+    for i in 0..n {
+        if i == n - scale && scale > 0 { out.push('.') }
+        out.push('0' + digits[n - 1 - i])
+    }
+}
+
+/// The nearest double. Both sides of the quick division are exact, so it rounds once.
+priv fn decimal_to_f64(x: plasma.columnar.Int128, scale: u64, mut text: Vec<u8>) -> f64 {
+    let m = magnitude(x)
+    if m.hi == 0 && m.lo <= 1 << 53 && scale <= 19 {
+        let v = m.lo.to_f64() / POW10[scale].to_f64()
+        return if x.hi < 0 { -v } else { v }
+    }
+    text.clear()
+    push_decimal(mut text, x, scale)
+    std.num.parse_f64_bytes(text) catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+priv fn decimal_to_f32(x: plasma.columnar.Int128, scale: u64, mut text: Vec<u8>) -> f32 {
+    let m = magnitude(x)
+    if m.hi == 0 && m.lo <= 1 << 24 && scale <= 10 {
+        let v = m.lo.to_f32() / POW10[scale].to_f32()
+        return if x.hi < 0 { -v } else { v }
+    }
+    text.clear()
+    push_decimal(mut text, x, scale)
+    std.num.parse_f32_bytes(text) catch { std.Malformed { .. } => std.f32.NAN }
+}
