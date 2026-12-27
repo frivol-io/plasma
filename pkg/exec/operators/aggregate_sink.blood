@@ -1,0 +1,241 @@
+namespace plasma.exec.operators
+
+priv struct AggSpec {
+    func: plasma.kernels.AggFunc,
+    input: plasma.columnar.DataType,
+    arg: Option<plasma.plan.BoundExpr>,
+    output: plasma.columnar.DataType,
+    name: str,
+}
+
+priv struct AggPlan {
+    groups: Vec<plasma.plan.NamedExpr>,
+    key_types: Vec<plasma.columnar.DataType>,
+    specs: Vec<AggSpec>,
+}
+
+priv struct WorkerAgg {
+    table: Option<plasma.kernels.GroupTable>,
+    accs: Vec<plasma.kernels.Accumulator>,
+    ids: Vec<u64>,
+}
+
+priv struct MergeState {
+    pieces: Vec<Piece>,
+    error: Option<str>,
+}
+
+priv struct MergeJob {
+    workers: Vec<WorkerAgg>,
+    plan: AggPlan,
+    partitions: u64,
+}
+
+priv fn agg_plan(groups: [plasma.plan.NamedExpr], aggregates: [plasma.plan.NamedExpr]) -> AggPlan fails { Error } {
+    let specs = Vec.with_capacity<AggSpec>(aggregates.len())
+    for a in aggregates {
+        specs.push(agg_spec(a)?)
+    }
+    let kept = Vec.with_capacity<plasma.plan.NamedExpr>(groups.len())
+    let key_types = Vec.with_capacity<plasma.columnar.DataType>(groups.len())
+    for g in groups {
+        kept.push(g.clone())
+        key_types.push(g.expr.data_type().to_arrow())
+    }
+    let plan = AggPlan { groups: kept, key_types, specs }
+    new_worker_agg(plan)?
+    plan
+}
+
+priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
+    let e = a.expr
+    let output = e.data_type().to_arrow()
+    let name = a.name.name.clone()
+    if e.op() is .Aggregate { function, distinct, has_filter } {
+        if has_filter {
+            fail Error { message: "${function.name}() with FILTER can't run yet" }
+        }
+        let args = e.args()
+        if function.name == "count" && args.len() == 0 {
+            return AggSpec { func: .CountStar, input: .Int64, arg: .None, output, name }
+        }
+        let func: plasma.kernels.AggFunc = match function.name {
+            "count" => if distinct { .CountDistinct } else { .Count },
+            "sum" => .Sum,
+            "avg" => .Avg,
+            "min" => .Min,
+            "max" => .Max,
+            _ => fail Error { message: "aggregate ${function.name}() can't run yet" },
+        }
+        if distinct && func != .CountDistinct {
+            fail Error { message: "DISTINCT inside ${function.name}() can't run yet; only count(DISTINCT ...) can" }
+        }
+        return AggSpec { func, input: args[0].data_type().to_arrow(), arg: .Some(args[0].clone()), output, name }
+    }
+    fail Error { message: "expected an aggregate call, got another expression" }
+}
+
+priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
+    let accs = Vec.with_capacity<plasma.kernels.Accumulator>(plan.specs.len())
+    for s in plan.specs {
+        accs.push(plasma.kernels.Accumulator.new(s.func, s.input.clone()) catch {
+            plasma.kernels.AggregateError { message } => fail Error { message },
+        })
+    }
+    let table: Option<plasma.kernels.GroupTable> = if plan.groups.len() == 0 { .None } else {
+        let types = Vec.with_capacity<plasma.columnar.DataType>(plan.key_types.len())
+        for t in plan.key_types {
+            types.push(t.clone())
+        }
+        .Some(plasma.kernels.GroupTable.new(move types) catch { plasma.kernels.GroupError { message } => fail Error { message } })
+    }
+    WorkerAgg { table, accs, ids: Vec.new<u64>() }
+}
+
+priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.RecordBatch) fails { Error } {
+    let n = batch.rows()
+    let group_count: u64 = 1
+    if std.mem.take(mut w.table) is .Some(t) {
+        let keys = Vec.with_capacity<plasma.columnar.Array>(plan.groups.len())
+        for g in plan.groups {
+            keys.push(evaluate(g.expr, batch)?)
+        }
+        t.insert(keys.view_of(), mut w.ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
+        group_count = t.len()
+        w.table = .Some(t)
+    } else {
+        w.ids.clear()
+        for _ in 0..n {
+            w.ids.push(0)
+        }
+    }
+    for k in 0..plan.specs.len() {
+        if plan.specs[k].arg is .Some(arg) {
+            let values = evaluate(arg, batch)?
+            w.accs[k].update(w.ids.view_of(), group_count, values) catch {
+                plasma.kernels.AggregateError { message } => fail Error { message },
+            }
+        } else {
+            w.accs[k].update_rows(w.ids.view_of(), group_count)
+        }
+    }
+}
+
+impl plasma.exec.scheduler.MorselWork<MergeState> for MergeJob {
+    fn start(job: MergeJob, worker: u64) -> MergeState {
+        MergeState { pieces: Vec.new<Piece>(), error: .None }
+    }
+
+    fn step(job: MergeJob, mut state: MergeState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let batch = merge_partition(job.workers, job.plan, m.index, job.partitions) catch {
+            Error { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        state.pieces.push(Piece { index: m.index, batch })
+        .Continue
+    }
+}
+
+priv fn merge_partition(workers: [WorkerAgg], plan: AggPlan, p: u64, partitions: u64) -> plasma.columnar.RecordBatch fails { Error } requires p < partitions && partitions <= 0xffffffff {
+    let merged = new_worker_agg(plan)?
+    let group_count: u64 = 1
+    let ids = Vec.new<u64>()
+    if std.mem.take(mut merged.table) is .Some(t) {
+        for w in workers {
+            if w.table is .Some(other) {
+                t.merge_partition(other, p, partitions, mut ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
+                merge_accs(mut merged.accs, w.accs, ids.view_of(), t.len())?
+            }
+        }
+        group_count = t.len()
+        merged.table = .Some(t)
+    } else {
+        ids.push(0)
+        for w in workers {
+            merge_accs(mut merged.accs, w.accs, ids.view_of(), 1)?
+        }
+    }
+    finish_groups(mut merged, plan, group_count)?
+}
+
+priv fn merge_accs(mut accs: Vec<plasma.kernels.Accumulator>, others: [plasma.kernels.Accumulator], ids: [u64], group_count: u64) fails { Error } {
+    for k in 0..accs.len() {
+        accs[k].merge(others[k], ids, group_count) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
+    }
+}
+
+priv fn finish_groups(mut w: WorkerAgg, plan: AggPlan, group_count: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let fields = Vec.new<plasma.columnar.Field>()
+    let columns = Vec.new<plasma.columnar.Array>()
+    if w.table is .Some(t) {
+        let keys = t.keys() catch { plasma.kernels.GroupError { message } => fail Error { message } }
+        for c in 0..plan.groups.len() {
+            fields.push(plasma.columnar.Field { name: plan.groups[c].name.name.clone(), data_type: keys[c].data_type(), nullable: true })
+            columns.push(copied(keys[c])?)
+        }
+    }
+    for k in 0..plan.specs.len() {
+        let out = w.accs[k].finish(group_count) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
+        let spec = plan.specs[k]
+        let typed = if out.data_type() == spec.output { out } else {
+            plasma.kernels.cast(out, spec.output) catch { plasma.kernels.CastError { message } => fail Error { message } }
+        }
+        fields.push(plasma.columnar.Field { name: spec.name.clone(), data_type: spec.output.clone(), nullable: true })
+        columns.push(move typed)
+    }
+    new_batch(move fields, move columns)?
+}
+
+priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if plan.groups.len() == 0 {
+        let out: Vec<plasma.columnar.RecordBatch> = [merge_partition(workers.view_of(), plan, 0, 1)?]
+        return out
+    }
+    let partitions = if workers.len() == 0 { 1 } else { workers.len() }
+    let job = MergeJob { workers, plan: clone_plan(plan), partitions }
+    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, partitions) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let slots = Vec.with_capacity<Option<plasma.columnar.RecordBatch>>(partitions)
+    for _ in 0..partitions {
+        slots.push(.None)
+    }
+    for s in 0..states.len() {
+        if states[s].error is .Some(message) {
+            fail Error { message: message.clone() }
+        }
+        let pieces = std.mem.take(mut states[s].pieces)
+        while pieces.len() > 0 {
+            let piece = pieces.pop() catch { std.NotFound { .. } => break }
+            let Piece { index, batch } = move piece
+            slots[index] = .Some(move batch)
+        }
+    }
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(partitions)
+    for i in 0..partitions {
+        if std.mem.take(mut slots[i]) is .Some(b) {
+            if b.rows() > 0 {
+                out.push(b)
+            }
+        }
+    }
+    out
+}
+
+priv fn clone_plan(plan: AggPlan) -> AggPlan {
+    let groups = Vec.with_capacity<plasma.plan.NamedExpr>(plan.groups.len())
+    for g in plan.groups {
+        groups.push(g.clone())
+    }
+    let key_types = Vec.with_capacity<plasma.columnar.DataType>(plan.key_types.len())
+    for t in plan.key_types {
+        key_types.push(t.clone())
+    }
+    let specs = Vec.with_capacity<AggSpec>(plan.specs.len())
+    for s in plan.specs {
+        specs.push(AggSpec { func: s.func, input: s.input.clone(), arg: s.arg.clone(), output: s.output.clone(), name: s.name.clone() })
+    }
+    AggPlan { groups, key_types, specs }
+}

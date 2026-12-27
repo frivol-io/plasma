@@ -128,8 +128,16 @@ that ran are always the first ones. Applying the offset and count to their rows 
 gives exactly the rows one worker would return, and later units are never read. The operators after
 the `Limit` then run as the next phase.
 
-Aggregate, sort and hash table sinks, and the sources that read them, are not wired up yet (#68,
-#69, #70). Plans that need them fail with a message that names the ticket.
+An **Aggregate** sink takes over in the pipeline's last phase. Each worker folds its units into its
+own `GroupTable` and accumulators instead of collecting batches. A second scheduler run then merges
+hash partition `p` of every worker's state on worker `p` and emits the partition's groups, so the
+merge also uses all cores. Without `GROUP BY` there is one group and exactly one result row, also
+when there was no input. The `Aggregated` source of the next pipeline reads those batches, so
+`HAVING` is a filter there. `count`, `count(DISTINCT ...)`, `sum`, `avg`, `min` and `max` run;
+`FILTER` and other `DISTINCT` aggregates fail with a message for now.
+
+Sort and hash table sinks, and the sources that read them, are not wired up yet (#69, #70). Plans
+that need them fail with a message that names the ticket.
 
 ### Pipeline breakers
 
