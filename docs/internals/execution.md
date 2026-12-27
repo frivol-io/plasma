@@ -1,5 +1,86 @@
 # Execution
 
+A [logical plan](logical-plan.md) becomes a physical plan: pipelines of operators. The physical planner and
+the morsel scheduler exist, but nothing connects them yet: there is no operator that processes
+rows and no driver that runs a pipeline.
+
+## Physical plan
+
+`plan_pipelines(plan)` (`pkg/exec/operators`) returns a `PhysicalPlan`. Each `Pipeline` has a source, a list of
+operators and a sink, and rows go through it without waiting for the rest. A sink that needs all rows
+before another pipeline can go on is a breaker: a hash table, an aggregate or a sort.
+
+| Logical node | Physical plan |
+|---|---|
+| `Scan`, `Values` | a source. A scan without columns still returns every row, for example for `count(*)` |
+| `Filter`, `Project`, `Limit` | an operator |
+| `Aggregate` | an `Aggregate` sink, and an `Aggregated` source in the next pipeline |
+| `Sort` | a `Sort` sink, and a `Sorted` source in the next pipeline |
+| `Union` | a pipeline per input, which pass their rows to one with a `Union` source |
+| `Join` | a `HashTable` sink for one side and a `HashProbe` operator for the other |
+
+- **Limit.** The operator stops its pipeline once it has enough rows. That includes the inputs of a union
+  that feeds it.
+- **Top-N.** A sort below a limit, with at most projections between them, gets `first`: the limit's
+  count plus its offset. The sort only has to return that many rows. The `Limit` stays, because it
+  skips the offset. Without a count, or if the sum does not fit in 64 bits, everything is sorted.
+- **Order.** A pipeline with a `Sorted` source must keep the order of its rows up to its limit or the result.
+- **Aggregates.** Null keys form one group. Without groups the result is exactly one row, also for empty
+  input.
+
+### Joins
+
+An equality or `IS NOT DISTINCT FROM` between the two sides, joined to the rest of the condition by `AND`,
+becomes a key. Its operands may be expressions, but one must use only left columns and the other
+only right columns. With `=` a row with a null key matches nothing; with `IS NOT DISTINCT FROM` nulls match
+each other (`nulls_equal`).
+
+The other parts of the condition become `leftover`. It decides whether a pair of rows with equal keys
+matches, so it must run inside the join: an outer join still returns a row whose pairs all fail it.
+
+| Kind | In the hash table | Looked up in it | Returned |
+|---|---|---|---|
+| `Inner` | right | left | matching pairs |
+| `Left` | right | left | pairs, and left rows without a match |
+| `Right` | left | right | pairs, and right rows without a match |
+| `Full` | right | left | pairs, and rows of both sides without a match |
+| `Semi` | right | left | left rows with a match, once |
+| `Anti` | right | left | left rows without a match |
+
+The choice does not depend on the size of the tables. Left columns always come before right columns.
+A full join needs a pipeline of its own for the right rows without a match (`Unmatched`). It runs after
+the lookups, and a union combines the two.
+
+A join without any key, such as a cross join or `ON a.x < b.x`, is refused with an error, because no
+operator for it is planned yet.
+
+### Run order
+
+`pipelines` is in an order in which they can run one by one; the last one returns the result.
+`depends_on` lists the pipelines that must have finished first. The inputs of a union push rows through
+the operators above it while they run. So an input must also wait for everything the union's pipeline
+depends on, and if that pipeline feeds another union, for what that one depends on. The order
+of the list takes care of this.
+
+### Text
+
+`PhysicalPlan.outline(levels)` prints the pipelines, counted from 1, for `EXPLAIN` to use:
+
+```text
+Pipeline 1
+  Scan b (k, v)
+  Hash table on b.k [breaker]
+
+Pipeline 2, after 1
+  Scan a (k, v)
+  Hash join left with pipeline 1 on a.k, if a.v < b.v
+  Aggregate count(*) AS count by a.k [breaker]
+
+Pipeline 3, after 2
+  Groups from pipeline 2
+  Result
+```
+
 ## Morsel scheduler
 
 `pkg/exec/scheduler` runs work on many cores with one code path for 1 to N workers.

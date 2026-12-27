@@ -1,0 +1,173 @@
+namespace plasma.exec.operators
+
+// A logical node whose rows go into `pipeline`. If `first` is set, only that many of them are needed.
+priv struct Task {
+    node: plasma.plan.Plan,
+    pipeline: u64,
+    first: Option<u64>,
+}
+
+/// Chooses an operator for every node of the plan and cuts it into pipelines.
+pub fn plan_pipelines(move plan: plasma.plan.Plan) -> PhysicalPlan fails { Error } {
+    let drafts = draft_pipelines(move plan) catch {
+        plasma.types.TypeError { message } => fail Error { message },
+        Error { message } => fail Error { message },
+    }
+    in_run_order(move drafts)
+}
+
+// Goes from the result down to the tables, so operators are collected last one first and pipelines get
+// their position only in `in_run_order`.
+priv fn draft_pipelines(move plan: plasma.plan.Plan) -> Vec<Pipeline> fails { Error, plasma.types.TypeError } {
+    let drafts: Vec<Pipeline> = []
+    let root = open_pipeline(mut drafts, .Result)
+    let tasks: Vec<Task> = [Task { node: move plan, pipeline: root, first: .None }]
+    while !tasks.is_empty() {
+        let Task { node, pipeline: at, first } = tasks.pop() catch { NotFound => break }
+        let schema = node.schema().to_owned()
+        let (op, inputs) = node.into_parts()
+        let below = at
+        let wanted: Option<u64> = .None
+        match move op {
+            .Scan { source, table, columns } => {
+                drafts[at].source = .Scan { source, table, columns }
+                drafts[at].input = move schema
+            },
+            .Values { rows, .. } => {
+                drafts[at].source = .Values { rows }
+                drafts[at].input = move schema
+            },
+            .Filter { condition } => drafts[at].operators.push(.Filter { condition }),
+            .Project { exprs } => {
+                drafts[at].operators.push(.Project { exprs })
+                wanted = first
+            },
+            .Limit { count, offset } => {
+                drafts[at].operators.push(.Limit { count, offset })
+                if count is .Some(n) && n <= std.u64.MAX - offset { wanted = .Some(n + offset) }
+            },
+            .Sort { keys } => {
+                below = open_pipeline(mut drafts, .Sort { keys, first })
+                read_from(mut drafts[at], .Sorted { of: below }, move schema, below)
+            },
+            .Aggregate { groups, aggregates } => {
+                below = open_pipeline(mut drafts, .Aggregate { groups, aggregates })
+                read_from(mut drafts[at], .Aggregated { of: below }, move schema, below)
+            },
+            .Union => {
+                if inputs.len() > 1 {
+                    let ids = [open_pipeline(mut drafts, .Union { into: at }) for _ in 0..inputs.len()]
+                    for i in ids {
+                        let input = inputs.pop() catch { NotFound => break }
+                        tasks.push(Task { node: move input, pipeline: i, first: .None })
+                    }
+                    ids.reverse()
+                    drafts[at].source = .Union { inputs: move ids }
+                    drafts[at].input = move schema
+                }
+            },
+            .Join { kind, condition } => {
+                let right = inputs.pop() catch { NotFound => break }
+                let left = inputs.pop() catch { NotFound => break }
+                add_join(mut drafts, mut tasks, at, kind, move condition, move left, move right, move schema)?
+            },
+        }
+        for input in move inputs { tasks.push(Task { node: move input, pipeline: below, first: wanted }) }
+    }
+    drafts
+}
+
+priv fn add_join(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, move left: plasma.plan.Plan, move right: plasma.plan.Plan, move output: plasma.plan.Schema) fails { Error, plasma.types.TypeError } {
+    let JoinCondition { left: left_keys, right: right_keys, leftover } = split_condition(move condition, left.schema().len())?
+    if left_keys.is_empty() {
+        fail Error { message: "Plasma cannot run a ${kind.name()} join whose condition has no equality between the two sides; add one, such as a.id = b.id. To compare every pair of rows, give both sides a column with the same constant and join on that" }
+    }
+    let build_left = kind == .Right
+    let (probe_keys, build_keys) = if build_left { (move right_keys, move left_keys) } else { (move left_keys, move right_keys) }
+    let (probe_side, build_side) = if build_left { (move right, move left) } else { (move left, move right) }
+    let build = open_pipeline(mut drafts, .HashTable { keys: move build_keys })
+    let probe = at
+    if kind == .Full {
+        probe = open_pipeline(mut drafts, .Union { into: at })
+        let unmatched = open_pipeline(mut drafts, .Union { into: at })
+        read_from(mut drafts[unmatched], .Unmatched { build }, output.clone(), build)
+        drafts[unmatched].depends_on.push(probe)
+        drafts[at].source = .Union { inputs: [probe, unmatched] }
+        drafts[at].input = output.clone()
+    }
+    drafts[probe].operators.push(.HashProbe(Probe { build, kind, keys: move probe_keys, leftover, output }))
+    drafts[probe].depends_on.push(build)
+    tasks.push(Task { node: move build_side, pipeline: build, first: .None })
+    tasks.push(Task { node: move probe_side, pipeline: probe, first: .None })
+}
+
+priv fn open_pipeline(mut drafts: Vec<Pipeline>, move sink: Sink) -> u64 {
+    drafts.push(Pipeline { source: .Union { inputs: [] }, input: plasma.plan.Schema { fields: [] }, operators: [], sink, depends_on: [] })
+    drafts.len() - 1
+}
+
+priv fn read_from(mut p: Pipeline, move source: Source, move input: plasma.plan.Schema, breaker: u64) {
+    p.source = move source
+    p.input = move input
+    p.depends_on.push(breaker)
+}
+
+// What a pipeline depends on comes first, then the inputs of its union, then the pipeline itself: the
+// inputs push rows through its operators, so those must be ready before the first input starts.
+priv fn in_run_order(move drafts: Vec<Pipeline>) -> PhysicalPlan {
+    let placed: Vec<bool> = Vec.filled(drafts.len(), false)
+    let positions: Vec<u64> = Vec.filled(drafts.len(), 0)
+    let order: Vec<u64> = []
+    let stack: Vec<(u64, bool)> = [(0, false)]
+    while !stack.is_empty() {
+        let (id, ready) = stack.pop() catch { NotFound => break }
+        if placed[id] { continue }
+        if ready {
+            placed[id] = true
+            positions[id] = order.len()
+            order.push(id)
+            continue
+        }
+        stack.push((id, true))
+        if drafts[id].source is .Union { inputs } {
+            for i in 0..inputs.len() { stack.push((inputs[inputs.len() - 1 - i], false)) }
+        }
+        for d in drafts[id].depends_on { stack.push((d, false)) }
+    }
+    let slots = Vec.with_capacity<Option<Pipeline>>(drafts.len())
+    for p in move drafts { slots.push(.Some(move p)) }
+    let pipelines = Vec.with_capacity<Pipeline>(slots.len())
+    for id in order {
+        if std.mem.take(mut slots[id]) is .Some(p) { pipelines.push(renumbered(move p, positions)) }
+    }
+    PhysicalPlan { pipelines }
+}
+
+priv fn renumbered(move p: Pipeline, positions: [u64]) -> Pipeline {
+    let Pipeline { source, input, operators, sink, depends_on } = move p
+    let new_source: Source = match move source {
+        .Union { inputs } => .Union { inputs: [positions[i] for i in inputs] },
+        .Aggregated { of } => .Aggregated { of: positions[of] },
+        .Sorted { of } => .Sorted { of: positions[of] },
+        .Unmatched { build } => .Unmatched { build: positions[build] },
+        other => move other,
+    }
+    let new_sink: Sink = match move sink {
+        .Union { into } => .Union { into: positions[into] },
+        other => move other,
+    }
+    let steps = Vec.with_capacity<Operator>(operators.len())
+    for op in move operators {
+        steps.push(match move op {
+            .HashProbe(probe) => {
+                let Probe { build, kind, keys, leftover, output } = move probe
+                Operator.HashProbe(Probe { build: positions[build], kind, keys, leftover, output })
+            },
+            other => move other,
+        })
+    }
+    steps.reverse()
+    let after = [positions[d] for d in depends_on]
+    after.sort()
+    Pipeline { source: move new_source, input, operators: move steps, sink: move new_sink, depends_on: move after }
+}
