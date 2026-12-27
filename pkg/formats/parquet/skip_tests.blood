@@ -1,0 +1,246 @@
+namespace plasma.formats.parquet
+
+priv fn whole_number(v: i64) -> Literal {
+    .Exact { unscaled: plasma.columnar.Int128.from_i64(v), scale: 0 }
+}
+
+priv fn is(column: str, comparison: Comparison, move value: Literal) -> Condition {
+    .Compare { column: column.clone(), comparison, value }
+}
+
+/// What a read of the column `show` returns with `condition`, and the row groups it skipped.
+priv fn read_where(file: [u8], show: str, move condition: Condition) -> (str, ReadCounts) fails { Error } {
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    let r = Reader.new(file, metadata, ReadOptions { columns: .Some([show.clone()]), condition: .Some(condition) })?
+    let out = ""
+    while r.next_batch()? is .Some(batch) {
+        for i in 0..batch.rows() {
+            if out.len() > 0 { out.push(" ") }
+            out.push(cell(batch.column(0), i))
+        }
+    }
+    (out, r.counts())
+}
+
+priv fn rows_where(file: [u8], move condition: Condition) -> str fails { Error } {
+    let (out, _) = read_where(file, "x", move condition)?
+    out
+}
+
+/// A file with the column `x` and three rows in each row group.
+priv fn groups_of_three(move data_type: plasma.columnar.DataType, move column: plasma.columnar.Array) -> Vec<u8> fails { Error, plasma.columnar.InvalidBatch } {
+    written(one_column(field("x", move data_type, true), move column)?, WriteOptions { row_group_rows: 3 })?
+}
+
+test "each comparison keeps the row groups that can meet it" {
+    let file = groups_of_three(.Int32, .I32(numbers(.Int32, [1i32, 2, 3, 5, 5, 5, 7, 8, 9], false)?))?
+    let first = "1 2 3"
+    let second = "5 5 5"
+    let third = "7 8 9"
+    assert rows_where(file, is("x", .Equal, whole_number(8)))? == third
+    assert rows_where(file, is("x", .Equal, whole_number(4)))? == ""
+    assert rows_where(file, is("x", .NotEqual, whole_number(5)))? == "$first $third"
+    assert rows_where(file, is("x", .NotEqual, whole_number(2)))? == "$first $second $third"
+    assert rows_where(file, is("x", .Less, whole_number(5)))? == first
+    assert rows_where(file, is("x", .LessOrEqual, whole_number(5)))? == "$first $second"
+    assert rows_where(file, is("x", .Greater, whole_number(5)))? == third
+    assert rows_where(file, is("x", .GreaterOrEqual, whole_number(5)))? == "$second $third"
+    assert rows_where(file, .In { column: "x", values: [whole_number(2), whole_number(4), whole_number(9)] })? == "$first $third"
+    assert rows_where(file, .In { column: "x", values: [] })? == ""
+    let (_, counts) = read_where(file, "x", is("x", .Less, whole_number(5)))?
+    assert counts == ReadCounts { row_groups_read: 1, row_groups_skipped_by_statistics: 2 }
+}
+
+test "conditions combine" {
+    let file = groups_of_three(.Int32, .I32(numbers(.Int32, [1i32, 2, 3, 5, 5, 5, 7, 8, 9], false)?))?
+    let low: fn() -> Condition = || { is("x", .Less, whole_number(4)) }
+    let high: fn() -> Condition = || { is("x", .Greater, whole_number(6)) }
+    let missing: fn() -> Condition = || { is("y", .Equal, whole_number(1)) }
+    assert rows_where(file, .Any { parts: [low(), high()] })? == "1 2 3 7 8 9"
+    assert rows_where(file, .All { parts: [low(), high()] })? == ""
+    assert rows_where(file, .All { parts: [low(), missing()] })? == "1 2 3"
+    assert rows_where(file, .Any { parts: [low(), missing()] })? == "1 2 3 5 5 5 7 8 9"
+    assert rows_where(file, .All { parts: [] })? == "1 2 3 5 5 5 7 8 9"
+    assert rows_where(file, .Any { parts: [] })? == ""
+}
+
+test "nulls in row groups" {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(9)
+    b.push(1)
+    b.push_null()
+    b.push(2)
+    for _ in 0..3 { b.push_null() }
+    for v in 3..6i32 { b.push(v) }
+    let file = groups_of_three(.Int32, .I32(b.finish(.Int32)?))?
+    assert rows_where(file, .IsNull { column: "x" })? == "1 null 2 null null null"
+    assert rows_where(file, .IsNotNull { column: "x" })? == "1 null 2 3 4 5"
+    assert rows_where(file, is("x", .NotEqual, whole_number(9)))? == "1 null 2 3 4 5"
+}
+
+test "NaN is larger than every other float and is not in the bounds" {
+    let nan = std.f64.NAN
+    let file = groups_of_three(.Float64, .F64(numbers(.Float64, [1.0, nan, 2.0, 1.0, 1.5, 2.0, nan, nan, nan], false)?))?
+    assert rows_where(file, is("x", .Greater, .Double(5.0)))? == "1.0 NaN 2.0 NaN NaN NaN"
+    assert rows_where(file, is("x", .Equal, .Double(nan)))? == "1.0 NaN 2.0 NaN NaN NaN"
+    assert rows_where(file, is("x", .Less, .Double(nan)))? == "1.0 NaN 2.0 1.0 1.5 2.0 NaN NaN NaN"
+    assert rows_where(file, is("x", .Less, .Double(1.0)))? == "NaN NaN NaN"
+}
+
+test "both zeros are equal" {
+    let file = groups_of_three(.Float32, .F32(numbers(.Float32, [-0.0f32, -0.0, -0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0], false)?))?
+    for zero in [0.0f64, -0.0] {
+        assert rows_where(file, is("x", .Equal, .Double(zero)))? == "-0.0 -0.0 -0.0 0.0 0.0 0.0"
+        assert rows_where(file, is("x", .Less, .Double(zero)))? == ""
+        assert rows_where(file, is("x", .NotEqual, .Double(zero)))? == "1.0 1.0 1.0"
+    }
+}
+
+priv fn after(value: i64, unit: plasma.columnar.TimeUnit, utc: bool) -> Condition {
+    is("x", .Greater, .Timestamp { value, unit, utc })
+}
+
+test "decimals and times compare across scales and units" {
+    let cents = groups_of_three(.Decimal128 { precision: 9, scale: 2 }, .I128(numbers(.Decimal128 { precision: 9, scale: 2 }, [plasma.columnar.Int128.from_i64(v) for v in [100i64, 110, 120, 150, 150, 150]], false)?))?
+    assert rows_where(cents, is("x", .Equal, .Exact { unscaled: plasma.columnar.Int128.from_i64(15), scale: 1 }))? == "0:150 0:150 0:150"
+    assert rows_where(cents, is("x", .Greater, .Exact { unscaled: plasma.columnar.Int128.from_i64(1200), scale: 3 }))? == "0:150 0:150 0:150"
+    assert rows_where(cents, is("x", .Less, .Exact { unscaled: plasma.columnar.Int128.from_i64(1201), scale: 3 }))? == "0:100 0:110 0:120"
+    let local: plasma.columnar.DataType = .Timestamp { unit: .Millisecond, timezone: .None }
+    let times = groups_of_three(local.clone(), .I64(numbers(local.clone(), [-3i64, -2, -1, 1, 2, 3], false)?))?
+    assert rows_where(times, after(0, .Second, false))? == "1 2 3"
+    assert rows_where(times, after(-1000, .Microsecond, false))? == "1 2 3"
+    assert rows_where(times, after(-1001, .Microsecond, false))? == "-3 -2 -1 1 2 3"
+    assert rows_where(times, after(std.i64.MAX, .Second, false))? == ""
+    assert rows_where(times, after(0, .Second, true))? == "-3 -2 -1 1 2 3"
+}
+
+test "strings longer than their bounds" {
+    let long = "a".repeat(100)
+    let texts_of = [long.clone(), "${long}b", "${long}c", "b", "c", "d"]
+    let file = groups_of_three(.Utf8, .Offsets32(texts(.Utf8, texts_of, false)?))?
+    assert rows_where(file, is("x", .Equal, .Text("${long}b")))? == "$long ${long}b ${long}c"
+    assert rows_where(file, is("x", .Greater, .Text("${long}z")))? == "$long ${long}b ${long}c b c d"
+    assert rows_where(file, is("x", .Greater, .Text("azz")))? == "b c d"
+    assert rows_where(file, is("x", .Less, .Text("b")))? == "$long ${long}b ${long}c"
+}
+
+test "a value of another type skips nothing" {
+    let file = groups_of_three(.Int32, .I32(numbers(.Int32, [1i32, 2, 3], false)?))?
+    let others: Vec<Literal> = [.Double(9.0), .Text("9"), .Binary([57u8]), .Date(9), .Boolean(true), .Time { value: 9, unit: .Second }, .Timestamp { value: 9, unit: .Second, utc: false }]
+    for other in move others {
+        assert rows_where(file, is("x", .Equal, move other))? == "1 2 3"
+    }
+}
+
+test "a condition on a nested column skips nothing" {
+    provide { std.sys.Host } {
+        let file = fixture("nested_v10")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let name = metadata.columns[0].name.clone()
+        let (all, _) = read_where(file, name, .All { parts: [] })?
+        let (some, counts) = read_where(file, name, .IsNull { column: name.clone() })?
+        assert some == all && counts.row_groups_read == metadata.row_groups.len()
+    }
+}
+
+/// Facts from statistics whose bounds are `low` and `high` in the current and the deprecated fields.
+priv fn facts_of(leaf: Leaf, low: [u8], high: [u8], deprecated: bool) -> Facts {
+    let file = low.to_vec()
+    file.push_bytes(high)
+    let first: Option<Span> = .Some(Span { start: 0, end: low.len() })
+    let last: Option<Span> = .Some(Span { start: low.len(), end: file.len() })
+    let s = if deprecated { Statistics { signed_low: first, signed_high: last } } else { Statistics { low: first, high: last } }
+    facts(file, leaf, 10, s)
+}
+
+priv fn bounded(f: Facts) -> str {
+    "${f.low.is_some()} ${f.high.is_some()}"
+}
+
+test "deprecated bounds count only for signed integers" {
+    let one = hex("01000000")
+    let two = hex("02000000")
+    let int32 = Leaf { physical: .Int32, width: 0, logical: .None, optional: true }
+    assert bounded(facts_of(int32, one, two, true)) == "true true"
+    assert bounded(facts_of(Leaf { logical: .Some(.Decimal { precision: 9, scale: 2 }), ..int32 }, one, two, true)) == "true true"
+    assert bounded(facts_of(Leaf { logical: .Some(.Integer { bits: 32, signed: false }), ..int32 }, one, two, true)) == "false false"
+    assert bounded(facts_of(Leaf { physical: .Float, ..int32 }, one, two, true)) == "false false"
+    let text = Leaf { physical: .ByteArray, logical: .Some(.String), ..int32 }
+    assert bounded(facts_of(text, b"a", b"b", true)) == "false false"
+    let decimal = Leaf { physical: .FixedLenByteArray, width: 4, logical: .Some(.Decimal { precision: 9, scale: 2 }), ..int32 }
+    assert bounded(facts_of(decimal, one, two, true)) == "false false"
+}
+
+test "bounds count only in an order that the footer names" {
+    let int32 = Leaf { physical: .Int32, width: 0, logical: .None, optional: true }
+    let double = Leaf { physical: .Double, ..int32 }
+    let cases: [(ColumnOrder, str, str); 4] = [(.Unstated, "false false", "false false"), (.ByType, "true true", "true true"), (.TotalOrder, "false false", "true true"), (.Unknown, "false false", "false false")]
+    for (order, integers, floats) in cases {
+        assert bounded(facts_of(Leaf { order, ..int32 }, hex("01000000"), hex("02000000"), false)) == integers
+        assert bounded(facts_of(Leaf { order, ..double }, hex("000000000000f03f"), hex("000000000000f03f"), false)) == floats
+    }
+}
+
+test "bounds that cannot be right are dropped" {
+    let int32 = Leaf { physical: .Int32, width: 0, logical: .None, optional: true, order: .ByType }
+    assert bounded(facts_of(int32, hex("010000"), hex("02000000"), false)) == "false true"
+    assert bounded(facts_of(int32, hex("03000000"), hex("02000000"), false)) == "false false"
+    let int8 = Leaf { logical: .Some(.Integer { bits: 8, signed: true }), ..int32 }
+    assert bounded(facts_of(int8, hex("80ffffff"), hex("80000000"), false)) == "true false"
+    let uint8 = Leaf { logical: .Some(.Integer { bits: 8, signed: false }), ..int32 }
+    assert bounded(facts_of(uint8, hex("ff000000"), hex("00010000"), false)) == "true false"
+    let double = Leaf { physical: .Double, ..int32 }
+    assert bounded(facts_of(double, hex("000000000000f87f"), hex("000000000000f03f"), false)) == "false true"
+    let decimal = Leaf { physical: .ByteArray, logical: .Some(.Decimal { precision: 9, scale: 2 }), ..int32 }
+    assert bounded(facts_of(decimal, b"", hex("7f"), false)) == "false true"
+    let int96 = Leaf { physical: .Int96, ..int32 }
+    assert bounded(facts_of(int96, hex("000000000000000000000000"), hex("000000000000000000000000"), false)) == "false false"
+}
+
+test "null counts that are missing or cannot be right" {
+    let leaf = Leaf { physical: .Int32, width: 0, logical: .None, optional: true }
+    for count in [-1i64, 11] {
+        let f = facts(b"", leaf, 10, Statistics { nulls: .Some(count) })
+        assert f.nulls && f.values
+    }
+    let unknown = facts(b"", leaf, 10, Statistics {})
+    assert unknown.nulls && unknown.values
+    assert !facts(b"", leaf, 10, Statistics { nulls: .Some(0) }).nulls
+    assert !facts(b"", leaf, 10, Statistics { nulls: .Some(10) }).values
+    let required = facts(b"", Leaf { optional: false, ..leaf }, 10, Statistics { nulls: .Some(10) })
+    assert !required.nulls && required.values
+}
+
+test "numbers that need more than 128 bits to compare" {
+    let top: Key = .Exact { unscaled: plasma.columnar.Int128 { lo: std.u64.MAX, hi: std.i64.MAX }, scale: 0 }
+    assert compare_keys(top, whole(1, 0)) == .Some(.Greater)
+    assert compare_keys(top, whole(1, 1)).is_none()
+    let tenfold = times_ten(plasma.columnar.Int128 { lo: 0xffffffffffffffff, hi: -1 }) ?? plasma.columnar.Int128.from_i64(0)
+    assert tenfold == plasma.columnar.Int128.from_i64(-10)
+    assert times_ten(plasma.columnar.Int128 { lo: 0x8000000000000000, hi: 1 }) == .Some(plasma.columnar.Int128 { lo: 0, hi: 15 })
+}
+
+test "columns without a known order take no bounds" {
+    // INTERVAL is 21. The bounds of such a column are undefined.
+    let file = build_file(Sample { physical: 7, width: 12, converted: .Some(21), rows: 0, pages: [] })?
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    assert metadata.columns[0].shape is .Flat { leaf: Leaf { order: .Unknown, .. } }
+}
+
+test "both generations of bounds are read from their own fields" {
+    let w = thrift.Writer.append_to([])
+    w.begin_struct()?
+    for (id, text) in [(1i16, "old high"), (2, "old low"), (5, "high"), (6, "low")] {
+        w.field(id)?
+        w.write_string(text)?
+    }
+    w.end_struct()?
+    let file = w.finish()?
+    let s = read_statistics(file, 0)?
+    let found = ""
+    for span in [s.signed_high, s.signed_low, s.high, s.low] {
+        let Span { start, end, .. } = span ?? fail malformed("no bound")
+        found.push(std.text.from_utf8_slice(file[start..end])?)
+        found.push(";")
+    }
+    assert found == "old high;old low;high;low;"
+}

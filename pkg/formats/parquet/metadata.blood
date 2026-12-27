@@ -47,6 +47,20 @@ pub struct Leaf {
     pub width: u64,
     pub logical: Option<LogicalType>,
     pub optional: bool,
+    priv order: ColumnOrder = .Unstated,
+}
+
+/// How the bounds in the statistics of a column were found.
+@derive(Copy, Eq, Show)
+pub enum ColumnOrder {
+    /// The footer does not say.
+    Unstated,
+    /// The order that the format defines for the type.
+    ByType,
+    /// The total order of IEEE 754, for floats.
+    TotalOrder,
+    /// An order that Plasma does not know.
+    Unknown,
 }
 
 pub struct RowGroup {
@@ -56,7 +70,6 @@ pub struct RowGroup {
 
 /// Where the pages of one column in one row group are. The numbers are as written in the file and
 /// are checked when the column is read.
-@derive(Copy)
 pub struct ColumnChunk {
     pub physical: i32,
     pub codec: i32,
@@ -67,6 +80,8 @@ pub struct ColumnChunk {
     pub dictionary_page_offset: Option<i64>,
     pub external_file: bool,
     pub encrypted: bool,
+    /// Offset in the file.
+    priv statistics: Option<u64> = .None,
 }
 
 priv const MAGIC: [u8; 4] = b"PAR1"
@@ -90,7 +105,7 @@ priv struct SchemaElement {
 pub fn read_metadata(file: [u8], max_memory: u64) -> FileMetadata fails { Error } {
     let (start, end) = footer_span(file)?
     let r = thrift.Reader.with_limits(file[start..end], thrift.Limits { max_alloc: max_memory })
-    let raw = read_footer(mut r) catch { e => fail metadata_error("footer at byte $start", e) }
+    let raw = read_footer(mut r, start) catch { e => fail metadata_error("footer at byte $start", e) }
     build(move raw)?
 }
 
@@ -122,6 +137,7 @@ priv struct RawFooter {
     row_groups: Vec<RawRowGroup>,
     key_values: Vec<(str, Option<str>)>,
     created_by: Option<str>,
+    orders: Vec<ColumnOrder>,
 }
 
 priv struct RawRowGroup {
@@ -129,8 +145,9 @@ priv struct RawRowGroup {
     chunks: Vec<ColumnChunk>,
 }
 
-priv fn read_footer(mut r: thrift.Reader) -> RawFooter fails { thrift.Error } {
-    let f = RawFooter { version: 0, elements: [], row_groups: [], key_values: [], created_by: .None }
+/// `start` is where the footer is in the file.
+priv fn read_footer(mut r: thrift.Reader, start: u64) -> RawFooter fails { thrift.Error } {
+    let f = RawFooter { version: 0, elements: [], row_groups: [], key_values: [], created_by: .None, orders: [] }
     r.begin_struct()?
     while r.next_field()? is .Some(field) {
         match field.id {
@@ -146,7 +163,7 @@ priv fn read_footer(mut r: thrift.Reader) -> RawFooter fails { thrift.Error } {
                 let n = r.begin_list()?.len
                 f.row_groups = r.new_vec<RawRowGroup>(n)?
                 for _ in 0..n {
-                    f.row_groups.push(read_row_group(mut r)?)
+                    f.row_groups.push(read_row_group(mut r, start)?)
                 }
             },
             5 => {
@@ -157,10 +174,27 @@ priv fn read_footer(mut r: thrift.Reader) -> RawFooter fails { thrift.Error } {
                 }
             },
             6 => f.created_by = .Some(lossy(mut r)?),
+            7 => {
+                let n = r.begin_list()?.len
+                f.orders = r.new_vec<ColumnOrder>(n)?
+                for _ in 0..n {
+                    f.orders.push(read_order(mut r)?)
+                }
+            },
             _ => {},
         }
     }
     f
+}
+
+priv fn read_order(mut r: thrift.Reader) -> ColumnOrder fails { thrift.Error } {
+    let id = r.begin_union()?.id
+    r.end_union()?
+    match id {
+        1 => .ByType,
+        2 => .TotalOrder,
+        _ => .Unknown,
+    }
 }
 
 priv fn lossy(mut r: thrift.Reader) -> str fails { thrift.Error } {
@@ -204,7 +238,7 @@ priv fn read_element(mut r: thrift.Reader) -> SchemaElement fails { thrift.Error
     e
 }
 
-priv fn read_row_group(mut r: thrift.Reader) -> RawRowGroup fails { thrift.Error } {
+priv fn read_row_group(mut r: thrift.Reader, start: u64) -> RawRowGroup fails { thrift.Error } {
     let g = RawRowGroup { rows: -1, chunks: [] }
     r.begin_struct()?
     while r.next_field()? is .Some(field) {
@@ -213,7 +247,7 @@ priv fn read_row_group(mut r: thrift.Reader) -> RawRowGroup fails { thrift.Error
                 let n = r.begin_list()?.len
                 g.chunks = r.new_vec<ColumnChunk>(n)?
                 for _ in 0..n {
-                    g.chunks.push(read_chunk(mut r)?)
+                    g.chunks.push(read_chunk(mut r, start)?)
                 }
             },
             3 => g.rows = r.read_i64()?,
@@ -223,7 +257,7 @@ priv fn read_row_group(mut r: thrift.Reader) -> RawRowGroup fails { thrift.Error
     g
 }
 
-priv fn read_chunk(mut r: thrift.Reader) -> ColumnChunk fails { thrift.Error } {
+priv fn read_chunk(mut r: thrift.Reader, start: u64) -> ColumnChunk fails { thrift.Error } {
     let c = ColumnChunk {
         physical: -1,
         codec: -1,
@@ -239,7 +273,7 @@ priv fn read_chunk(mut r: thrift.Reader) -> ColumnChunk fails { thrift.Error } {
     while r.next_field()? is .Some(field) {
         match field.id {
             1 => c.external_file = r.read_binary()?.len() > 0,
-            3 => read_chunk_metadata(mut r, mut c)?,
+            3 => read_chunk_metadata(mut r, start, mut c)?,
             8 | 9 => c.encrypted = true,
             _ => {},
         }
@@ -247,7 +281,7 @@ priv fn read_chunk(mut r: thrift.Reader) -> ColumnChunk fails { thrift.Error } {
     c
 }
 
-priv fn read_chunk_metadata(mut r: thrift.Reader, mut c: ColumnChunk) fails { thrift.Error } {
+priv fn read_chunk_metadata(mut r: thrift.Reader, start: u64, mut c: ColumnChunk) fails { thrift.Error } {
     r.begin_struct()?
     while r.next_field()? is .Some(field) {
         match field.id {
@@ -258,14 +292,23 @@ priv fn read_chunk_metadata(mut r: thrift.Reader, mut c: ColumnChunk) fails { th
             7 => c.compressed_bytes = r.read_i64()?,
             9 => c.data_page_offset = r.read_i64()?,
             11 => c.dictionary_page_offset = .Some(r.read_i64()?),
+            12 => c.statistics = .Some(start + r.position()),
             _ => {},
         }
     }
 }
 
 priv fn build(move raw: RawFooter) -> FileMetadata fails { Error } {
-    let RawFooter { version, elements, row_groups, key_values, created_by } = move raw
+    let RawFooter { version, elements, row_groups, key_values, created_by, orders } = move raw
     let (columns, leaves) = top_level(elements)?
+    if orders.len() == leaves {
+        for i in 0..columns.len() {
+            let at = columns[i].leaf
+            if columns[i].shape is .Flat { leaf } && leaf.order is .Unstated {
+                columns[i].shape = .Flat { leaf: Leaf { order: orders[at], ..leaf } }
+            }
+        }
+    }
     let groups = Vec.with_capacity<RowGroup>(row_groups.len())
     let total: u64 = 0
     for g in move row_groups {
@@ -357,5 +400,7 @@ priv fn leaf_of(e: SchemaElement) -> Leaf fails { Error } {
         fail malformed("the column `${e.name}` has fixed-length values of ${e.width} bytes")
     }
     let width = if physical is .FixedLenByteArray { e.width.to_u64() } else { 0 }
-    Leaf { physical, width, logical: logical_type(e, physical, width)?, optional: repetition == OPTIONAL }
+    let logical = logical_type(e, physical, width)?
+    let ignored = e.annotation is .Unknown || logical.is_none() && (e.annotation is .Known(_) || e.converted.is_some())
+    Leaf { physical, width, logical, optional: repetition == OPTIONAL, order: if ignored { .Unknown } else { .Unstated } }
 }

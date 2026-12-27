@@ -1,0 +1,99 @@
+namespace plasma.formats.parquet
+
+/// What is known about the values of one column in some rows. The default is that nothing is.
+priv struct Facts {
+    /// Whether a row may be null.
+    nulls: bool = true,
+    /// Whether a row may have a value.
+    values: bool = true,
+    /// Whether a value may be NaN. The bounds do not cover those.
+    nans: bool = true,
+    /// No value is below this.
+    low: Option<Key> = .None,
+    /// No value is above this.
+    high: Option<Key> = .None,
+}
+
+priv struct Statistics {
+    nulls: Option<i64> = .None,
+    nans: Option<i64> = .None,
+    low: Option<Span> = .None,
+    high: Option<Span> = .None,
+    /// From the deprecated fields, for which old writers compared every type as signed.
+    signed_low: Option<Span> = .None,
+    signed_high: Option<Span> = .None,
+}
+
+priv const MAX_STATISTICS_MEMORY: u64 = 1 << 20
+
+priv fn chunk_facts(file: [u8], column: CheckedColumn, group: RowGroup) -> Facts {
+    let chunk = group.chunks[column.chunk]
+    let leaf = column.leaf
+    if !describes(chunk, leaf, group.rows) { return Facts { nans: is_float(leaf) } }
+    let at = chunk.statistics ?? return facts(file, leaf, group.rows, Statistics {})
+    if at > file.len() { return Facts {} }
+    let s = read_statistics(file, at) catch { thrift.Error { .. } => Statistics {} }
+    facts(file, leaf, group.rows, s)
+}
+
+/// Whether the reader can take the statistics and indexes of this chunk at their word.
+priv fn describes(chunk: ColumnChunk, leaf: Leaf, rows: u64) -> bool {
+    !chunk.encrypted && !chunk.external_file && physical_type(chunk.physical) == .Some(leaf.physical) && chunk.values == rows.to_i64()
+}
+
+priv fn read_statistics(file: [u8], at: u64) -> Statistics fails { thrift.Error } {
+    let r = thrift.Reader.with_limits(file[at..], thrift.Limits { max_alloc: MAX_STATISTICS_MEMORY })
+    let s = Statistics {}
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => s.signed_high = .Some(read_span(mut r, at)?),
+            2 => s.signed_low = .Some(read_span(mut r, at)?),
+            3 => s.nulls = .Some(r.read_i64()?),
+            5 => s.high = .Some(read_span(mut r, at)?),
+            6 => s.low = .Some(read_span(mut r, at)?),
+            9 => s.nans = .Some(r.read_i64()?),
+            _ => {},
+        }
+    }
+    s
+}
+
+/// Reads past a binary value and returns where it is in the file. `base` is where `r` started.
+priv fn read_span(mut r: thrift.Reader, base: u64) -> Span fails { thrift.Error } {
+    let len = r.read_binary()?.len()
+    let end = base + r.position()
+    Span { start: end - len, end }
+}
+
+priv fn facts(file: [u8], leaf: Leaf, rows: u64, s: Statistics) -> Facts {
+    let nulls: Option<u64> = if leaf.optional { count_of(s.nulls, rows) } else { .Some(0) }
+    let f = Facts {
+        nulls: nulls != .Some(0),
+        values: rows > 0 && nulls != .Some(rows),
+        nans: is_float(leaf) && s.nans != .Some(0),
+    }
+    let trusted = leaf.order is .ByType || leaf.order is .TotalOrder && is_float(leaf)
+    if trusted && (s.low.is_some() || s.high.is_some()) {
+        f.low = key_at(file, leaf, s.low)
+        f.high = key_at(file, leaf, s.high)
+    } else if is_signed(leaf) && leaf.order != .Unknown {
+        f.low = key_at(file, leaf, s.signed_low)
+        f.high = key_at(file, leaf, s.signed_high)
+    }
+    if f.low is .Some(low) && f.high is .Some(high) && compare_keys(low, high) == .Some(.Greater) {
+        f.low = .None
+        f.high = .None
+    }
+    f
+}
+
+priv fn count_of(count: Option<i64>, rows: u64) -> Option<u64> {
+    let n = count ?? return .None
+    if n < 0 || n.to_u64() > rows { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn key_at(file: [u8], leaf: Leaf, span: Option<Span>) -> Option<Key> {
+    let s = span ?? return .None
+    stored_key(leaf, file[s.start..s.end])
+}

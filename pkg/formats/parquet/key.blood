@@ -1,0 +1,134 @@
+namespace plasma.formats.parquet
+
+/// A value in a form that compares the way its column does.
+priv enum Key {
+    /// `unscaled` divided by 10 to the power `scale`.
+    Exact { unscaled: plasma.columnar.Int128, scale: u32 },
+    Real(f64),
+    Bytes(Vec<u8>),
+}
+
+/// The column has keys of the type of `value`, or this returns `.None`.
+priv fn literal_key(leaf: Leaf, value: Literal) -> Option<Key> {
+    match value {
+        .Boolean(v) => if leaf.physical is .Boolean { .Some(whole(if v { 1 } else { 0 }, 0)) } else { .None },
+        .Exact { unscaled, scale } => match leaf.logical {
+            .None | .Some(.Integer { .. }) if leaf.physical is .Int32 | .Int64 => .Some(.Exact { unscaled, scale: scale.to_u32() }),
+            .Some(.Decimal { .. }) => .Some(.Exact { unscaled, scale: scale.to_u32() }),
+            _ => .None,
+        },
+        .Double(v) => if is_float(leaf) { .Some(.Real(v)) } else { .None },
+        .Text(v) => match leaf.logical {
+            .Some(.String | .Enum | .Json) => .Some(.Bytes(std.bytes.of_str(v))),
+            _ => .None,
+        },
+        .Binary(v) => match leaf.logical {
+            .None | .Some(.Bson | .Uuid) if leaf.physical is .ByteArray | .FixedLenByteArray => .Some(.Bytes(v.clone())),
+            _ => .None,
+        },
+        .Date(v) => if leaf.logical is .Some(.Date) { .Some(whole(v.to_i64(), 0)) } else { .None },
+        .Time { value: v, unit } => if leaf.logical is .Some(.Time { .. }) { .Some(whole(v, digits_of(unit))) } else { .None },
+        .Timestamp { value: v, unit, utc } => match leaf.logical {
+            .Some(.Timestamp { utc: own, .. }) if leaf.physical is .Int64 && own == utc => .Some(whole(v, digits_of(unit))),
+            _ => .None,
+        },
+    }
+}
+
+priv fn is_float(leaf: Leaf) -> bool {
+    leaf.physical is .Float | .Double || leaf.logical is .Some(.Float16)
+}
+
+/// Whether the values are INT32 or INT64 that compare as signed numbers.
+priv fn is_signed(leaf: Leaf) -> bool {
+    leaf.physical is .Int32 | .Int64 && !(leaf.logical is .Some(.Integer { signed: false, .. }))
+}
+
+priv fn whole(v: i64, scale: u32) -> Key {
+    .Exact { unscaled: plasma.columnar.Int128.from_i64(v), scale }
+}
+
+/// Digits after the point if a time in this unit is written in seconds.
+priv fn digits_of(unit: plasma.columnar.TimeUnit) -> u32 {
+    match unit {
+        .Second => 0,
+        .Millisecond => 3,
+        .Microsecond => 6,
+        .Nanosecond => 9,
+    }
+}
+
+/// Reads a bound from statistics. Returns `.None` if it is not a value that the column can hold.
+priv fn stored_key(leaf: Leaf, src: [u8]) -> Option<Key> {
+    if leaf.physical is .Int96 { return .None }
+    if !(leaf.physical is .Boolean | .ByteArray) && src.len() != plain_width(leaf) { return .None }
+    match leaf.physical {
+        .Boolean => if src.len() == 1 && src[0] < 2 { .Some(whole(src[0].to_i64(), 0)) } else { .None },
+        .Int32 => stored_integer(leaf, std.bytes.load_i32_le(src, 0).to_i64()),
+        .Int64 => stored_integer(leaf, std.bytes.load_i64_le(src, 0)),
+        .Float => stored_float(std.f32.from_bits(std.bytes.load_u32_le(src, 0)).to_f64()),
+        .Double => stored_float(std.f64.from_bits(std.bytes.load_u64_le(src, 0))),
+        .Int96 | .ByteArray | .FixedLenByteArray => match leaf.logical {
+            .Some(.Float16) => stored_float(half_float(std.bytes.load_u16_le(src, 0)).to_f64()),
+            .Some(.Decimal { scale, .. }) => {
+                let unscaled = decimal(src) catch { Error { .. } => return .None }
+                .Some(.Exact { unscaled, scale: scale.to_u32() })
+            },
+            .Some(.Timestamp { .. } | .Null | .UnknownTimeUnit) => .None,
+            _ => .Some(.Bytes(src.to_vec())),
+        },
+    }
+}
+
+priv fn stored_float(v: f64) -> Option<Key> {
+    if v != v { .None } else { .Some(.Real(v)) }
+}
+
+priv fn stored_integer(leaf: Leaf, v: i64) -> Option<Key> {
+    if leaf.logical is .Some(.Integer { bits, signed }) {
+        if !signed {
+            if bits == 64 { return .Some(.Exact { unscaled: plasma.columnar.Int128 { lo: v.to_u64(), hi: 0 }, scale: 0 }) }
+            let bare = v & 0xffffffff
+            return if bare >> bits.to_i64() == 0 { .Some(whole(bare, 0)) } else { .None }
+        }
+        if bits < 64 && (v >> (bits - 1).to_i64()) != v >> 63 { return .None }
+    }
+    .Some(whole(v, scale_of(leaf)))
+}
+
+/// Digits after the point in the stored integers.
+priv fn scale_of(leaf: Leaf) -> u32 {
+    match leaf.logical {
+        .Some(.Decimal { scale, .. }) => scale.to_u32(),
+        .Some(.Time { unit } | .Timestamp { unit, .. }) => digits_of(unit),
+        _ => 0,
+    }
+}
+
+/// Returns `.None` if the keys are of different kinds or too large to compare.
+priv fn compare_keys(a: Key, b: Key) -> Option<std.Ordering> {
+    match (a, b) {
+        (.Exact { unscaled: x, scale: from }, .Exact { unscaled: y, scale: to }) => {
+            let x = x
+            let y = y
+            for _ in from..to { x = times_ten(x) ?? return .None }
+            for _ in to..from { y = times_ten(y) ?? return .None }
+            .Some(if x.hi == y.hi { ordering(x.lo < y.lo, x.lo > y.lo) } else { ordering(x.hi < y.hi, x.hi > y.hi) })
+        },
+        (.Real(x), .Real(y)) => .Some(if x != x || y != y { ordering(y != y && x == x, x != x && y == y) } else { ordering(x < y, x > y) }),
+        (.Bytes(x), .Bytes(y)) => .Some(ordering(comes_before(.Bytes, x, y), comes_before(.Bytes, y, x))),
+        _ => .None,
+    }
+}
+
+priv fn ordering(less: bool, greater: bool) -> std.Ordering {
+    if less { .Less } else if greater { .Greater } else { .Equal }
+}
+
+priv fn times_ten(v: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    let most = std.i64.MAX / 10 - 1
+    if v.hi > most || v.hi < -most { return .None }
+    let low = (v.lo & 0xffffffff) * 10
+    let high = (v.lo >> 32) * 10 + (low >> 32)
+    .Some(plasma.columnar.Int128 { lo: (high << 32) | (low & 0xffffffff), hi: v.hi * 10 + (high >> 32).to_i64() })
+}
