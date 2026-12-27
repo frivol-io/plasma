@@ -103,8 +103,22 @@ Bug fixes start with a failing test that reproduces the bug.
 - Object storage uses Blood's unaudited TLS. Keep the "not for production" warnings in place until
   Blood's TLS is audited or replaced (see the design page).
 - Do not add dependencies outside Blood's first-party packages without maintainer agreement in an issue first.
-- Comments only when they say something the code can't (a non-obvious reason, a spec quirk, an
-  upstream bug link). Never restate the code. Error messages say what went wrong and what to do.
+- Error messages say what went wrong and what to do about it.
+
+## Comments
+
+Default to **no comments**. Names, types and tests explain the code. A comment is allowed only when
+it says something the code cannot: a non-obvious reason, a spec quirk with a link, or a workaround
+for an upstream bug with its issue link.
+
+Do not write:
+
+- doc comments that repeat the function name (`/// Returns the sum` on `sum`)
+- file or section header comments in code, workflows, configs or scripts
+- placeholders or plans ("real functionality lands later", "TODO: implement")
+- comments that narrate the next line, or explain what a change did
+
+Reviewers ask for comments like these to be removed.
 
 ## Tests
 
