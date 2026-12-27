@@ -1,12 +1,4 @@
-"""Minimal sqllogictest file parser and runner.
-
-Parses the sqllogictest format (https://sqlite.org/sqllogictest/doc/trunk/about.wiki):
-``statement ok``, ``statement error``, ``query <types> [sort] [label]`` with a ``----``
-separator before the expected results, ``hash-threshold``, ``halt``, ``skipif``/``onlyif``.
-
-Until the engine is wired up, ``run_file`` only validates that files parse; executing records
-against Plasma is tracked in the SQL conformance epic.
-"""
+"""Parser for sqllogictest files (https://sqlite.org/sqllogictest/doc/trunk/about.wiki)."""
 
 from __future__ import annotations
 
@@ -19,12 +11,12 @@ SORT_MODES = {"nosort", "rowsort", "valuesort"}
 
 
 class ParseError(Exception):
-    """A sqllogictest file is malformed."""
+    pass
 
 
 @dataclass
 class Record:
-    kind: str  # "statement" or "query"
+    kind: str
     line: int
     sql: str
     expect_error: bool = False
@@ -34,7 +26,6 @@ class Record:
 
 
 def parse(text: str, name: str = "<string>") -> list[Record]:
-    """Parse sqllogictest text into records."""
     records: list[Record] = []
     lines = text.splitlines()
     i = 0
@@ -102,7 +93,6 @@ def _read_block(lines: list[str], i: int, join: bool = True):
 
 
 def run_file(path: Path) -> list[Record]:
-    """Parse one file. Execution against Plasma is not implemented yet."""
     return parse(path.read_text(encoding="utf-8"), str(path))
 
 

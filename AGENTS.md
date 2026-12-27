@@ -103,7 +103,8 @@ Bug fixes start with a failing test that reproduces the bug.
 - Object storage uses Blood's unaudited TLS. Keep the "not for production" warnings in place until
   Blood's TLS is audited or replaced (see the design page).
 - Do not add dependencies outside Blood's first-party packages without maintainer agreement in an issue first.
-- Public functions get `///` docs. Error messages say what went wrong and what to do about it.
+- Comments only when they say something the code can't (a non-obvious reason, a spec quirk, an
+  upstream bug link). Never restate the code. Error messages say what went wrong and what to do.
 
 ## Tests
 

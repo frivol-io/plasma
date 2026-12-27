@@ -1,5 +1,3 @@
-"""Every .test file in this directory must parse; the parser must reject malformed input."""
-
 from pathlib import Path
 
 import pytest

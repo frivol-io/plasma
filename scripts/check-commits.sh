@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Checks every commit in a range for a DCO sign-off and for AI attribution.
-# Usage: scripts/check-commits.sh <base> <head>
 set -euo pipefail
 
 base="${1:?usage: check-commits.sh <base> <head>}"

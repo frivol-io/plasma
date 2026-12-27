@@ -1,5 +1,3 @@
-"""Sphinx configuration for the Plasma documentation."""
-
 import os
 import sys
 

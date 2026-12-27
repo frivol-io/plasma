@@ -1,5 +1,3 @@
-"""Smoke tests for the Python package skeleton."""
-
 import re
 
 import plasma

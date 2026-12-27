@@ -1,6 +1,3 @@
-# Common development tasks. Run `just` to list them.
-# CI runs the same commands directly, so `just ci` locally predicts the fast CI result.
-
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 blood_version := `sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood`
