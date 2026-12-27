@@ -38,7 +38,7 @@ Every task also has a [`just`](https://github.com/casey/just) recipe: run `just`
 |---|---|
 | Install the git hooks | `prek install` |
 | Fast checks (`pre-commit` stage: hygiene, `blood check`, `blood lint`) | `prek run --all-files` |
-| Full tests (`pre-push` stage: Blood, C library, pytest, docs) | `prek run --all-files --stage pre-push` |
+| Full tests (`pre-push` stage: Blood, C library, pytest, docs; CI runs it on every PR, it isn't installed as a hook) | `prek run --all-files --stage pre-push` |
 | Everything CI runs | `just ci` |
 | Inner loop (fast, checks what the tests reach) | `blood test` |
 | Test one package | `blood test pkg/core/columnar` |
