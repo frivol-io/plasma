@@ -1,0 +1,1 @@
+EXPLAIN SELECT nam FROM t;

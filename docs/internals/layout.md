@@ -53,6 +53,9 @@ Dependencies point down this list, never up:
 | `exec/` | `core/`, `planner/`, `formats/` |
 | `bindings/` | anything |
 
+Tests may use packages from any layer through `test_deps`. For example, the tests of `plasma.exec.explain`
+start from SQL text.
+
 Keeping `libs/` free of Plasma code means each library can move to its own `frivol-io/blood-*`
 repository without changes (see [the design notes](design.md#generic-blood-libraries)).
 
