@@ -1,0 +1,229 @@
+namespace plasma.types
+
+@derive(Copy, Eq, Show)
+pub enum ArithmeticOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+/// `left` and `right` are the types to cast the operands to before computing `result`.
+@derive(Eq, Show)
+pub struct ArithmeticType {
+    pub left: SqlType,
+    pub right: SqlType,
+    pub result: SqlType,
+}
+
+pub fn ArithmeticOp.symbol(op: ArithmeticOp) -> str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Rem => "%",
+    }
+}
+
+pub fn arithmetic_type(op: ArithmeticOp, a: SqlType, b: SqlType) -> ArithmeticType fails { TypeError } {
+    match (a, b) {
+        (.Unknown, .Unknown) => fail no_operator(op, a, b),
+        (.Unknown, _) => {
+            let assumed = assume_unknown(op, b, op == .Mul)
+            typed_arithmetic(op, assumed, b) catch { TypeError { .. } => fail no_operator(op, a, b) }
+        },
+        (_, .Unknown) => {
+            let assumed = assume_unknown(op, a, op == .Mul || op == .Div)
+            typed_arithmetic(op, a, assumed) catch { TypeError { .. } => fail no_operator(op, a, b) }
+        },
+        _ => typed_arithmetic(op, a, b)?,
+    }
+}
+
+pub fn negation_type(t: SqlType) -> SqlType fails { TypeError } {
+    match t {
+        .UTinyInt => .SmallInt,
+        .USmallInt => .Integer,
+        .UInteger => .BigInt,
+        .UBigInt => .Decimal { spec: capped_decimal(20, 0) },
+        .TinyInt | .SmallInt | .Integer | .BigInt | .Real | .Double | .Decimal { .. } | .Interval { .. } => t.clone(),
+        _ => fail TypeError { message: "operator does not exist: - ${t.name()}; cast the operand to a numeric type, for example CAST(... AS integer)" },
+    }
+}
+
+priv fn assume_unknown(op: ArithmeticOp, other: SqlType, scales_interval: bool) -> SqlType {
+    match other {
+        .Timestamp { unit, .. } if op == .Add => .Interval { unit: finer(unit, .Microsecond) },
+        .Time { unit } if op == .Add => .Interval { unit: finer(unit, .Microsecond) },
+        .Interval { .. } if scales_interval => .Double,
+        _ => other.clone(),
+    }
+}
+
+priv fn typed_arithmetic(op: ArithmeticOp, a: SqlType, b: SqlType) -> ArithmeticType fails { TypeError } {
+    if a.is_numeric() && b.is_numeric() {
+        return numeric_arithmetic(op, a, b)?
+    }
+    let found: Option<ArithmeticType> = match op {
+        .Add => datetime_add(a, b),
+        .Sub => datetime_sub(a, b),
+        .Mul => interval_scale(a, b),
+        .Div => if a is .Interval { .. } { interval_scale(a, b) } else { .None },
+        .Rem => .None,
+    }
+    match move found {
+        .Some(t) => t,
+        .None => fail no_operator(op, a, b),
+    }
+}
+
+priv fn numeric_arithmetic(op: ArithmeticOp, a: SqlType, b: SqlType) -> ArithmeticType fails { TypeError } {
+    if is_approximate(a) || is_approximate(b) {
+        return uniform(if a is .Real && b is .Real { .Real } else { .Double })
+    }
+    if a.is_integer() && b.is_integer() {
+        let common = numeric_supertype(a, b)
+        if common.is_integer() {
+            return uniform(move common)
+        }
+        if op == .Div {
+            fail TypeError { message: "operator is ambiguous: ${a.name()} / ${b.name()}; no integer type holds both sides, so choose the division with a cast: CAST(... AS bigint) on the ubigint side truncates, CAST(... AS decimal(20, 0)) keeps the fraction" }
+        }
+    }
+    let (.Some(x), .Some(y)) = (exact_format(a), exact_format(b)) else { fail no_operator(op, a, b) }
+    let result = decimal_result(op, x, y)?
+    ArithmeticType { left: .Decimal { spec: x }, right: .Decimal { spec: y }, result: .Decimal { spec: result } }
+}
+
+pub fn decimal_result(op: ArithmeticOp, a: DecimalType, b: DecimalType) -> DecimalType fails { TypeError } {
+    let scale = std.num.max(a.scale(), b.scale())
+    match op {
+        .Add | .Sub => capped_decimal(std.num.max(a.integer_digits(), b.integer_digits()) + scale + 1, scale),
+        .Rem => capped_decimal(std.num.min(a.integer_digits(), b.integer_digits()) + scale, scale),
+        .Mul => {
+            let product_scale = a.scale() + b.scale()
+            if product_scale > 38 {
+                let left = SqlType.Decimal { spec: a }
+                let right = SqlType.Decimal { spec: b }
+                fail TypeError { message: "${left.name()} * ${right.name()} needs $product_scale digits after the decimal point, but decimal holds at most 38; cast one side to a smaller scale, for example CAST(... AS decimal(38, ${38 - std.num.max(a.scale(), b.scale())}))" }
+            }
+            capped_decimal(a.precision() + b.precision(), product_scale)
+        },
+        .Div => {
+            let digits = a.integer_digits() + b.scale()
+            let wanted = std.num.max(scale, 16)
+            let least = std.num.max(scale, 6)
+            let room = if digits < 38 { 38 - digits } else { 0 }
+            let quotient_scale = std.num.max(least, std.num.min(wanted, room))
+            capped_decimal(digits + quotient_scale, quotient_scale)
+        },
+    }
+}
+
+priv fn datetime_add(a: SqlType, b: SqlType) -> Option<ArithmeticType> {
+    match (a, b) {
+        (.Date, _) if is_day_count(b) => .Some(ArithmeticType { left: .Date, right: .Integer, result: .Date }),
+        (_, .Date) if is_day_count(a) => .Some(ArithmeticType { left: .Integer, right: .Date, result: .Date }),
+        (.Time { unit: x }, .Interval { unit: y }) => {
+            let unit = finer(x, y)
+            .Some(ArithmeticType { left: .Time { unit }, right: .Interval { unit }, result: .Time { unit } })
+        },
+        (.Interval { unit: x }, .Time { unit: y }) => {
+            let unit = finer(x, y)
+            .Some(ArithmeticType { left: .Interval { unit }, right: .Time { unit }, result: .Time { unit } })
+        },
+        (.Interval { unit: x }, .Interval { unit: y }) => .Some(uniform(.Interval { unit: finer(x, y) })),
+        _ => {
+            if shifted_timestamp(a, b) is .Some(t) {
+                return .Some(ArithmeticType { left: t.clone(), right: .Interval { unit: timestamp_unit(t) }, result: t.clone() })
+            }
+            if shifted_timestamp(b, a) is .Some(t) {
+                return .Some(ArithmeticType { left: .Interval { unit: timestamp_unit(t) }, right: t.clone(), result: t.clone() })
+            }
+            .None
+        },
+    }
+}
+
+priv fn datetime_sub(a: SqlType, b: SqlType) -> Option<ArithmeticType> {
+    match (a, b) {
+        (.Date, .Date) => .Some(ArithmeticType { left: .Date, right: .Date, result: .Integer }),
+        (.Date, _) if is_day_count(b) => .Some(ArithmeticType { left: .Date, right: .Integer, result: .Date }),
+        (.Date | .Timestamp { .. }, .Date | .Timestamp { .. }) => {
+            let common = common_supertype(a, b) catch { TypeError { .. } => return .None }
+            .Some(ArithmeticType { left: common.clone(), right: common.clone(), result: .Interval { unit: timestamp_unit(common) } })
+        },
+        (.Time { unit: x }, .Time { unit: y }) => {
+            let unit = finer(x, y)
+            .Some(ArithmeticType { left: .Time { unit }, right: .Time { unit }, result: .Interval { unit } })
+        },
+        (.Time { unit: x }, .Interval { unit: y }) => {
+            let unit = finer(x, y)
+            .Some(ArithmeticType { left: .Time { unit }, right: .Interval { unit }, result: .Time { unit } })
+        },
+        (.Interval { unit: x }, .Interval { unit: y } | .Time { unit: y }) => .Some(uniform(.Interval { unit: finer(x, y) })),
+        _ => {
+            if shifted_timestamp(a, b) is .Some(t) {
+                return .Some(ArithmeticType { left: t.clone(), right: .Interval { unit: timestamp_unit(t) }, result: t.clone() })
+            }
+            .None
+        },
+    }
+}
+
+priv fn interval_scale(a: SqlType, b: SqlType) -> Option<ArithmeticType> {
+    match (a, b) {
+        (.Interval { unit: x }, _) if b.is_numeric() => {
+            let unit = finer(x, .Microsecond)
+            .Some(ArithmeticType { left: .Interval { unit }, right: .Double, result: .Interval { unit } })
+        },
+        (_, .Interval { unit: y }) if a.is_numeric() => {
+            let unit = finer(y, .Microsecond)
+            .Some(ArithmeticType { left: .Double, right: .Interval { unit }, result: .Interval { unit } })
+        },
+        _ => .None,
+    }
+}
+
+priv fn shifted_timestamp(point: SqlType, shift: SqlType) -> Option<SqlType> {
+    let unit = match shift {
+        .Interval { unit } | .Time { unit } => unit,
+        _ => return .None,
+    }
+    match point {
+        .Date => .Some(.Timestamp { unit, timezone: .None }),
+        .Timestamp { unit: own, timezone } => .Some(.Timestamp { unit: finer(own, unit), timezone: timezone.clone() }),
+        _ => .None,
+    }
+}
+
+priv fn timestamp_unit(t: SqlType) -> plasma.columnar.TimeUnit {
+    if t is .Timestamp { unit, .. } { unit } else { .Microsecond }
+}
+
+priv fn is_day_count(t: SqlType) -> bool {
+    t.is_integer() && cast_context(t, .Integer) == .Some(.Implicit)
+}
+
+priv fn uniform(move t: SqlType) -> ArithmeticType {
+    ArithmeticType { left: t.clone(), right: t.clone(), result: t }
+}
+
+priv fn no_operator(op: ArithmeticOp, a: SqlType, b: SqlType) -> TypeError {
+    TypeError { message: "operator does not exist: ${a.name()} ${op.symbol()} ${b.name()}; ${operator_hint(a, b)}" }
+}
+
+priv fn operator_hint(a: SqlType, b: SqlType) -> str {
+    match (a, b) {
+        (.Date, _) if b.is_numeric() => cast_example(b, .Integer),
+        (_, .Date) if a.is_numeric() => cast_example(a, .Integer),
+        (.Time { unit }, .Time { .. }) => cast_example(a, .Interval { unit }),
+        (.Text | .Boolean, _) if b.is_integer() => cast_example(a, b),
+        (_, .Text | .Boolean) if a.is_integer() => cast_example(b, a),
+        (.Text, _) if b.is_numeric() => cast_example(a, b),
+        (_, .Text) if a.is_numeric() => cast_example(b, a),
+        _ => "cast the operands to types this operator accepts, for example CAST(... AS integer)",
+    }
+}

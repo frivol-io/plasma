@@ -12,4 +12,5 @@ the differences from PostgreSQL, each with tested examples.
 :maxdepth: 1
 
 cast
+data-types
 ```
