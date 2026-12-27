@@ -1,0 +1,71 @@
+namespace plasma.formats.parquet
+
+priv fn metadata_failure(file: [u8]) -> str {
+    let _ = read_metadata(file, 1 << 20) catch { e => return "${e.kind}: ${e.message}".replace("ErrorKind.", "") }
+    "ok"
+}
+
+test "things that are not Parquet files" {
+    assert metadata_failure([]) == "Malformed: a file of 0 bytes is too short to be Parquet"
+    assert metadata_failure(b"PAR1\0\0\0\0PARE") == "Unsupported: the footer is encrypted; Plasma cannot read encrypted Parquet files"
+    assert metadata_failure(b"PAR1\0\0\0\0text").contains("does not end with PAR1")
+    assert metadata_failure(b"text\0\0\0\0PAR1").contains("does not start with PAR1")
+    assert metadata_failure(b"PAR1\xff\xff\xff\xffPAR1") == "Malformed: the footer claims 4294967295 bytes but the file has room for 0"
+    assert metadata_failure(b"PAR1\0\0\0\0PAR1").starts_with("Malformed: footer at byte 4")
+}
+
+priv fn type_of(move s: Sample) -> str fails { thrift.Error } {
+    let file = build_file(s)?
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY) catch { e => return e.message }
+    match metadata.columns[0].shape {
+        .Flat { leaf } => {
+            let t = arrow_type("x", leaf, .None) catch { e => return e.message }
+            "$t"
+        },
+        .Nested { .. } => "nested",
+        .Unreadable { reason } => reason.message.clone(),
+    }
+}
+
+test "converted types map to Arrow types" {
+    let cases: Vec<(i32, i32, str)> = [
+        (6, 0, "Utf8"), (6, 4, "Utf8"), (6, 19, "Utf8"), (6, 20, "Binary"), (1, 6, "Date32"),
+        (1, 7, "Time32 { unit: TimeUnit.Millisecond }"), (2, 8, "Time64 { unit: TimeUnit.Microsecond }"),
+        (1, 11, "UInt8"), (1, 12, "UInt16"), (1, 13, "UInt32"), (2, 14, "UInt64"),
+        (1, 15, "Int8"), (1, 16, "Int16"), (1, 17, "Int32"), (2, 18, "Int64"),
+        // Not allowed on the physical type, so ignored.
+        (2, 6, "Int64"), (1, 0, "Int32"),
+    ]
+    for (physical, converted, want) in cases {
+        assert type_of(Sample { physical, converted: .Some(converted), rows: 0, pages: [] })? == "DataType.$want"
+    }
+    let decimal = Sample { physical: 7, width: 9, converted: .Some(5), precision: 20, rows: 0, pages: [] }
+    assert type_of(move decimal)? == "DataType.Decimal128 { precision: 20, scale: 0 }"
+}
+
+test "columns whose type cannot be read are refused by name" {
+    let wide = Sample { physical: 7, width: 17, converted: .Some(5), precision: 39, rows: 0, pages: [] }
+    assert type_of(move wide)? == "the column `x` is a decimal with precision 39; Plasma supports up to 38 digits, so select the other columns"
+    assert type_of(Sample { physical: 9, rows: 0, pages: [] })? == "the column `x` has the unknown physical type 9"
+    assert type_of(Sample { physical: 7, rows: 0, pages: [] })? == "the column `x` has fixed-length values of 0 bytes"
+    assert type_of(Sample { physical: 1, converted: .Some(5), rows: 0, pages: [] })?.contains("precision must be at least 1")
+}
+
+test "a footer cannot use more memory than allowed" {
+    let file = build_file(Sample { rows: 0, pages: [] })?
+    assert (try read_metadata(file, 16)) is .Err(e) && e.kind == .LimitExceeded
+}
+
+test "page headers of every kind" {
+    for kind in [DATA_PAGE, DICTIONARY_PAGE, DATA_PAGE_V2] {
+        let w = thrift.Writer.new()
+        write_page_header(mut w, SamplePage { kind, values: 5, encoding: RLE, crc: .Some(-7), body: [1, 2, 3] })?
+        let src = w.finish()?
+        let len = src.len()
+        src.push(99)
+        let (h, used) = read_page_header(src)?
+        assert used == len
+        assert h.kind == kind && h.body && h.values == 5 && h.encoding == RLE
+        assert h.stored == 3 && h.size == 3 && h.crc == .Some(-7i32)
+    }
+}

@@ -1,0 +1,342 @@
+namespace plasma.formats.parquet
+
+/// Default for the most memory that reading a file may hold at once.
+pub const DEFAULT_MAX_MEMORY: u64 = 1 << 30
+
+pub struct FileMetadata {
+    pub version: i32,
+    /// Rows in all row groups. The footer has its own count, which some writers get wrong.
+    pub rows: u64,
+    pub created_by: Option<str>,
+    pub key_values: Vec<(str, Option<str>)>,
+    /// The fields of the root message, in file order.
+    pub columns: Vec<Column>,
+    pub row_groups: Vec<RowGroup>,
+}
+
+/// A top-level field of the file.
+pub struct Column {
+    pub name: str,
+    pub field_id: Option<i32>,
+    /// Position of its first leaf in `RowGroup.chunks`.
+    pub leaf: u64,
+    pub shape: Shape,
+}
+
+pub enum Shape {
+    Flat { leaf: Leaf },
+    /// A group or a repeated field, stored in `leaves` column chunks.
+    Nested { leaves: u64 },
+    /// A field whose schema entry Plasma cannot use. Reading it fails with `reason`.
+    Unreadable { reason: Error },
+}
+
+@derive(Copy)
+pub struct Leaf {
+    pub physical: PhysicalType,
+    /// Bytes per value of a `FixedLenByteArray`, otherwise 0.
+    pub width: u64,
+    pub logical: Option<LogicalType>,
+    pub optional: bool,
+}
+
+pub struct RowGroup {
+    pub rows: u64,
+    pub chunks: Vec<ColumnChunk>,
+}
+
+/// Where the pages of one column in one row group are. The numbers are as written in the file and
+/// are checked when the column is read.
+@derive(Copy)
+pub struct ColumnChunk {
+    pub physical: i32,
+    pub codec: i32,
+    pub values: i64,
+    pub compressed_bytes: i64,
+    pub uncompressed_bytes: i64,
+    pub data_page_offset: i64,
+    pub dictionary_page_offset: Option<i64>,
+    pub external_file: bool,
+    pub encrypted: bool,
+}
+
+priv const MAGIC: [u8; 4] = b"PAR1"
+priv const ENCRYPTED_MAGIC: [u8; 4] = b"PARE"
+priv const TAIL: u64 = 8
+
+priv struct SchemaElement {
+    physical: Option<i32> = .None,
+    width: i32 = 0,
+    repetition: Option<i32> = .None,
+    name: str = "",
+    children: Option<i32> = .None,
+    converted: Option<i32> = .None,
+    scale: i32 = 0,
+    precision: Option<i32> = .None,
+    field_id: Option<i32> = .None,
+    annotation: Annotation = .Absent,
+}
+
+/// Reads the footer. `max_memory` bounds the memory used for the decoded metadata.
+pub fn read_metadata(file: [u8], max_memory: u64) -> FileMetadata fails { Error } {
+    let (start, end) = footer_span(file)?
+    let r = thrift.Reader.with_limits(file[start..end], thrift.Limits { max_alloc: max_memory })
+    let raw = read_footer(mut r) catch { e => fail metadata_error("footer at byte $start", e) }
+    build(move raw)?
+}
+
+priv fn footer_span(file: [u8]) -> (u64, u64) fails { Error } {
+    let len = file.len()
+    if len < 4 + TAIL {
+        fail malformed("a file of $len bytes is too short to be Parquet")
+    }
+    if file[len - 4..].eq(ENCRYPTED_MAGIC) {
+        fail unsupported("the footer is encrypted; Plasma cannot read encrypted Parquet files")
+    }
+    if !file[len - 4..].eq(MAGIC) {
+        fail malformed("the file does not end with PAR1; it is not Parquet, or it is cut off")
+    }
+    if !file[..4].eq(MAGIC) {
+        fail malformed("the file does not start with PAR1; it is not Parquet, or it is damaged")
+    }
+    let end = len - TAIL
+    let size = std.bytes.load_u32_le(file, end).to_u64()
+    if size > end - 4 {
+        fail malformed("the footer claims $size bytes but the file has room for ${end - 4}")
+    }
+    (end - size, end)
+}
+
+priv struct RawFooter {
+    version: i32,
+    elements: Vec<SchemaElement>,
+    row_groups: Vec<RawRowGroup>,
+    key_values: Vec<(str, Option<str>)>,
+    created_by: Option<str>,
+}
+
+priv struct RawRowGroup {
+    rows: i64,
+    chunks: Vec<ColumnChunk>,
+}
+
+priv fn read_footer(mut r: thrift.Reader) -> RawFooter fails { thrift.Error } {
+    let f = RawFooter { version: 0, elements: [], row_groups: [], key_values: [], created_by: .None }
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => f.version = r.read_i32()?,
+            2 => {
+                let n = r.begin_list()?.len
+                f.elements = r.new_vec<SchemaElement>(n)?
+                for _ in 0..n {
+                    f.elements.push(read_element(mut r)?)
+                }
+            },
+            4 => {
+                let n = r.begin_list()?.len
+                f.row_groups = r.new_vec<RawRowGroup>(n)?
+                for _ in 0..n {
+                    f.row_groups.push(read_row_group(mut r)?)
+                }
+            },
+            5 => {
+                let n = r.begin_list()?.len
+                f.key_values = r.new_vec<(str, Option<str>)>(n)?
+                for _ in 0..n {
+                    f.key_values.push(read_key_value(mut r)?)
+                }
+            },
+            6 => f.created_by = .Some(lossy(mut r)?),
+            _ => {},
+        }
+    }
+    f
+}
+
+priv fn lossy(mut r: thrift.Reader) -> str fails { thrift.Error } {
+    let text = std.text.from_utf8_lossy(r.read_binary()?)
+    r.charge(text.len())?
+    text
+}
+
+priv fn read_key_value(mut r: thrift.Reader) -> (str, Option<str>) fails { thrift.Error } {
+    let key = ""
+    let value: Option<str> = .None
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => key = lossy(mut r)?,
+            2 => value = .Some(lossy(mut r)?),
+            _ => {},
+        }
+    }
+    (key, value)
+}
+
+priv fn read_element(mut r: thrift.Reader) -> SchemaElement fails { thrift.Error } {
+    let e = SchemaElement {}
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => e.physical = .Some(r.read_i32()?),
+            2 => e.width = r.read_i32()?,
+            3 => e.repetition = .Some(r.read_i32()?),
+            4 => e.name = r.read_string()?,
+            5 => e.children = .Some(r.read_i32()?),
+            6 => e.converted = .Some(r.read_i32()?),
+            7 => e.scale = r.read_i32()?,
+            8 => e.precision = .Some(r.read_i32()?),
+            9 => e.field_id = .Some(r.read_i32()?),
+            10 => e.annotation = read_annotation(mut r)?,
+            _ => {},
+        }
+    }
+    e
+}
+
+priv fn read_row_group(mut r: thrift.Reader) -> RawRowGroup fails { thrift.Error } {
+    let g = RawRowGroup { rows: -1, chunks: [] }
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => {
+                let n = r.begin_list()?.len
+                g.chunks = r.new_vec<ColumnChunk>(n)?
+                for _ in 0..n {
+                    g.chunks.push(read_chunk(mut r)?)
+                }
+            },
+            3 => g.rows = r.read_i64()?,
+            _ => {},
+        }
+    }
+    g
+}
+
+priv fn read_chunk(mut r: thrift.Reader) -> ColumnChunk fails { thrift.Error } {
+    let c = ColumnChunk {
+        physical: -1,
+        codec: -1,
+        values: -1,
+        compressed_bytes: -1,
+        uncompressed_bytes: -1,
+        data_page_offset: -1,
+        dictionary_page_offset: .None,
+        external_file: false,
+        encrypted: false,
+    }
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => c.external_file = r.read_binary()?.len() > 0,
+            3 => read_chunk_metadata(mut r, mut c)?,
+            8 | 9 => c.encrypted = true,
+            _ => {},
+        }
+    }
+    c
+}
+
+priv fn read_chunk_metadata(mut r: thrift.Reader, mut c: ColumnChunk) fails { thrift.Error } {
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => c.physical = r.read_i32()?,
+            4 => c.codec = r.read_i32()?,
+            5 => c.values = r.read_i64()?,
+            6 => c.uncompressed_bytes = r.read_i64()?,
+            7 => c.compressed_bytes = r.read_i64()?,
+            9 => c.data_page_offset = r.read_i64()?,
+            11 => c.dictionary_page_offset = .Some(r.read_i64()?),
+            _ => {},
+        }
+    }
+}
+
+priv fn build(move raw: RawFooter) -> FileMetadata fails { Error } {
+    let RawFooter { version, elements, row_groups, key_values, created_by } = move raw
+    let (columns, leaves) = top_level(elements)?
+    let groups = Vec.with_capacity<RowGroup>(row_groups.len())
+    let total: u64 = 0
+    for g in move row_groups {
+        let i = groups.len()
+        if g.rows < 0 {
+            fail malformed("row group $i has a missing or negative row count")
+        }
+        if g.chunks.len() != leaves {
+            fail malformed("row group $i has ${g.chunks.len()} column chunks but the schema has $leaves columns")
+        }
+        total = std.u64.checked_add(total, g.rows.to_u64()) catch { std.Overflow { .. } => fail malformed("the row counts of the row groups overflow") }
+        groups.push(RowGroup { rows: g.rows.to_u64(), chunks: move g.chunks })
+    }
+    FileMetadata { version, rows: total, created_by, key_values, columns, row_groups: groups }
+}
+
+priv fn top_level(elements: Vec<SchemaElement>) -> (Vec<Column>, u64) fails { Error } {
+    if elements.len() == 0 {
+        fail malformed("the footer has no schema")
+    }
+    let columns: Vec<Column> = []
+    let leaf: u64 = 0
+    let at: u64 = 1
+    let count = child_count(elements[0])?
+    for _ in 0..count {
+        if at >= elements.len() {
+            fail malformed("the root of the schema claims $count fields but only ${columns.len()} follow")
+        }
+        let e = elements[at]
+        let first = leaf
+        let nested = e.children.is_some() && e.physical.is_none() || e.repetition == .Some(REPEATED)
+        let open: u64 = 1
+        while open > 0 {
+            if at >= elements.len() {
+                fail malformed("the schema ends inside the group `${e.name}`")
+            }
+            let next = elements[at]
+            let children = if next.physical.is_some() { 0 } else { child_count(next)? }
+            if next.physical.is_some() {
+                leaf += 1
+            }
+            open = open - 1 + children
+            at += 1
+        }
+        let shape: Shape = if nested { .Nested { leaves: leaf - first } } else { flat(e) }
+        columns.push(Column { name: e.name.clone(), field_id: e.field_id, leaf: first, shape: move shape })
+    }
+    if at != elements.len() {
+        fail malformed("the schema has ${elements.len()} elements but its tree uses $at")
+    }
+    (columns, leaf)
+}
+
+priv const REQUIRED: i32 = 0
+priv const OPTIONAL: i32 = 1
+priv const REPEATED: i32 = 2
+
+priv fn child_count(e: SchemaElement) -> u64 fails { Error } {
+    let n = e.children ?? 0
+    if n < 0 {
+        fail malformed("the schema element `${e.name}` has $n children")
+    }
+    n.to_u64()
+}
+
+priv fn flat(e: SchemaElement) -> Shape {
+    let leaf = leaf_of(e) catch { reason => return .Unreadable { reason } }
+    .Flat { leaf }
+}
+
+priv fn leaf_of(e: SchemaElement) -> Leaf fails { Error } {
+    let code = e.physical ?? fail malformed("the column `${e.name}` has no type and no fields")
+    let repetition = e.repetition ?? fail malformed("the column `${e.name}` does not say whether it is optional")
+    if repetition != REQUIRED && repetition != OPTIONAL {
+        fail malformed("the column `${e.name}` has the unknown repetition $repetition")
+    }
+    let physical = physical_type(code) ?? fail unsupported("the column `${e.name}` has the unknown physical type $code")
+    if physical is .FixedLenByteArray && e.width <= 0 {
+        fail malformed("the column `${e.name}` has fixed-length values of ${e.width} bytes")
+    }
+    let width = if physical is .FixedLenByteArray { e.width.to_u64() } else { 0 }
+    Leaf { physical, width, logical: logical_type(e, physical, width)?, optional: repetition == OPTIONAL }
+}
