@@ -6,7 +6,7 @@ Status: Plasma parses the statements described here but cannot run them yet.
 
 ```text
 SELECT [ALL | DISTINCT] item [, ...]
-[FROM table [[AS] alias [(column_alias [, ...])]]]
+[FROM source [, ...]]
 [WHERE condition]
 [GROUP BY expression [, ...]]
 [HAVING condition]
@@ -31,6 +31,12 @@ LIMIT 5;
 
 Plasma takes one statement at a time. Semicolons before and after it are ignored; a second statement
 or an empty text is an error.
+
+## FROM
+
+A source is a table or a [join](joins.md). Write a table as `name`, `schema.name` or
+`catalog.schema.name`, with an optional alias: `lineitem AS l` or `lineitem l`. An alias can also rename the
+columns: `lineitem AS l (order_key, part_key)`.
 
 ## Select list
 
@@ -90,7 +96,7 @@ level. A chain such as `a + b + c + ...` or `a OR b OR ...` does not count, so i
 
 ## Not supported yet
 
-These give an error that names the feature: joins, including a comma in `FROM`; subqueries, `EXISTS`,
+These give an error that names the feature: subqueries, `EXISTS`,
 `ANY` and `ALL`; `WITH`; `UNION`, `INTERSECT` and `EXCEPT`; window functions; `GROUPING SETS`, `ROLLUP`
 and `CUBE`; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
