@@ -1,0 +1,206 @@
+namespace plasma.sql
+
+priv const MAX_MODIFIER: i64 = 2147483647
+
+priv fn starts_typed_literal(p: Parser) -> bool {
+    let next = kind_after(p, 1)
+    match kind(p) {
+        .Keyword(k) => match k {
+            .Bigint | .Boolean | .Int | .Integer | .Real | .Smallint | .Json => next == .String,
+            .Dec | .Decimal | .Float | .Numeric | .Interval | .Varchar => next is .String | .LeftParen,
+            .Bit | .Char | .Character | .Nchar => next is .String | .LeftParen | .Keyword(.Varying),
+            .Time | .Timestamp => next is .String | .LeftParen || (next is .Keyword(.With | .Without) && kind_after(p, 2) == .Keyword(.Time)),
+            .National => next is .Keyword(.Char | .Character),
+            .Double => next == .Keyword(.Precision),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn parse_typed_literal(mut p: Parser) -> ExprId fails { SyntaxError } {
+    let start = here(p).start
+    let ty = parse_type_words(mut p)?
+    if kind(p) != .String {
+        fail unexpected(p, "a string after the type name, as in DATE '2024-01-31'")
+    }
+    let text = p.tokens.text(p.at).to_owned()
+    advance(mut p)
+    if ty.base is .Interval(_) && ty.modifiers.is_empty() {
+        ty.base = .Interval(parse_interval_fields(mut p, mut ty.modifiers)?)
+    }
+    push_expr(mut p, start, .TypedLiteral { ty, text })
+}
+
+priv fn parse_type(mut p: Parser) -> TypeName fails { SyntaxError } {
+    let start = here(p).start
+    let ty = parse_type_words(mut p)?
+    if ty.base is .Interval(_) && ty.modifiers.is_empty() {
+        ty.base = .Interval(parse_interval_fields(mut p, mut ty.modifiers)?)
+        ty.span = since(p, start)
+    }
+    if kind(p) is .LeftBracket | .Keyword(.Array) {
+        fail unsupported(p, "array types are not supported yet")
+    }
+    ty
+}
+
+priv fn parse_type_words(mut p: Parser) -> TypeName fails { SyntaxError } {
+    let start = here(p).start
+    let modifiers: Vec<i64> = []
+    let base: TypeBase = match kind(p) {
+        .Keyword(k) if k.category() is .ColumnName => {
+            let base = parse_builtin_type(mut p, k, mut modifiers)?
+            move base
+        }
+        .Keyword(.Double) if kind_after(p, 1) == .Keyword(.Precision) => {
+            advance(mut p)
+            advance(mut p)
+            .DoublePrecision
+        }
+        token => {
+            if !takes_name(token) && !(token is .Keyword(k) && k.category() is .TypeOrFunctionName) {
+                fail unexpected(p, "a type name")
+            }
+            let first = take_name(mut p)
+            let name = parse_dotted(mut p, move first)?
+            parse_modifiers(mut p, mut modifiers, std.u64.MAX, true)?
+            .Named(name)
+        }
+    }
+    TypeName { base, modifiers, span: since(p, start) }
+}
+
+priv fn parse_builtin_type(mut p: Parser, k: Keyword, mut modifiers: Vec<i64>) -> TypeBase fails { SyntaxError } {
+    let word = p.at
+    if kind_after(p, 1) == .Dot {
+        let first = take_name(mut p)
+        let name = parse_dotted(mut p, move first)?
+        parse_modifiers(mut p, mut modifiers, std.u64.MAX, true)?
+        return .Named(name)
+    }
+    advance(mut p)
+    match k {
+        .Boolean => .Boolean,
+        .Smallint => .SmallInt,
+        .Int | .Integer => .Integer,
+        .Bigint => .BigInt,
+        .Real => .Real,
+        .Float => {
+            parse_modifiers(mut p, mut modifiers, 1, false)?
+            .Float
+        }
+        .Dec | .Decimal | .Numeric => {
+            parse_modifiers(mut p, mut modifiers, 2, true)?
+            .Numeric
+        }
+        .Bit => {
+            let base: TypeBase = if eat_keyword(mut p, .Varying) { .BitVarying } else { .Bit }
+            parse_modifiers(mut p, mut modifiers, 1, false)?
+            base
+        }
+        .National => {
+            if !eat_keyword(mut p, .Character) && !eat_keyword(mut p, .Char) {
+                fail unexpected(p, "CHARACTER or CHAR after NATIONAL")
+            }
+            parse_character_type(mut p, mut modifiers)?
+        }
+        .Char | .Character | .Nchar => parse_character_type(mut p, mut modifiers)?,
+        .Varchar => {
+            parse_modifiers(mut p, mut modifiers, 1, false)?
+            .Varchar
+        }
+        .Time => {
+            parse_modifiers(mut p, mut modifiers, 1, false)?
+            .Time { with_time_zone: parse_time_zone(mut p)? }
+        }
+        .Timestamp => {
+            parse_modifiers(mut p, mut modifiers, 1, false)?
+            .Timestamp { with_time_zone: parse_time_zone(mut p)? }
+        }
+        .Interval => {
+            parse_modifiers(mut p, mut modifiers, 1, false)?
+            .Interval(.None)
+        }
+        .Json => .Named([Name { text: "json", span: p.tokens.items[word].span }]),
+        _ => {
+            p.at = word
+            fail unexpected(p, "a type name")
+        }
+    }
+}
+
+priv fn parse_character_type(mut p: Parser, mut modifiers: Vec<i64>) -> TypeBase fails { SyntaxError } {
+    let base: TypeBase = if eat_keyword(mut p, .Varying) { .Varchar } else { .Char }
+    parse_modifiers(mut p, mut modifiers, 1, false)?
+    base
+}
+
+priv fn parse_time_zone(mut p: Parser) -> bool fails { SyntaxError } {
+    if !(kind(p) is .Keyword(.With | .Without)) || kind_after(p, 1) != .Keyword(.Time) { return false }
+    let with_time_zone = kind(p) == .Keyword(.With)
+    advance(mut p)
+    advance(mut p)
+    expect(mut p, .Keyword(.Zone), "ZONE after TIME")?
+    with_time_zone
+}
+
+priv fn parse_modifiers(mut p: Parser, mut modifiers: Vec<i64>, most: u64, signed: bool) fails { SyntaxError } {
+    if !eat(mut p, .LeftParen) { return }
+    while true {
+        let negative = signed && eat(mut p, .Minus)
+        let value = parse_modifier(mut p)?
+        modifiers.push(if negative { -value } else { value })
+        if modifiers.len() >= most || !eat(mut p, .Comma) { break }
+    }
+    expect(mut p, .RightParen, "`)` after the size or precision of the type")?
+}
+
+priv fn parse_modifier(mut p: Parser) -> i64 fails { SyntaxError } {
+    let .Integer { radix } = kind(p) else { fail unexpected(p, "a whole number for the size or precision of the type") }
+    let value: i64 = 0
+    let digits: [u8] = p.tokens.text(p.at)
+    for digit in digits {
+        value = value * radix.to_i64() + hex_value(digit).to_i64()
+        if value > MAX_MODIFIER {
+            fail SyntaxError { message: "size or precision of a type is too large; use at most $MAX_MODIFIER", span: here(p) }
+        }
+    }
+    advance(mut p)
+    value
+}
+
+priv fn parse_interval_fields(mut p: Parser, mut modifiers: Vec<i64>) -> Option<IntervalFields> fails { SyntaxError } {
+    let from = kind(p)
+    if !(from is .Keyword(.Year | .Month | .Day | .Hour | .Minute | .Second)) { return .None }
+    advance(mut p)
+    let to: Option<TokenKind> = .None
+    if from is .Keyword(.Year | .Day | .Hour | .Minute) && eat_keyword(mut p, .To) {
+        to = .Some(kind(p))
+    }
+    let fields: IntervalFields = match (from, to) {
+        (.Keyword(.Year), .None) => .Year,
+        (.Keyword(.Month), .None) => .Month,
+        (.Keyword(.Day), .None) => .Day,
+        (.Keyword(.Hour), .None) => .Hour,
+        (.Keyword(.Minute), .None) => .Minute,
+        (.Keyword(.Second), .None) => .Second,
+        (.Keyword(.Year), .Some(.Keyword(.Month))) => .YearToMonth,
+        (.Keyword(.Day), .Some(.Keyword(.Hour))) => .DayToHour,
+        (.Keyword(.Day), .Some(.Keyword(.Minute))) => .DayToMinute,
+        (.Keyword(.Day), .Some(.Keyword(.Second))) => .DayToSecond,
+        (.Keyword(.Hour), .Some(.Keyword(.Minute))) => .HourToMinute,
+        (.Keyword(.Hour), .Some(.Keyword(.Second))) => .HourToSecond,
+        (.Keyword(.Minute), .Some(.Keyword(.Second))) => .MinuteToSecond,
+        _ => fail unexpected(p, "a smaller unit after TO, as in DAY TO SECOND"),
+    }
+    if to.is_some() { advance(mut p) }
+    if fields.ends_in_seconds() {
+        parse_modifiers(mut p, mut modifiers, 1, false)?
+    }
+    .Some(fields)
+}
+
+priv fn IntervalFields.ends_in_seconds(fields: IntervalFields) -> bool {
+    fields is .Second | .DayToSecond | .HourToSecond | .MinuteToSecond
+}

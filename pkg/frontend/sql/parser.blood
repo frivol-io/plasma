@@ -1,0 +1,433 @@
+namespace plasma.sql
+
+priv const MAX_NESTING: u64 = 250
+
+priv const MAX_SHOWN_BYTES: u64 = 40
+
+priv struct Parser {
+    source: view str,
+    tokens: Tokens,
+    at: u64,
+    depth: u64,
+    exprs: Vec<Expr>,
+}
+
+pub fn parse(source: str) -> Ast fails { SyntaxError } {
+    let tokens = tokenize(source)?
+    let p = Parser { source, tokens: move tokens, at: 0, depth: 0, exprs: [] }
+    skip_semicolons(mut p)
+    if kind(p) == .End {
+        fail SyntaxError { message: "SQL text has no statement; write one, such as SELECT 1", span: here(p) }
+    }
+    let query = parse_query(mut p)?
+    if kind(p) == .Semicolon {
+        skip_semicolons(mut p)
+        if kind(p) != .End {
+            fail SyntaxError { message: "found a second statement; run one statement at a time", span: here(p) }
+        }
+    }
+    if kind(p) != .End {
+        fail trailing_token(p)
+    }
+    let Parser { exprs, .. } = move p
+    Ast { exprs, query }
+}
+
+priv fn kind(p: Parser) -> TokenKind {
+    p.tokens.items[p.at].kind
+}
+
+priv fn kind_after(p: Parser, ahead: u64) -> TokenKind {
+    p.tokens.items[std.num.min(p.at + ahead, p.tokens.len() - 1)].kind
+}
+
+priv fn here(p: Parser) -> Span {
+    p.tokens.items[p.at].span
+}
+
+priv fn since(p: Parser, start: u64) -> Span {
+    Span { start, end: p.tokens.items[p.at - 1].span.end }
+}
+
+priv fn advance(mut p: Parser) {
+    p.at = std.num.min(p.at + 1, p.tokens.len() - 1)
+}
+
+priv fn eat(mut p: Parser, wanted: TokenKind) -> bool {
+    let found = kind(p) == wanted
+    if found { advance(mut p) }
+    found
+}
+
+priv fn eat_keyword(mut p: Parser, k: Keyword) -> bool {
+    eat(mut p, .Keyword(k))
+}
+
+priv fn expect(mut p: Parser, wanted: TokenKind, what: str) fails { SyntaxError } {
+    if !eat(mut p, wanted) { fail unexpected(p, what) }
+}
+
+priv fn skip_semicolons(mut p: Parser) {
+    while eat(mut p, .Semicolon) {}
+}
+
+priv fn push_expr(mut p: Parser, start: u64, move kind: ExprKind) -> ExprId {
+    let span = since(p, start)
+    p.exprs.push(Expr { kind, span })
+    ExprId { index: p.exprs.len() - 1 }
+}
+
+priv fn found_text(p: Parser) -> str {
+    let span = here(p)
+    if kind(p) == .End { return "the end of the SQL text" }
+    let end = p.source.floor_char_boundary(std.num.min(span.end, span.start + MAX_SHOWN_BYTES))
+    let shown = p.source[span.start..end]
+    if end < span.end { "`$shown...`" } else { "`$shown`" }
+}
+
+priv fn unexpected(p: Parser, what: str) -> SyntaxError {
+    let found = found_text(p)
+    SyntaxError { message: "expected $what, but found $found", span: here(p) }
+}
+
+priv fn unsupported(p: Parser, message: str) -> SyntaxError {
+    SyntaxError { message: message.clone(), span: here(p) }
+}
+
+priv fn trailing_token(p: Parser) -> SyntaxError {
+    match kind(p) {
+        .Keyword(.Union | .Intersect | .Except) => unsupported(p, "UNION, INTERSECT and EXCEPT are not supported yet; run each SELECT separately"),
+        .Keyword(.Window) => unsupported(p, "window functions are not supported yet; remove the WINDOW clause"),
+        .Keyword(.Into) => unsupported(p, "SELECT INTO is not supported; remove the INTO clause"),
+        .Keyword(.For) => unsupported(p, "FOR UPDATE and other locking clauses are not supported; remove the clause"),
+        .Keyword(.From | .Where | .Group | .Having | .Order | .Limit | .Offset | .Fetch) => {
+            let found = found_text(p)
+            SyntaxError { message: "$found is repeated or out of order; write each clause once, in the order SELECT, FROM, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET", span: here(p) }
+        }
+        .RightParen => SyntaxError { message: "found `)` with no matching `(`; remove it or add the opening parenthesis", span: here(p) },
+        .Colon => SyntaxError { message: "found `:`, which has no meaning here; write a cast as :: and a parameter as $$1", span: here(p) },
+        .Arrow => SyntaxError { message: "found `=>`, which has no meaning here; write >= for greater than or equal", span: here(p) },
+        _ => unexpected(p, "an operator, a clause such as WHERE, or the end of the statement"),
+    }
+}
+
+priv fn takes_name(token: TokenKind) -> bool {
+    match token {
+        .Identifier | .QuotedIdentifier => true,
+        .Keyword(k) => k.category() is .Unreserved | .ColumnName,
+        _ => false,
+    }
+}
+
+priv fn takes_label(token: TokenKind) -> bool {
+    token is .Identifier | .QuotedIdentifier | .Keyword(_)
+}
+
+priv fn take_name(mut p: Parser) -> Name {
+    let name = Name { text: p.tokens.text(p.at).to_owned(), span: here(p) }
+    advance(mut p)
+    name
+}
+
+priv fn expect_name(mut p: Parser, what: str) -> Name fails { SyntaxError } {
+    if !takes_name(kind(p)) {
+        let e = unexpected(p, what)
+        if kind(p) is .Keyword(_) {
+            e.message.push(", which is a reserved word; put it in double quotes to use it as a name")
+        }
+        fail e
+    }
+    take_name(mut p)
+}
+
+priv fn parse_dotted(mut p: Parser, move first: Name) -> Vec<Name> fails { SyntaxError } {
+    let parts: Vec<Name> = [move first]
+    while eat(mut p, .Dot) {
+        if kind(p) == .Star {
+            fail SyntaxError { message: "a qualified `*` can only be a whole item in the select list; name a column instead", span: here(p) }
+        }
+        if !takes_label(kind(p)) {
+            fail unexpected(p, "a name after the dot")
+        }
+        parts.push(take_name(mut p))
+    }
+    parts
+}
+
+priv fn parse_query(mut p: Parser) -> Query fails { SyntaxError } {
+    let start = here(p).start
+    match kind(p) {
+        .Keyword(.Select) => {}
+        .Keyword(.With) => fail unsupported(p, "WITH is not supported yet; write the query without common table expressions"),
+        .Keyword(.Values) => fail unsupported(p, "VALUES is not supported yet; use SELECT with a list of expressions"),
+        .Keyword(.Table) => fail unsupported(p, "TABLE is not supported yet; use SELECT * FROM the table"),
+        .LeftParen => fail unsupported(p, "a query in parentheses is not supported yet; remove the parentheses"),
+        _ => {
+            let found = found_text(p)
+            fail SyntaxError { message: "expected SELECT, but found $found; only SELECT statements are supported so far", span: here(p) }
+        }
+    }
+    let select = parse_select(mut p)?
+    let order_by = parse_order_by(mut p)?
+    let (limit, offset) = parse_limit(mut p)?
+    Query { select, order_by, limit, offset, span: since(p, start) }
+}
+
+priv fn parse_select(mut p: Parser) -> Select fails { SyntaxError } {
+    let start = here(p).start
+    advance(mut p)
+    let distinct = eat_keyword(mut p, .Distinct)
+    if distinct && kind(p) == .Keyword(.On) {
+        fail unsupported(p, "DISTINCT ON is not supported yet; use DISTINCT or GROUP BY")
+    }
+    if !distinct { let _ = eat_keyword(mut p, .All) }
+    let items: Vec<SelectItem> = [parse_select_item(mut p)?]
+    while eat(mut p, .Comma) {
+        items.push(parse_select_item(mut p)?)
+    }
+    if label_needs_as(p) {
+        let found = found_text(p)
+        fail SyntaxError { message: "$found can be a column label only after AS; write AS $found", span: here(p) }
+    }
+    let from: Vec<TableRef> = []
+    if eat_keyword(mut p, .From) {
+        from.push(parse_table_ref(mut p)?)
+        refuse_join(p)?
+    }
+    let filter = parse_condition(mut p, .Where)?
+    let group_by = parse_group_by(mut p)?
+    let having = parse_condition(mut p, .Having)?
+    Select { distinct, items, from, filter, group_by, having, span: since(p, start) }
+}
+
+priv fn label_needs_as(p: Parser) -> bool {
+    match kind(p) {
+        .Keyword(k) => k.needs_as() && k.category() != .Reserved && ends_select_item(kind_after(p, 1)),
+        _ => false,
+    }
+}
+
+priv fn ends_select_item(token: TokenKind) -> bool {
+    match token {
+        .End | .Comma | .Semicolon | .RightParen => true,
+        .Keyword(.From | .Into | .Where | .Group | .Having | .Window | .Order | .Limit | .Offset | .Fetch | .For | .Union | .Intersect | .Except) => true,
+        _ => false,
+    }
+}
+
+priv fn parse_select_item(mut p: Parser) -> SelectItem fails { SyntaxError } {
+    let start = here(p).start
+    if kind(p) == .Star {
+        advance(mut p)
+        return SelectItem { kind: .Wildcard { qualifier: [] }, span: since(p, start) }
+    }
+    if ends_select_item(kind(p)) {
+        let e = unexpected(p, "a column, an expression or *")
+        if p.at > 0 && p.tokens.items[p.at - 1].kind == .Comma {
+            e.message.push("; remove the comma before it or add another column")
+        }
+        fail e
+    }
+    if qualified_star(p) {
+        let first = take_name(mut p)
+        let qualifier: Vec<Name> = [move first]
+        advance(mut p)
+        while !eat(mut p, .Star) {
+            qualifier.push(take_name(mut p))
+            advance(mut p)
+        }
+        return SelectItem { kind: .Wildcard { qualifier }, span: since(p, start) }
+    }
+    let expr = parse_expr(mut p, 0, .SelectItem)?
+    let alias: Option<Name> = .None
+    if eat_keyword(mut p, .As) {
+        if !takes_label(kind(p)) {
+            fail unexpected(p, "a column label after AS")
+        }
+        alias = .Some(take_name(mut p))
+    } else if takes_bare_label(kind(p)) {
+        alias = .Some(take_name(mut p))
+    }
+    SelectItem { kind: .Expr { expr, alias }, span: since(p, start) }
+}
+
+priv fn takes_bare_label(token: TokenKind) -> bool {
+    match token {
+        .Identifier | .QuotedIdentifier => true,
+        .Keyword(k) => !k.needs_as(),
+        _ => false,
+    }
+}
+
+priv fn qualified_star(p: Parser) -> bool {
+    if !takes_name(kind(p)) { return false }
+    let ahead: u64 = 1
+    while kind_after(p, ahead) == .Dot {
+        if kind_after(p, ahead + 1) == .Star { return true }
+        if !takes_label(kind_after(p, ahead + 1)) { return false }
+        ahead += 2
+    }
+    false
+}
+
+priv fn parse_table_ref(mut p: Parser) -> TableRef fails { SyntaxError } {
+    let start = here(p).start
+    match kind(p) {
+        .LeftParen => fail unsupported(p, "subqueries and joins in parentheses are not supported yet in FROM; name a table"),
+        .Keyword(.Lateral) => fail unsupported(p, "LATERAL is not supported yet; name a table"),
+        .Keyword(.Only) => fail unsupported(p, "ONLY is not supported, because Plasma tables have no inheritance; remove it"),
+        _ => {}
+    }
+    let first = expect_name(mut p, "a table name")?
+    let name = parse_dotted(mut p, move first)?
+    if kind(p) == .LeftParen {
+        fail unsupported(p, "table functions are not supported yet; name a table")
+    }
+    let alias = parse_table_alias(mut p)?
+    if kind(p) == .Keyword(.Tablesample) {
+        fail unsupported(p, "TABLESAMPLE is not supported yet; remove it")
+    }
+    TableRef { kind: .Named { name, alias }, span: since(p, start) }
+}
+
+priv fn parse_table_alias(mut p: Parser) -> Option<TableAlias> fails { SyntaxError } {
+    let start = here(p).start
+    if !eat_keyword(mut p, .As) && !takes_name(kind(p)) {
+        return .None
+    }
+    let name = expect_name(mut p, "a table alias")?
+    let columns: Vec<Name> = []
+    if eat(mut p, .LeftParen) {
+        columns.push(expect_name(mut p, "a column alias")?)
+        while eat(mut p, .Comma) {
+            columns.push(expect_name(mut p, "a column alias")?)
+        }
+        expect(mut p, .RightParen, "`,` or `)` in the column alias list")?
+    }
+    .Some(TableAlias { name, columns, span: since(p, start) })
+}
+
+priv fn refuse_join(p: Parser) fails { SyntaxError } {
+    match kind(p) {
+        .Comma | .Keyword(.Join | .Inner | .Left | .Right | .Full | .Cross | .Natural) => {
+            fail unsupported(p, "joins are not supported yet; select from one table at a time")
+        }
+        _ => {}
+    }
+}
+
+priv fn parse_condition(mut p: Parser, clause: Keyword) -> Option<ExprId> fails { SyntaxError } {
+    if !eat_keyword(mut p, clause) { return .None }
+    .Some(parse_expr(mut p, 0, .Anywhere)?)
+}
+
+priv fn parse_group_by(mut p: Parser) -> Vec<ExprId> fails { SyntaxError } {
+    let exprs: Vec<ExprId> = []
+    if !eat_keyword(mut p, .Group) { return exprs }
+    expect(mut p, .Keyword(.By), "BY after GROUP")?
+    if kind(p) is .Keyword(.All | .Distinct) {
+        fail unsupported(p, "GROUP BY ALL and GROUP BY DISTINCT are not supported yet; list the grouping expressions")
+    }
+    refuse_grouping_set(p)?
+    exprs.push(parse_expr(mut p, 0, .Anywhere)?)
+    while eat(mut p, .Comma) {
+        refuse_grouping_set(p)?
+        exprs.push(parse_expr(mut p, 0, .Anywhere)?)
+    }
+    exprs
+}
+
+priv fn refuse_grouping_set(p: Parser) fails { SyntaxError } {
+    let refused = match (kind(p), kind_after(p, 1)) {
+        (.Keyword(.Cube | .Rollup), .LeftParen) => true,
+        (.Keyword(.Grouping), .Keyword(.Sets)) => true,
+        (.LeftParen, .RightParen) => true,
+        _ => false,
+    }
+    if refused {
+        fail unsupported(p, "GROUPING SETS, ROLLUP, CUBE and () are not supported yet; list the grouping expressions")
+    }
+}
+
+priv fn parse_order_by(mut p: Parser) -> Vec<OrderItem> fails { SyntaxError } {
+    let items: Vec<OrderItem> = []
+    if !eat_keyword(mut p, .Order) { return items }
+    expect(mut p, .Keyword(.By), "BY after ORDER")?
+    items.push(parse_order_item(mut p)?)
+    while eat(mut p, .Comma) {
+        items.push(parse_order_item(mut p)?)
+    }
+    items
+}
+
+priv fn parse_order_item(mut p: Parser) -> OrderItem fails { SyntaxError } {
+    let start = here(p).start
+    let expr = parse_expr(mut p, 0, .Anywhere)?
+    if kind(p) == .Keyword(.Using) {
+        fail unsupported(p, "ORDER BY ... USING is not supported; use ASC or DESC")
+    }
+    let direction: SortDirection = .Ascending
+    if eat_keyword(mut p, .Desc) {
+        direction = .Descending
+    } else {
+        let _ = eat_keyword(mut p, .Asc)
+    }
+    let nulls: Option<NullsOrder> = .None
+    if eat_keyword(mut p, .Nulls) {
+        if eat_keyword(mut p, .First) {
+            nulls = .Some(.First)
+        } else if eat_keyword(mut p, .Last) {
+            nulls = .Some(.Last)
+        } else {
+            fail unexpected(p, "FIRST or LAST after NULLS")
+        }
+    }
+    OrderItem { expr, direction, nulls, span: since(p, start) }
+}
+
+priv fn parse_limit(mut p: Parser) -> (Option<ExprId>, Option<ExprId>) fails { SyntaxError } {
+    let limit: Option<ExprId> = .None
+    let offset: Option<ExprId> = .None
+    let limited = false
+    while true {
+        if !limited && eat_keyword(mut p, .Limit) {
+            limited = true
+            if !eat_keyword(mut p, .All) {
+                limit = .Some(parse_expr(mut p, 0, .Anywhere)?)
+            }
+            if kind(p) == .Comma {
+                fail SyntaxError { message: "LIMIT takes one number; write LIMIT count OFFSET start", span: here(p) }
+            }
+        } else if !limited && kind(p) == .Keyword(.Fetch) {
+            limited = true
+            limit = .Some(parse_fetch(mut p)?)
+        } else if offset.is_none() && eat_keyword(mut p, .Offset) {
+            offset = .Some(parse_expr(mut p, 0, .Anywhere)?)
+            let _ = eat_keyword(mut p, .Row) || eat_keyword(mut p, .Rows)
+        } else {
+            break
+        }
+    }
+    (limit, offset)
+}
+
+priv fn parse_fetch(mut p: Parser) -> ExprId fails { SyntaxError } {
+    let start = here(p).start
+    advance(mut p)
+    if !eat_keyword(mut p, .First) && !eat_keyword(mut p, .Next) {
+        fail unexpected(p, "FIRST or NEXT after FETCH")
+    }
+    let count = if kind(p) is .Keyword(.Row | .Rows) {
+        push_expr(mut p, start, .Integer { digits: "1", radix: 10 })
+    } else {
+        parse_expr(mut p, SIGN, .Anywhere)?
+    }
+    if !eat_keyword(mut p, .Row) && !eat_keyword(mut p, .Rows) {
+        fail unexpected(p, "ROW or ROWS after the FETCH count")
+    }
+    if kind(p) == .Keyword(.With) {
+        fail unsupported(p, "FETCH ... WITH TIES is not supported yet; use ONLY")
+    }
+    expect(mut p, .Keyword(.Only), "ONLY at the end of FETCH")?
+    count
+}

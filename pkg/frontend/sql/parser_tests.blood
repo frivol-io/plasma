@@ -1,0 +1,642 @@
+namespace plasma.sql
+
+priv fn tree(source: str) -> str {
+    let ast = parse(source) catch {
+        SyntaxError { message, span } => return "error ${span.start}..${span.end}: $message",
+    }
+    query_tree(ast)
+}
+
+priv fn expr(source: str) -> str {
+    let ast = parse("SELECT $source") catch {
+        SyntaxError { message, span } => return "error ${span.start}..${span.end}: $message",
+    }
+    match ast.query.select.items[0].kind {
+        .Expr { expr: id, .. } => expr_tree(ast, id),
+        .Wildcard { .. } => "wildcard",
+    }
+}
+
+priv fn rejects(source: str, at: str, text: str) -> bool {
+    let ast = parse(source) catch {
+        SyntaxError { message, span } => {
+            let found: view str = source[span.start..span.end]
+            if found == at && message.contains(text) { return true }
+            dbg("$found: $message")
+            return false
+        }
+    }
+    dbg(query_tree(ast))
+    false
+}
+
+priv fn names_tree(names: Vec<Name>) -> str {
+    std.text.join([name.text.clone() for name in names], ".")
+}
+
+priv fn query_tree(ast: Ast) -> str {
+    let q = ast.query
+    let out = if q.select.distinct { "select distinct" } else { "select" }
+    for item in q.select.items {
+        match item.kind {
+            .Wildcard { qualifier } => out.push(if qualifier.is_empty() { " *" } else { " ${names_tree(qualifier)}.*" }),
+            .Expr { expr: id, alias } => {
+                out.push(" ${expr_tree(ast, id)}")
+                if alias is .Some(name) { out.push(" as <${name.text}>") }
+            }
+        }
+    }
+    for table in q.select.from {
+        match table.kind {
+            .Named { name, alias } => {
+                out.push(" | from ${names_tree(name)}")
+                if alias is .Some(a) {
+                    out.push(" as <${a.name.text}>")
+                    for column in a.columns { out.push(" <${column.text}>") }
+                }
+            }
+        }
+    }
+    if q.select.filter is .Some(id) { out.push(" | where ${expr_tree(ast, id)}") }
+    if !q.select.group_by.is_empty() { out.push(" | group${list_tree(ast, q.select.group_by)}") }
+    if q.select.having is .Some(id) { out.push(" | having ${expr_tree(ast, id)}") }
+    for item in q.order_by {
+        out.push(" | order ${expr_tree(ast, item.expr)}")
+        if item.direction == .Descending { out.push(" desc") }
+        match item.nulls {
+            .Some(.First) => out.push(" nulls first"),
+            .Some(.Last) => out.push(" nulls last"),
+            .None => {}
+        }
+    }
+    if q.limit is .Some(id) { out.push(" | limit ${expr_tree(ast, id)}") }
+    if q.offset is .Some(id) { out.push(" | offset ${expr_tree(ast, id)}") }
+    out
+}
+
+priv fn list_tree(ast: Ast, ids: Vec<ExprId>) -> str {
+    let out = ""
+    for id in ids { out.push(" ${expr_tree(ast, id)}") }
+    out
+}
+
+priv fn negate(negated: bool) -> str {
+    if negated { "not-" } else { "" }
+}
+
+priv fn type_tree(ty: TypeName) -> str {
+    let out = match ty.base {
+        .Named(name) => names_tree(name),
+        .Time { with_time_zone } => if with_time_zone { "TimeTz" } else { "Time" },
+        .Timestamp { with_time_zone } => if with_time_zone { "TimestampTz" } else { "Timestamp" },
+        .Interval(.None) => "Interval",
+        .Interval(.Some(fields)) => std.text.show(fields).replace("IntervalFields.", "Interval"),
+        base => std.text.show(base).replace("TypeBase.", ""),
+    }
+    for modifier in ty.modifiers { out.push("/$modifier") }
+    out
+}
+
+priv fn expr_tree(ast: Ast, id: ExprId) -> str {
+    match ast.expr(id).kind {
+        .Null => "null",
+        .Boolean(b) => "$b",
+        .Integer { digits, radix } => if radix == 10 { digits.clone() } else { "$radix#$digits" },
+        .Decimal(digits) => "dec:$digits",
+        .String(s) => "'$s'",
+        .BitString { digits, radix } => "bits$radix:$digits",
+        .TypedLiteral { ty, text: value } => "(${type_tree(ty)} '$value')",
+        .Parameter(n) => "$$$n",
+        .Column(name) => names_tree(name),
+        .Unary { op, operand: inner } => {
+            let name = match op {
+                .Not => "not",
+                .Plus => "pos",
+                .Minus => "neg",
+                .Other(symbol) => "prefix$symbol",
+            }
+            "($name ${expr_tree(ast, inner)})"
+        }
+        .Binary { op, left, right } => {
+            let name = match op {
+                .Or => "or",
+                .And => "and",
+                .Eq => "=",
+                .NotEq => "<>",
+                .Lt => "<",
+                .LtEq => "<=",
+                .Gt => ">",
+                .GtEq => ">=",
+                .Add => "+",
+                .Subtract => "-",
+                .Multiply => "*",
+                .Divide => "/",
+                .Modulo => "%",
+                .Power => "^",
+                .Other(symbol) => "op$symbol",
+            }
+            "($name ${expr_tree(ast, left)} ${expr_tree(ast, right)})"
+        }
+        .Is { operand: inner, value, negated } => {
+            let name = match value {
+                .Null => "null",
+                .True => "true",
+                .False => "false",
+                .Unknown => "unknown",
+            }
+            "(is-${negate(negated)}$name ${expr_tree(ast, inner)})"
+        }
+        .IsDistinctFrom { left, right, negated } => "(${negate(negated)}distinct ${expr_tree(ast, left)} ${expr_tree(ast, right)})",
+        .Between { operand: inner, low, high, symmetric, negated } => {
+            let name = if symmetric { "between-symmetric" } else { "between" }
+            "(${negate(negated)}$name ${expr_tree(ast, inner)} ${expr_tree(ast, low)} ${expr_tree(ast, high)})"
+        }
+        .InList { operand: inner, items, negated } => "(${negate(negated)}in ${expr_tree(ast, inner)}${list_tree(ast, items)})",
+        .Like { operand: inner, pattern, escape, ignore_case, negated } => {
+            let name = if ignore_case { "ilike" } else { "like" }
+            let tail = if escape is .Some(e) { " escape ${expr_tree(ast, e)}" } else { "" }
+            "(${negate(negated)}$name ${expr_tree(ast, inner)} ${expr_tree(ast, pattern)}$tail)"
+        }
+        .Case { operand: subject, branches, otherwise } => {
+            let out = "(case"
+            if subject is .Some(s) { out.push(" ${expr_tree(ast, s)}") }
+            for branch in branches {
+                out.push(" (when ${expr_tree(ast, branch.when)} ${expr_tree(ast, branch.then)})")
+            }
+            if otherwise is .Some(e) { out.push(" (else ${expr_tree(ast, e)})") }
+            out.push(")")
+            out
+        }
+        .Cast { operand: inner, ty } => "(cast ${expr_tree(ast, inner)} ${type_tree(ty)})",
+        .Call { name, args, filter } => {
+            let out = "(call ${names_tree(name)}"
+            match args {
+                .Star => out.push(" *"),
+                .List { distinct, exprs } => {
+                    if distinct { out.push(" distinct") }
+                    out.push(list_tree(ast, exprs))
+                }
+            }
+            if filter is .Some(f) { out.push(" (filter ${expr_tree(ast, f)})") }
+            out.push(")")
+            out
+        }
+    }
+}
+
+priv fn repeated(part: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(part) }
+    out
+}
+
+priv fn expr_slices(source: str) -> str {
+    let ast = parse(source) catch { SyntaxError { message, .. } => return "error: $message" }
+    std.text.join([source[e.span.start..e.span.end].clone() for e in ast.exprs], " | ")
+}
+
+test "binary operators follow the precedence table" {
+    assert expr("a or b and c") == "(or a (and b c))"
+    assert expr("a and b or c") == "(or (and a b) c)"
+    assert expr("a = b + c") == "(= a (+ b c))"
+    assert expr("a || b + c") == "(op|| a (+ b c))"
+    assert expr("a < b || c") == "(< a (op|| b c))"
+    assert expr("a + b * c") == "(+ a (* b c))"
+    assert expr("a * b + c") == "(+ (* a b) c)"
+    assert expr("a * b ^ c") == "(* a (^ b c))"
+    assert expr("(a + b) * c") == "(* (+ a b) c)"
+}
+
+test "binary operators group from the left" {
+    assert expr("a or b or c") == "(or (or a b) c)"
+    assert expr("a and b and c") == "(and (and a b) c)"
+    assert expr("a - b + c") == "(+ (- a b) c)"
+    assert expr("a / b % c") == "(% (/ a b) c)"
+    assert expr("a ^ b ^ c") == "(^ (^ a b) c)"
+    assert expr("a || b <-> c") == "(op<-> (op|| a b) c)"
+    assert expr("a - (b - c)") == "(- a (- b c))"
+}
+
+test "NOT binds looser than comparisons and tighter than AND" {
+    assert expr("not a = b") == "(not (= a b))"
+    assert expr("not a and b") == "(and (not a) b)"
+    assert expr("not not a is null") == "(not (not (is-null a)))"
+    assert expr("a = not b = c") == "(= a (not (= b c)))"
+    assert expr("a + not b or c") == "(or (+ a (not b)) c)"
+}
+
+test "signs bind tighter than every operator except casts" {
+    assert expr("-a ^ b") == "(^ (neg a) b)"
+    assert expr("a ^ -b") == "(^ a (neg b))"
+    assert expr("-a::int") == "(neg (cast a Integer))"
+    assert expr("- -1 - +2") == "(- (neg (neg 1)) (pos 2))"
+    assert expr("a * -b + c") == "(+ (* a (neg b)) c)"
+    assert expr("~a + b") == "(prefix~ (+ a b))"
+    assert expr("~a | b") == "(op| (prefix~ a) b)"
+    assert expr("a | ~b") == "(op| a (prefix~ b))"
+}
+
+test "IS binds looser than comparisons" {
+    assert expr("a = b is null") == "(is-null (= a b))"
+    assert expr("a is null = b") == "(= (is-null a) b)"
+    assert expr("a is null is not null") == "(is-not-null (is-null a))"
+    assert expr("a isnull and b notnull") == "(and (is-null a) (is-not-null b))"
+    assert expr("a is true or a is not false or a is unknown") == "(or (or (is-true a) (is-not-false a)) (is-unknown a))"
+    assert expr("a is distinct from b = c") == "(distinct a (= b c))"
+    assert expr("a + 1 is not distinct from null") == "(not-distinct (+ a 1) null)"
+}
+
+test "BETWEEN" {
+    assert expr("a between 1 and 2 and b") == "(and (between a 1 2) b)"
+    assert expr("a not between b + 1 and c * 2 or d") == "(or (not-between a (+ b 1) (* c 2)) d)"
+    assert expr("a between symmetric 2 and 1") == "(between-symmetric a 2 1)"
+    assert expr("a between asymmetric 1 and 2") == "(between a 1 2)"
+    assert expr("a between b = c and d = e") == "(= (between a (= b c) d) e)"
+    assert expr("a between (b and c) and d") == "(between a (and b c) d)"
+    assert expr("a between b is distinct from c and d") == "(between a (distinct b c) d)"
+    assert expr("x < a between 1 and 2") == "(< x (between a 1 2))"
+}
+
+test "IN lists" {
+    assert expr("a in (1)") == "(in a 1)"
+    assert expr("a + b not in (1, c or d, 'x')") == "(not-in (+ a b) 1 (or c d) 'x')"
+    assert expr("a in (1) in (true)") == "(in (in a 1) true)"
+    assert expr("not a in (1)") == "(not (in a 1))"
+}
+
+test "LIKE and ILIKE" {
+    assert expr("a like 'x%'") == "(like a 'x%')"
+    assert expr("a not like b || '%' escape '!' and c") == "(and (not-like a (op|| b '%') escape '!') c)"
+    assert expr("a ilike b") == "(ilike a b)"
+    assert expr("a not ilike b = c") == "(= (not-ilike a b) c)"
+    assert expr("a like b escape c + d") == "(like a b escape (+ c d))"
+}
+
+test "operators of the same kind that cannot be chained" {
+    assert rejects("select a < b < c", "<", "join comparisons with AND")
+    assert rejects("select a = b = c", "=", "cannot directly follow")
+    assert rejects("select a like b like c", "like", "add parentheses")
+    assert rejects("select a between 1 and 2 between 3 and 4", "between", "add parentheses")
+    assert rejects("select a is distinct from b is null", "is", "add parentheses")
+    assert expr("(a < b) < c") == "(< (< a b) c)"
+}
+
+test "CASE in both forms" {
+    assert expr("case when a then 1 end") == "(case (when a 1))"
+    assert expr("case a + 1 when 1 then 'x' when 2 then 'y' else null end") == "(case (+ a 1) (when 1 'x') (when 2 'y') (else null))"
+    assert expr("case when a then case b when c then d end else e end + 1") == "(+ (case (when a (case b (when c d))) (else e)) 1)"
+    assert rejects("select case a end", "end", "expected WHEN in CASE")
+    assert rejects("select case when a else b end", "else", "THEN after the WHEN condition")
+    assert rejects("select case when a then b", "", "WHEN, ELSE or END in CASE")
+    assert rejects("select case when a then b else c when", "when", "END in CASE")
+}
+
+test "literals" {
+    assert expr("1") == "1"
+    assert expr("0x1F") == "16#1F"
+    assert expr("0o17 + 0b11") == "(+ 8#17 2#11)"
+    assert expr("1.50") == "dec:1.50"
+    assert expr("'it''s'") == "'it's'"
+    assert expr("b'101'") == "bits2:101"
+    assert expr("x'1f'") == "bits16:1f"
+    assert expr("null") == "null"
+    assert expr("true and false") == "(and true false)"
+    assert expr("$$1 + $$20") == "(+ $$1 $$20)"
+    assert expr("99999999999999999999999999") == "99999999999999999999999999"
+}
+
+test "typed literals" {
+    assert expr("date '2024-01-31'") == "(date '2024-01-31')"
+    assert expr("pg_catalog.date '2024-01-31'") == "(pg_catalog.date '2024-01-31')"
+    assert expr("timestamp '2024-01-31 10:00'") == "(Timestamp '2024-01-31 10:00')"
+    assert expr("timestamp(3) with time zone 'x'") == "(TimestampTz/3 'x')"
+    assert expr("time without time zone '10:00'") == "(Time '10:00')"
+    assert expr("numeric(10, 2) '1.5'") == "(Numeric/10/2 '1.5')"
+    assert expr("double precision '1.5'") == "(DoublePrecision '1.5')"
+    assert expr("n'abc'") == "(Char 'abc')"
+    assert expr("date '2024-01-31' - interval '90' day") == "(- (date '2024-01-31') (IntervalDay '90'))"
+    assert expr("interval '1 2:03' day to second(3)") == "(IntervalDayToSecond/3 '1 2:03')"
+    assert expr("interval(2) '1 day'") == "(Interval/2 '1 day')"
+    assert rejects("select interval '1' year to day", "day", "smaller unit after TO")
+    assert rejects("select numeric(10)", "", "a string after the type name")
+    assert rejects("select coalesce 'x'", "coalesce", "not a type")
+}
+
+test "words that start a type still work as column names" {
+    assert expr("date") == "date"
+    assert expr("time + interval") == "(+ time interval)"
+    assert expr("t.timestamp") == "t.timestamp"
+    assert tree("select int, char from double") == "select int char | from double"
+}
+
+test "casts" {
+    assert expr("a::int::text") == "(cast (cast a Integer) text)"
+    assert expr("cast(a + b as decimal(10, 2))") == "(cast (+ a b) Numeric/10/2)"
+    assert expr("cast(a as numeric(10, -2))") == "(cast a Numeric/10/-2)"
+    assert expr("a::boolean") == "(cast a Boolean)"
+    assert expr("a::smallint = a::bigint") == "(= (cast a SmallInt) (cast a BigInt))"
+    assert expr("a::real + a::float(24) + a::double precision") == "(+ (+ (cast a Real) (cast a Float/24)) (cast a DoublePrecision))"
+    assert expr("a::char(3)") == "(cast a Char/3)"
+    assert expr("a::character varying(3)") == "(cast a Varchar/3)"
+    assert expr("a::national character") == "(cast a Char)"
+    assert expr("a::varchar(0x10)") == "(cast a Varchar/16)"
+    assert expr("a::bit(3)") == "(cast a Bit/3)"
+    assert expr("a::bit varying") == "(cast a BitVarying)"
+    assert expr("a::time(3) with time zone") == "(cast a TimeTz/3)"
+    assert expr("a::interval hour to minute") == "(cast a IntervalHourToMinute)"
+    assert expr("a::interval(3)") == "(cast a Interval/3)"
+    assert expr("a::json") == "(cast a json)"
+    assert expr("a::my.kind(1, 2, 3)") == "(cast a my.kind/1/2/3)"
+}
+
+test "bad types are refused" {
+    assert rejects("select a::", "", "expected a type name")
+    assert rejects("select a::select", "select", "expected a type name")
+    assert rejects("select a::between", "between", "expected a type name")
+    assert rejects("select a::varchar(-1)", "-", "whole number")
+    assert rejects("select a::varchar(b)", "b", "whole number")
+    assert rejects("select a::varchar(99999999999999999999999)", "99999999999999999999999", "at most 2147483647")
+    assert rejects("select a::numeric(1, 2, 3)", ",", "expected `)`")
+    assert rejects("select a::time with time", "", "ZONE after TIME")
+    assert rejects("select cast(a, int)", ",", "AS and a type")
+    assert rejects("select a::int[]", "[", "array types are not supported yet")
+}
+
+test "function calls" {
+    assert expr("f()") == "(call f)"
+    assert expr("count(*)") == "(call count *)"
+    assert expr("s.f(a, b + 1)") == "(call s.f a (+ b 1))"
+    assert expr("count(distinct a, b)") == "(call count distinct a b)"
+    assert expr("sum(all a)") == "(call sum a)"
+    assert expr("sum(a) filter (where b > 0) / 2") == "(/ (call sum a (filter (> b 0))) 2)"
+    assert expr("COALESCE(a, nullif(b, 0))") == "(call coalesce a (call nullif b 0))"
+    assert expr("left(a, 2) || substring(b, 1)") == "(op|| (call left a 2) (call substring b 1))"
+    assert rejects("select f(distinct)", ")", "expected an expression")
+    assert rejects("select f(a,)", ")", "expected an expression")
+    assert rejects("select f(a b)", "b", "`,` or `)` in the function arguments")
+    assert rejects("select count(*) filter (b)", "b", "expected WHERE")
+    assert rejects("select between(a)", "between", "put the name in double quotes")
+}
+
+test "names" {
+    assert expr("Cat.Sch.Tab.\"Col\"") == "cat.sch.tab.Col"
+    assert expr("a.select") == "a.select"
+    assert expr("value") == "value"
+    assert expr("\"select\"") == "select"
+    assert rejects("select a.", "", "a name after the dot")
+    assert rejects("select a.1", ".1", "expected an operator")
+    assert rejects("select 1 + t.*", "*", "whole item in the select list")
+    assert rejects("select * from order", "order", "put it in double quotes")
+    assert rejects("select user from t", "user", "not supported yet")
+}
+
+test "select lists and aliases" {
+    assert tree("select *") == "select *"
+    assert tree("SELECT DISTINCT a, s.t.*, b AS \"B\", c d") == "select distinct a s.t.* b as <B> c as <d>"
+    assert tree("select all a") == "select a"
+    assert tree("select a as select, b value") == "select a as <select> b as <value>"
+    assert tree("select a is, b and from t") == "select a as <is> b as <and> | from t"
+    assert tree("select a = b and from t") == "select (= a b) as <and> | from t"
+    assert tree("select a as year") == "select a as <year>"
+    assert rejects("select a year from t", "year", "only after AS")
+    assert rejects("select a b c from t", "c", "expected an operator, a clause")
+    assert rejects("select a, from t", "from", "remove the comma")
+    assert rejects("select from t", "from", "a column, an expression or *")
+    assert rejects("select", "", "a column, an expression or *")
+    assert rejects("select a as 1", "1", "a column label after AS")
+}
+
+test "FROM names one table" {
+    assert tree("select * from t") == "select * | from t"
+    assert tree("select * from db.S.\"T\" x") == "select * | from db.s.T as <x>"
+    assert tree("select * from t as x (a, \"B\")") == "select * | from t as <x> <a> <B>"
+    assert rejects("select * from", "", "expected a table name")
+    assert rejects("select * from 't'", "'t'", "expected a table name")
+    assert rejects("select * from t as", "", "expected a table alias")
+    assert rejects("select * from t x (a", "", "`,` or `)`")
+    assert rejects("select * from t x (a, 1)", "1", "expected a column alias")
+}
+
+test "every clause in one query" {
+    assert tree("""
+        select a, count(*) as n -- how many
+        from s.t as x
+        where b > 0 and c is not null
+        group by a, b + 1
+        having count(*) > 1
+        order by n desc nulls last, a asc, b nulls first
+        limit 10 offset 5 rows;
+    """) == "select a (call count *) as <n> | from s.t as <x> | where (and (> b 0) (is-not-null c)) | group a (+ b 1) | having (> (call count *) 1) | order n desc nulls last | order a | order b nulls first | limit 10 | offset 5"
+}
+
+test "the example in the documentation" {
+    assert tree("""
+        SELECT l_returnflag, sum(l_quantity) AS quantity
+        FROM tpch.lineitem AS l
+        WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY
+        GROUP BY l_returnflag
+        HAVING count(*) > 10
+        ORDER BY quantity DESC NULLS LAST
+        LIMIT 5;
+    """) == "select l_returnflag (call sum l_quantity) as <quantity> | from tpch.lineitem as <l> | where (<= l_shipdate (- (date '1998-12-01') (IntervalDay '90'))) | group l_returnflag | having (> (call count *) 10) | order quantity desc nulls last | limit 5"
+}
+
+test "clauses without FROM" {
+    assert tree("select 1 where false") == "select 1 | where false"
+    assert tree("select 1 limit 1") == "select 1 | limit 1"
+}
+
+test "LIMIT, OFFSET and FETCH" {
+    assert tree("select 1 limit all") == "select 1"
+    assert tree("select 1 limit null offset $$1 + 1") == "select 1 | limit null | offset (+ $$1 1)"
+    assert tree("select 1 offset 2 limit 3") == "select 1 | limit 3 | offset 2"
+    assert tree("select 1 offset 2 rows fetch first 3 rows only") == "select 1 | limit 3 | offset 2"
+    assert tree("select 1 fetch next row only") == "select 1 | limit 1"
+    assert tree("select 1 fetch first (1 + 2) rows only offset 1 row") == "select 1 | limit (+ 1 2) | offset 1"
+    assert rejects("select 1 limit 5, 10", ",", "LIMIT count OFFSET start")
+    assert rejects("select 1 limit 5 fetch first row only", "fetch", "repeated or out of order")
+    assert rejects("select 1 limit 5 limit 6", "limit", "repeated or out of order")
+    assert rejects("select 1 fetch 3 rows only", "3", "FIRST or NEXT")
+    assert rejects("select 1 fetch first 3 only", "only", "ROW or ROWS")
+    assert rejects("select 1 fetch first 3 rows", "", "ONLY at the end")
+}
+
+test "misplaced and incomplete clauses" {
+    assert rejects("select a from t group by a where b", "where", "in the order SELECT, FROM, WHERE")
+    assert rejects("select a where b from t", "from", "out of order")
+    assert rejects("select a from t where", "", "expected an expression")
+    assert rejects("select a from t where order by a", "order", "expected an expression")
+    assert rejects("select a from t group a", "a", "BY after GROUP")
+    assert rejects("select a from t order a", "a", "BY after ORDER")
+    assert rejects("select a from t order by a nulls", "", "FIRST or LAST after NULLS")
+    assert rejects("select a from t having", "", "expected an expression")
+}
+
+test "one statement per call" {
+    assert tree("select 1;") == "select 1"
+    assert tree(" ; select 1 ; ; -- done") == "select 1"
+    assert rejects("select 1; select 2", "select", "one statement at a time")
+    assert rejects("", "", "no statement")
+    assert rejects(" -- nothing\n", "", "no statement")
+    assert rejects(";;", "", "no statement")
+    assert rejects("insert into t values (1)", "insert", "only SELECT statements are supported")
+    assert rejects("selct 1", "selct", "expected SELECT")
+}
+
+test "syntax errors point at the token" {
+    assert rejects("select 1 +", "", "but found the end of the SQL text")
+    assert rejects("select (1 + 2", "", "an operator or `)`")
+    assert rejects("select 1)", ")", "no matching `(`")
+    assert rejects("select ()", ")", "expected an expression")
+    assert rejects("select a in ()", ")", "expected an expression")
+    assert rejects("select a in b", "b", "a list of values after IN")
+    assert rejects("select a is 1", "1", "after IS")
+    assert rejects("select a not b", "b", "expected")
+    assert rejects("select a between 1", "", "AND and the upper bound")
+    assert rejects("select a between b or c and d", "or", "lower bound of BETWEEN")
+    assert rejects("select a between not b and d", "not", "lower bound of BETWEEN")
+    assert rejects("select a where b = :name", ":", "expected an expression")
+    assert rejects("select 'abc", "'abc", "unterminated string")
+}
+
+test "long tokens are shortened in messages" {
+    let source = "select 1 '${repeated("é", 100)}'"
+    let message = parse_message(source)
+    assert message.contains("ééé...`")
+    assert message.len() < 200
+}
+
+test "features that are planned are named, not reported as syntax errors" {
+    assert rejects("select * from a, b", ",", "joins are not supported yet")
+    assert rejects("select * from a join b on x", "join", "joins are not supported yet")
+    assert rejects("select * from a natural join b", "natural", "joins are not supported yet")
+    assert rejects("select * from (select 1) x", "(", "subqueries and joins in parentheses")
+    assert rejects("select * from lateral f(a)", "lateral", "LATERAL")
+    assert rejects("select * from f(1)", "(", "table functions")
+    assert rejects("select * from only t", "only", "ONLY")
+    assert rejects("select * from t tablesample system (1)", "tablesample", "TABLESAMPLE")
+    assert rejects("select (select 1)", "(", "subqueries are not supported yet")
+    assert rejects("select a in (select 1)", "(", "subqueries are not supported yet")
+    assert rejects("select exists (select 1)", "exists", "EXISTS")
+    assert rejects("select a = any (b)", "any", "ANY, ALL and SOME")
+    assert rejects("select sum(a) over (partition by b)", "over", "window functions")
+    assert rejects("select a from t window w as ()", "window", "window functions")
+    assert rejects("with x as (select 1) select 1", "with", "WITH is not supported yet")
+    assert rejects("select 1 union all select 2", "union", "UNION")
+    assert rejects("select 1 intersect select 2", "intersect", "INTERSECT")
+    assert rejects("(select 1)", "(", "a query in parentheses")
+    assert rejects("values (1)", "values", "VALUES")
+    assert rejects("table t", "table", "TABLE")
+    assert rejects("select a group by rollup (a)", "rollup", "ROLLUP")
+    assert rejects("select a group by a, ()", "(", "GROUPING SETS")
+    assert rejects("select a group by grouping sets (a)", "grouping", "GROUPING SETS")
+    assert rejects("select a group by all", "all", "GROUP BY ALL")
+    assert rejects("select distinct on (a) a", "on", "DISTINCT ON")
+    assert rejects("select a into b from t", "into", "SELECT INTO")
+    assert rejects("select a from t for update", "for", "FOR UPDATE")
+    assert rejects("select a order by a using <", "using", "USING")
+    assert rejects("select a fetch first 1 row with ties", "with", "WITH TIES")
+    assert rejects("select (a, b) = (1, 2)", ",", "row values")
+    assert rejects("select row(a)", "row", "row values")
+    assert rejects("select array[1]", "array", "ARRAY")
+    assert rejects("select a[1]", "[", "array subscripts")
+    assert rejects("select (a).b", ".", "field selection")
+    assert rejects("select a collate \"C\"", "collate", "COLLATE")
+    assert rejects("select a at time zone 'UTC'", "at", "AT TIME ZONE")
+    assert rejects("select a similar to b", "similar", "SIMILAR TO")
+    assert rejects("select a is json", "json", "IS JSON")
+    assert rejects("select a operator(s.+) b", "operator", "OPERATOR(schema.name)")
+    assert rejects("select extract(year from a)", "extract", "not supported yet")
+    assert rejects("select substring(a from 1 for 2)", "from", "separate the arguments with commas")
+    assert rejects("select trim(both from a)", "both", "TRIM")
+    assert rejects("select string_agg(a, ',' order by a)", "order", "ORDER BY inside a function call")
+    assert rejects("select f(x => 1)", "x", "named arguments")
+    assert rejects("select f(variadic a)", "variadic", "VARIADIC")
+    assert rejects("select percentile_cont(0.5) within group (order by a)", "within", "WITHIN GROUP")
+    assert rejects("select current_date", "current_date", "not supported yet")
+}
+
+test "expression spans cover the source text" {
+    assert expr_slices("select (a + 1) * b") == "a | 1 | a + 1 | b | (a + 1) * b"
+    assert expr_slices("select not (x is null)") == "x | x is null | not (x is null)"
+    assert expr_slices("select a not between 1 and (2)") == "a | 1 | 2 | a not between 1 and (2)"
+    assert expr_slices("select case a when 1 then 'é' end, b") == "a | 1 | 'é' | case a when 1 then 'é' end | b"
+    assert expr_slices("select count( * ) filter (where a) + $$1") == "a | count( * ) filter (where a) | $$1 | count( * ) filter (where a) + $$1"
+    assert expr_slices("select interval '1' day , cast(a as int)::text") == "interval '1' day | a | cast(a as int) | cast(a as int)::text"
+}
+
+test "clause spans cover the source text" {
+    let source = " select a as b , t.* from s.t as x ( c ) where d order by a desc nulls last limit 1 ;"
+    let ast = parse(source)?
+    let q = ast.query
+    assert source[q.span.start..q.span.end] == "select a as b , t.* from s.t as x ( c ) where d order by a desc nulls last limit 1"
+    assert source[q.select.span.start..q.select.span.end] == "select a as b , t.* from s.t as x ( c ) where d"
+    assert source[q.select.items[0].span.start..q.select.items[0].span.end] == "a as b"
+    assert source[q.select.items[1].span.start..q.select.items[1].span.end] == "t.*"
+    assert source[q.order_by[0].span.start..q.order_by[0].span.end] == "a desc nulls last"
+    let table = q.select.from[0]
+    assert source[table.span.start..table.span.end] == "s.t as x ( c )"
+    match table.kind {
+        .Named { name, alias } => {
+            assert source[name[1].span.start..name[1].span.end] == "t"
+            let .Some(a) = alias else { return assert false }
+            assert source[a.span.start..a.span.end] == "as x ( c )"
+            assert source[a.columns[0].span.start..a.columns[0].span.end] == "c"
+        }
+    }
+}
+
+test "type and branch spans cover the source text" {
+    let source = "select a :: interval day to second (3) , case when b then c end"
+    let ast = parse(source)?
+    let .Cast { ty, .. } = ast.exprs[1].kind else { return assert false }
+    assert source[ty.span.start..ty.span.end] == "interval day to second (3)"
+    let .Case { branches, .. } = ast.exprs[4].kind else { return assert false }
+    assert source[branches[0].span.start..branches[0].span.end] == "when b then c"
+}
+
+test "operands come before the expressions that use them" {
+    let ast = parse("select a + b * (c - d), f(a, -b) filter (where c) from t where case when a then b else c end in (1, 2)")?
+    for i in 0..ast.exprs.len() {
+        match ast.exprs[i].kind {
+            .Binary { left, right, .. } => assert left.index < i && right.index < i,
+            .Unary { operand: inner, .. } => assert inner.index < i,
+            .InList { operand: inner, items, .. } => assert inner.index < i && items[1].index < i,
+            .Case { otherwise: .Some(e), .. } => assert e.index < i,
+            .Call { filter: .Some(e), .. } => assert e.index < i,
+            _ => {}
+        }
+    }
+}
+
+test "deep nesting is refused, not a stack overflow" {
+    let n: u64 = 100000
+    assert too_deep("select ${repeated("(", n)}1${repeated(")", n)}")
+    assert too_deep("select ${repeated("(", n)}")
+    assert too_deep("select ${repeated("not ", n)}a")
+    assert too_deep("select ${repeated("- ", n)}a")
+    assert too_deep("select ${repeated("~ ", n)}a")
+    assert too_deep("select ${repeated("f(", n)}a")
+    assert too_deep("select ${repeated("cast(", n)}a")
+    assert too_deep("select ${repeated("a in (", n)}a")
+    assert too_deep("select ${repeated("case when a then ", n)}a")
+    assert too_deep("select ${repeated("case when a then b else ", n)}a")
+    assert too_deep("select ${repeated("a like (", n)}a")
+    assert too_deep("select ${repeated("count(*) filter (where ", n)}a")
+}
+
+test "nesting is allowed up to the limit" {
+    let inside = MAX_NESTING - 1
+    assert expr("${repeated("(", inside)}a${repeated(")", inside)}") == "a"
+    assert too_deep("select ${repeated("(", inside + 1)}a${repeated(")", inside + 1)}")
+    assert rejects("select ${repeated("(", inside + 1)}b", "b", "more than 250 levels deep")
+}
+
+priv fn too_deep(source: str) -> bool {
+    parse_message(source).contains("nested more than")
+}
+
+priv fn parse_message(source: str) -> str {
+    let _ = parse(source) catch { SyntaxError { message, .. } => return message }
+    "accepted"
+}

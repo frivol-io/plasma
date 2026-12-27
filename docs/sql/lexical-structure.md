@@ -1,8 +1,7 @@
 # Lexical structure
 
 :::{note}
-Status: the lexer described here is implemented. The parser that uses it is not, so Plasma cannot
-run SQL yet.
+Status: the lexer described here is implemented, but Plasma cannot run SQL yet.
 :::
 
 SQL text is UTF-8 and is read as a series of tokens: keywords, identifiers, constants, operators

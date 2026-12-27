@@ -1,7 +1,7 @@
 # SQL reference
 
 :::{note}
-Status: only the [lexer](lexical-structure.md) is implemented. See [the design notes](../internals/design.md#sql-dialect).
+Status: Plasma reads the [tokens](lexical-structure.md) and the [SELECT statements](select.md) described here, but cannot run SQL yet. See [the design notes](../internals/design.md#sql-dialect).
 :::
 
 Plasma implements the SQL:2016 query language. Where the standard leaves behaviour open, Plasma
@@ -14,4 +14,5 @@ the differences from PostgreSQL, each with tested examples.
 cast
 data-types
 lexical-structure
+select
 ```
