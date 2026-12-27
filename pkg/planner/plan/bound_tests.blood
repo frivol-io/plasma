@@ -1,0 +1,181 @@
+namespace plasma.plan
+
+priv fn typed(name: str, t: plasma.types.SqlType, nullable: bool) -> BoundExpr {
+    BoundExpr.column(BoundColumn { index: 0, name: ColumnName.new(name), data_type: t.clone(), nullable })
+}
+
+priv fn required(name: str, t: plasma.types.SqlType) -> BoundExpr {
+    typed(name, t, false)
+}
+
+priv fn flag() -> BoundExpr { required("ok", .Boolean) }
+
+priv fn int() -> BoundExpr { required("i", .Integer) }
+
+priv fn maybe() -> BoundExpr { typed("n", .Integer, true) }
+
+priv fn untyped(text: str) -> BoundExpr { BoundExpr.literal(Literal.quoted(text)) }
+
+priv fn bare_null() -> BoundExpr { BoundExpr.literal(Literal.null(.Unknown)) }
+
+priv fn described(e: BoundExpr) -> str {
+    "$e: ${e.data_type().name()}${if e.nullable() { "" } else { " not null" }}"
+}
+
+priv fn sum_of(move e: BoundExpr) -> BoundExpr fails { plasma.types.TypeError } {
+    BoundExpr.aggregate(BoundFunction { name: "sum", returns: .BigInt, nulls: .Possible }, [move e], false, .None)?
+}
+
+priv fn refusal(built: Result<BoundExpr, plasma.types.TypeError>) -> str {
+    match built {
+        .Ok(e) => "accepted $e",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "operators cast their operands and report type and nullability" {
+    let small = required("s", .SmallInt)
+    let price = required("p", plasma.types.SqlType.decimal(10, 2)?)
+    let cases: Vec<(BoundExpr, str)> = [
+        (BoundExpr.binary(.Arithmetic(.Add), int(), move small)?, "i + CAST(s AS integer): integer not null"),
+        (BoundExpr.binary(.Arithmetic(.Mul), move price, int())?, "p * CAST(i AS decimal(10, 0)): decimal(20, 2) not null"),
+        (BoundExpr.binary(.Arithmetic(.Sub), int(), maybe())?, "i - n: integer"),
+        (BoundExpr.binary(.Comparison(.Lt), int(), required("r", .Double))?, "CAST(i AS double precision) < r: boolean not null"),
+        (BoundExpr.binary(.Comparison(.Eq), required("d", .Date), untyped("2024-01-31"))?, "d = CAST('2024-01-31' AS date): boolean not null"),
+        (BoundExpr.binary(.Comparison(.Eq), int(), bare_null())?, "i = CAST(NULL AS integer): boolean"),
+        (BoundExpr.binary(.Comparison(.IsDistinctFrom), int(), bare_null())?, "i IS DISTINCT FROM CAST(NULL AS integer): boolean not null"),
+        (BoundExpr.binary(.And, flag(), bare_null())?, "ok AND CAST(NULL AS boolean): boolean"),
+        (BoundExpr.not(flag())?, "NOT ok: boolean not null"),
+        (BoundExpr.negate(required("u", .UTinyInt))?, "-CAST(u AS smallint): smallint not null"),
+        (BoundExpr.negate(maybe())?, "-n: integer"),
+        (BoundExpr.is_null(maybe(), true)?, "n IS NOT NULL: boolean not null"),
+        (BoundExpr.like(required("t", .Text), untyped("a%"), .None, false)?, "t LIKE 'a%': boolean not null"),
+    ]
+    for (e, want) in cases { std.test.assert_eq(want, described(e), want) }
+}
+
+test "BETWEEN and IN compare at one shared type" {
+    let half = BoundExpr.literal(Literal.number("0.5")?)
+    let e = BoundExpr.between(int(), move half, required("b", .BigInt), false)?
+    assert described(e) == "CAST(i AS decimal(20, 1)) BETWEEN CAST(0.5 AS decimal(20, 1)) AND CAST(b AS decimal(20, 1)): boolean not null"
+    let e = BoundExpr.between(untyped("a"), untyped("b"), required("d", .Date), false)?
+    assert described(e) == "CAST('a' AS date) BETWEEN CAST('b' AS date) AND d: boolean not null"
+    let e = BoundExpr.between(required("r", .Real), int(), required("q", .Real), false)?
+    assert described(e) == "CAST(r AS double precision) BETWEEN CAST(i AS double precision) AND CAST(q AS double precision): boolean not null"
+    let e = BoundExpr.in_list(int(), [required("s", .SmallInt), bare_null()], true)?
+    assert described(e) == "i NOT IN (CAST(s AS integer), CAST(NULL AS integer)): boolean"
+    let e = BoundExpr.in_list(bare_null(), [untyped("x")], false)?
+    assert described(e) == "CAST(NULL AS text) IN ('x'): boolean"
+}
+
+test "CASE in both forms" {
+    let e = BoundExpr.case(.None, [(flag(), int())], .Some(required("b", .BigInt)))?
+    assert described(e) == "CASE WHEN ok THEN CAST(i AS bigint) ELSE b END: bigint not null"
+    let e = BoundExpr.case(.None, [(flag(), int())], .None)?
+    assert described(e) == "CASE WHEN ok THEN i END: integer"
+    let e = BoundExpr.case(.Some(maybe()), [(required("b", .BigInt), untyped("x")), (int(), untyped("y"))], .Some(untyped("z")))?
+    assert described(e) == "CASE CAST(n AS bigint) WHEN b THEN 'x' WHEN CAST(i AS bigint) THEN 'y' ELSE 'z' END: text not null"
+    let e = BoundExpr.case(.None, [(bare_null(), bare_null())], .Some(int()))?
+    assert described(e) == "CASE WHEN CAST(NULL AS boolean) THEN CAST(NULL AS integer) ELSE i END: integer"
+}
+
+test "casts" {
+    assert described(BoundExpr.cast(int(), .Text, false)?) == "CAST(i AS text): text not null"
+    assert described(BoundExpr.cast(int(), .Text, true)?) == "TRY_CAST(i AS text): text"
+    assert described(BoundExpr.cast(bare_null(), .Date, false)?) == "CAST(NULL AS date): date"
+    assert described(BoundExpr.coerce(int(), .Integer, .Implicit)?) == "i: integer not null"
+    assert described(BoundExpr.coerce(int(), .Text, .Assignment)?) == "CAST(i AS text): text not null"
+    assert described(BoundExpr.coerce(bare_null(), .Text, .Implicit)?) == "CAST(NULL AS text): text"
+}
+
+test "functions and aggregates follow their null rule" {
+    let rules: Vec<(NullRule, bool, bool, bool)> = [
+        (.Never, false, false, false),
+        (.AnyArgument, false, true, true),
+        (.EveryArgument, false, false, true),
+        (.Possible, true, true, true),
+    ]
+    for (nulls, neither, one, both) in rules {
+        let f = BoundFunction { name: "f", returns: .Text, nulls }
+        let label = "$nulls"
+        std.test.assert_eq(label, BoundExpr.function(f.clone(), [int(), int()])?.nullable(), neither)
+        std.test.assert_eq(label, BoundExpr.function(f.clone(), [int(), maybe()])?.nullable(), one)
+        std.test.assert_eq(label, BoundExpr.function(f.clone(), [maybe(), maybe()])?.nullable(), both)
+    }
+    let largest = BoundFunction { name: "max", returns: .Integer, nulls: .AnyArgument }
+    let e = BoundExpr.aggregate(move largest, [int()], true, .Some(typed("ok", .Boolean, true)))?
+    assert described(e) == "max(DISTINCT i) FILTER (WHERE ok): integer not null"
+    let count = BoundFunction { name: "count", returns: .BigInt, nulls: .Never }
+    assert described(BoundExpr.alias(BoundExpr.aggregate(move count, [], false, .None)?, "rows")?) == "count(*) AS rows: bigint not null"
+}
+
+test "invalid combinations are refused with a way out" {
+    let text = required("t", .Text)
+    assert refusal(try BoundExpr.binary(.Arithmetic(.Add), flag(), int())).contains("operator does not exist: boolean + integer")
+    assert refusal(try BoundExpr.binary(.Comparison(.Eq), text.clone(), int())).contains("text and integer have no common type")
+    assert refusal(try BoundExpr.binary(.Or, int(), flag())) == "OR needs a boolean, not integer; write a comparison, for example x <> 0"
+    assert refusal(try BoundExpr.not(int())).starts_with("NOT needs a boolean, not integer")
+    assert refusal(try BoundExpr.negate(text.clone())).contains("operator does not exist: - text")
+    assert refusal(try BoundExpr.like(int(), untyped("1%"), .None, false)).contains("cannot implicitly convert integer to text")
+    assert refusal(try BoundExpr.between(int(), text.clone(), int(), false)).contains("no common type")
+    assert refusal(try BoundExpr.in_list(int(), [flag()], false)).contains("no common type")
+    assert refusal(try BoundExpr.in_list(int(), [], false)).contains("IN needs at least one value")
+    assert refusal(try BoundExpr.case(.None, [], .Some(int()))).contains("CASE needs at least one WHEN")
+    assert refusal(try BoundExpr.case(.None, [(int(), int())], .None)).starts_with("WHEN needs a boolean")
+    assert refusal(try BoundExpr.case(.None, [(flag(), int())], .Some(text.clone()))).contains("no common type")
+    assert refusal(try BoundExpr.cast(flag(), .Date, false)).contains("cannot cast boolean to date")
+    assert refusal(try BoundExpr.cast(bare_null(), .Unknown, false)) == "cannot cast to unknown; choose a type such as text"
+    assert refusal(try BoundExpr.coerce(text.clone(), .Integer, .Assignment)).contains("cannot assign text to integer")
+    assert refusal(try sum_of(sum_of(int())?)) == "aggregate calls cannot be nested inside sum(...); compute the inner aggregate in a subquery first"
+    let count = BoundFunction { name: "count", returns: .BigInt, nulls: .Never }
+    assert refusal(try BoundExpr.aggregate(count.clone(), [], true, .None)).starts_with("count(DISTINCT) needs an argument")
+    assert refusal(try BoundExpr.aggregate(count.clone(), [int()], false, .Some(int()))).starts_with("FILTER needs a boolean")
+}
+
+test "an alias stays on the outside" {
+    let aliased = BoundExpr.alias(int(), "x")?
+    let want = "an alias cannot be used inside another expression; remove AS x or move it to the outermost expression"
+    let f = BoundFunction { name: "f", returns: .Text, nulls: .Never }
+    assert refusal(try BoundExpr.negate(aliased.clone())) == want
+    assert refusal(try BoundExpr.is_null(aliased.clone(), false)) == want
+    assert refusal(try BoundExpr.binary(.Comparison(.Eq), int(), aliased.clone())) == want
+    assert refusal(try BoundExpr.cast(aliased.clone(), .Text, false)) == want
+    assert refusal(try BoundExpr.function(f.clone(), [aliased.clone()])) == want
+    assert refusal(try BoundExpr.alias(aliased.clone(), "y")) == want
+}
+
+test "rewriting works out nullability again" {
+    let e = BoundExpr.binary(.Arithmetic(.Add), maybe(), int())?
+    assert e.nullable()
+    let out = rewrite(move e) { move n => if n.op() is .Column(c) && c.nullable { int() } else { move n } }?
+    assert described(out) == "i + i: integer not null"
+}
+
+test "rewriting refuses to change a type or nest what cannot be nested" {
+    let sum = BoundExpr.binary(.Arithmetic(.Add), maybe(), int())?
+    let changed = refusal(try rewrite(sum.clone()) { move n => if n.op() is .Column(_) { flag() } else { move n } })
+    assert changed == "a rewrite changed the type of an expression from integer to boolean; cast the replacement to integer"
+    let total = sum_of(required("b", .BigInt))?
+    let nested = refusal(try rewrite(total.clone()) { move n => if n.op() is .Column(_) { total.clone() } else { move n } })
+    assert nested.starts_with("aggregate calls cannot be nested")
+    let alias = refusal(try rewrite(sum.clone()) { move n => if n.op() is .Column(_) { BoundExpr.alias(move n, "x")? } else { move n } })
+    assert alias.starts_with("an alias cannot be used inside")
+}
+
+test "bound expressions are equal when columns, types and shape match" {
+    assert int() == required("t.i", .Integer)
+    let second = BoundColumn { index: 1, name: ColumnName.new("i"), data_type: .Integer, nullable: false }
+    assert int() != BoundExpr.column(move second)
+    assert int() != maybe()
+    assert int() != required("i", .BigInt)
+    assert BoundExpr.not(flag())? == BoundExpr.not(flag())?
+}
+
+test "a deep bound expression does not overflow the stack" {
+    let flag = BoundColumn { index: 0, name: ColumnName.new("a"), data_type: .Boolean, nullable: true }
+    let e = BoundExpr.column(move flag)
+    for _ in 0..DEEP { e = BoundExpr.not(move e)? }
+    let same = rewrite(e.clone()) { move n => move n }?
+    assert same == e
+    assert e.to_sql().len() == DEEP * 4 + 1
+}
