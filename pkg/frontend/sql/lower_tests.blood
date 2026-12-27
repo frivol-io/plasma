@@ -1,0 +1,168 @@
+namespace plasma.sql
+
+priv fn planned(source: str, catalog: plasma.plan.MemoryCatalog, show: plasma.plan.Plan -> str) -> str {
+    let plan = plan_query(source, catalog) catch {
+        BindError { message, span } => return "`${source[span.start..span.end]}`: $message",
+        SyntaxError { message, .. } => return "syntax: $message",
+    }
+    show(plan)
+}
+
+priv fn plan_lines(source: str) -> str fails { plasma.plan.NameError, plasma.types.TypeError } {
+    planned(source, sample_catalog()?, { p => std.text.join([line.trim().clone() for line in p.outline(100).split("\n")], " <- ") })
+}
+
+priv fn result_columns(source: str) -> str fails { plasma.plan.NameError, plasma.types.TypeError } {
+    planned(source, sample_catalog()?, { p => std.text.join(["${f.name.name} ${f.data_type.name()}${if f.nullable { "" } else { " not null" }}" for f in p.schema().fields], ", ") })
+}
+
+test "clauses become nodes in the order they are evaluated" {
+    assert plan_lines("SELECT x FROM a WHERE id > 1 ORDER BY x LIMIT 3 OFFSET 2")? == "Limit 3 offset 2 <- Sort a.x <- Project a.x <- Filter a.id > 1 <- Scan a (id, x)"
+    assert plan_lines("SELECT DISTINCT x FROM a ORDER BY x")? == "Sort a.x <- Aggregate by a.x <- Project a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT x, count(*) FROM a WHERE id > 1 GROUP BY x HAVING count(*) > 2")? == "Project a.x, count <- Filter count > CAST(2 AS bigint) <- Aggregate count(*) AS count by a.x <- Filter a.id > 1 <- Scan a (id, x)"
+    assert plan_lines("SELECT 1 AS one")? == "Project 1 AS one <- Values, 1 rows"
+    assert plan_lines("SELECT 1 WHERE FALSE")? == "Project 1 AS \"?column?\" <- Filter FALSE <- Values, 1 rows"
+}
+
+test "a comma in FROM is a cross join and WHERE stays above it" {
+    assert plan_lines("SELECT y FROM a, b WHERE a.id = b.id")? == "Project b.y <- Filter a.id = b.id <- Join inner <- Scan a (id, x) <- Scan b (id, y)"
+    assert plan_lines("SELECT z FROM a, b JOIN c ON b.id = c.id")? == "Project c.z <- Join inner <- Scan a (id, x) <- Join inner on b.id = c.id <- Scan b (id, y) <- Scan c (id, z)"
+}
+
+test "HAVING and aggregates without GROUP BY give one group" {
+    assert plan_lines("SELECT count(*) FROM a")? == "Project count <- Aggregate count(*) AS count <- Scan a (id, x)"
+    assert plan_lines("SELECT 1 AS one FROM a HAVING TRUE")? == "Project 1 AS one <- Filter TRUE <- Aggregate count(*) AS count <- Scan a (id, x)"
+    assert plan_lines("SELECT 1 AS one FROM a ORDER BY max(x)")? == "Project one <- Sort max <- Project 1 AS one, max <- Aggregate max(a.x) AS max <- Scan a (id, x)"
+    assert plan_lines("SELECT x FROM a HAVING count(*) > 1")? == "`x`: column a.x has more than one value in a group; with an aggregate or HAVING but no GROUP BY the query returns one row; add GROUP BY a.x, or use an aggregate such as max(a.x)"
+}
+
+test "equal aggregates are computed once" {
+    assert plan_lines("SELECT sum(x), sum(x) + 1 AS more FROM a HAVING sum(x) > 1 ORDER BY sum(a.x)")? == "Sort sum <- Project sum, sum + CAST(1 AS bigint) AS more <- Filter sum > CAST(1 AS bigint) <- Aggregate sum(a.x) AS sum <- Scan a (id, x)"
+    assert plan_lines("SELECT sum(x), sum(DISTINCT x), sum(x) FILTER (WHERE x > 1) FROM a")? == "Project sum, sum, sum <- Aggregate sum(a.x) AS sum, sum(DISTINCT a.x) AS sum, sum(a.x) FILTER (WHERE a.x > 1) AS sum <- Scan a (id, x)"
+}
+
+test "GROUP BY takes positions, labels and expressions" {
+    assert plan_lines("SELECT x + 1 AS k FROM a GROUP BY 1")? == "Project \"?column?\" AS k <- Aggregate by a.x + 1 AS \"?column?\" <- Scan a (id, x)"
+    assert plan_lines("SELECT x + 1 AS k FROM a GROUP BY k")? == "Project \"?column?\" AS k <- Aggregate by a.x + 1 AS \"?column?\" <- Scan a (id, x)"
+    assert plan_lines("SELECT (x + 1) * 2 AS k FROM a GROUP BY x + 1")? == "Project \"?column?\" * 2 AS k <- Aggregate by a.x + 1 AS \"?column?\" <- Scan a (id, x)"
+    assert plan_lines("SELECT x AS id FROM a GROUP BY id")? == "`x`: column a.x has more than one value in a group; add it to GROUP BY, or use an aggregate such as max(a.x); grouping by a key is not enough, because Plasma tables have no primary keys"
+    assert plan_lines("SELECT x, x AS again FROM a GROUP BY x, 1, 2")? == "Project a.x, a.x AS again <- Aggregate by a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT 1 + x + 1 FROM a GROUP BY x + 1")? == "`x`: column a.x has more than one value in a group; add it to GROUP BY, or use an aggregate such as max(a.x); grouping by a key is not enough, because Plasma tables have no primary keys"
+    assert plan_lines("SELECT x, x + id FROM a GROUP BY x")? == "`id`: column a.id has more than one value in a group; add it to GROUP BY, or use an aggregate such as max(a.id); grouping by a key is not enough, because Plasma tables have no primary keys"
+    assert plan_lines("SELECT * FROM a GROUP BY id")? == "`*`: column a.x has more than one value in a group; add it to GROUP BY, or use an aggregate such as max(a.x); grouping by a key is not enough, because Plasma tables have no primary keys"
+    assert plan_lines("SELECT x FROM a GROUP BY 2")? == "`2`: this position in GROUP BY is not in the select list, which has 1 column; count the columns from 1"
+    assert plan_lines("SELECT x FROM a GROUP BY 'x'")? == "`'x'`: a constant in GROUP BY must be the position of a column in the select list, which has 1 column; write a whole number from 1, or a column"
+    assert plan_lines("SELECT count(*) AS n FROM a GROUP BY n")? == "`n`: aggregate functions are not allowed in GROUP BY, and this stands for one in the select list; group by the columns themselves"
+    assert plan_lines("SELECT x AS k FROM a GROUP BY k + 1")? == "`k`: column k does not exist; k is a label in the select list, which GROUP BY can use alone but not inside an expression, so write out what it stands for"
+}
+
+test "ORDER BY takes positions, labels and hidden expressions" {
+    assert plan_lines("SELECT x AS id FROM a ORDER BY id")? == "Sort id <- Project a.x AS id <- Scan a (id, x)"
+    assert plan_lines("SELECT id AS n, x FROM a ORDER BY 2 DESC, n")? == "Sort a.x DESC, n <- Project a.id AS n, a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT id FROM a ORDER BY x, x + 1, x DESC")? == "Project a.id <- Sort a.x, \"?column?\" <- Project a.id, a.x, a.x + 1 AS \"?column?\" <- Scan a (id, x)"
+    assert plan_lines("SELECT x FROM a GROUP BY x ORDER BY count(*) DESC NULLS LAST")? == "Project a.x <- Sort count DESC NULLS LAST <- Project a.x, count <- Aggregate count(*) AS count by a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT DISTINCT x FROM a ORDER BY id")? == "`id`: with SELECT DISTINCT, ORDER BY can only use what is in the select list; add this expression to the select list"
+    assert plan_lines("SELECT DISTINCT x + 1 AS k FROM a ORDER BY x + 1")? == "Sort k <- Aggregate by k <- Project a.x + 1 AS k <- Scan a (id, x)"
+    assert plan_lines("SELECT x AS k, id AS k FROM a ORDER BY k")? == "`k`: ORDER BY k is ambiguous, because the select list has different columns with this name; use the position of one, or give them different labels"
+    assert plan_lines("SELECT x AS k, x AS k FROM a ORDER BY k")? == "Sort k <- Project a.x AS k, a.x AS k <- Scan a (id, x)"
+    assert plan_lines("SELECT x FROM a ORDER BY -1")? == "`-1`: this position in ORDER BY is not in the select list, which has 1 column; count the columns from 1"
+    assert plan_lines("SELECT x, id FROM a ORDER BY NULL")? == "`NULL`: a constant in ORDER BY must be the position of a column in the select list, which has 2 columns; write a whole number from 1, or a column"
+    assert plan_lines("SELECT x AS k FROM a WHERE k = 1")? == "`k`: column k does not exist; k is a label in the select list, which WHERE cannot use, so write out what it stands for"
+}
+
+test "LIMIT and OFFSET take whole numbers that are not negative" {
+    assert plan_lines("SELECT x FROM a LIMIT 0")? == "Limit 0 <- Project a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT x FROM a LIMIT NULL OFFSET 0")? == "Project a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT x FROM a LIMIT ALL OFFSET '7'")? == "Limit all offset 7 <- Project a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT x FROM a LIMIT 9223372036854775807")? == "Limit 9223372036854775807 <- Project a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT x FROM a LIMIT 0x10")? == "Limit 16 <- Project a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT x FROM a LIMIT 9223372036854775808")? == "`9223372036854775808`: LIMIT needs a whole number from 0 to 9223372036854775807; change it"
+    assert plan_lines("SELECT x FROM a LIMIT 1.5")? == "`1.5`: LIMIT needs a whole number from 0 to 9223372036854775807; change it"
+    assert plan_lines("SELECT x FROM a LIMIT TRUE")? == "`TRUE`: LIMIT needs a whole number from 0 to 9223372036854775807; change it"
+    assert plan_lines("SELECT x FROM a LIMIT 'ten'")? == "`'ten'`: LIMIT needs a whole number from 0 to 9223372036854775807; change it"
+    assert plan_lines("SELECT x FROM a OFFSET -1")? == "`-1`: OFFSET must not be negative; use 0 or more"
+    assert plan_lines("SELECT x FROM a LIMIT 1 + 1")? == "`1 + 1`: LIMIT must be a number that is written out; columns and calculations are not supported there"
+}
+
+test "columns get the names that PostgreSQL gives them" {
+    assert result_columns("SELECT a.x, x + 1, -x, upper('a'), trim('a'), CAST(x AS bigint), CAST(x + 1 AS bigint), CASE WHEN x > 1 THEN 1 ELSE x END, CASE WHEN x > 1 THEN 1 ELSE 2 END, DATE '2024-01-31', x IS NULL FROM a")? == "x integer not null, ?column? integer not null, ?column? integer not null, upper text not null, btrim text not null, x bigint not null, int8 bigint not null, x integer not null, case integer not null, date date not null, ?column? boolean not null"
+    assert result_columns("SELECT x AS \"X\", count(*) FROM a GROUP BY x")? == "X integer not null, count bigint not null"
+    assert result_columns("SELECT * FROM a FULL JOIN b USING (id)")? == "id integer, x integer, y text"
+    assert result_columns("SELECT n.k FROM a AS n (k, v) ORDER BY v")? == "k integer not null"
+}
+
+test "a quoted string or NULL without a type becomes text" {
+    assert result_columns("SELECT NULL, 'a' AS b, CASE WHEN TRUE THEN 'c' END")? == "?column? text, b text not null, case text"
+    assert result_columns("SELECT DISTINCT NULL AS n FROM a")? == "n text"
+}
+
+test "a global aggregate can be null and a grouped one cannot" {
+    assert result_columns("SELECT sum(x), count(x) FROM a")? == "sum bigint, count bigint not null"
+    assert result_columns("SELECT id, sum(x) FROM a GROUP BY id")? == "id integer not null, sum bigint not null"
+}
+
+test "a select list that is too long is refused at the item that goes over the limit" {
+    let ok = "SELECT x"
+    for _ in 0..MAX_SELECT_COLUMNS / 2 - 1 { ok.push(",*") }
+    ok.push(" FROM a")
+    assert result_columns(ok)?.len() > MAX_SELECT_COLUMNS
+    let long = "SELECT 1"
+    for _ in 0..MAX_SELECT_COLUMNS / 2 { long.push(",*") }
+    long.push(" FROM a")
+    assert plan_lines(long)? == "`*`: the select list has more than 200000 columns; select fewer, and write * only once"
+}
+
+test "a merged column that * repeats counts with its size" {
+    let source = "SELECT *"
+    for _ in 0..12000 { source.push(",*") }
+    source.push(" FROM a t0")
+    for i in 1..100u64 { source.push(" FULL JOIN a t$i USING (id, x)") }
+    assert plan_lines(source)? == "`*`: the select list has more than 2000000 operators, values and column references; select fewer columns, and write * only once"
+}
+
+test "grouping by a long select item many times costs no more than once" {
+    let source = "SELECT x"
+    for _ in 0..20000 { source.push("+x") }
+    source.push(" AS k FROM a GROUP BY 1")
+    for _ in 0..5000 { source.push(",k,1") }
+    assert result_columns(source)? == "k integer not null"
+}
+
+test "too many joined columns are refused" {
+    let source = "SELECT 1 FROM a t0"
+    for i in 1..1500u64 { source.push(", a t$i") }
+    assert plan_lines(source)?.contains("the joins of this query have more than 2000000 columns together")
+}
+
+test "arbitrary clauses give a plan or an error inside the text, never a trap" (seed: u64) {
+    let pieces = [
+        "group by x", "group by 1, k", "group by x + 1", "having max(x) > 1", "having x > 1", "order by 1", "order by k desc nulls last", "order by id + x, count(*)",
+        "limit 1", "limit null", "offset 2", "where x > 1", "where k = 1", ", b", "join b on a.id = b.id", "full join b using (id)", "order by max(id), x + 1",
+    ]
+    let lists = ["*", "distinct x k", "x + 1 as k, x", "count(*), sum(x + 1)", "distinct *, 1", "(x + 1) * 2 as x, max(id) as k", "a.*, *, null"]
+    let state = seed + 1
+    let accepted: u64 = 0
+    let bound: u64 = 0
+    let catalog = sample_catalog()?
+    for i in 0..3000u64 {
+        state = (state * 48271) % 2147483647
+        let source = "select ${lists[state % lists.len()]} from a"
+        for _ in 0..i % 5 {
+            state = (state * 48271) % 2147483647
+            source.push(" ")
+            source.push(pieces[state % pieces.len()])
+        }
+        let plan = plan_query(source, catalog) catch {
+            SyntaxError { .. } => continue,
+            BindError { message, span } => {
+                assert span.start < span.end && span.end <= source.len() && !message.is_empty()
+                bound += 1
+                continue
+            },
+        }
+        accepted += 1
+        for f in plan.schema().fields { assert !(f.data_type is .Unknown) }
+    }
+    assert accepted > 100
+    assert bound > 100
+}

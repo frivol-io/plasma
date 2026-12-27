@@ -13,6 +13,7 @@ execution
 interop
 expressions
 binder
+sql-lowering
 logical-plan
 optimizer
 ```

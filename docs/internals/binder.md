@@ -9,7 +9,7 @@ The binder resolves names, picks functions and checks types. It turns what a use
 | `bind_from`, `bind_expr`, `bind_type`: the same for the SQL syntax tree, with a position for every error | `pkg/frontend/sql` | SQL |
 
 Both call `bind_op`, which binds one node whose arguments are bound. The binder does not build plans, and
-does not check that columns outside aggregates are grouped.
+does not check that columns outside aggregates are grouped; [lowering](sql-lowering.md) does both for SQL.
 
 ## Tables
 
