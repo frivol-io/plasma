@@ -66,6 +66,15 @@ impl SqlOrd for u64 {
     fn sql_eq(a: u64, b: u64) -> bool { a == b }
 }
 
+/// Decimals of the same scale. `compare_decimals` also takes different scales.
+impl SqlOrd for plasma.columnar.Int128 {
+    fn sql_cmp(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> std.Ordering {
+        if a.hi == b.hi { order_of(a.lo < b.lo, a.lo > b.lo) } else { order_of(a.hi < b.hi, a.hi > b.hi) }
+    }
+    fn sql_lt(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> bool { a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo) }
+    fn sql_eq(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> bool { a.lo == b.lo && a.hi == b.hi }
+}
+
 impl SqlOrd for f32 {
     fn sql_cmp(a: f32, b: f32) -> std.Ordering { float_order(std.f32.is_nan(a), std.f32.is_nan(b), a < b, a > b) }
     fn sql_lt(a: f32, b: f32) -> bool { a < b || (std.f32.is_nan(b) && !std.f32.is_nan(a)) }
@@ -133,6 +142,21 @@ pub fn compare_scalar<T: plasma.columnar.Native + SqlOrd + Copy>(op: CmpOp, a: p
     compare_with(op, a.len()) { i => Pair { left_null: !a.is_valid(i), right_null, order: SqlOrd.sql_cmp<T>(a.values[i], value) } }
 }
 
+/// Compares the numbers, whatever their scales, without rounding or overflow.
+pub fn compare_decimals(op: CmpOp, a: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, a_type: plasma.types.DecimalType, b: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, b_type: plasma.types.DecimalType) -> plasma.columnar.BooleanArray requires a.len() == b.len() {
+    let (left, right) = missing_digits(a_type, b_type)
+    if left == right { return compare(op, a, b) }
+    compare_with(op, a.len()) { i => Pair { left_null: !a.is_valid(i), right_null: !b.is_valid(i), order: decimal_order(a.values[i], left, b.values[i], right) } }
+}
+
+pub fn compare_decimals_scalar(op: CmpOp, a: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, a_type: plasma.types.DecimalType, b: Option<plasma.columnar.Int128>, b_type: plasma.types.DecimalType) -> plasma.columnar.BooleanArray {
+    let (left, right) = missing_digits(a_type, b_type)
+    if left == right { return compare_scalar(op, a, b) }
+    let right_null = b is .None
+    let value = b ?? plasma.columnar.Int128 { lo: 0, hi: 0 }
+    compare_with(op, a.len()) { i => Pair { left_null: !a.is_valid(i), right_null, order: decimal_order(a.values[i], left, value, right) } }
+}
+
 pub fn compare_utf8<O: plasma.columnar.Offset + Copy>(op: CmpOp, a: plasma.columnar.VarBinaryArray<O>, b: plasma.columnar.VarBinaryArray<O>) -> plasma.columnar.BooleanArray requires a.len() == b.len() {
     compare_with(op, a.len()) { i => bytes_pair(a.get(i), b.get(i)) }
 }
@@ -147,6 +171,33 @@ pub fn compare_views(op: CmpOp, a: plasma.columnar.ViewArray, b: plasma.columnar
 
 pub fn compare_views_scalar(op: CmpOp, a: plasma.columnar.ViewArray, b: Option<[u8]>) -> plasma.columnar.BooleanArray {
     compare_with(op, a.len()) { i => bytes_pair(a.get(i), b) }
+}
+
+priv fn missing_digits(a: plasma.types.DecimalType, b: plasma.types.DecimalType) -> (u64, u64) {
+    let scale = std.num.max(a.scale(), b.scale())
+    (scale - a.scale(), scale - b.scale())
+}
+
+/// The order of `a * 10^left` and `b * 10^right`.
+@inline(always)
+priv fn decimal_order(a: plasma.columnar.Int128, left: u64, b: plasma.columnar.Int128, right: u64) -> std.Ordering {
+    if fits_i64(a) && fits_i64(b) && left <= 18 && right <= 18 {
+        return SqlOrd.sql_cmp(multiply_i64(a.lo.to_i64(), POW10[left].to_i64()), multiply_i64(b.lo.to_i64(), POW10[right].to_i64()))
+    }
+    decimal_order_wide(a, left, b, right)
+}
+
+@inline(never)
+priv fn decimal_order_wide(a: plasma.columnar.Int128, left: u64, b: plasma.columnar.Int128, right: u64) -> std.Ordering {
+    if (a.hi < 0) != (b.hi < 0) { return if a.hi < 0 { .Less } else { .Greater } }
+    // 2^127 * 10^38 is below 2^256, so neither side overflows.
+    let x = scaled_256(magnitude(a), left) ?? [0; 4]
+    let y = scaled_256(magnitude(b), right) ?? [0; 4]
+    for k in 0..4u64 {
+        let i = 3 - k
+        if x[i] != y[i] { return if (x[i] < y[i]) != (a.hi < 0) { .Less } else { .Greater } }
+    }
+    .Equal
 }
 
 priv fn bytes_pair(a: Option<[u8]>, b: Option<[u8]>) -> Pair {

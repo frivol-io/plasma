@@ -39,6 +39,11 @@ variants) do the same for strings, byte by byte. A null on either side gives nul
 `DISTINCT` forms, which treat two nulls as equal. Floats follow PostgreSQL: `NaN` equals `NaN` and
 sorts above every other value.
 
+`compare_decimals` and `compare_decimals_scalar` take the `DecimalType` of each side and compare the
+numbers. Different scales are brought together in 256 bits, so the answer is exact even when no
+`decimal(38, s)` holds both sides. The planner casts both sides to one decimal type before it compares,
+so a plan can still fail on a value that does not fit that type.
+
 `and`, `or` and `not` use three-valued logic: `false AND NULL` is `false`, `true OR NULL` is `true`,
 and every other combination with a null is null. `is_null` and `is_not_null` never return null.
 
