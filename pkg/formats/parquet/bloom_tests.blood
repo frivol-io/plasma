@@ -1,0 +1,105 @@
+namespace plasma.formats.parquet
+
+test "a Bloom filter written by pyarrow rules out row groups" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let (rows, counts) = read_where(file, "id", is("big", .Equal, whole_number(1)))?
+        assert rows == "" && counts == ReadCounts { row_groups_skipped_by_statistics: 2, row_groups_skipped_by_bloom_filter: 1 }
+        let (_, both) = read_where(file, "id", .In { column: "big", values: [whole_number(1), whole_number(2)] })?
+        assert both == ReadCounts { row_groups_skipped_by_statistics: 2, row_groups_skipped_by_bloom_filter: 1 }
+        let (_, one) = read_where(file, "id", .In { column: "big", values: [whole_number(1), whole_number(19)] })?
+        assert one.row_groups_read > 0
+        let (_, other) = read_where(file, "id", is("big", .GreaterOrEqual, whole_number(1)))?
+        assert other.row_groups_skipped_by_bloom_filter == 0
+    }
+}
+
+test "a Bloom filter has every value of its row group" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        for name in FLAT {
+            let i = metadata.columns.find_index { c => c.name == name } ?? fail malformed("no column")
+            let .Flat { leaf } = metadata.columns[i].shape else { fail malformed("not flat") }
+            let r = Reader.new(file, metadata, ReadOptions { columns: .Some([name.clone()]), row_groups: .Some([0u64]) })?
+            let values = r.next_batch()? ?? fail malformed("no rows")
+            let filter = find_filter(file, metadata.row_groups[0].chunks[i]) ?? fail malformed("no filter")
+            let hashed: u64 = 0
+            for row in 0..values.rows() {
+                let literal = literal_of(name, plain_cell(values.column(0), row)) ?? continue
+                let key = literal_key(leaf, literal) ?? fail malformed("no key")
+                let hash = filter_hash(leaf, key) ?? continue
+                assert filter_has(file[filter.start..filter.end], hash)
+                hashed += 1
+            }
+            assert hashed > 170
+        }
+    }
+}
+
+test "a Bloom filter that Plasma cannot use is ignored" {
+    for (bytes, algorithm, hash, compression, usable) in [(32i32, 1i16, 1i16, 1i16, true), (32, 2, 1, 1, false), (32, 1, 2, 1, false), (32, 1, 1, 2, false), (33, 1, 1, 1, false), (64, 1, 1, 1, false), (0, 1, 1, 1, false), (-32, 1, 1, 1, false)] {
+        let w = thrift.Writer.append_to(b"PAR1".to_vec())
+        w.begin_struct()?
+        w.field(1)?
+        w.write_i32(bytes)?
+        for (field, choice) in [(2i16, algorithm), (3, hash), (4, compression)] {
+            w.field(field)?
+            w.begin_struct()?
+            w.field(choice)?
+            w.begin_struct()?
+            w.end_struct()?
+            w.end_struct()?
+        }
+        w.end_struct()?
+        let file = w.finish()?
+        let header = file.len()
+        for _ in 0..40 { file.push(0) }
+        let c = chunk_at(4, .None)
+        let found = find_filter(file, c)
+        assert found.is_some() == usable
+        if found is .Some(span) { assert span.start == header && span.end == header + 32 }
+        assert find_filter(file, chunk_at(4, .Some(20))).is_none()
+        assert find_filter(file, chunk_at(4, .Some(1000))).is_none()
+        assert find_filter(file, chunk_at(-1, .None)).is_none()
+        assert find_filter(file, chunk_at(std.i64.MAX, .None)).is_none()
+    }
+}
+
+priv fn chunk_at(bloom_filter: i64, bloom_filter_bytes: Option<i32>) -> ColumnChunk {
+    ColumnChunk {
+        physical: 1,
+        codec: 0,
+        values: 0,
+        compressed_bytes: 0,
+        uncompressed_bytes: 0,
+        data_page_offset: 4,
+        dictionary_page_offset: .None,
+        external_file: false,
+        encrypted: false,
+        bloom_filter: .Some(bloom_filter),
+        bloom_filter_bytes,
+    }
+}
+
+test "values are hashed the way the column stores them" {
+    let int32 = Leaf { physical: .Int32, width: 0, logical: .None, optional: true }
+    assert plain_key(int32, whole(-2, 0)) == .Some(hex("feffffff"))
+    assert plain_key(int32, whole(1 << 31, 0)).is_none()
+    let unsigned = Leaf { logical: .Some(.Integer { bits: 32, signed: false }), ..int32 }
+    assert plain_key(unsigned, whole(4_294_967_295, 0)) == .Some(hex("ffffffff"))
+    assert plain_key(unsigned, whole(-1, 0)).is_none()
+    let cents = Leaf { logical: .Some(.Decimal { precision: 9, scale: 2 }), ..int32 }
+    assert plain_key(cents, whole(15, 1)) == .Some(hex("96000000"))
+    assert plain_key(cents, whole(15, 3)).is_none()
+    let wide = Leaf { physical: .FixedLenByteArray, width: 3, ..cents }
+    assert plain_key(wide, whole(-2, 2)) == .Some(hex("fffffe"))
+    assert plain_key(wide, whole(1 << 23, 2)).is_none()
+    assert plain_key(Leaf { width: 20, ..wide }, whole(-2, 2)) == .Some(hex("fffffffffffffffffffffffffffffffffffffffe"))
+    let text = Leaf { physical: .ByteArray, ..int32 }
+    assert plain_key(text, .Bytes(b"ab".to_vec())) == .Some(b"ab".to_vec())
+    assert plain_key(Leaf { physical: .ByteArray, ..cents }, whole(1, 2)).is_none()
+    let float = Leaf { physical: .Float, ..int32 }
+    assert plain_key(float, .Real(1.5)) == .Some(hex("0000c03f"))
+    for v in [0.0f64, -0.0, 0.1, std.f64.NAN] { assert plain_key(float, .Real(v)).is_none() }
+}
