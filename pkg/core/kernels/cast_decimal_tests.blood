@@ -1,0 +1,148 @@
+namespace plasma.kernels
+
+priv fn decimal_of(precision: u8, scale: i8) -> plasma.columnar.DataType {
+    .Decimal128 { precision, scale }
+}
+
+/// The cells of the result, or the message. `try_cast` must give null exactly where `cast` raises.
+priv fn cast_cells(a: plasma.columnar.Array, to: plasma.columnar.DataType) -> str {
+    let kept = try_cast(a, to) catch { CastError { message } => return message }
+    let out = cast(a, to) catch { CastError { message } => return if kept.null_count() > a.null_count() { message } else { "try_cast differs" } }
+    if out is .I128(_) { return decimal_cells(out) }
+    let shown = cast(out, .Utf8) catch { CastError { message } => return message }
+    std.text.join([text_at(shown, i) for i in 0..shown.len()], " ")
+}
+
+priv fn text_cast(text: str, precision: u8, scale: i8) -> str {
+    let a = text_column([.Some(text.clone())]) catch { plasma.columnar.InvalidArray { message } => return message }
+    cast_cells(a, decimal_of(precision, scale))
+}
+
+priv fn float_cast(x: f64, precision: u8, scale: i8) -> str {
+    let a = float_column([x]) catch { plasma.columnar.InvalidArray { message } => return message }
+    cast_cells(a, decimal_of(precision, scale))
+}
+
+test "strings become decimals as in PostgreSQL" {
+    assert text_cast(" \t1.5\n", 5, 2) == "1.50"
+    assert text_cast("+.5e0", 5, 2) == "0.50"
+    assert text_cast("7.", 5, 2) == "7.00"
+    assert text_cast("-0.005", 5, 2) == "-0.01"
+    assert text_cast("0.00499999999999999999999999999999999999999999999999", 5, 2) == "0.00"
+    assert text_cast("-0.004", 5, 2) == "0.00"
+    assert text_cast("12345e-4", 5, 2) == "1.23"
+    assert text_cast("0.0000000000000000000000000000000000000000000123E+44", 5, 2) == "1.23"
+    assert text_cast("000000000000000000000000000000000000000000000000012", 2, 0) == "12"
+    assert text_cast("0e999999999", 5, 2) == "0.00"
+    assert text_cast(NINES, 38, 0) == NINES
+    assert text_cast("9999999999999999999999999999999999999.949", 38, 1) == "9999999999999999999999999999999999999.9"
+}
+
+test "strings that are no decimal or do not fit raise" {
+    for bad in ["", ".", "+", "1e", "1e+", "e5", "1.2.3", "--1", "1 2", "0x10", "1_000", "NaN", "Infinity", "1é"] {
+        assert text_cast(bad, 5, 2) == "cannot cast '$bad' to Decimal128(5, 2); use TRY_CAST to get NULL instead"
+    }
+    for large in ["1000", "999.995", "1e3", "1e99999999999999999999", "9999999999999999999999999999999999999999999"] {
+        assert text_cast(large, 5, 2).starts_with("cannot cast '$large' to Decimal128(5, 2)")
+    }
+    assert text_cast("99999999999999999999999999999999999999.5", 38, 0).starts_with("cannot cast")
+    assert text_cast("1e-99999999999999999999", 5, 2) == "0.00"
+}
+
+test "integers of every width become decimals" {
+    for t in [plasma.columnar.DataType.Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64, .Float32, .Float64] {
+        let a = cast(int_column([.Some(99), .None, .Some(0)])?, t)?
+        assert cast_cells(a, decimal_of(4, 2)) == "99.00 NULL 0.00"
+        let large = cast(int_column([.Some(100)])?, t)?
+        assert cast_cells(large, decimal_of(4, 2)) == "cannot cast 100 to Decimal128(4, 2); use TRY_CAST to get NULL instead"
+        assert cast_cells(decimals(4, 2, ["98.50", "NULL", "0.49"])?, t).starts_with(if t is .Float32 | .Float64 { "98.5 " } else { "99 " })
+    }
+    assert cast_cells(int_column([.Some(std.i64.MIN)])?, decimal_of(38, 19)) == "-9223372036854775808.0000000000000000000"
+}
+
+test "decimals round half away from zero to integers" {
+    assert cast_cells(decimals(5, 2, ["2.50", "-2.50", "2.49", "-0.50", "0.49"])?, .Int32) == "3 -3 2 -1 0"
+    assert cast_cells(decimals(4, 1, ["127.4", "-128.4"])?, .Int8) == "127 -128"
+    assert cast_cells(decimals(4, 1, ["127.5"])?, .Int8) == "cannot cast 127.5 to Int8; use TRY_CAST to get NULL instead"
+    assert cast_cells(decimals(4, 1, ["-0.5"])?, .UInt8).starts_with("cannot cast -0.5 to UInt8")
+    assert cast_cells(decimals(4, 1, ["-0.4", "255.4"])?, .UInt8) == "0 255"
+    assert cast_cells(decimals(20, 0, ["18446744073709551615"])?, .UInt64) == "18446744073709551615"
+    assert cast_cells(decimals(20, 0, ["18446744073709551616"])?, .UInt64).starts_with("cannot cast")
+    assert cast_cells(decimals(20, 0, ["-9223372036854775808", "9223372036854775807"])?, .Int64) == "-9223372036854775808 9223372036854775807"
+    assert cast_cells(decimals(20, 0, ["-9223372036854775809"])?, .Int64).starts_with("cannot cast")
+    assert cast_cells(decimals(38, 38, ["0.50000000000000000000000000000000000000", "-0.49999999999999999999999999999999999999"])?, .Int32) == "1 0"
+}
+
+test "decimals change precision and scale" {
+    let a = decimals(38, 20, ["1.00500000000000000000", "-1.00499999999999999999", "NULL"])?
+    assert cast_cells(a, decimal_of(3, 2)) == "1.01 -1.00 NULL"
+    assert cast_cells(a, decimal_of(38, 37)) == "1.0050000000000000000000000000000000000 -1.0049999999999999999900000000000000000 NULL"
+    assert cast_cells(a, decimal_of(38, 38)).starts_with("cannot cast 1.00500000000000000000 to Decimal128(38, 38)")
+    assert cast_cells(decimals(5, 2, ["999.99"])?, decimal_of(4, 1)).starts_with("cannot cast 999.99 to Decimal128(4, 1)")
+    assert cast_cells(decimals(5, 2, ["999.99"])?, decimal_of(4, 0)) == "1000"
+}
+
+test "floats keep the digits that PostgreSQL keeps" {
+    assert float_cast(0.1, 38, 20) == "0.10000000000000000000"
+    assert float_cast(1.005, 5, 2) == "1.01"
+    assert float_cast(-2.5, 5, 0) == "-3"
+    assert float_cast(67685979486.53125, 38, 6) == "67685979486.531200"
+    assert float_cast(3803011681.515625, 38, 6) == "3803011681.515620"
+    assert float_cast(9007199254740993.0, 38, 0) == "9007199254740990"
+    assert float_cast(5e-324, 38, 38) == "0.00000000000000000000000000000000000000"
+    assert float_cast(1e37, 38, 0) == "10000000000000000000000000000000000000"
+    for x in [1e38f64, 1.7976931348623157e308, std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY] {
+        assert float_cast(x, 38, 0).starts_with("cannot cast")
+    }
+    let real = cast(float_column([0.1, 1234567.0, 16777216.0])?, .Float32)?
+    assert cast_cells(real, decimal_of(12, 3)) == "0.100 1234570.000 16777200.000"
+}
+
+test "decimals become the nearest float" {
+    let a = decimals(38, 20, ["0.10000000000000000000", "-123456789012345678.90123456789012345678", "0.00000000000000000000", "NULL"])?
+    assert cast(a, .Float64)? is .F64(x) && x.values()[..3] == [0.1, -123456789012345678.90123456789012345678, 0.0]
+    assert cast(a, .Float32)? is .F32(y) && y.values()[..3] == [0.1, -123456789012345678.90123456789012345678, 0.0]
+    let b = decimals(38, 0, [NINES, "9007199254740993", "9007199254740995"])?
+    assert cast(b, .Float64)? is .F64(z) && z.values() == [1e38, 9007199254740992.0, 9007199254740996.0]
+}
+
+test "decimals print every digit of the scale" {
+    assert cast_cells(decimals(5, 2, ["-0.05", "0.00", "NULL", "123.40"])?, .Utf8) == "-0.05 0.00 <null> 123.40"
+    assert cast_cells(decimals(38, 38, ["-0.99999999999999999999999999999999999999"])?, .Utf8View) == "-0.99999999999999999999999999999999999999"
+    assert cast_cells(decimals(38, 0, [NINES, "0"])?, .LargeUtf8) == "$NINES 0"
+}
+
+test "dictionaries cast like their values" {
+    let prices = plasma.columnar.Array.Dictionary(encode_dictionary(decimals(5, 2, ["1.50", "NULL", "2.45", "1.50"])?, .Int8)?)
+    assert cast_cells(prices, .Int32) == "2 <null> 2 2"
+    assert cast_cells(prices, decimal_of(3, 1)) == "1.5 NULL 2.5 1.5"
+    let words = plasma.columnar.Array.Dictionary(encode_dictionary(text_column([.Some("1.5"), .None, .Some("x")])?, .Int8)?)
+    assert decimal_cells(try_cast(words, decimal_of(5, 2))?) == "1.50 NULL NULL"
+}
+
+test "values outside every decimal type cast without wrapping" {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(1)
+    b.push(plasma.columnar.Int128 { lo: 0, hi: std.i64.MIN })
+    let a: plasma.columnar.Array = .I128(b.finish(decimal_of(38, 0))?)
+    assert cast_cells(a, .Utf8) == "-170141183460469231731687303715884105728"
+    assert cast_cells(a, .Int64).starts_with("cannot cast")
+    assert cast_cells(a, decimal_of(38, 1)).starts_with("cannot cast")
+}
+
+test "types that cannot become decimals are refused" {
+    let day = cast(text_column([.Some("2024-02-29")])?, .Date32)?
+    assert cast_cells(day, decimal_of(10, 0)) == "cannot cast Date32 to Decimal128(10, 0); this conversion is not supported"
+    assert cast_cells(decimals(5, 2, ["1.00"])?, .Boolean) == "cannot cast Decimal128(5, 2) to Boolean; this conversion is not supported"
+    assert cast_cells(decimals(5, 2, ["1.00"])?, .Date32) == "cannot cast Decimal128(5, 2) to Date32; this conversion is not supported"
+    assert cast_cells(int_column([.Some(1)])?, decimal_of(5, -2)) == "decimal scale -2 is negative; use a scale from 0 to 5"
+    assert cast_cells(int_column([])?, decimal_of(5, 2)) == ""
+}
+
+pub fn bench_cast_f64_to_decimal(mut b: std.perf.Bencher) -> u64 {
+    let x = float_column([i.to_f64() * 0.37 for i in 0..4096u64]) catch { plasma.columnar.InvalidArray { .. } => return 0 }
+    let n: u64 = 0
+    while b.step() {
+        n = n.wrapping_add((cast(x, decimal_of(15, 2)) catch { CastError { .. } => return 0 }).len())
+    }
+    n
+}

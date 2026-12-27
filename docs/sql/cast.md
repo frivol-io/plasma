@@ -24,6 +24,13 @@ convert at all.
 | Number or boolean | String | Floats print the shortest text that reads back the same: `100`, `1.5`, `1e+20`, `NaN`, `Infinity`. Booleans print `true` and `false`. |
 | String | Integer | Leading and trailing whitespace and a `+` or `-` sign are allowed. `'1.5'` is an error. |
 | String | Float | Decimal and exponent forms, plus `NaN`, `Infinity` and `-Infinity` in any case. Values too large for the type are errors. |
+| Integer | Decimal | Values with too many digits before the point are errors. |
+| Float | Decimal | The first 15 significant digits of a double and 6 of a real count, as in PostgreSQL, then the value rounds half away from zero to the scale. `NaN` and infinity are errors. |
+| String | Decimal | Leading and trailing whitespace, a sign and an exponent are allowed. Rounds half away from zero to the scale. `NaN`, `Infinity`, and PostgreSQL 16's `0x10` and `1_000` are errors. |
+| Decimal | Decimal | Rounds half away from zero when the scale gets smaller. Values that do not fit the new type are errors. |
+| Decimal | Integer | Rounds half away from zero (`2.5` gives `3`). Out-of-range values are errors. |
+| Decimal | Float | The nearest float. |
+| Decimal | String | Every digit of the scale: `1.50`. |
 | String | Boolean | `true`, `t`, `yes`, `y`, `on`, `1` and `false`, `f`, `no`, `n`, `off`, `0`, in any case. |
 | String | Date | `YYYY-MM-DD`. Impossible dates such as `2023-02-29` are errors. |
 | String | Timestamp | `YYYY-MM-DD HH:MM[:SS[.fraction]]`, with a space or `T` between date and time, or a date alone for midnight. Up to nine fraction digits. Time zone offsets are not accepted yet. |
