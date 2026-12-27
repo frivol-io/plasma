@@ -1,0 +1,139 @@
+namespace plasma.kernels
+
+priv fn relation(a: str, a_precision: u64, b: str, b_precision: u64) -> str {
+    try {
+        let a_type = plasma.types.DecimalType.new(a_precision, fraction_digits(a))?
+        let b_type = plasma.types.DecimalType.new(b_precision, fraction_digits(b))?
+        let x = column([.Some(parse(a))])?
+        let y = column([.Some(parse(b))])?
+        let out = ""
+        for (op, sign) in [(CmpOp.Lt, "<"), (.Eq, "="), (.Gt, ">")] {
+            let r = compare_decimals(op, x.view(), a_type, y.view(), b_type).view().get(0)
+            if r != compare_decimals_scalar(op, x.view(), a_type, .Some(parse(b)), b_type).view().get(0) { return "scalar differs" }
+            if r == .Some(true) { out.push(sign) }
+        }
+        out
+    } catch {
+        plasma.types.TypeError { message } => message,
+        plasma.columnar.InvalidArray { message } => message,
+    }
+}
+
+test "decimals compare by value whatever their scales" {
+    assert relation("1.5", 2, "1.50", 3) == "="
+    assert relation("-1.51", 3, "-1.5", 2) == "<"
+    assert relation("0", 1, "0.000", 3) == "="
+    assert relation("-0.1", 1, "0", 1) == "<"
+    assert relation("9223372036854775807", 19, "9223372036854775807.0", 20) == "="
+    assert relation("18446744073709551616", 20, "18446744073709551615.99", 22) == ">"
+    assert relation("-18446744073709551616", 20, "-18446744073709551615", 20) == "<"
+}
+
+test "comparing scales that share no 38 digit type is exact" {
+    let tiny = "0.00000000000000000000000000000000000001"
+    assert relation(NINES, 38, tiny, 38) == ">"
+    assert relation("-$NINES", 38, tiny, 38) == "<"
+    assert relation("1", 38, "0.99999999999999999999999999999999999999", 38) == ">"
+    assert relation("0", 38, tiny, 38) == "<"
+    assert relation("99999999999999999999999999999999999999", 38, "9999999999999999999999999999999999999.9", 38) == ">"
+}
+
+test "every operator orders whole columns of one scale" {
+    let sorted = ["-$NINES", "-18446744073709551617", "-18446744073709551616", "-1", "0", "1", "18446744073709551615", "18446744073709551616", "18446744073709551617", NINES]
+    let left: Vec<Option<plasma.columnar.Int128>> = []
+    let right: Vec<Option<plasma.columnar.Int128>> = []
+    for i in 0..10u64 {
+        for j in 0..11u64 {
+            left.push(.Some(parse(sorted[i])))
+            right.push(if j == 10 { .None } else { .Some(parse(sorted[j])) })
+        }
+    }
+    let t = plasma.types.DecimalType.new(38, 0)?
+    let (x, y) = (column(left)?, column(right)?)
+    for op in [CmpOp.Eq, .NotEq, .Lt, .LtEq, .Gt, .GtEq, .Distinct, .NotDistinct] {
+        let r = compare_decimals(op, x.view(), t, y.view(), t)
+        for i in 0..10u64 {
+            for j in 0..11u64 {
+                let want: Option<bool> = match op {
+                    .Distinct => .Some(i != j),
+                    .NotDistinct => .Some(i == j),
+                    _ if j == 10 => .None,
+                    .Eq => .Some(i == j),
+                    .NotEq => .Some(i != j),
+                    .Lt => .Some(i < j),
+                    .LtEq => .Some(i <= j),
+                    .Gt => .Some(i > j),
+                    .GtEq => .Some(i >= j),
+                }
+                assert r.view().get(i * 11 + j) == want
+                if j < 10 {
+                    let one = compare_decimals_scalar(op, x.view(), t, .Some(parse(sorted[j])), t)
+                    assert one.view().get(i * 11) == want
+                }
+            }
+        }
+    }
+}
+
+test "values outside every decimal type compare without wrapping" {
+    let whole = plasma.types.DecimalType.new(38, 0)?
+    let tiny = plasma.types.DecimalType.new(38, 38)?
+    let ends = column([.Some(plasma.columnar.Int128 { lo: 0, hi: std.i64.MIN }), .Some(plasma.columnar.Int128 { lo: std.u64.MAX, hi: std.i64.MAX })])?
+    let one = plasma.columnar.Int128.from_i64(1)
+    assert same(compare_decimals_scalar(.Lt, ends.view(), whole, .Some(one), tiny), [.Some(true), .Some(false)])
+    assert same(compare_decimals_scalar(.Gt, ends.view(), tiny, .Some(one), whole), [.Some(false), .Some(true)])
+}
+
+test "decimal comparisons follow the rules for nulls" {
+    let t = plasma.types.DecimalType.new(5, 1)?
+    let u = plasma.types.DecimalType.new(5, 2)?
+    let a = column([.Some(parse("15")), .None, .None])?
+    let b = column([.None, .Some(parse("150")), .None])?
+    for other in [t, u] {
+        assert same(compare_decimals(.Eq, a.view(), t, b.view(), other), [.None, .None, .None])
+        assert same(compare_decimals(.Distinct, a.view(), t, b.view(), other), [.Some(true), .Some(true), .Some(false)])
+        assert same(compare_decimals_scalar(.Lt, a.view(), t, .None, other), [.None, .None, .None])
+        assert same(compare_decimals_scalar(.NotDistinct, a.view(), t, .None, other), [.Some(false), .Some(true), .Some(true)])
+    }
+    let empty = column([])?
+    assert compare_decimals(.Eq, empty.view(), t, empty.view(), u).len() == 0
+}
+
+test "decimal comparison agrees with schoolbook arithmetic" {
+    let seed: u64 = 7
+    for _ in 0..3000 {
+        let scales: Vec<u64> = []
+        let raw: Vec<plasma.columnar.Int128> = []
+        for _ in 0..2 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let x = plasma.columnar.Int128 { lo: seed >> (seed >> 58), hi: if seed % 3 == 0 { (seed >> 20).to_i64() % 1_000_000_007 } else { 0 } }
+            raw.push(if seed % 2 == 0 { x } else { parse("-${show(x, 0)}") })
+            scales.push((seed >> 40) % 39)
+        }
+        let (a, b) = (to_signed10(raw[0]), to_signed10(raw[1]))
+        let x = with_zeros(a.digits, 38 - scales[0])
+        let y = with_zeros(b.digits, 38 - scales[1])
+        let below = if a.negative != b.negative { a.negative } else if a.negative { smaller(y, x) } else { smaller(x, y) }
+        let left = column([.Some(raw[0])])?
+        let got = compare_decimals_scalar(.Lt, left.view(), plasma.types.DecimalType.new(38, scales[0])?, .Some(raw[1]), plasma.types.DecimalType.new(38, scales[1])?)
+        assert same(got, [.Some(below)])
+    }
+}
+
+priv fn bench_compare_decimals(mut b: std.perf.Bencher, other: u64) -> u64 {
+    let (t, u) = try { (plasma.types.DecimalType.new(15, 2)?, plasma.types.DecimalType.new(15, other)?) } catch { plasma.types.TypeError { .. } => return 0 }
+    let x = money(4096) catch { plasma.columnar.InvalidArray { .. } => return 0 }
+    let n: u64 = 0
+    while b.step() {
+        n = n.wrapping_add(compare_decimals_scalar(.Lt, x.view(), t, .Some(plasma.columnar.Int128.from_i64(5000000)), u).view().values.count_set())
+    }
+    n
+}
+
+pub fn bench_compare_decimal(mut b: std.perf.Bencher) -> u64 {
+    bench_compare_decimals(mut b, 2)
+}
+
+pub fn bench_compare_decimal_scales(mut b: std.perf.Bencher) -> u64 {
+    bench_compare_decimals(mut b, 4)
+}
