@@ -35,6 +35,24 @@ sorts above every other value.
 `and`, `or` and `not` use three-valued logic: `false AND NULL` is `false`, `true OR NULL` is `true`,
 and every other combination with a null is null. `is_null` and `is_not_null` never return null.
 
+## Strings
+
+`length`, `lower`, `upper`, `position`, `substring`, `trim_chars` and `concat` work on `Utf8`,
+`LargeUtf8` and `Utf8View` columns; both arguments may have different layouts. `position_scalar`,
+`substring_scalar` and `trim_chars_scalar` take a constant. The rules are in the
+[SQL reference](../sql/string-functions.md).
+
+- A string result has the type of the first argument, so a plan does not get a cast it did not ask for.
+  `concat` has no first argument in that sense and takes the result type. `Utf8` results over 2 GiB are an
+  error. `length` and `position` return `Int32`, like PostgreSQL.
+- Bad arguments raise `StringError`. Rows that are null are never computed, so they raise nothing.
+- Results are written to one buffer for the whole column, so no row allocates. A `Utf8View` result is
+  copied from that buffer once more; it does not share the buffers of its input.
+- `concat` takes a list of columns and constants. `ConcatNulls.Propagate` is `||` and `ConcatNulls.Skip`
+  is `concat()`.
+- Counting and skipping characters looks at 8 bytes at a time. `lower` and `upper` change runs of ASCII
+  8 bytes at a time and decode only the other characters.
+
 ## Filter and take
 
 `SelectionVector.from_mask` turns a boolean mask into the row numbers to keep; a null in the mask

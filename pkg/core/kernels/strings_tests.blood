@@ -1,0 +1,141 @@
+namespace plasma.kernels
+
+priv fn string_columns(values: [Option<str>]) -> Vec<plasma.columnar.Array> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.ViewBuilder.with_capacity(values.len())
+    for v in values {
+        if v is .Some(text) { b.push(std.bytes.of_str(text)) } else { b.push_null() }
+    }
+    let views = b.finish(.Utf8View)?
+    let small = views.to_offsets<i32>(.Utf8)?
+    let large = views.to_offsets<i64>(.LargeUtf8)?
+    [.Views(move views), .Offsets32(move small), .Offsets64(move large)]
+}
+
+priv fn shown(a: plasma.columnar.Array) -> str {
+    let out = "${a.data_type()}:"
+    each_text(a) { _, row =>
+        out.push(" ")
+        out.push(if row is .Some(text) { "[${std.text.from_utf8_lossy(text)}]" } else { "null" })
+    }
+    out
+}
+
+priv fn numbers_shown(a: plasma.columnar.PrimitiveArray<i32>) -> str {
+    let v = a.view()
+    let out = ""
+    for i in 0..v.len() {
+        out.push(if v.is_valid(i) { "${v.values[i]} " } else { "null " })
+    }
+    out
+}
+
+priv fn int64s(values: [Option<i64>]) -> plasma.columnar.PrimitiveArray<i64> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values {
+        if v is .Some(x) { b.push(x) } else { b.push_null() }
+    }
+    b.finish(.Int64)?
+}
+
+priv const LAYOUTS: [str; 3] = ["DataType.Utf8View:", "DataType.Utf8:", "DataType.LargeUtf8:"]
+
+test "length counts characters" {
+    for a in string_columns([.Some(""), .Some("abc"), .None, .Some("日本語"), .Some("e\u{301}"), .Some("0123456789é😀 more than one word")])? {
+        assert numbers_shown(length(a)?) == "0 3 null 3 2 31 "
+    }
+}
+
+test "characters are counted and skipped at every alignment" {
+    let text = "aé日😀bcdefgh日日日日éé😀x"
+    let bytes = std.bytes.of_str(text)
+    let starts: Vec<u64> = []
+    for i in 0..bytes.len() {
+        if text.is_char_boundary(i) { starts.push(i) }
+    }
+    starts.push(bytes.len())
+    for i in 0..starts.len() {
+        assert count_chars(bytes.view_of()[starts[i]..]) == starts.len() - 1 - i
+        for j in i..starts.len() {
+            assert skip_chars(bytes, starts[i], j - i) == .Some(starts[j])
+            assert skip_chars_back(bytes, starts[j], j - i) == .Some(starts[i])
+        }
+        assert skip_chars(bytes, starts[i], starts.len() - i).is_none()
+        assert skip_chars_back(bytes, starts[i], i + 1).is_none()
+    }
+}
+
+test "position counts characters from 1" {
+    for a in string_columns([.Some("日本語本"), .Some("abc"), .Some(""), .None])? {
+        assert numbers_shown(position_scalar(a, std.bytes.of_str("本"))?) == "2 0 0 null "
+        assert numbers_shown(position_scalar(a, b"")?) == "1 1 1 null "
+        for needles in string_columns([.Some("語本"), .None, .Some("a"), .Some("a")])? {
+            assert numbers_shown(position(a, needles)?) == "3 null 0 null "
+        }
+    }
+}
+
+test "substring follows PostgreSQL for positions outside the string" {
+    // Every expected value is from PostgreSQL 16.
+    for (start, length, want) in [
+        (2i64, Option.Some(3i64), "élo"),
+        (2, .None, "élo😀"),
+        (0, .Some(3), "hé"),
+        (-2, .Some(4), "h"),
+        (-2, .Some(3), ""),
+        (-2, .None, "hélo😀"),
+        (1, .Some(0), ""),
+        (6, .Some(1), ""),
+        (5, .Some(100), "😀"),
+        (3, .Some(2_147_483_647), "lo😀"),
+        (std.i64.MAX, .Some(std.i64.MAX), ""),
+        (std.i64.MIN, .Some(std.i64.MAX), ""),
+        (std.i64.MIN, .None, "hélo😀"),
+    ] {
+        let columns = string_columns([.Some("hélo😀"), .None])?
+        for k in 0..3u64 {
+            assert shown(substring_scalar(columns[k], start, length)?) == "${LAYOUTS[k]} [$want] null"
+        }
+    }
+}
+
+test "substring takes its positions from columns" {
+    let columns = string_columns([.Some("abcd"), .Some("abcd"), .Some("abcd"), .None])?
+    let start = int64s([.Some(2), .None, .Some(3), .Some(1)])?
+    let count = int64s([.Some(2), .Some(1), .None, .Some(-1)])?
+    for k in 0..3u64 {
+        assert shown(substring(columns[k], start.view(), .Some(count.view()))?) == "${LAYOUTS[k]} [bc] null null null"
+        assert shown(substring(columns[k], start.view(), .None)?) == "${LAYOUTS[k]} [bcd] null [cd] null"
+    }
+    let short = int64s([.Some(1)])?
+    assert (try substring(columns[0], start.view(), .Some(short.view()))) is .Err(e) && e.message.contains("4 strings but 1 lengths")
+}
+
+test "a negative substring length is an error" {
+    let columns = string_columns([.None, .Some("abc")])?
+    assert (try substring_scalar(columns[0], 1, .Some(-1))) is .Err(e) && e.message == "substring length is -1; it must not be negative"
+    let nulls = string_columns([.None])?
+    assert shown(substring_scalar(nulls[0], 1, .Some(-1))?) == "DataType.Utf8View: null"
+}
+
+test "empty columns stay empty" {
+    let columns = string_columns([])?
+    for k in 0..3u64 {
+        assert length(columns[k])?.len() == 0
+        assert shown(lower(columns[k])?) == LAYOUTS[k]
+        assert shown(trim_chars_scalar(.Both, columns[k], b" ")?) == LAYOUTS[k]
+    }
+}
+
+test "columns and constants that are not strings are refused" {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(1)
+    b.push(b"\xff")?
+    let binary: plasma.columnar.Array = .Offsets32(b.finish(.Binary)?)
+    let texts = string_columns([.Some("a")])?
+    let want = "string functions need a string column, not DataType.Binary; cast it to Utf8 first"
+    assert (try length(binary)) is .Err(e) && e.message == want
+    assert (try upper(binary)) is .Err(e) && e.message == want
+    assert (try position(texts[0], binary)) is .Err(e) && e.message == want
+    assert (try trim_chars(.Both, binary, texts[0])) is .Err(e) && e.message == want
+    assert (try concat([.Column(binary)], .Skip, 1, .Utf8)) is .Err(e) && e.message == want
+    assert (try position_scalar(texts[0], b"\xff")) is .Err(e) && e.message.contains("not valid UTF-8")
+}

@@ -1,0 +1,211 @@
+namespace plasma.kernels
+
+/// Maps every character to its lowercase form in Unicode's simple mapping, which never changes the
+/// number of characters.
+pub fn lower(a: plasma.columnar.Array) -> plasma.columnar.Array fails { StringError } {
+    map_case(a, true)?
+}
+
+pub fn upper(a: plasma.columnar.Array) -> plasma.columnar.Array fails { StringError } {
+    map_case(a, false)?
+}
+
+priv fn map_case(a: plasma.columnar.Array, lower: bool) -> plasma.columnar.Array fails { StringError } {
+    check_text(a)?
+    let out = TextOut.with_capacity(a.len())
+    each_text(a) { _, row =>
+        if row is .Some(text) {
+            push_case(mut out.data, text, lower)
+            out.end()
+        } else {
+            out.push_null()
+        }
+    }
+    out.finish(a.data_type())?
+}
+
+priv fn push_case(mut out: Vec<u8>, text: [u8], lower: bool) {
+    let at: u64 = 0
+    while at < text.len() {
+        let stop = std.bytes.find_non_ascii(text, at, text.len())
+        push_ascii_case(mut out, text[at..stop], lower)
+        at = stop
+        while at < text.len() && text[at] >= 128 {
+            let c = std.text.Char(code_point(text, at))
+            at += std.text.scalar_len(text[at])
+            out.push_scalar(if lower { std.text.lower_char(c) } else { std.text.upper_char(c) })
+        }
+    }
+}
+
+/// Every letter that changes has bit 5 flipped. Adding `128 - x` to a byte below 128 sets its top bit
+/// when it is at least `x`, which finds the letters of 8 bytes at once.
+priv fn push_ascii_case(mut out: Vec<u8>, text: [u8], lower: bool) {
+    let first: u64 = if lower { 65 } else { 97 }
+    let from = LOW_BITS.wrapping_mul(128 - first)
+    let past = LOW_BITS.wrapping_mul(128 - first - 26)
+    out.reserve(text.len())
+    let at: u64 = 0
+    while at + 8 <= text.len() {
+        let word = std.bytes.load_u64_le(text, at)
+        out.push_u64_le(word ^ (((word + from) ^ (word + past)) & (128 * LOW_BITS)) >> 2)
+        at += 8
+    }
+    for b in text[at..] {
+        out.push(b ^ (if b.to_u64() >= first && b.to_u64() < first + 26 { 32 } else { 0 }))
+    }
+}
+
+/// The code point at `at` of valid UTF-8.
+priv fn code_point(text: [u8], at: u64) -> u32 {
+    (std.bytes.decode_utf8_at(text, at) catch { std.Malformed { .. } => return 0xfffd }).c
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrimSide { Both, Leading, Trailing }
+
+/// The characters that a trim removes.
+priv struct CharSet {
+    ascii: [bool; 128] = [false; 128],
+    others: Vec<u32> = [],
+}
+
+priv fn CharSet.set(mut s: CharSet, chars: [u8]) {
+    s.ascii = [false; 128]
+    s.others.clear()
+    let at: u64 = 0
+    while at < chars.len() {
+        if chars[at] < 128 {
+            s.ascii[chars[at].to_u64()] = true
+        } else {
+            s.others.push(code_point(chars, at))
+        }
+        at += std.text.scalar_len(chars[at])
+    }
+    s.others.sort_unstable()
+}
+
+priv fn CharSet.has(s: CharSet, text: [u8], at: u64) -> bool {
+    if text[at] < 128 { return s.ascii[text[at].to_u64()] }
+    s.others.len() > 0 && (try s.others.binary_search(code_point(text, at))).is_ok()
+}
+
+priv fn CharSet.trim(s: CharSet, side: TrimSide, text: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = text.len()
+    if side != .Trailing {
+        while from < to && s.has(text, from) {
+            from += std.text.scalar_len(text[from])
+        }
+    }
+    if side != .Leading {
+        while to > from {
+            let last = skip_chars_back(text, to, 1) ?? 0
+            if !s.has(text, last) { break }
+            to = last
+        }
+    }
+    text[from..to]
+}
+
+/// Removes the characters in each string of `chars` from the ends of the string in the same row.
+pub fn trim_chars(side: TrimSide, a: plasma.columnar.Array, chars: plasma.columnar.Array) -> plasma.columnar.Array fails { StringError } requires a.len() == chars.len() {
+    check_text(chars)?
+    match chars {
+        .Offsets32(x) => trim_each(side, a) { i => x.get(i) }?,
+        .Offsets64(x) => trim_each(side, a) { i => x.get(i) }?,
+        .Views(x) => trim_each(side, a) { i => x.get(i) }?,
+        _ => fail not_text(chars.data_type()),
+    }
+}
+
+priv fn trim_each(side: TrimSide, a: plasma.columnar.Array, chars: u64 -> Option<[u8]>) -> plasma.columnar.Array fails { StringError } {
+    check_text(a)?
+    let out = TextOut.with_capacity(a.len())
+    let set = CharSet {}
+    each_text(a) { i, row =>
+        if row is .Some(text) && chars(i) is .Some(wanted) {
+            set.set(wanted)
+            out.push(set.trim(side, text))
+        } else {
+            out.push_null()
+        }
+    }
+    out.finish(a.data_type())?
+}
+
+pub fn trim_chars_scalar(side: TrimSide, a: plasma.columnar.Array, chars: [u8]) -> plasma.columnar.Array fails { StringError } {
+    check_text(a)?
+    check_constant(chars)?
+    let out = TextOut.with_capacity(a.len())
+    let set = CharSet {}
+    set.set(chars)
+    each_text(a) { _, row =>
+        if row is .Some(text) { out.push(set.trim(side, text)) } else { out.push_null() }
+    }
+    out.finish(a.data_type())?
+}
+
+@derive(Copy)
+pub enum ConcatPart {
+    Column(view plasma.columnar.Array),
+    Constant([u8]),
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConcatNulls {
+    /// A null makes the result null, as in `a || b`.
+    Propagate,
+    /// A null counts as an empty string, as in `concat(a, b)`.
+    Skip,
+}
+
+/// Joins the parts of each of `rows` rows into a string of type `data_type`.
+pub fn concat(parts: Vec<ConcatPart>, nulls: ConcatNulls, rows: u64, data_type: plasma.columnar.DataType) -> plasma.columnar.Array fails { StringError } {
+    if !data_type.is_utf8() { fail not_text(data_type) }
+    for part in parts {
+        match part {
+            .Column(a) => {
+                check_text(a)?
+                if a.len() != rows { fail StringError { message: "concat got a column of ${a.len()} rows; the result has $rows" } }
+            },
+            .Constant(text) => check_constant(text)?,
+        }
+    }
+    let out = TextOut.with_capacity(rows)
+    for i in 0..rows {
+        let from = out.data.len()
+        let null = false
+        for part in parts {
+            match part {
+                .Column(a) => {
+                    if !push_row(mut out.data, a, i) { null = true }
+                },
+                .Constant(text) => out.data.push_bytes(text),
+            }
+        }
+        if null && nulls == .Propagate {
+            out.data.truncate(from)
+            out.push_null()
+        } else {
+            out.end()
+        }
+    }
+    out.finish(data_type)?
+}
+
+/// Adds row `i` of a string column, or returns false if it is null.
+priv fn push_row(mut out: Vec<u8>, a: plasma.columnar.Array, i: u64) -> bool {
+    match a {
+        .Offsets32(x) => push_some(mut out, x.get(i)),
+        .Offsets64(x) => push_some(mut out, x.get(i)),
+        .Views(x) => push_some(mut out, x.get(i)),
+        _ => false,
+    }
+}
+
+priv fn push_some(mut out: Vec<u8>, text: Option<[u8]>) -> bool {
+    let Some(bytes) = text else { return false }
+    out.push_bytes(bytes)
+    true
+}
