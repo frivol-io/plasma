@@ -1,0 +1,397 @@
+namespace avro
+
+pub enum Type {
+    Null
+    Boolean
+    Int
+    Long
+    Float
+    Double
+    Bytes
+    String
+    Record { fields: Vec<Field> }
+    Enum { symbols: Vec<str>, default: Option<u64> }
+    Array { items: u64 }
+    Map { values: u64 }
+    Union { branches: Vec<u64> }
+    Fixed { size: u64 }
+}
+
+pub struct Attribute {
+    pub name: str,
+    pub value: std.json.Value,
+}
+
+pub struct Field {
+    pub name: str,
+    pub aliases: Vec<str>,
+    pub node: u64,
+    pub default: Option<std.json.Value>,
+    pub attributes: Vec<Attribute>,
+}
+
+pub struct Node {
+    pub type: Type,
+    pub name: str,
+    pub aliases: Vec<str>,
+    pub logical: Option<LogicalType>,
+    pub attributes: Vec<Attribute>,
+}
+
+pub struct Schema {
+    priv nodes: Vec<Node>,
+}
+
+priv struct Parser {
+    nodes: Vec<Node>,
+    names: std.BTreeMap<str, u64>,
+    lenient: bool,
+}
+
+pub fn Schema.parse(json: [u8], limits: Limits) -> Schema fails { Error } {
+    parse_schema(json, limits, false)?
+}
+
+priv fn parse_schema(json: [u8], given: Limits, lenient: bool) -> Schema fails { Error } {
+    let limits = cap(given)
+    if json.len() > limits.max_schema_bytes {
+        fail over_limit("schema is ${json.len()} bytes, more than max_schema_bytes (${limits.max_schema_bytes}); raise the limit if you trust the file")
+    }
+    let value = std.json.decode_value_bytes(json, limits.max_schema_depth) catch {
+        e => fail invalid_schema("schema cannot be parsed as JSON at most ${limits.max_schema_depth} levels deep: ${e.format()}")
+    }
+    let p = Parser { nodes: [], names: std.BTreeMap.new<str, u64>(), lenient }
+    let _ = parse_type(mut p, value, "")?
+    Schema { nodes: p.nodes }
+}
+
+pub fn Schema.root(s: Schema) -> view Node {
+    s.nodes[0]
+}
+
+pub fn Schema.len(s: Schema) -> u64 {
+    s.nodes.len()
+}
+
+pub fn Schema.node(s: Schema, id: u64) -> view Node requires id < s.len() {
+    s.nodes[id]
+}
+
+pub fn Node.field_index(n: Node, name: str) -> Option<u64> {
+    let .Record { fields } = n.type else { return .None }
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Node.attribute(n: Node, name: str) -> Option<view std.json.Value> {
+    find_attribute(n.attributes, name)
+}
+
+pub fn Field.attribute(f: Field, name: str) -> Option<view std.json.Value> {
+    find_attribute(f.attributes, name)
+}
+
+pub fn Type.name(t: Type) -> str {
+    match t {
+        .Null => "null",
+        .Boolean => "boolean",
+        .Int => "int",
+        .Long => "long",
+        .Float => "float",
+        .Double => "double",
+        .Bytes => "bytes",
+        .String => "string",
+        .Record { .. } => "record",
+        .Enum { .. } => "enum",
+        .Array { .. } => "array",
+        .Map { .. } => "map",
+        .Union { .. } => "union",
+        .Fixed { .. } => "fixed",
+    }
+}
+
+priv fn describe(n: Node) -> str {
+    if n.name.is_empty() { n.type.name() } else { "${n.type.name()} '${n.name}'" }
+}
+
+priv fn find_attribute(attributes: Vec<Attribute>, name: str) -> Option<view std.json.Value> {
+    for i in 0..attributes.len() {
+        if attributes[i].name == name { return .Some(attributes[i].value) }
+    }
+    .None
+}
+
+priv fn primitive(name: str) -> Option<Type> {
+    match name {
+        "null" => .Some(.Null),
+        "boolean" => .Some(.Boolean),
+        "int" => .Some(.Int),
+        "long" => .Some(.Long),
+        "float" => .Some(.Float),
+        "double" => .Some(.Double),
+        "bytes" => .Some(.Bytes),
+        "string" => .Some(.String),
+        _ => .None,
+    }
+}
+
+priv fn add_node(mut p: Parser, move type: Type) -> u64 {
+    p.nodes.push(Node { type: move type, name: "", aliases: [], logical: .None, attributes: [] })
+    p.nodes.len() - 1
+}
+
+priv fn parse_type(mut p: Parser, json: std.json.Value, namespace_: str) -> u64 fails { Error } {
+    match json {
+        .Str(name) => named_type(mut p, name, namespace_)?,
+        .List(branches) => parse_union(mut p, branches, namespace_)?,
+        .Object { keys, .. } => {
+            let type = text_of(json, "type", "a schema object")?
+            match type {
+                "record" => parse_record(mut p, json, keys, namespace_)?,
+                "enum" => parse_enum(mut p, json, keys, namespace_)?,
+                "fixed" => parse_fixed(mut p, json, keys, namespace_)?,
+                "array" => {
+                    let id = add_node(mut p, .Null)
+                    let items = json.get_view("items") ?? fail invalid_schema("an array needs an 'items' schema")
+                    let node = parse_type(mut p, items, namespace_)?
+                    p.nodes[id].type = .Array(node)
+                    set_attributes(mut p.nodes[id], json, keys, ["type", "items"])
+                    id
+                },
+                "map" => {
+                    let id = add_node(mut p, .Null)
+                    let values = json.get_view("values") ?? fail invalid_schema("a map needs a 'values' schema")
+                    let node = parse_type(mut p, values, namespace_)?
+                    p.nodes[id].type = .Map(node)
+                    set_attributes(mut p.nodes[id], json, keys, ["type", "values"])
+                    id
+                },
+                _ => {
+                    let known = primitive(type).is_some()
+                    let id = named_type(mut p, type, namespace_)?
+                    if known {
+                        set_attributes(mut p.nodes[id], json, keys, ["type"])
+                    }
+                    id
+                },
+            }
+        },
+        _ => fail invalid_schema("a schema must be a JSON string, object or array, not ${json.encode()}"),
+    }
+}
+
+priv fn named_type(mut p: Parser, name: str, namespace_: str) -> u64 fails { Error } {
+    if primitive(name) is .Some(type) {
+        return add_node(mut p, type)
+    }
+    let full = full_name(name, namespace_)
+    p.names.get_cloned(full) ?? fail invalid_schema("unknown type '$full'; a named type must be defined before it is used")
+}
+
+priv fn parse_union(mut p: Parser, branches: buf<std.json.Value>, namespace_: str) -> u64 fails { Error } {
+    let id = add_node(mut p, .Null)
+    let nodes = Vec.with_capacity<u64>(branches.len())
+    let seen = std.BTreeSet.new<str>()
+    for i in 0..branches.len() {
+        if branches.get(i).is_array() {
+            fail invalid_schema("a union may not directly contain another union")
+        }
+        let node = parse_type(mut p, branches.get(i), namespace_)?
+        if !seen.insert(describe(p.nodes[node])) {
+            fail invalid_schema("a union may hold only one ${describe(p.nodes[node])}")
+        }
+        nodes.push(node)
+    }
+    p.nodes[id].type = .Union(move nodes)
+    id
+}
+
+priv fn parse_record(mut p: Parser, json: std.json.Value, keys: buf<str>, outer: str) -> u64 fails { Error } {
+    let (id, namespace_) = define(mut p, json, outer)?
+    let list = json.get_view("fields") ?? fail invalid_schema("record '${p.nodes[id].name}' needs a 'fields' array")
+    let std.json.Value.List(items) = list else {
+        fail invalid_schema("'fields' of record '${p.nodes[id].name}' must be an array")
+    }
+    let fields = Vec.with_capacity<Field>(items.len())
+    let seen = std.BTreeSet.new<str>()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let std.json.Value.Object { keys: field_keys, .. } = item else {
+            fail invalid_schema("field $i of record '${p.nodes[id].name}' must be an object")
+        }
+        let name = text_of(item, "name", "field $i of record '${p.nodes[id].name}'")?
+        if !p.lenient { check_name(name)? }
+        if !seen.insert(name.clone()) {
+            fail invalid_schema("record '${p.nodes[id].name}' has two fields named '$name'")
+        }
+        let type = item.get_view("type") ?? fail invalid_schema("field '$name' of record '${p.nodes[id].name}' needs a 'type'")
+        let node = parse_type(mut p, type, namespace_)?
+        let default: Option<std.json.Value> = if item.get_view("default") is .Some(d) { .Some(d.to_owned()) } else { .None }
+        fields.push(Field {
+            name: move name,
+            aliases: texts_of(item, "aliases")?,
+            node,
+            default: move default,
+            attributes: attributes_of(item, field_keys, ["name", "type", "default", "aliases"]),
+        })
+    }
+    p.nodes[id].type = .Record(move fields)
+    set_attributes(mut p.nodes[id], json, keys, ["type", "name", "namespace", "aliases", "fields"])
+    id
+}
+
+priv fn parse_enum(mut p: Parser, json: std.json.Value, keys: buf<str>, outer: str) -> u64 fails { Error } {
+    let (id, _) = define(mut p, json, outer)?
+    if json.get_view("symbols") is .None {
+        fail invalid_schema("enum '${p.nodes[id].name}' needs a 'symbols' array")
+    }
+    let symbols = texts_of(json, "symbols")?
+    let positions = std.BTreeMap.new<str, u64>()
+    for i in 0..symbols.len() {
+        if !p.lenient { check_name(symbols[i])? }
+        if positions.contains(symbols[i]) {
+            fail invalid_schema("enum '${p.nodes[id].name}' lists the symbol '${symbols[i]}' twice")
+        }
+        positions.insert(symbols[i].clone(), i)
+    }
+    let default: Option<u64> = if json.get_view("default") is .Some(_) {
+        let symbol = text_of(json, "default", "enum '${p.nodes[id].name}'")?
+        let position = positions.get_cloned(symbol)
+        if position is .None && !p.lenient {
+            fail invalid_schema("default '$symbol' of enum '${p.nodes[id].name}' is not one of its symbols")
+        }
+        position
+    } else {
+        .None
+    }
+    p.nodes[id].type = .Enum { symbols: move symbols, default }
+    set_attributes(mut p.nodes[id], json, keys, ["type", "name", "namespace", "aliases", "symbols", "default"])
+    id
+}
+
+priv fn parse_fixed(mut p: Parser, json: std.json.Value, keys: buf<str>, outer: str) -> u64 fails { Error } {
+    let (id, _) = define(mut p, json, outer)?
+    let size: Option<u64> = if json.get_view("size") is .Some(v) { v.as_u64() } else { .None }
+    p.nodes[id].type = .Fixed(size ?? fail invalid_schema("fixed '${p.nodes[id].name}' needs a 'size' that is a non-negative integer"))
+    set_attributes(mut p.nodes[id], json, keys, ["type", "name", "namespace", "aliases", "size"])
+    id
+}
+
+priv fn define(mut p: Parser, json: std.json.Value, outer: str) -> (u64, str) fails { Error } {
+    let given = text_of(json, "name", "a record, enum or fixed type")?
+    let space = if json.get_view("namespace") is .Some(_) {
+        text_of(json, "namespace", "type '$given'")?
+    } else {
+        outer.clone()
+    }
+    let full = full_name(given, space)
+    if !p.lenient { check_full_name(full)? }
+    if primitive(short_name(full)).is_some() {
+        fail invalid_schema("'$full' redefines a primitive type; choose another name")
+    }
+    if p.names.contains(full) {
+        fail invalid_schema("type '$full' is defined twice")
+    }
+    let inner = namespace_of(full)
+    let aliases = texts_of(json, "aliases")?
+    for i in 0..aliases.len() {
+        let alias = full_name(aliases[i], inner)
+        aliases[i] = move alias
+    }
+    let id = add_node(mut p, .Null)
+    p.nodes[id].name = full.clone()
+    p.nodes[id].aliases = move aliases
+    p.names.insert(move full, id)
+    (id, move inner)
+}
+
+priv fn set_attributes(mut n: Node, json: std.json.Value, keys: buf<str>, reserved: [str]) {
+    n.logical = logical_type(json, n.type)
+    n.attributes = attributes_of(json, keys, reserved)
+}
+
+priv fn attributes_of(json: std.json.Value, keys: buf<str>, reserved: [str]) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    let std.json.Value.Object { values, .. } = json else { return out }
+    for i in 0..keys.len() {
+        let known = false
+        for r in reserved {
+            if keys.get(i) == r { known = true }
+        }
+        if !known {
+            out.push(Attribute { name: keys.get(i).clone(), value: values.get(i).clone() })
+        }
+    }
+    out
+}
+
+priv fn text_of(json: std.json.Value, key: str, owner: str) -> str fails { Error } {
+    let value: Option<str> = if json.get_view(key) is .Some(v) { v.as_str() } else { .None }
+    value ?? fail invalid_schema("$owner needs a string '$key'")
+}
+
+priv fn texts_of(json: std.json.Value, key: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let .Some(value) = json.get_view(key) else { return out }
+    let std.json.Value.List(items) = value else {
+        fail invalid_schema("'$key' must be an array of strings")
+    }
+    for i in 0..items.len() {
+        out.push(items.get(i).as_str() ?? fail invalid_schema("'$key' must be an array of strings"))
+    }
+    out
+}
+
+priv fn full_name(name: str, namespace_: str) -> str {
+    if namespace_.is_empty() || name.contains(".") { name.clone() } else { "$namespace_.$name" }
+}
+
+priv fn last_dot(name: str) -> Option<u64> {
+    let bytes: [u8] = name
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == '.' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn namespace_of(full: str) -> str {
+    if last_dot(full) is .Some(dot) { full[..dot].clone() } else { "" }
+}
+
+priv fn short_name(full: str) -> view str {
+    if last_dot(full) is .Some(dot) { full[dot + 1..] } else { full }
+}
+
+priv fn check_full_name(full: str) fails { Error } {
+    let bytes: [u8] = full
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '.' {
+            if !is_name(bytes[start..i]) { fail bad_name(full) }
+            start = i + 1
+        }
+    }
+    if !is_name(bytes[start..]) { fail bad_name(full) }
+}
+
+priv fn check_name(name: str) fails { Error } {
+    if !is_name(name) { fail bad_name(name) }
+}
+
+priv fn bad_name(name: str) -> Error {
+    invalid_schema("'$name' is not a valid Avro name; names start with a letter or '_' and hold only letters, digits and '_'")
+}
+
+priv fn is_name(bytes: [u8]) -> bool {
+    if bytes.len() == 0 { return false }
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+        if !letter && (i == 0 || c < '0' || c > '9') { return false }
+    }
+    true
+}
