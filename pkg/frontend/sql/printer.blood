@@ -1,0 +1,449 @@
+namespace plasma.sql
+
+priv const ESCAPE: u8 = 7
+
+priv const CLOSED: u8 = 255
+
+// `head` is the lowest precedence an operator on the left meets when the expression is printed
+// without parentheses, and `tail` the lowest one an operator on the right meets. CLOSED means that
+// side ends in a complete token, so nothing outside can bind into it.
+@derive(Copy)
+priv struct Edges {
+    head: u8,
+    tail: u8,
+    fits_between_low: bool,
+}
+
+priv enum Step {
+    Text(str),
+    Expr(ExprId),
+    Wrapped(ExprId),
+}
+
+priv struct Printer {
+    out: str,
+    edges: Vec<Edges>,
+    steps: Vec<Step>,
+}
+
+pub fn Ast.to_sql(ast: Ast) -> str {
+    let edges: Vec<Edges> = Vec.with_capacity(ast.exprs.len())
+    for expr in ast.exprs {
+        edges.push(edges_of(edges, expr.kind))
+    }
+    let w = Printer { out: "", edges: move edges, steps: [] }
+    print_select(ast, mut w, ast.query.select)
+    for i in 0..ast.query.order_by.len() {
+        let item = ast.query.order_by[i]
+        w.out.push(if i == 0 { " ORDER BY " } else { ", " })
+        print_expr(ast, mut w, item.expr)
+        if item.direction == .Descending { w.out.push(" DESC") }
+        match item.nulls {
+            .Some(.First) => w.out.push(" NULLS FIRST"),
+            .Some(.Last) => w.out.push(" NULLS LAST"),
+            .None => {}
+        }
+    }
+    print_clause(ast, mut w, " LIMIT ", ast.query.limit)
+    print_clause(ast, mut w, " OFFSET ", ast.query.offset)
+    let Printer { out, .. } = move w
+    out
+}
+
+priv fn print_select(ast: Ast, mut w: Printer, select: Select) {
+    w.out.push(if select.distinct { "SELECT DISTINCT " } else { "SELECT " })
+    for i in 0..select.items.len() {
+        if i > 0 { w.out.push(", ") }
+        match select.items[i].kind {
+            .Wildcard { qualifier } => {
+                for part in qualifier {
+                    push_name(mut w.out, part.text)
+                    w.out.push(".")
+                }
+                w.out.push("*")
+            }
+            .Expr { expr, alias } => {
+                print_expr(ast, mut w, expr)
+                if alias is .Some(name) {
+                    w.out.push(" AS ")
+                    push_name(mut w.out, name.text)
+                }
+            }
+        }
+    }
+    for i in 0..select.from.len() {
+        w.out.push(if i == 0 { " FROM " } else { ", " })
+        print_table_ref(mut w.out, select.from[i])
+    }
+    print_clause(ast, mut w, " WHERE ", select.filter)
+    for i in 0..select.group_by.len() {
+        w.out.push(if i == 0 { " GROUP BY " } else { ", " })
+        print_expr(ast, mut w, select.group_by[i])
+    }
+    print_clause(ast, mut w, " HAVING ", select.having)
+}
+
+priv fn print_table_ref(mut out: str, table: TableRef) {
+    match table.kind {
+        .Named { name, alias } => {
+            push_dotted(mut out, name)
+            if alias is .Some(a) {
+                out.push(" AS ")
+                push_name(mut out, a.name.text)
+                for i in 0..a.columns.len() {
+                    out.push(if i == 0 { " (" } else { ", " })
+                    push_name(mut out, a.columns[i].text)
+                }
+                if !a.columns.is_empty() { out.push(")") }
+            }
+        }
+    }
+}
+
+priv fn print_clause(ast: Ast, mut w: Printer, keyword: str, expr: Option<ExprId>) {
+    if expr is .Some(id) {
+        w.out.push(keyword)
+        print_expr(ast, mut w, id)
+    }
+}
+
+priv fn edges_of(edges: Vec<Edges>, kind: ExprKind) -> Edges {
+    match kind {
+        .Unary { op, operand } => {
+            let level = unary_level(op)
+            let bare = binds_right(edges[operand.index], level)
+            Edges { head: CLOSED, tail: tail_of(edges, operand, level), fits_between_low: op != .Not && (!bare || edges[operand.index].fits_between_low) }
+        }
+        .Binary { op, left, right } => infix_edges(edges, left, right, binary_level(op), !(op is .And | .Or)),
+        .IsDistinctFrom { left, right, .. } => infix_edges(edges, left, right, IS, true),
+        .Is { operand, .. } => Edges { head: head_of(edges, operand, IS), tail: CLOSED, fits_between_low: false },
+        .InList { operand, .. } => Edges { head: head_of(edges, operand, RANGE), tail: CLOSED, fits_between_low: false },
+        .Between { operand, high, .. } => infix_edges(edges, operand, high, RANGE, false),
+        .Like { operand, pattern, escape, .. } => infix_edges(edges, operand, escape ?? pattern, RANGE, false),
+        .Cast { operand, .. } => {
+            let bare = binds_left(edges[operand.index], CAST)
+            Edges { head: head_of(edges, operand, CAST), tail: CLOSED, fits_between_low: !bare || edges[operand.index].fits_between_low }
+        }
+        _ => Edges { head: CLOSED, tail: CLOSED, fits_between_low: true },
+    }
+}
+
+priv fn infix_edges(edges: Vec<Edges>, left: ExprId, right: ExprId, level: u8, allowed: bool) -> Edges {
+    let l = edges[left.index]
+    let r = edges[right.index]
+    let left_fits = !binds_left(l, level) || l.fits_between_low
+    let right_fits = !binds_right(r, level) || r.fits_between_low
+    Edges { head: head_of(edges, left, level), tail: tail_of(edges, right, level), fits_between_low: allowed && left_fits && right_fits }
+}
+
+priv fn head_of(edges: Vec<Edges>, left: ExprId, level: u8) -> u8 {
+    let l = edges[left.index]
+    if binds_left(l, level) { std.num.min(level, l.head) } else { level }
+}
+
+priv fn tail_of(edges: Vec<Edges>, right: ExprId, level: u8) -> u8 {
+    let r = edges[right.index]
+    if binds_right(r, level) { std.num.min(level, r.tail) } else { level }
+}
+
+priv fn binds_left(operand: Edges, level: u8) -> bool {
+    operand.tail > level || (operand.tail == level && !(level is IS | COMPARE | RANGE))
+}
+
+priv fn binds_right(operand: Edges, level: u8) -> bool {
+    operand.head > level
+}
+
+priv fn print_expr(ast: Ast, mut w: Printer, id: ExprId) {
+    let pending: Vec<Step> = [.Expr(id)]
+    while !pending.is_empty() {
+        let step = pending.pop() catch { NotFound { .. } => return }
+        match move step {
+            .Text(text) => w.out.push(text),
+            .Wrapped(inner) => {
+                w.out.push("(")
+                pending.push(.Text(")"))
+                pending.push(.Expr(inner))
+            }
+            .Expr(inner) => {
+                expand(ast, mut w, ast.exprs[inner.index].kind)
+                while !w.steps.is_empty() {
+                    let next = w.steps.pop() catch { NotFound { .. } => return }
+                    pending.push(move next)
+                }
+            }
+        }
+    }
+}
+
+priv fn text(mut w: Printer, s: str) {
+    w.steps.push(.Text(s.clone()))
+}
+
+priv fn operand(mut w: Printer, id: ExprId, bare: bool) {
+    w.steps.push(if bare { .Expr(id) } else { .Wrapped(id) })
+}
+
+priv fn left_operand(mut w: Printer, id: ExprId, level: u8) {
+    let bare = binds_left(w.edges[id.index], level)
+    operand(mut w, id, bare)
+}
+
+priv fn right_operand(mut w: Printer, id: ExprId, level: u8) {
+    let bare = binds_right(w.edges[id.index], level)
+    operand(mut w, id, bare)
+}
+
+priv fn expand(ast: Ast, mut w: Printer, kind: ExprKind) {
+    match kind {
+        .Null => text(mut w, "NULL"),
+        .Boolean(value) => text(mut w, if value { "TRUE" } else { "FALSE" }),
+        .Integer { digits, radix } => {
+            text(mut w, match radix {
+                16 => "0x",
+                8 => "0o",
+                2 => "0b",
+                _ => "",
+            })
+            text(mut w, digits)
+        }
+        .Decimal(digits) => text(mut w, digits),
+        .String(value) => text(mut w, quoted(value, "'")),
+        .BitString { digits, radix } => text(mut w, if radix == 2 { "B'$digits'" } else { "X'$digits'" }),
+        .TypedLiteral { ty, text: value } => {
+            let (name, fields) = type_text(ty)
+            text(mut w, name)
+            text(mut w, " ")
+            text(mut w, quoted(value, "'"))
+            text(mut w, fields)
+        }
+        .Parameter(number) => text(mut w, "$$$number"),
+        .Column(name) => {
+            let shown = ""
+            push_dotted(mut shown, name)
+            text(mut w, shown)
+        }
+        .Unary { op, operand: inner } => expand_unary(ast, mut w, op, inner),
+        .Binary { op, left, right } => {
+            let level = binary_level(op)
+            left_operand(mut w, left, level)
+            text(mut w, " ")
+            text(mut w, binary_text(op))
+            text(mut w, " ")
+            right_operand(mut w, right, level)
+        }
+        .Is { operand: inner, value, negated } => {
+            left_operand(mut w, inner, IS)
+            text(mut w, if negated { " IS NOT " } else { " IS " })
+            text(mut w, match value {
+                .Null => "NULL",
+                .True => "TRUE",
+                .False => "FALSE",
+                .Unknown => "UNKNOWN",
+            })
+        }
+        .IsDistinctFrom { left, right, negated } => {
+            left_operand(mut w, left, IS)
+            text(mut w, if negated { " IS NOT DISTINCT FROM " } else { " IS DISTINCT FROM " })
+            right_operand(mut w, right, IS)
+        }
+        .Between { operand: inner, low, high, symmetric, negated } => {
+            left_operand(mut w, inner, RANGE)
+            text(mut w, if negated { " NOT BETWEEN " } else { " BETWEEN " })
+            if symmetric { text(mut w, "SYMMETRIC ") }
+            let bare = w.edges[low.index].fits_between_low
+            operand(mut w, low, bare)
+            text(mut w, " AND ")
+            right_operand(mut w, high, RANGE)
+        }
+        .InList { operand: inner, items, negated } => {
+            left_operand(mut w, inner, RANGE)
+            text(mut w, if negated { " NOT IN (" } else { " IN (" })
+            expand_list(mut w, items)
+            text(mut w, ")")
+        }
+        .Like { operand: inner, pattern, escape, ignore_case, negated } => {
+            left_operand(mut w, inner, RANGE)
+            if negated { text(mut w, " NOT") }
+            text(mut w, if ignore_case { " ILIKE " } else { " LIKE " })
+            if escape is .Some(character) {
+                let edges = w.edges[pattern.index]
+                operand(mut w, pattern, binds_right(edges, RANGE) && edges.tail > ESCAPE)
+                text(mut w, " ESCAPE ")
+                right_operand(mut w, character, RANGE)
+            } else {
+                right_operand(mut w, pattern, RANGE)
+            }
+        }
+        .Case { operand: subject, branches, otherwise } => {
+            text(mut w, "CASE")
+            if subject is .Some(inner) {
+                text(mut w, " ")
+                operand(mut w, inner, true)
+            }
+            for branch in branches {
+                text(mut w, " WHEN ")
+                operand(mut w, branch.when, true)
+                text(mut w, " THEN ")
+                operand(mut w, branch.then, true)
+            }
+            if otherwise is .Some(inner) {
+                text(mut w, " ELSE ")
+                operand(mut w, inner, true)
+            }
+            text(mut w, " END")
+        }
+        .Cast { operand: inner, ty } => {
+            left_operand(mut w, inner, CAST)
+            let (name, fields) = type_text(ty)
+            text(mut w, "::")
+            text(mut w, name)
+            text(mut w, fields)
+        }
+        .Call { name, args, filter } => {
+            text(mut w, call_name(name))
+            match args {
+                .Star => text(mut w, "(*"),
+                .List { distinct, exprs } => {
+                    text(mut w, if distinct { "(DISTINCT " } else { "(" })
+                    expand_list(mut w, exprs)
+                }
+            }
+            text(mut w, ")")
+            if filter is .Some(condition) {
+                text(mut w, " FILTER (WHERE ")
+                operand(mut w, condition, true)
+                text(mut w, ")")
+            }
+        }
+    }
+}
+
+priv fn expand_unary(ast: Ast, mut w: Printer, op: UnaryOp, inner: ExprId) {
+    let level = unary_level(op)
+    text(mut w, match op {
+        .Not => "NOT ",
+        .Plus => "+",
+        .Minus => "-",
+        .Other(symbol) => "$symbol ",
+    })
+    if level == SIGN && ast.exprs[inner.index].kind is .Unary { .. } {
+        text(mut w, " ")
+    }
+    right_operand(mut w, inner, level)
+}
+
+priv fn expand_list(mut w: Printer, ids: Vec<ExprId>) {
+    for i in 0..ids.len() {
+        if i > 0 { text(mut w, ", ") }
+        operand(mut w, ids[i], true)
+    }
+}
+
+priv fn binary_text(op: BinaryOp) -> str {
+    match op {
+        .Or => "OR",
+        .And => "AND",
+        .Eq => "=",
+        .NotEq => "<>",
+        .Lt => "<",
+        .LtEq => "<=",
+        .Gt => ">",
+        .GtEq => ">=",
+        .Add => "+",
+        .Subtract => "-",
+        .Multiply => "*",
+        .Divide => "/",
+        .Modulo => "%",
+        .Power => "^",
+        .Other(symbol) => symbol.clone(),
+    }
+}
+
+priv fn quoted(value: str, quote: str) -> str {
+    let doubled = value.replace(quote, "$quote$quote")
+    "$quote$doubled$quote"
+}
+
+priv fn push_name(mut out: str, name: str) {
+    if is_plain_name(name) { out.push(name) } else { out.push(quoted(name, "\"")) }
+}
+
+priv fn push_dotted(mut out: str, name: Vec<Name>) {
+    for i in 0..name.len() {
+        if i > 0 { out.push(".") }
+        push_name(mut out, name[i].text)
+    }
+}
+
+priv fn is_plain_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if !is_name_start(byte_at(bytes, 0)) { return false }
+    for b in bytes {
+        if !is_name_part(b) || (b >= 'A' && b <= 'Z') { return false }
+    }
+    match Keyword.from_text(bytes) {
+        .Some(k) => k.category() == .Unreserved,
+        .None => true,
+    }
+}
+
+priv fn call_name(name: Vec<Name>) -> str {
+    let out = ""
+    if name.len() == 1 && Keyword.from_text(name[0].text) is .Some(k) {
+        if callable(k) || k is .Left | .Right { return name[0].text.clone() }
+        if k is .Cube | .Rollup | .Operator { return quoted(name[0].text, "\"") }
+    }
+    push_dotted(mut out, name)
+    out
+}
+
+priv fn type_text(ty: TypeName) -> (str, str) {
+    let size = ""
+    for i in 0..ty.modifiers.len() {
+        size.push(if i == 0 { "(" } else { ", " })
+        size.push("${ty.modifiers[i]}")
+    }
+    if !ty.modifiers.is_empty() { size.push(")") }
+    match ty.base {
+        .Named(name) => {
+            let out = ""
+            push_dotted(mut out, name)
+            ("$out$size", "")
+        }
+        .Boolean => ("boolean", ""),
+        .SmallInt => ("smallint", ""),
+        .Integer => ("integer", ""),
+        .BigInt => ("bigint", ""),
+        .Real => ("real", ""),
+        .Float => ("float$size", ""),
+        .DoublePrecision => ("double precision", ""),
+        .Numeric => ("numeric$size", ""),
+        .Char => ("char$size", ""),
+        .Varchar => ("varchar$size", ""),
+        .Bit => ("bit$size", ""),
+        .BitVarying => ("bit varying$size", ""),
+        .Time { with_time_zone } => (if with_time_zone { "time$size with time zone" } else { "time$size" }, ""),
+        .Timestamp { with_time_zone } => (if with_time_zone { "timestamp$size with time zone" } else { "timestamp$size" }, ""),
+        .Interval(.None) => ("interval$size", ""),
+        .Interval(.Some(fields)) => ("interval", " ${interval_text(fields)}$size"),
+    }
+}
+
+priv fn interval_text(fields: IntervalFields) -> str {
+    match fields {
+        .Year => "year",
+        .Month => "month",
+        .Day => "day",
+        .Hour => "hour",
+        .Minute => "minute",
+        .Second => "second",
+        .YearToMonth => "year to month",
+        .DayToHour => "day to hour",
+        .DayToMinute => "day to minute",
+        .DayToSecond => "day to second",
+        .HourToMinute => "hour to minute",
+        .HourToSecond => "hour to second",
+        .MinuteToSecond => "minute to second",
+    }
+}
