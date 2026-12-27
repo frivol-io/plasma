@@ -77,8 +77,8 @@ sign-off on your last commits: `git rebase --signoff main` and force-push your b
 ## CI
 
 CI runs the hooks from `.pre-commit-config.yaml`, the same ones `prek install` sets up locally.
-Every pull request runs one `ci` job on Linux x86_64, Linux arm64 and macOS arm64, with a step
-per stage:
+Every pull request runs one `ci` job on Linux x86_64 and Linux arm64, with a step per stage.
+macOS is not in CI for now ([#199](https://github.com/frivol-io/plasma/issues/199)):
 
 - **commit-msg** (Linux x86_64 only): each commit is checked for Conventional Commits, DCO
   sign-off, AI attribution and merge commits.
