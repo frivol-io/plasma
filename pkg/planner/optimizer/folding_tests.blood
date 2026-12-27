@@ -1,0 +1,246 @@
+namespace plasma.optimizer
+
+@derive(Copy)
+priv enum Raise {
+    Raise,
+}
+
+priv const TYPES: [plasma.types.SqlType; 6] = [.Boolean, .SmallInt, .Integer, .BigInt, .Double, .Text]
+
+@derive(Copy)
+priv struct Random {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn Random.next(mut r: Random) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15
+    std.hash.wymix(r.state, 0xa0761d6478bd642f)
+}
+
+priv fn Random.below(mut r: Random, n: u64) -> u64 {
+    r.next() % n
+}
+
+priv fn random_literal(mut r: Random, t: plasma.types.SqlType, nullable: bool) -> plasma.plan.Literal fails { plasma.types.TypeError } {
+    if nullable && r.below(4) == 0 { return plasma.plan.Literal.null(t) }
+    match t {
+        .Boolean => plasma.plan.Literal.boolean(r.below(2) == 0),
+        .Double => {
+            let values: [f64; 8] = [0.0, -0.0, 1.0, -2.5, 3.0, 1e300, std.f64.NAN, std.f64.INFINITY]
+            plasma.plan.Literal.double(values[r.below(8)])
+        },
+        .Text => plasma.plan.Literal.text(["", "a", "B", "7", " -3 ", "true", "1.5", "é"][r.below(8)]),
+        _ => {
+            let small: [i64; 7] = [0, 1, -1, 2, 7, -32768, 32767]
+            let v = small[r.below(7)]
+            let large: i64 = match t {
+                .Integer => if v < 0 { std.i32.MIN.to_i64() } else { std.i32.MAX.to_i64() },
+                .BigInt => if v < 0 { std.i64.MIN } else { std.i64.MAX },
+                _ => v,
+            }
+            plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(if r.below(5) == 0 { large } else { v }), t)?
+        },
+    }
+}
+
+// Column 2i has type i and is never null; column 2i + 1 has the same type and may be.
+priv fn random_expr(mut r: Random, t: plasma.types.SqlType, depth: u64, columns: bool) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    if depth == 0 || r.below(8) == 0 {
+        if !columns || r.below(2) == 0 { return plasma.plan.BoundExpr.literal(random_literal(mut r, t, true)?) }
+        let nullable = r.below(2) == 0
+        let index: u64 = 0
+        for i in 0..TYPES.len() { if TYPES[i] == t { index = 2 * i } }
+        if nullable { index += 1 }
+        return plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index, name: plasma.plan.ColumnName.new("c$index"), data_type: t.clone(), nullable })
+    }
+    let d = depth - 1
+    let other = TYPES[r.below(TYPES.len())].clone()
+    match r.below(if t is .Boolean { 9 } else { 4 }) {
+        0 => {
+            let castable = plasma.types.cast_context(other, t).is_some() && !(other is .Double && t is .Boolean)
+            let from = if castable { other } else { t.clone() }
+            plasma.plan.BoundExpr.cast(random_expr(mut r, from, d, columns)?, t, r.below(3) == 0)?
+        },
+        1 => {
+            let operand: Option<plasma.plan.BoundExpr> = .None
+            let when: plasma.types.SqlType = .Boolean
+            if r.below(2) == 0 {
+                operand = .Some(random_expr(mut r, comparable(other), d, columns)?)
+                when = comparable(other)
+            }
+            let branches: Vec<(plasma.plan.BoundExpr, plasma.plan.BoundExpr)> = []
+            for _ in 0..1 + r.below(3) {
+                let condition = random_expr(mut r, when, d, columns)?
+                branches.push((move condition, random_expr(mut r, t, d, columns)?))
+            }
+            let otherwise: Option<plasma.plan.BoundExpr> = .None
+            if r.below(2) == 0 { otherwise = .Some(random_expr(mut r, t, d, columns)?) }
+            plasma.plan.BoundExpr.case(move operand, move branches, move otherwise)?
+        },
+        2 | 3 if t.is_numeric() => {
+            let ops: [plasma.types.ArithmeticOp; 5] = [.Add, .Sub, .Mul, .Div, .Rem]
+            let left = random_expr(mut r, t, d, columns)?
+            plasma.plan.BoundExpr.binary(.Arithmetic(ops[r.below(5)]), move left, random_expr(mut r, t, d, columns)?)?
+        },
+        2 | 3 if !(t is .Boolean) => random_expr(mut r, t, d, columns)?,
+        2 => plasma.plan.BoundExpr.not(random_expr(mut r, .Boolean, d, columns)?)?,
+        3 | 4 => {
+            let left = random_expr(mut r, .Boolean, d, columns)?
+            plasma.plan.BoundExpr.binary(if r.below(2) == 0 { .And } else { .Or }, move left, random_expr(mut r, .Boolean, d, columns)?)?
+        },
+        5 => plasma.plan.BoundExpr.is_null(random_expr(mut r, other, d, columns)?, r.below(2) == 0)?,
+        6 => {
+            let ops: [plasma.plan.Comparison; 8] = [.Eq, .NotEq, .Lt, .LtEq, .Gt, .GtEq, .IsDistinctFrom, .IsNotDistinctFrom]
+            let left = random_expr(mut r, other, d, columns)?
+            plasma.plan.BoundExpr.binary(.Comparison(ops[r.below(8)]), move left, random_expr(mut r, other, d, columns)?)?
+        },
+        7 => {
+            let input = random_expr(mut r, comparable(other), d, columns)?
+            let low = random_expr(mut r, comparable(other), d, columns)?
+            plasma.plan.BoundExpr.between(move input, move low, random_expr(mut r, comparable(other), d, columns)?, r.below(2) == 0)?
+        },
+        _ => {
+            let input = random_expr(mut r, comparable(other), d, columns)?
+            let items: Vec<plasma.plan.BoundExpr> = []
+            for _ in 0..1 + r.below(3) { items.push(random_expr(mut r, comparable(other), d, columns)?) }
+            plasma.plan.BoundExpr.in_list(move input, move items, r.below(2) == 0)?
+        },
+    }
+}
+
+priv fn comparable(t: plasma.types.SqlType) -> plasma.types.SqlType {
+    if t is .Boolean { .Integer } else { t.clone() }
+}
+
+// Runs an expression on one row, one node at a time and without any simplification. AND and OR compute
+// both sides, or with `lazy` only the first if that decides.
+priv fn run(e: plasma.plan.BoundExpr, row: [plasma.plan.Literal], lazy: bool) -> plasma.plan.Literal fails { Raise, plasma.types.TypeError } {
+    let args = e.args()
+    match e.op() {
+        .Column(c) => return row[c.index].clone(),
+        .Literal(l) => return l.clone(),
+        .Case { has_operand, has_else } => {
+            let operand = if has_operand { run(args[0], row, lazy)? } else { plasma.plan.Literal.boolean(true) }
+            let at: u64 = if has_operand { 1 } else { 0 }
+            while at + 1 < args.len() {
+                let when = run(args[at], row, lazy)?
+                if same_value(operand, when)? { return run(args[at + 1], row, lazy)? }
+                at += 2
+            }
+            return if has_else { run(args[at], row, lazy)? } else { plasma.plan.Literal.null(e.data_type()) }
+        },
+        _ => {},
+    }
+    let values: Vec<plasma.plan.BoundExpr> = []
+    for arg in args {
+        let v = run(arg, row, lazy)?
+        if lazy && values.is_empty() {
+            if e.op() is .Binary(.And) && is_true(v) == .Some(false) { return v }
+            if e.op() is .Binary(.Or) && is_true(v) == .Some(true) { return v }
+        }
+        values.push(plasma.plan.BoundExpr.literal(move v))
+    }
+    if e.op() is .Binary(.Comparison(c)) && values[0].data_type() is .Boolean { return compare_booleans(c, values[0], values[1]) }
+    let single = with_args(e, move values)?
+    evaluate(single) catch {
+        NotEvaluated.Raised => fail Raise.Raise,
+        NotEvaluated.NoKernel => fail plasma.types.TypeError { message: "the test has no kernel for this" },
+    }
+}
+
+priv fn same_value(a: plasma.plan.Literal, b: plasma.plan.Literal) -> bool fails { Raise, plasma.types.TypeError } {
+    if a.data_type() is .Boolean { return is_true(a).is_some() && is_true(a) == is_true(b) }
+    let equal = compared(.Eq, a, b) catch {
+        NotEvaluated.Raised => fail Raise.Raise,
+        NotEvaluated.NoKernel => fail plasma.types.TypeError { message: "the test has no kernel for this" },
+    }
+    equal == .Some(true)
+}
+
+priv fn compare_booleans(c: plasma.plan.Comparison, a: plasma.plan.BoundExpr, b: plasma.plan.BoundExpr) -> plasma.plan.Literal {
+    let (x, y) = (boolean_literal(a), boolean_literal(b))
+    if c == .IsDistinctFrom { return plasma.plan.Literal.boolean(x != y) }
+    if c == .IsNotDistinctFrom { return plasma.plan.Literal.boolean(x == y) }
+    let (.Some(p), .Some(q)) = (x, y) else { return plasma.plan.Literal.null(.Boolean) }
+    plasma.plan.Literal.boolean(match c {
+        .Eq => p == q,
+        .NotEq => p != q,
+        .Lt => !p && q,
+        .LtEq => !p || q,
+        .Gt => p && !q,
+        _ => p || !q,
+    })
+}
+
+priv fn with_args(e: plasma.plan.BoundExpr, move args: Vec<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let first = taken(mut args, 0)?
+    match e.op() {
+        .Not => plasma.plan.BoundExpr.not(move first)?,
+        .Binary(b) => plasma.plan.BoundExpr.binary(b, move first, taken(mut args, 0)?)?,
+        .IsNull { negated } => plasma.plan.BoundExpr.is_null(move first, negated)?,
+        .InList { negated } => plasma.plan.BoundExpr.in_list(move first, move args, negated)?,
+        .Between { negated } => {
+            let low = taken(mut args, 0)?
+            plasma.plan.BoundExpr.between(move first, move low, taken(mut args, 0)?, negated)?
+        },
+        .Cast { target, or_null } => plasma.plan.BoundExpr.cast(move first, target, or_null)?,
+        _ => fail plasma.types.TypeError { message: "the test cannot run ${e.to_sql()}" },
+    }
+}
+
+// Projects the expression twice, so that the projection never becomes an identity and goes away.
+priv fn simplified_expr(e: plasma.plan.BoundExpr, fields: [plasma.plan.Field]) -> plasma.plan.BoundExpr fails { Error, plasma.types.TypeError } {
+    let p = plasma.plan.Plan.project(plasma.plan.Plan.empty(fields.to_vec()), [e.clone(), e.clone()])?
+    let out = optimize(move p, default_rules(), false)?
+    assert out.unfinished.is_none()
+    let .Project { exprs } = out.plan.op() else { fail Error { message: "the projection went away" } }
+    exprs[0].expr.clone()
+}
+
+priv fn all_columns() -> Vec<plasma.plan.Field> {
+    let fields: Vec<plasma.plan.Field> = []
+    for t in TYPES {
+        for nullable in [false, true] {
+            fields.push(plasma.plan.Field { name: plasma.plan.ColumnName.new("c${fields.len()}"), data_type: t.clone(), nullable })
+        }
+    }
+    fields
+}
+
+priv fn outcome_of(e: plasma.plan.BoundExpr, row: [plasma.plan.Literal], lazy: bool) -> Option<plasma.plan.Literal> fails { plasma.types.TypeError } {
+    try {
+        .Some(run(e, row, lazy)?)
+    } catch {
+        Raise => .None,
+        _ => ?,
+    }
+}
+
+test "simplified expressions give the same values and errors on every row" (seed: u64) {
+    let r = Random { state: seed }
+    let fields = all_columns()
+    let (changed, raised, constant) = (0u64, 0u64, 0u64)
+    for _ in 0..1500 {
+        let depth = 1 + r.below(4)
+        let e = random_expr(mut r, TYPES[r.below(TYPES.len())], depth, true)?
+        let simple = simplified_expr(e, fields)?
+        assert simple.data_type() == e.data_type()
+        assert !simple.nullable() || e.nullable()
+        assert simplified_expr(simple, fields)? == simple
+        if simple != e { changed += 1 }
+        if simple.op() is .Literal(_) { constant += 1 }
+        for _ in 0..6 {
+            let row = [random_literal(mut r, f.data_type, f.nullable)? for f in fields]
+            for lazy in [false, true] {
+                let before = outcome_of(e, row, lazy)?
+                let after = outcome_of(simple, row, lazy)?
+                if before.is_none() { raised += 1 }
+                if before != after {
+                    return std.test.fail_msg("${e.to_sql()} became ${simple.to_sql()}")
+                }
+            }
+        }
+    }
+    assert changed > 300 && raised > 300 && constant > 100
+}

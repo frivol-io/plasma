@@ -1,0 +1,221 @@
+namespace plasma.optimizer
+
+// Why an operation on constants has no result here. `Raised` means the query must raise it, but only if
+// a row gets that far. `NoKernel` means there is nothing to compute it with yet.
+@derive(Copy, Eq, Show)
+priv enum NotEvaluated {
+    Raised,
+    NoKernel,
+}
+
+// The result of an operation whose arguments are all literals, computed by the kernels that run queries.
+priv fn evaluate(e: plasma.plan.BoundExpr) -> plasma.plan.Literal fails { NotEvaluated } {
+    match e.op() {
+        .Not => truth(negated(is_true(constant(e, 0)?), true)),
+        .IsNull { negated } => plasma.plan.Literal.boolean((constant(e, 0)?.value() is .Null) != negated),
+        .Binary(.And) => truth(both(is_true(constant(e, 0)?), is_true(constant(e, 1)?))),
+        .Binary(.Or) => truth(either(is_true(constant(e, 0)?), is_true(constant(e, 1)?))),
+        .Binary(.Comparison(c)) => truth(compared(kernel_comparison(c), constant(e, 0)?, constant(e, 1)?)?),
+        .Binary(.Arithmetic(a)) => computed(kernel_arithmetic(a), constant(e, 0)?, constant(e, 1)?, e.data_type())?,
+        .Between { negated: flip } => {
+            let above = compared(.GtEq, constant(e, 0)?, constant(e, 1)?)?
+            truth(negated(both(above, compared(.LtEq, constant(e, 0)?, constant(e, 2)?)?), flip))
+        },
+        .InList { negated: flip } => {
+            let found: Option<bool> = .Some(false)
+            for i in 1..e.args().len() { found = either(found, compared(.Eq, constant(e, 0)?, constant(e, i)?)?) }
+            truth(negated(found, flip))
+        },
+        .Cast { target, or_null } => cast_literal(constant(e, 0)?, target, or_null)?,
+        _ => fail .NoKernel,
+    }
+}
+
+priv fn constant(e: plasma.plan.BoundExpr, i: u64) -> view plasma.plan.Literal fails { NotEvaluated } {
+    if e.args()[i].op() is .Literal(l) { l } else { fail .NoKernel }
+}
+
+priv fn is_true(l: plasma.plan.Literal) -> Option<bool> {
+    if l.value() is .Boolean(v) { .Some(v) } else { .None }
+}
+
+priv fn truth(v: Option<bool>) -> plasma.plan.Literal {
+    if v is .Some(b) { plasma.plan.Literal.boolean(b) } else { plasma.plan.Literal.null(.Boolean) }
+}
+
+priv fn booleans(v: Option<bool>) -> plasma.columnar.BooleanArray {
+    let b = plasma.columnar.BooleanBuilder.with_capacity(1)
+    b.push_option(v)
+    b.finish()
+}
+
+priv fn both(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    let (x, y) = (booleans(a), booleans(b))
+    plasma.kernels.and(x.view(), y.view()).view().get(0)
+}
+
+priv fn either(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    let (x, y) = (booleans(a), booleans(b))
+    plasma.kernels.or(x.view(), y.view()).view().get(0)
+}
+
+priv fn negated(v: Option<bool>, flip: bool) -> Option<bool> {
+    if !flip { return v }
+    let x = booleans(v)
+    plasma.kernels.not(x.view()).view().get(0)
+}
+
+priv fn kernel_comparison(c: plasma.plan.Comparison) -> plasma.kernels.CmpOp {
+    match c {
+        .Eq => .Eq,
+        .NotEq => .NotEq,
+        .Lt => .Lt,
+        .LtEq => .LtEq,
+        .Gt => .Gt,
+        .GtEq => .GtEq,
+        .IsDistinctFrom => .Distinct,
+        .IsNotDistinctFrom => .NotDistinct,
+    }
+}
+
+priv fn kernel_arithmetic(op: plasma.types.ArithmeticOp) -> plasma.kernels.ArithOp {
+    match op {
+        .Add => .Add,
+        .Sub => .Sub,
+        .Mul => .Mul,
+        .Div => .Div,
+        .Rem => .Rem,
+    }
+}
+
+priv fn compared(op: plasma.kernels.CmpOp, a: plasma.plan.Literal, b: plasma.plan.Literal) -> Option<bool> fails { NotEvaluated } {
+    let out = match (one_row(a)?, one_row(b)?) {
+        (.I8(x), .I8(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.I16(x), .I16(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.I32(x), .I32(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.I64(x), .I64(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.U8(x), .U8(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.U16(x), .U16(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.U32(x), .U32(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.U64(x), .U64(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.F32(x), .F32(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.F64(x), .F64(y)) => plasma.kernels.compare(op, x.view(), y.view()),
+        (.Views(x), .Views(y)) => plasma.kernels.compare_views(op, x, y),
+        _ => fail .NoKernel,
+    }
+    out.view().get(0)
+}
+
+priv fn computed(op: plasma.kernels.ArithOp, a: plasma.plan.Literal, b: plasma.plan.Literal, t: plasma.types.SqlType) -> plasma.plan.Literal fails { NotEvaluated } {
+    if !t.is_numeric() { fail .NoKernel }
+    let to = t.to_arrow()
+    let out: plasma.columnar.Array = try {
+        match (one_row(a)?, one_row(b)?) {
+            (.I8(x), .I8(y)) => .I8(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.I16(x), .I16(y)) => .I16(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.I32(x), .I32(y)) => .I32(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.I64(x), .I64(y)) => .I64(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.U8(x), .U8(y)) => .U8(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.U16(x), .U16(y)) => .U16(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.U32(x), .U32(y)) => .U32(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.U64(x), .U64(y)) => .U64(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.F32(x), .F32(y)) => .F32(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.F64(x), .F64(y)) => .F64(plasma.kernels.arith(op, x.view(), y.view(), move to)?),
+            (.I128(x), .I128(y)) => {
+                let (.Decimal { spec: left }, .Decimal { spec: right }) = (a.data_type(), b.data_type()) else { fail NotEvaluated.NoKernel }
+                .I128(plasma.kernels.decimal_arith(op, x.view(), left, y.view(), right)?)
+            },
+            _ => fail NotEvaluated.NoKernel,
+        }
+    } catch {
+        plasma.kernels.ArithmeticError { .. } => fail .Raised,
+        _ => ?,
+    }
+    first_row(out, t)?
+}
+
+priv fn cast_literal(l: plasma.plan.Literal, target: plasma.types.SqlType, or_null: bool) -> plasma.plan.Literal fails { NotEvaluated } {
+    let from = one_row(l)?
+    let to = target.to_arrow()
+    let out = try {
+        if or_null { plasma.kernels.try_cast(from, to)? } else { plasma.kernels.cast(from, to)? }
+    } catch {
+        plasma.kernels.CastError { .. } => fail .Raised,
+    }
+    first_row(out, target)?
+}
+
+priv fn cell<T: plasma.columnar.Native + Copy>(v: Option<T>, t: plasma.types.SqlType) -> plasma.columnar.PrimitiveArray<T> fails { NotEvaluated } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<T>(1)
+    b.push_option(v)
+    b.finish(t.to_arrow()) catch { plasma.columnar.InvalidArray { .. } => fail .NoKernel }
+}
+
+priv fn one_row(l: plasma.plan.Literal) -> plasma.columnar.Array fails { NotEvaluated } {
+    let t = l.data_type()
+    let bits: Option<u64> = match l.value() {
+        .Exact(v) => .Some(v.lo),
+        .Date(v) => .Some(v.to_u64()),
+        .Time(v) | .Timestamp(v) | .Interval(v) => .Some(v.to_u64()),
+        _ => .None,
+    }
+    match t {
+        .TinyInt => .I8(cell(bits.map { move v => v.to_i8() }, t)?),
+        .SmallInt => .I16(cell(bits.map { move v => v.to_i16() }, t)?),
+        .Integer | .Date => .I32(cell(bits.map { move v => v.to_i32() }, t)?),
+        .Time { unit } if unit == .Second || unit == .Millisecond => .I32(cell(bits.map { move v => v.to_i32() }, t)?),
+        .BigInt | .Time { .. } | .Timestamp { .. } | .Interval { .. } => .I64(cell(bits.map { move v => v.to_i64() }, t)?),
+        .UTinyInt => .U8(cell(bits.map { move v => v.to_u8() }, t)?),
+        .USmallInt => .U16(cell(bits.map { move v => v.to_u16() }, t)?),
+        .UInteger => .U32(cell(bits.map { move v => v.to_u32() }, t)?),
+        .UBigInt => .U64(cell(bits, t)?),
+        .Real => .F32(cell(if l.value() is .Real(v) { Option.Some(v) } else { Option.None }, t)?),
+        .Double => .F64(cell(if l.value() is .Double(v) { Option.Some(v) } else { Option.None }, t)?),
+        .Decimal { .. } => .I128(cell(if l.value() is .Exact(v) { Option.Some(v) } else { Option.None }, t)?),
+        .Boolean => .Boolean(booleans(is_true(l))),
+        .Text | .Unknown | .Bytea => {
+            let b = plasma.columnar.ViewBuilder.with_capacity(1)
+            match l.value() {
+                .Text(v) => b.push(v),
+                .Bytea(v) => b.push(v),
+                _ => b.push_null(),
+            }
+            .Views(b.finish(t.to_arrow()) catch { plasma.columnar.InvalidArray { .. } => fail .NoKernel })
+        },
+    }
+}
+
+priv fn first_row(a: plasma.columnar.Array, t: plasma.types.SqlType) -> plasma.plan.Literal fails { NotEvaluated } {
+    if a.null_count() > 0 { return plasma.plan.Literal.null(t) }
+    let out = try {
+        match a {
+            .Boolean(x) => plasma.plan.Literal.boolean(x.view().get(0) == .Some(true)),
+            .F32(x) => plasma.plan.Literal.real(x.values()[0]),
+            .F64(x) => plasma.plan.Literal.double(x.values()[0]),
+            .I128(x) => plasma.plan.Literal.exact(x.values()[0], t)?,
+            .I8(x) => whole(x.values()[0].to_i64(), t)?,
+            .I16(x) => whole(x.values()[0].to_i64(), t)?,
+            .I32(x) => whole(x.values()[0].to_i64(), t)?,
+            .I64(x) => whole(x.values()[0], t)?,
+            .U8(x) => whole(x.values()[0].to_i64(), t)?,
+            .U16(x) => whole(x.values()[0].to_i64(), t)?,
+            .U32(x) => whole(x.values()[0].to_i64(), t)?,
+            .U64(x) => plasma.plan.Literal.exact(plasma.columnar.Int128 { lo: x.values()[0], hi: 0 }, t)?,
+            .Views(x) if t is .Text => plasma.plan.Literal.text(std.text.from_utf8_slice(x.value(0)) catch { std.Malformed { .. } => fail NotEvaluated.NoKernel }),
+            _ => fail NotEvaluated.NoKernel,
+        }
+    } catch {
+        // A value no literal can hold, such as a timestamp beyond the calendar.
+        plasma.types.TypeError { .. } => fail .NoKernel,
+        _ => ?,
+    }
+    out
+}
+
+priv fn whole(v: i64, t: plasma.types.SqlType) -> plasma.plan.Literal fails { plasma.types.TypeError } {
+    match t {
+        .Date => plasma.plan.Literal.date(v.to_i32()),
+        .Timestamp { unit, timezone } => plasma.plan.Literal.timestamp(v, unit, timezone)?,
+        _ => plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(v), t)?,
+    }
+}
