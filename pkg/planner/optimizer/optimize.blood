@@ -1,0 +1,175 @@
+namespace plasma.optimizer
+
+priv const SPARE_REWRITES: u64 = 1000
+
+priv const REWRITES_PER_NODE: u64 = 100
+
+// How close to the limit a change must be for its rule to be named in `unfinished`.
+priv const LATE_REWRITES: u64 = 64
+
+priv const MAX_ROUNDS: u64 = 10
+
+priv const MAX_STEPS: u64 = 1000
+
+priv const STEP_LEVELS: u64 = 4
+
+priv const WHOLE_LEVELS: u64 = 50
+
+priv const MAX_STEP_BYTES: u64 = 4000
+
+pub struct Error {
+    pub message: str,
+}
+
+/// One change. `before` and `after` show the changed node and a few levels below it, or for a rule on the
+/// whole plan its first 50 levels. Long text is cut.
+@derive(Eq, Show)
+pub struct Step {
+    pub rule: str,
+    pub before: str,
+    pub after: str,
+}
+
+pub struct Trace {
+    pub steps: Vec<Step>,
+    /// Changes made after `steps` was full.
+    pub omitted: u64,
+}
+
+pub struct Optimized {
+    pub plan: plasma.plan.Plan,
+    pub trace: Option<Trace>,
+    /// Set if the rules had not finished when they reached the limit on changes. The plan is still
+    /// correct, but the rules named here probably undo each other.
+    pub unfinished: Option<str>,
+}
+
+priv struct Run {
+    remaining: u64,
+    exhausted: bool,
+    rule: u64,
+    late: Vec<bool>,
+    tracing: bool,
+    trace: Trace,
+}
+
+/// Applies the rules until none of them changes the plan.
+pub fn optimize(move plan: plasma.plan.Plan, rules: [Rule], trace: bool) -> Optimized fails { Error } {
+    let names = column_names(plan)
+    let run = Run { remaining: SPARE_REWRITES, exhausted: false, rule: 0, late: Vec.filled(rules.len(), false), tracing: trace, trace: Trace { steps: [], omitted: 0 } }
+    let result = apply_rules(move plan, rules, mut run) catch {
+        plasma.types.TypeError { message } => fail Error { message: "optimizer rule ${rules[run.rule].name} failed: $message. This is a bug in Plasma; please report it with the query" },
+    }
+    if column_names(result) != names {
+        fail Error { message: "optimizer rules changed the names of the columns the query returns. This is a bug in Plasma; please report it with the query" }
+    }
+    let unfinished: Option<str> = .None
+    if run.exhausted {
+        let late = [rules[i].name.clone() for i in 0..rules.len() if run.late[i]]
+        unfinished = .Some("the optimizer stopped before it finished, because these rules kept changing the plan: ${std.text.join(late, ", ")}")
+    }
+    let Run { trace: steps, .. } = move run
+    Optimized { plan: move result, trace: if trace { .Some(move steps) } else { .None }, unfinished: move unfinished }
+}
+
+priv fn apply_rules(move plan: plasma.plan.Plan, rules: [Rule], mut run: Run) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let current = move plan
+    if rules.is_empty() { return current }
+    for round in 0..MAX_ROUNDS {
+        let settled = plasma.plan.settle(move current, round == 0) { move p, first => visit_plan(move p, first, rules, mut run)? }?
+        current = settled.into_node()
+        if run.exhausted { return current }
+        let changed: Vec<bool> = Vec.filled(rules.len(), false)
+        for i in 0..rules.len() {
+            let .Whole(apply) = rules[i].apply else { continue }
+            run.rule = i
+            let before = if run.tracing { current.outline(WHOLE_LEVELS) } else { "" }
+            let types = current.schema().types()
+            let result = apply(move current)?
+            changed[i] = result.is_changed()
+            current = result.into_node()
+            if !changed[i] { continue }
+            if current.schema().types() != types {
+                fail plasma.types.TypeError { message: "it changed the number or types of the columns the plan returns" }
+            }
+            if run.tracing { add_step(mut run, rules[i].name, before, current.outline(WHOLE_LEVELS)) }
+        }
+        if !changed.contains(true) { return current }
+        run.late = move changed
+    }
+    run.exhausted = true
+    current
+}
+
+priv fn visit_plan(move p: plasma.plan.Plan, first: bool, rules: [Rule], mut run: Run) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    if first { allow_more(mut run) }
+    let rewritten = p.rewrite_exprs { move e =>
+        plasma.plan.settle(move e, first) { move n, first_visit => visit_expr(move n, first_visit, rules, mut run)? }?
+    }?
+    let changed = rewritten.is_changed()
+    let node = rewritten.into_node()
+    let before = if run.tracing { node.outline(STEP_LEVELS) } else { "" }
+    for i in 0..rules.len() {
+        let .Node(apply) = rules[i].apply else { continue }
+        if run.exhausted { break }
+        run.rule = i
+        let result = apply(move node)?
+        if result.is_changed() {
+            note_change(mut run)
+            node = result.into_node()
+            if run.tracing { add_step(mut run, rules[i].name, before, node.outline(STEP_LEVELS)) }
+            return .Changed(move node)
+        }
+        node = result.into_node()
+    }
+    if changed { .Changed(move node) } else { .Unchanged(move node) }
+}
+
+priv fn visit_expr(move e: plasma.plan.BoundExpr, first: bool, rules: [Rule], mut run: Run) -> plasma.plan.Rewrite<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    if first { allow_more(mut run) }
+    let node = move e
+    let before = if run.tracing { node.outline(STEP_LEVELS) } else { "" }
+    for i in 0..rules.len() {
+        let .Expr(apply) = rules[i].apply else { continue }
+        if run.exhausted { break }
+        run.rule = i
+        let result = apply(move node)?
+        if result.is_changed() {
+            note_change(mut run)
+            node = result.into_node()
+            if run.tracing { add_step(mut run, rules[i].name, before, node.outline(STEP_LEVELS)) }
+            return .Changed(move node)
+        }
+        node = result.into_node()
+    }
+    .Unchanged(move node)
+}
+
+priv fn allow_more(mut run: Run) {
+    if run.exhausted { return }
+    if run.remaining < LATE_REWRITES { run.late = Vec.filled(run.late.len(), false) }
+    run.remaining += REWRITES_PER_NODE
+}
+
+priv fn note_change(mut run: Run) {
+    run.remaining -= 1
+    if run.remaining < LATE_REWRITES { run.late[run.rule] = true }
+    if run.remaining == 0 { run.exhausted = true }
+}
+
+priv fn add_step(mut run: Run, rule: str, before: str, after: str) {
+    if run.trace.steps.len() < MAX_STEPS {
+        run.trace.steps.push(Step { rule: rule.clone(), before: shortened(before), after: shortened(after) })
+    } else {
+        run.trace.omitted += 1
+    }
+}
+
+priv fn shortened(text: str) -> str {
+    if text.len() <= MAX_STEP_BYTES { return text.clone() }
+    "${text[0..text.floor_char_boundary(MAX_STEP_BYTES)]}..."
+}
+
+priv fn column_names(p: plasma.plan.Plan) -> Vec<plasma.plan.ColumnName> {
+    [f.name.clone() for f in p.schema().fields]
+}
