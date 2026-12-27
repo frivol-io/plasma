@@ -32,6 +32,7 @@ pkg/
 └── libs/            generic Blood libraries, no Plasma dependencies
     ├── thrift/      thrift               Thrift compact protocol (Parquet metadata)
     ├── avro/        avro                 Avro container files (Iceberg manifests)
+    ├── golden/      golden               compares test output with the files in tests/golden/
     └── objstore/    objstore             local, S3, GCS, Azure and HTTP storage
 ```
 

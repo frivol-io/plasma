@@ -27,6 +27,12 @@ test *args:
     blood test {{args}}
 
 [group('check')]
+[doc('Rewrite the golden files that the Blood tests compare with, then list the changes to review')]
+golden-update *args:
+    UPDATE_GOLDEN=1 blood test {{args}}
+    git status --short tests/golden
+
+[group('check')]
 [doc('Python tests, sqllogictest files and doctests')]
 py-test:
     prek run pytest --all-files --stage pre-push
