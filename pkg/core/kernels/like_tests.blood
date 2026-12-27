@@ -1,0 +1,179 @@
+namespace plasma.kernels
+
+priv fn like_one(text: str, pattern: str, options: LikeOptions) -> str {
+    let p = LikePattern.new(std.bytes.of_str(pattern), options) catch { StringError { message } => return message }
+    let folded: Vec<u8> = []
+    let hit = matches_row(p, std.bytes.of_str(text), mut folded) catch { StringError { .. } => return "error" }
+    if hit { "yes" } else { "no" }
+}
+
+test "LIKE matches whole strings and counts characters" {
+    // Every expected value is from PostgreSQL 16.
+    for (text, pattern, want) in [
+        ("abc", "abc", "yes"), ("abc", "ab", "no"), ("abc", "a%", "yes"), ("abc", "%c", "yes"), ("abc", "%b%", "yes"),
+        ("abc", "_b_", "yes"), ("abc", "_", "no"), ("", "", "yes"), ("", "%", "yes"), ("", "_", "no"), ("a", "", "no"),
+        ("é", "_", "yes"), ("日本語", "日_語", "yes"), ("日本語", "%_語", "yes"), ("日本語", "____", "no"), ("😀", "%_%", "yes"),
+        ("abab", "%ab", "yes"), ("aab", "a%ab", "yes"), ("ab", "ab%ab", "no"), ("abcabd", "%ab_%d", "yes"), ("a\nb", "a_b", "yes"),
+        ("100%", "100\\%", "yes"), ("100x", "100\\%", "no"), ("a_b", "a\\_b", "yes"), ("a\\b", "a\\\\b", "yes"), ("ab", "\\a\\b", "yes"),
+        ("aXbXc", "a%b%c", "yes"), ("aaa", "%a_a", "yes"), ("aa", "%a_a", "no"), ("xaxxb", "%a_b%", "no"), ("xaxaxb", "%a_b%", "yes"),
+    ] {
+        assert like_one(text, pattern, LikeOptions {}) == want
+    }
+}
+
+test "the escape character can be changed or turned off" {
+    for (text, pattern, escape, want) in [
+        ("a%", "a#%", "#", "yes"), ("ab", "a#%", "#", "no"), ("a\\b", "a\\b", "#", "yes"), ("a#", "a##", "#", "yes"),
+        ("a\\b", "a\\%", "", "yes"), ("a%", "a%%", "%", "yes"), ("ab", "a%%", "%", "no"), ("a_", "a__", "_", "yes"),
+        ("a%", "aé%", "é", "yes"), ("aéb", "aé%", "é", "no"),
+    ] {
+        assert like_one(text, pattern, LikeOptions { escape: escape.clone() }) == want
+    }
+    assert like_one("a", "a", LikeOptions { escape: "##" }) == "invalid LIKE escape `##`; it must be empty or one character"
+}
+
+test "a trailing escape is an error only for strings that reach it" {
+    // PostgreSQL 16 raises `LIKE pattern must not end with escape character` for the same rows.
+    for (text, pattern, want) in [
+        ("abc", "ab\\", "error"), ("xbc", "ab\\", "no"), ("ab", "ab\\", "no"), ("", "\\", "no"), ("a", "\\", "error"),
+        ("", "%\\", "no"), ("a", "%\\", "error"), ("a", "a%\\", "no"), ("a", "%_\\", "error"), ("a", "_%\\", "no"),
+        ("xab", "%ab\\", "no"), ("xabx", "%ab\\", "error"),
+    ] {
+        assert like_one(text, pattern, LikeOptions {}) == want
+    }
+    assert like_one("ab", "ab\\", LikeOptions { escape: "" }) == "no"
+}
+
+test "ILIKE compares lowercase forms" {
+    let options = LikeOptions { ignore_case: true }
+    for (text, pattern, want) in [
+        ("ABC", "a%", "yes"), ("straße", "STRA_E", "yes"), ("ÉCOLE", "é%E", "yes"), ("ΑΣ", "ας", "no"), ("STRASSE", "straße", "no"),
+        ("K", "\u{212a}", "yes"), ("a%B", "A\\%b", "yes"),
+    ] {
+        assert like_one(text, pattern, options) == want
+    }
+    assert like_one("aX", "xA", LikeOptions { escape: "x", ignore_case: true }) == "no"
+    assert like_one("a", "XA", LikeOptions { escape: "X", ignore_case: true }) == "yes"
+}
+
+priv fn bools_shown(a: plasma.columnar.BooleanArray) -> str {
+    let out = ""
+    for i in 0..a.len() {
+        out.push(if a.view().get(i) is .Some(v) { "$v " } else { "null " })
+    }
+    out
+}
+
+test "LIKE over columns" {
+    for a in string_columns([.Some("customer number 1"), .None, .Some("x"), .Some("x"), .Some("x")])? {
+        assert bools_shown(like_scalar(a, LikePattern.new(b"%number%", LikeOptions {})?)?) == "true null false false false "
+        for patterns in string_columns([.Some("cust%"), .Some("%"), .None, .Some("_"), .Some("y")])? {
+            assert bools_shown(like(a, patterns, LikeOptions {})?) == "true null null true false "
+        }
+    }
+    let column = string_columns([.Some("b"), .Some("abc")])?
+    assert (try like_scalar(column[0], LikePattern.new(b"ab\\", LikeOptions {})?)) is .Err(e) && e.message.contains("must not end with the escape character")
+}
+
+test "LIKE refuses columns that are not strings and patterns that are not UTF-8" {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(1)
+    b.push(b"a")?
+    let binary: plasma.columnar.Array = .Offsets32(b.finish(.Binary)?)
+    let texts = string_columns([.Some("a")])?
+    assert (try like(texts[0], binary, LikeOptions {})) is .Err(e) && e.message.contains("not DataType.Binary")
+    assert (try like(binary, texts[0], LikeOptions {})) is .Err(e) && e.message.contains("not DataType.Binary")
+    assert (try LikePattern.new(b"\xff", LikeOptions {})) is .Err(e) && e.message.contains("not valid UTF-8")
+    let empty = string_columns([])?
+    assert like_scalar(empty[0], LikePattern.new(b"%", LikeOptions {})?)?.len() == 0
+}
+
+/// Plain dynamic programming over characters, where `\` is the escape.
+priv fn reference_like(text: str, pattern: str) -> bool {
+    let t = [c for c in text.chars()]
+    let row: Vec<bool> = [true]
+    for _ in t {
+        row.push(false)
+    }
+    let escaped = false
+    for c in pattern.chars() {
+        if c == '\\' && !escaped {
+            escaped = true
+            continue
+        }
+        let next: Vec<bool> = [!escaped && c == '%' && row[0]]
+        for i in 0..t.len() {
+            next.push(if !escaped && c == '%' { row[i + 1] || next[i] } else { row[i] && (!escaped && c == '_' || c == t[i]) })
+        }
+        row = move next
+        escaped = false
+    }
+    row[t.len()]
+}
+
+priv fn pick(mut state: u64, n: u64) -> u64 {
+    state += 1
+    std.hash.mix64(state) % n
+}
+
+test "random patterns agree with a simple matcher" {
+    let state: u64 = 1
+    let yes: u64 = 0
+    for _ in 0..20_000u64 {
+        let text = ""
+        for _ in 0..pick(mut state, 14) {
+            text.push(["a", "b", "é", "日"][pick(mut state, 4)])
+        }
+        let pattern = ""
+        for _ in 0..pick(mut state, 9) {
+            pattern.push(["a", "b", "é", "日", "%", "%", "_", "\\%"][pick(mut state, 8)])
+        }
+        let want = reference_like(text, pattern)
+        if want { yes += 1 }
+        assert like_one(text, pattern, LikeOptions {}) == if want { "yes" } else { "no" }
+    }
+    assert yes > 1_000
+}
+
+test "patterns made to backtrack stay fast" {
+    let text = "a".repeat(1_000_000)
+    for pattern in ["%a%a%a%b", "${"%a".repeat(500)}%b", "${"%_a".repeat(200)}%b%", "%${"a".repeat(5_000)}b%", "%a${"_".repeat(1_000)}b%"] {
+        assert like_one(text, pattern, LikeOptions {}) == "no"
+    }
+}
+
+priv fn bench_like(mut b: std.perf.Bencher, ascii: bool, pattern: str, ignore_case: bool) -> u64 {
+    let p = LikePattern.new(std.bytes.of_str(pattern), LikeOptions { ignore_case }) catch { StringError { .. } => return 0 }
+    bench_text(mut b, ascii) { a => (like_scalar(a, p) catch { StringError { .. } => return 0 }).view().values.count_set() }
+}
+
+pub fn bench_like_exact(mut b: std.perf.Bencher) -> u64 {
+    bench_like(mut b, true, "Customer number 17 of Amsterdam", false)
+}
+
+pub fn bench_like_prefix(mut b: std.perf.Bencher) -> u64 {
+    bench_like(mut b, true, "Customer number 1%", false)
+}
+
+pub fn bench_like_suffix(mut b: std.perf.Bencher) -> u64 {
+    bench_like(mut b, true, "%7 of Amsterdam", false)
+}
+
+pub fn bench_like_contains(mut b: std.perf.Bencher) -> u64 {
+    bench_like(mut b, true, "%17%", false)
+}
+
+pub fn bench_like_general(mut b: std.perf.Bencher) -> u64 {
+    bench_like(mut b, true, "%num%1_7%dam", false)
+}
+
+pub fn bench_like_general_utf8(mut b: std.perf.Bencher) -> u64 {
+    bench_like(mut b, false, "%num%1_7%und", false)
+}
+
+pub fn bench_ilike_contains(mut b: std.perf.Bencher) -> u64 {
+    bench_like(mut b, true, "%NUMBER 17%", true)
+}
+
+pub fn bench_ilike_contains_utf8(mut b: std.perf.Bencher) -> u64 {
+    bench_like(mut b, false, "%NUMÉRO 17%", true)
+}

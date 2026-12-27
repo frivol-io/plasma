@@ -23,9 +23,29 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
 - `trim` treats `chars` as a set, in any order: `trim(BOTH 'xy' FROM 'xyxabyx')` is `'ab'`. Without
   `chars` it removes spaces only, not tabs or line ends.
 
+## LIKE and ILIKE
+
+`s LIKE pattern` is true when the pattern matches the whole string. `%` stands for any number of
+characters, `_` for exactly one, and any other character for itself. `ILIKE` compares `lower(s)` with the
+pattern in lowercase.
+
+A backslash before a character takes away its special meaning. `ESCAPE` chooses another character, and
+`ESCAPE ''` turns escapes off:
+
+| Expression | Result |
+|---|---|
+| `'100%' LIKE '100\%'` | true |
+| `'100%' LIKE '100#%' ESCAPE '#'` | true |
+| `'a\b' LIKE 'a\%' ESCAPE ''` | true |
+| `'日本語' LIKE '日_語'` | true |
+
+A pattern that ends in its escape character is an error, but only for a string that matches everything
+before it and has characters left. `'abc' LIKE 'ab\'` fails and `'xyz' LIKE 'ab\'` is false, as in
+PostgreSQL.
+
 ## Letter case
 
-`lower` and `upper` use Unicode's simple mapping, which replaces one character by one character
+`lower`, `upper` and `ILIKE` use Unicode's simple mapping, which replaces one character by one character
 and does not depend on the language or the neighbouring letters. PostgreSQL does the same with a locale of
 the C library. Its ICU locales use the full mapping, so these results differ:
 
