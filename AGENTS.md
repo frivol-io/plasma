@@ -23,19 +23,27 @@ sh install.sh --version "$(sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Every task also has a [`just`](https://github.com/casey/just) recipe: run `just` to list them,
-`just setup` to install the toolchain and Python dependencies, and `just ci` before pushing.
+All checks and tests are hooks in `.pre-commit-config.yaml`, run by
+[prek](https://github.com/j178/prek). CI runs the same hooks, so add a new check there, not in a
+workflow. You need Blood, [uv](https://docs.astral.sh/uv/) and prek (`uv tool install prek`) on
+your `PATH`. Python tools are declared in the root `pyproject.toml` dependency groups, locked in
+`uv.lock`, and run with `uv run`; never call `python` or `pip` directly.
+Every task also has a [`just`](https://github.com/casey/just) recipe: run `just` to list them.
+`just setup` installs the toolchain, the Python environment and the git hooks.
 
 | Task | Command |
 |---|---|
-| Everything fast CI runs | `just ci` |
+| Install the git hooks | `prek install` |
+| Fast checks (`pre-commit` stage: hygiene, `blood check`, `blood lint`) | `prek run --all-files` |
+| Full tests (`pre-push` stage: Blood, C library, pytest, docs) | `prek run --all-files --stage pre-push` |
+| Everything CI runs | `just ci` |
 | Inner loop (fast, checks what the tests reach) | `blood test` |
 | Test one package | `blood test pkg/core/columnar` |
 | Finish gate before every commit | `blood check && blood lint && blood test` |
 | Benchmarks | `blood bench` (compare: `blood bench --save base` then `--compare base`) |
 | Build the C library | `blood build plasma.capi --emit cdylib --emit-header build/plasma.h -o build/libplasma.dylib` (`.so` on Linux) |
-| Python tests | `python -m pytest` |
-| Docs | `python -m sphinx -W --keep-going docs docs/_build/html` |
+| Python tests | `uv run pytest` |
+| Docs | `prek run docs doctest --all-files --stage pre-push` |
 | Blood language help | `blood guide`, `blood guide std`, `blood guide list` |
 
 ## Repository map
@@ -122,17 +130,19 @@ Reviewers ask for comments like these to be removed.
 
 ## Tests
 
-| Layer | Where | Runs in |
+| Layer | Where | prek hook |
 |---|---|---|
-| Unit (Blood) | next to the code in `pkg/**` | `ci-fast` |
-| SQL conformance | `tests/sqllogictest/**/*.test` | `ci-fast` (format), `ci-full` (execution) |
-| Golden files | `tests/golden/` | `ci-full` |
-| Python | `python/tests/` | `ci-fast` |
-| Benchmarks | `bench/`, `bench_*` functions | `ci:bench` label |
+| Unit (Blood) | next to the code in `pkg/**` | `blood-test` |
+| C API | `pkg/bindings/capi`, `scripts/capi_smoke.py` | `capi` |
+| SQL conformance | `tests/sqllogictest/**/*.test` | `pytest` |
+| Python | `python/tests/` | `pytest` |
+| Benchmarks | `bench/`, `bench_*` functions | none; `ci:bench` label |
 
-Heavy CI (`ci-full`, benchmarks) runs on `main` and when a maintainer adds the `ci:full` or
-`ci:bench` label to a PR. A benchmark regression above 5% blocks merging unless a maintainer adds
-`perf:accepted` with a reason.
+Every pull request runs one CI job per platform (Linux x86_64, Linux arm64, macOS arm64) that runs
+the `commit-msg` hooks on each commit, then `prek run --all-files` for the `pre-commit` and
+`pre-push` stages. Benchmarks run only when a
+maintainer adds the `ci:bench` label. A benchmark regression above 5% blocks merging unless a
+maintainer adds `perf:accepted` with a reason.
 
 ## Blood toolchain
 

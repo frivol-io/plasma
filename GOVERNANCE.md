@@ -5,8 +5,8 @@ Plasma is maintained by a small group of maintainers under the `frivol-io` GitHu
 ## Roles
 
 - **Contributors**: anyone who opens an issue, reviews, or submits a pull request.
-- **Maintainers**: can review and merge pull requests, triage issues, and run gated CI
-  (`ci:full`, `ci:bench`). Maintainers are listed in [`.github/CODEOWNERS`](.github/CODEOWNERS).
+- **Maintainers**: can review and merge pull requests, triage issues, and run gated benchmarks
+  (`ci:bench`). Maintainers are listed in [`.github/CODEOWNERS`](.github/CODEOWNERS).
 
 ## Decisions
 

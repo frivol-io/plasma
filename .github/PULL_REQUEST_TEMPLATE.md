@@ -11,7 +11,7 @@ Closes #
 - [ ] Docs updated (guide or reference, doctested examples; `docs/internals/design.md` for design changes)
 - [ ] Changed lines are at least 90% covered by tests
 - [ ] Commits follow Conventional Commits, are signed off (DCO), and contain no AI attribution
-- [ ] `blood check && blood lint && blood test`, `python -m pytest` and the docs build pass locally
+- [ ] `just ci` passes locally
 - [ ] Performance-sensitive change: `blood bench --compare` numbers below, or not applicable
 
 ## Notes for reviewers

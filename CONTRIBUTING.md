@@ -14,9 +14,11 @@ a change needs before it can be merged. [`AGENTS.md`](https://github.com/frivol-
 ## Make a change
 
 1. Fork the repository (or branch, if you are a maintainer) from `main`.
-2. Install the pinned Blood toolchain and run the tests (see [`AGENTS.md`](https://github.com/frivol-io/plasma/blob/main/AGENTS.md#commands)).
+2. Install the pinned Blood toolchain, [uv](https://docs.astral.sh/uv/) and
+   [prek](https://github.com/j178/prek) (`uv tool install prek`), then run `just setup` (see [`AGENTS.md`](https://github.com/frivol-io/plasma/blob/main/AGENTS.md#commands)).
+   The hooks check each commit message, run the fast checks on commit and the full tests on push.
 3. Make the change with its tests and docs (see the Definition of Done below).
-4. Run `blood check && blood lint && blood test`, the Python tests, and the docs build.
+4. Run `just ci`, or `prek run --all-files` and `prek run --all-files --stage pre-push`.
 5. Open a pull request using the template and link the issue (`Closes #123`).
 6. To update your branch, **rebase** onto `main`. Do not merge `main` into it.
 
@@ -69,17 +71,23 @@ it under the project's license. Sign off every commit with `git commit -s`, whic
 Signed-off-by: Your Name <your.email@example.com>
 ```
 
-The name and email must match the commit author. CI checks every commit. To fix a missing
+The name and email must match the commit author. The `commit-msg` hook and CI check every commit. To fix a missing
 sign-off on your last commits: `git rebase --signoff main` and force-push your branch.
 
 ## CI
 
-- **Fast checks** (commit messages, DCO, Blood check/lint/test, Python tests, docs build) run
-  automatically on pull requests. First-time contributors' runs need a maintainer's approval.
-- **Full CI** (all tier-1 platforms, integration tests) runs when a maintainer adds the `ci:full`
-  label, and on every push to `main`.
-- **Benchmarks** run when a maintainer adds `ci:bench`. Regressions above 5% block merging unless
-  a maintainer adds `perf:accepted` with a reason.
+CI runs the hooks from `.pre-commit-config.yaml`, the same ones `prek install` sets up locally.
+Every pull request runs one `ci` job on Linux x86_64, Linux arm64 and macOS arm64, with a step
+per stage:
+
+- **commit-msg** (Linux x86_64 only): each commit is checked for Conventional Commits, DCO
+  sign-off, AI attribution and merge commits.
+- **pre-commit**: file hygiene, `blood check` and `blood lint`.
+- **pre-push**: Blood tests, the C library smoke test, pytest and the docs.
+
+First-time contributors' runs need a maintainer's approval. **Benchmarks** run when a maintainer
+adds `ci:bench`. Regressions above 5% block merging unless a maintainer adds `perf:accepted` with
+a reason.
 
 ## Reporting bugs and security issues
 
