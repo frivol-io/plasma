@@ -1,15 +1,13 @@
 import ctypes
 import datetime
-import pathlib
 import resource
-import shutil
-import subprocess
 import sys
 
 import pyarrow as pa
 import pytest
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+from plasma import _native
+
 SCHEMA_SLOTS = 9
 ARRAY_SLOTS = 10
 RELEASE_SCHEMA_SLOT = 7
@@ -18,20 +16,8 @@ RELEASE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 
 
 @pytest.fixture(scope="session")
-def lib(tmp_path_factory):
-    if shutil.which("blood") is None:
-        pytest.skip("the blood toolchain is not on PATH")
-    suffix = "dylib" if sys.platform == "darwin" else "so"
-    out = tmp_path_factory.mktemp("capi") / f"libplasma.{suffix}"
-    subprocess.run(
-        ["blood", "build", "plasma.capi", "--emit", "cdylib", "-o", str(out)],
-        cwd=ROOT,
-        check=True,
-    )
-    library = ctypes.CDLL(str(out))
-    library.plasma_arrow_roundtrip.restype = ctypes.c_uint64
-    library.plasma_arrow_roundtrip.argtypes = [ctypes.c_uint64] * 6 + [ctypes.c_void_p, ctypes.c_size_t]
-    return library
+def lib():
+    return _native.library()
 
 
 def address(fn):
