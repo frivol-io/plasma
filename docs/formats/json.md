@@ -1,0 +1,44 @@
+# JSON
+
+:::{note}
+Status: `pkg/formats/json` reads NDJSON (one JSON object per line) into record batches with schema
+inference from a sample. Nested objects and arrays are currently read as raw JSON text; Struct and
+List columns arrive in a follow-up. There is no Python or SQL API yet.
+:::
+
+## Reading NDJSON
+
+```text
+let r = plasma.formats.json.Reader.new("events.ndjson", data, plasma.formats.json.ReadOptions {})?
+while r.next_batch()? is .Some(batch) {
+    ...
+}
+```
+
+`Reader.new` infers the schema from up to `sample_rows` lines (default 100). Each line must be a
+single JSON object; anything else is an error naming the file and line.
+
+| `ReadOptions` | Default | Meaning |
+|---|---|---|
+| `sample_rows` | 100 | Lines sampled for schema inference |
+| `batch_rows` | 2048 | Most rows in one batch |
+
+## Type inference
+
+| JSON | Arrow |
+|---|---|
+| `true` / `false` | Boolean |
+| integer that fits in 64 bits | Int64 |
+| number with fraction or exponent, or integer overflowing 64 bits | Float64 |
+| string | Utf8 |
+| `null` | null in any column |
+| object, array | Utf8 (raw JSON text; Struct and List come later) |
+
+When a column sees mixed types across the sample, the type widens: int + float becomes Float64,
+and any other conflict becomes Utf8. A field missing from a line reads as null.
+
+## Damaged lines
+
+A line that is not valid JSON, is not an object, or has trailing bytes after the value gives an
+error with the file name and line number. After an error, every later call to `next_batch()` fails
+too.

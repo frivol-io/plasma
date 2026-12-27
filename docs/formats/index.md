@@ -8,7 +8,7 @@ Status: design only, except for the formats with a page of their own below.
 |---|---|---|
 | CSV | [Blood API only](csv.md) | [Blood API only](csv.md#writing) |
 | Parquet | [flat columns, Blood API only](parquet.md) | [flat columns, Blood API only](parquet.md#writing-a-file) |
-| JSON / NDJSON | planned (M4) | planned (M4) |
+| JSON / NDJSON | [NDJSON read, Blood API only](json.md) | planned (M4) |
 | Delta Lake | planned (M7) | planned (M7) |
 | Apache Iceberg | planned (M8) | planned (M8) |
 
@@ -23,4 +23,5 @@ Status: design only, except for the formats with a page of their own below.
 parquet
 storage
 csv
+json
 ```
