@@ -1,7 +1,7 @@
 # SQL reference
 
 :::{note}
-Status: design only. See [the design notes](../internals/design.md#sql-dialect).
+Status: only the [lexer](lexical-structure.md) is implemented. See [the design notes](../internals/design.md#sql-dialect).
 :::
 
 Plasma implements the SQL:2016 query language. Where the standard leaves behaviour open, Plasma
@@ -13,4 +13,5 @@ the differences from PostgreSQL, each with tested examples.
 
 cast
 data-types
+lexical-structure
 ```
