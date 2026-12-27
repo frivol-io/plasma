@@ -1,0 +1,536 @@
+namespace objstore
+
+priv fn keys(objects: [ObjectMeta]) -> str {
+    let out = ""
+    for o in objects {
+        if !out.is_empty() { out.push(" ") }
+        out.push(o.key)
+    }
+    out
+}
+
+priv fn put_empty(names: [str]) needs { ObjectStore } fails { Error } {
+    for name in names {
+        ObjectStore.put(name, b"", .Overwrite)?
+    }
+}
+
+priv fn put_error(key: str) -> Option<Error> needs { ObjectStore } {
+    (try ObjectStore.put(key, b"x", .Overwrite)).err()
+}
+
+priv fn staged_files(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = 0u64
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with(".objstore-") { n += 1 }
+    }
+    n
+}
+
+test "objects round-trip" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            ObjectStore.put("a/b/data.bin", b"\x00\x01hello\xff", .Overwrite)?
+            assert ObjectStore.get("a/b/data.bin", 100)? == b"\x00\x01hello\xff"
+            assert std.sys.Fs.read(t.join("a/b/data.bin")?)? == b"\x00\x01hello\xff"
+            let meta = ObjectStore.head("a/b/data.bin")?
+            assert meta.key == "a/b/data.bin"
+            assert meta.size == 8
+            assert meta.modified == .Some(std.sys.Fs.stat(t.join("a/b/data.bin")?)?.modified)
+            ObjectStore.put("empty", b"", .Create)?
+            assert ObjectStore.get("empty", 0)?.is_empty()
+            assert ObjectStore.head("empty")?.size == 0
+            assert staged_files(t.path())? == 0
+            assert staged_files(t.join("a/b")?)? == 0
+        }
+    }
+}
+
+test "files written by other programs are readable" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.write(t.join("naïve file.txt")?, std.bytes.of_str("abc"))?
+        provide { Local(LocalRoot.open(t.path())?) } {
+            assert ObjectStore.get("naïve file.txt", 3)? == b"abc"
+            assert keys(list_all("")?) == "naïve file.txt"
+        }
+    }
+}
+
+test "ranges are checked against the object size" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            ObjectStore.put("k", b"0123456789", .Overwrite)?
+            assert ObjectStore.get_range("k", 0, 10)? == b"0123456789"
+            assert ObjectStore.get_range("k", 3, 4)? == b"3456"
+            assert ObjectStore.get_range("k", 9, 1)? == b"9"
+            assert ObjectStore.get_range("k", 10, 0)?.is_empty()
+            for bad in [(10u64, 1u64), (11, 0), (5, 6), (std.u64.MAX, 1), (1, std.u64.MAX), (std.u64.MAX, std.u64.MAX)] {
+                assert (try ObjectStore.get_range("k", bad.0, bad.1)).err()
+                    == .Some(.InvalidRange { key: "k", offset: bad.0, len: bad.1, size: 10 })
+            }
+            assert (try ObjectStore.get("k", 9)).err() == .Some(.TooLarge { key: "k", size: 10, limit: 9 })
+        }
+    }
+}
+
+test "missing objects are reported by key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            ObjectStore.put("dir/file", b"x", .Overwrite)?
+            for key in ["nope", "no/such/dir", "dir", "dir/file/below"] {
+                let want: Option<Error> = .Some(.NotFound { key: key.clone() })
+                assert (try ObjectStore.get(key, 10)).err() == want
+                assert (try ObjectStore.get_range(key, 0, 0)).err() == want
+                assert (try ObjectStore.head(key)).err() == want
+            }
+            let shown = "${Error.NotFound { key: "nope" }}"
+            assert shown.contains("`nope` does not exist")
+        }
+    }
+}
+
+test "create mode never replaces an object" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            ObjectStore.put("d/k", b"first", .Create)?
+            assert (try ObjectStore.put("d/k", b"second", .Create)).err() == .Some(.AlreadyExists { key: "d/k" })
+            assert ObjectStore.get("d/k", 100)? == b"first"
+            ObjectStore.put("d/k", b"third", .Overwrite)?
+            assert ObjectStore.get("d/k", 100)? == b"third"
+            assert staged_files(t.join("d")?)? == 0
+        }
+    }
+}
+
+test "publishing in create mode loses a race cleanly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        let root = LocalRoot.open(t.path())?
+        std.sys.Fs.write(t.join("staged")?, std.bytes.of_str("late"))?
+        std.sys.Fs.write(t.join("k")?, std.bytes.of_str("early"))?
+        assert (try publish(root.path(), t.join("staged")?, "k", .Create)).err() == .Some(.AlreadyExists { key: "k" })
+        assert std.sys.Fs.read_text(t.join("k")?)? == "early"
+    }
+}
+
+test "a reader that has an object open keeps the old bytes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            ObjectStore.put("k", b"old contents", .Overwrite)?
+            let fd = open_object(t.path(), "k")?
+            defer std.sys.Fs.close_quiet(move fd)
+            ObjectStore.put("k", b"new", .Overwrite)?
+            assert read_span(fd, "k", 0, 12)? == b"old contents"
+            assert ObjectStore.get("k", 100)? == b"new"
+        }
+    }
+}
+
+test "a file truncated while it is read is an error" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.write(t.join("k")?, std.bytes.of_str("0123456789"))?
+        let fd = std.sys.Fs.open(t.join("k")?, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert open_size(fd, "k")? == 10
+        std.sys.Fs.truncate(fd, 4)?
+        let e = (try read_span(fd, "k", 2, 8)).err()
+        assert e is .Some(.Failed { .. })
+        let .Some(shown) = e else { return }
+        assert "$shown".contains("shrank to 4 bytes")
+    }
+}
+
+test "overwriting keeps the permission bits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(t.join("k")?), .CreateNew, 384)?
+        std.sys.Fs.close(move fd)?
+        provide { Local(LocalRoot.open(t.path())?) } {
+            ObjectStore.put("k", b"secret", .Overwrite)?
+            assert std.sys.Fs.stat(t.join("k")?)?.mode & 511 == 384
+        }
+    }
+}
+
+test "deleting is idempotent and only removes objects" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.make_dir_all(t.join("empty")?)?
+        provide { Local(LocalRoot.open(t.path())?) } {
+            put_empty(["a", "b"])?
+            ObjectStore.delete("a")?
+            ObjectStore.delete("a")?
+            ObjectStore.delete("no/such")?
+            ObjectStore.delete("empty")?
+            assert std.sys.Fs.exists(t.join("empty")?)?
+            assert keys(list_all("")?) == "b"
+        }
+    }
+}
+
+test "keys cannot leave the store root" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.make_dir_all(t.join("root/sub")?)?
+        std.sys.Fs.write(t.join("secret")?, std.bytes.of_str("secret"))?
+        provide { Local(LocalRoot.open(t.join("root")?)?) } {
+            let outside = t.join("secret")?
+            for key in [
+                "../secret", "sub/../../secret", "sub/..", "..", ".", "./a", "a/./b", "", "/", "a/", "a//b",
+                "nul\0byte", ".objstore-put-1-1", "a/.OBJSTORE-x/b", outside,
+            ] {
+                assert (try ObjectStore.get(key, 100)) is .Err(.InvalidKey { .. })
+                assert (try ObjectStore.get_range(key, 0, 1)) is .Err(.InvalidKey { .. })
+                assert (try ObjectStore.head(key)) is .Err(.InvalidKey { .. })
+                assert put_error(key) is .Some(.InvalidKey { .. })
+                assert (try ObjectStore.delete(key)) is .Err(.InvalidKey { .. })
+                assert (try ObjectStore.create_multipart(key)) is .Err(.InvalidKey { .. })
+            }
+            for prefix in ["../", "/", "sub/../../", "sub//", ".objstore-x/"] {
+                assert (try list_all(prefix)) is .Err(.InvalidKey { .. })
+            }
+            assert list_all("..")?.is_empty()
+            ObjectStore.put("..hidden", b"fine", .Create)?
+            assert ObjectStore.get("..hidden", 10)? == b"fine"
+        }
+        assert std.sys.Fs.read_text(t.join("secret")?)? == "secret"
+    }
+}
+
+test "symbolic links below the root are not followed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.make_dir_all(t.join("outside")?)?
+        std.sys.Fs.make_dir_all(t.join("root")?)?
+        std.sys.Fs.write(t.join("outside/secret")?, std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink(t.join("outside")?, t.join("root/dir")?)?
+        std.sys.Fs.symlink(t.join("outside/secret")?, t.join("root/file")?)?
+        std.sys.Fs.symlink("missing", t.join("root/dangling")?)?
+        std.sys.Fs.symlink(".", t.join("root/loop")?)?
+        provide { Local(LocalRoot.open(t.join("root")?)?) } {
+            ObjectStore.put("real", b"", .Create)?
+            for key in ["dir/secret", "file", "dangling", "loop/real"] {
+                assert (try ObjectStore.get(key, 100)) is .Err(.InvalidKey { .. })
+                assert (try ObjectStore.head(key)) is .Err(.InvalidKey { .. })
+                assert put_error(key) is .Some(.InvalidKey { .. })
+                assert (try ObjectStore.delete(key)) is .Err(.InvalidKey { .. })
+            }
+            assert put_error("dir/new") is .Some(.InvalidKey { .. })
+            assert (try list_all("dir/")) is .Err(.InvalidKey { .. })
+            assert keys(list_all("")?) == "real"
+            assert ObjectStore.list("", .Shallow, .None, 10)?.prefixes.is_empty()
+            assert keys(glob("**")?) == "real"
+        }
+        assert std.sys.Fs.read_text(t.join("outside/secret")?)? == "secret"
+        assert !std.sys.Fs.exists(t.join("outside/new")?)?
+    }
+}
+
+test "the root itself may be a symbolic link" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.make_dir_all(t.join("real")?)?
+        std.sys.Fs.symlink("real", t.join("link")?)?
+        provide { Local(LocalRoot.open(t.join("link")?)?) } {
+            ObjectStore.put("k", b"v", .Create)?
+        }
+        assert std.sys.Fs.read_text(t.join("real/k")?)? == "v"
+    }
+}
+
+test "opening a root that is not a directory fails" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.write(t.join("file")?, std.bytes.of_str(""))?
+        assert (try LocalRoot.open(t.join("missing")?)) is .Err(.NotFound { .. })
+        assert (try LocalRoot.open(t.join("file")?)) is .Err(.Failed { .. })
+    }
+}
+
+test "objects cannot replace directories or sit below files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            ObjectStore.put("d/f", b"x", .Create)?
+            assert put_error("d") is .Some(.Failed { .. })
+            assert put_error("d/f/g") is .Some(.Failed { .. })
+            assert ObjectStore.get("d/f", 10)? == b"x"
+        }
+    }
+}
+
+test "listing follows the byte order of whole keys" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            assert list_all("")?.is_empty()
+            put_empty(["a0", "é", "a/z", "a.txt", "B", "a/b/c", "a-b/x", "a/b.c", "z"])?
+            assert keys(list_all("")?) == "B a-b/x a.txt a/b.c a/b/c a/z a0 z é"
+        }
+    }
+}
+
+test "prefixes are plain text, not directories" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            put_empty(["data/part-1", "data/part-2", "data/other", "data/part/x", "database", "x"])?
+            assert keys(list_all("data")?) == "data/other data/part-1 data/part-2 data/part/x database"
+            assert keys(list_all("data/")?) == "data/other data/part-1 data/part-2 data/part/x"
+            assert keys(list_all("data/part-")?) == "data/part-1 data/part-2"
+            assert keys(list_all("data/part/")?) == "data/part/x"
+            assert keys(list_all("x")?) == "x"
+            assert list_all("x/")?.is_empty()
+            assert list_all("missing/dir/")?.is_empty()
+            assert list_all("datax")?.is_empty()
+            let top = ObjectStore.list("data", .Shallow, .None, 100)?
+            assert keys(top.objects) == "database"
+            assert top.prefixes == ["data/"]
+            let inner = ObjectStore.list("data/pa", .Shallow, .None, 100)?
+            assert keys(inner.objects) == "data/part-1 data/part-2"
+            assert inner.prefixes == ["data/part/"]
+        }
+    }
+}
+
+test "pages join up to the full listing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            put_empty(["a-b/x", "a.txt", "a/b.c", "a/b/c", "a/b/d", "a/z", "a0", "b/c/d/e", "z"])?
+            for depth in [Depth.Recursive, Depth.Shallow] {
+                let whole = list_every_page("", depth)?
+                assert whole.objects.len() + whole.prefixes.len() == if depth is .Shallow { 6 } else { 9 }
+                for limit in 0..11u64 {
+                    let objects: Vec<ObjectMeta> = []
+                    let prefixes: Vec<str> = []
+                    let cursor: Option<str> = .None
+                    let pages = 0u64
+                    while true {
+                        let page = ObjectStore.list("", depth, cursor, limit)?
+                        assert page.objects.len() + page.prefixes.len() <= std.num.max(limit, 1)
+                        objects.append_cloned(page.objects)
+                        prefixes.append_cloned(page.prefixes)
+                        pages += 1
+                        assert pages < 20
+                        cursor = page.next.clone()
+                        if cursor is .None { break }
+                    }
+                    assert objects == whole.objects
+                    assert prefixes == whole.prefixes
+                }
+            }
+        }
+    }
+}
+
+test "glob finds matching objects in key order" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            put_empty([
+                "a.csv", "b.csv", "c.txt", "y=1/m=1/p.csv", "y=1/m=2/p.csv", "y=2/m=1/p.csv", "y=2/q.csv", "y=2/m=1/p.csv.bak",
+            ])?
+            assert keys(glob("*.csv")?) == "a.csv b.csv"
+            assert keys(glob("[!a].*")?) == "b.csv c.txt"
+            assert keys(glob("y=*/m=1/*.csv")?) == "y=1/m=1/p.csv y=2/m=1/p.csv"
+            assert keys(glob("y=*/m=1/p.csv")?) == "y=1/m=1/p.csv y=2/m=1/p.csv"
+            assert keys(glob("y=2/**/*.csv")?) == "y=2/m=1/p.csv y=2/q.csv"
+            assert keys(glob("**/*.csv")?) == "a.csv b.csv y=1/m=1/p.csv y=1/m=2/p.csv y=2/m=1/p.csv y=2/q.csv"
+            assert keys(glob("*/**/q.csv")?) == "y=2/q.csv"
+            assert keys(glob("a.csv")?) == "a.csv"
+            assert glob("missing.csv")?.is_empty()
+            assert glob("missing/*.csv")?.is_empty()
+            assert glob("a.csv/*")?.is_empty()
+            assert glob("*.parquet")?.is_empty()
+            assert (try glob("../*")) is .Err(.InvalidPattern { .. })
+        }
+    }
+}
+
+test "multipart uploads appear only when completed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            let up = ObjectStore.create_multipart("out/big")?
+            assert up.key() == "out/big"
+            let two = ObjectStore.put_part(up, 2, b" world")?
+            let stale = ObjectStore.put_part(up, 1, b"HELLO")?
+            let one = ObjectStore.put_part(up, 1, b"hello")?
+            let unused = ObjectStore.put_part(up, 9, b"unused")?
+            assert unused.number() == 9
+            assert stale.number() == one.number()
+            assert list_all("")?.is_empty()
+            assert ObjectStore.list("", .Shallow, .None, 10)?.prefixes.is_empty()
+            assert (try ObjectStore.head("out/big")) is .Err(.NotFound { .. })
+            ObjectStore.complete_multipart(up, [move one, move two], .Create)?
+            assert ObjectStore.get("out/big", 100)? == b"hello world"
+            assert staged_files(t.path())? == 0
+            assert staged_files(t.join("out")?)? == 0
+            assert (try ObjectStore.put_part(up, 3, b"late")) is .Err(.InvalidUpload { .. })
+        }
+    }
+}
+
+test "an aborted upload leaves nothing behind" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            let up = ObjectStore.create_multipart("new/dir/big")?
+            let one = ObjectStore.put_part(up, 1, b"hello")?
+            ObjectStore.abort_multipart(up)?
+            ObjectStore.abort_multipart(up)?
+            assert std.sys.Fs.list(t.path())?.is_empty()
+            assert (try ObjectStore.complete_multipart(up, [move one], .Overwrite)) is .Err(.InvalidUpload { .. })
+            assert std.sys.Fs.list(t.path())?.is_empty()
+        }
+    }
+}
+
+test "bad part lists are rejected and the upload can still finish" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        provide { Local(LocalRoot.open(t.path())?) } {
+            ObjectStore.put("k", b"old", .Create)?
+            let up = ObjectStore.create_multipart("k")?
+            let other = ObjectStore.create_multipart("k")?
+            assert (try ObjectStore.put_part(up, 0, b"")) is .Err(.InvalidUpload { .. })
+            assert (try ObjectStore.put_part(up, 10001, b"")) is .Err(.InvalidUpload { .. })
+            let one = ObjectStore.put_part(up, 1, b"1")?
+            let two = ObjectStore.put_part(up, 10000, b"2")?
+            let foreign = ObjectStore.put_part(other, 3, b"3")?
+            assert (try ObjectStore.complete_multipart(up, [], .Overwrite)) is .Err(.InvalidUpload { .. })
+            assert (try ObjectStore.complete_multipart(up, [move foreign], .Overwrite)) is .Err(.InvalidUpload { .. })
+            let parts = [move one, move two]
+            assert (try ObjectStore.complete_multipart(up, parts, .Create)).err() == .Some(.AlreadyExists { key: "k" })
+            assert ObjectStore.get("k", 10)? == b"old"
+            ObjectStore.complete_multipart(up, parts, .Overwrite)?
+            assert ObjectStore.get("k", 10)? == b"12"
+            ObjectStore.abort_multipart(other)?
+            assert staged_files(t.path())? == 0
+        }
+    }
+}
+
+priv layer DeniedFs: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, path.display_safe())
+    }
+    fn open(path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, path)
+    }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, dir)
+    }
+    ..
+}
+
+test "refused access is reported by key" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.write(t.join("k")?, std.bytes.of_str("v"))?
+        provide { DeniedFs } {
+            provide { Local(LocalRoot.open(t.path())?) } {
+                let want: Option<Error> = .Some(.PermissionDenied { key: "k" })
+                assert (try ObjectStore.get("k", 10)).err() == want
+                assert (try ObjectStore.get_range("k", 0, 1)).err() == want
+                assert put_error("k") == want
+                assert (try list_all("k")).err() == want
+            }
+        }
+    }
+}
+
+priv layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() > 1 { std.sys.Fs.write_all(fd, bytes[..1])? }
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+test "a write that fails halfway changes nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.write(t.join("k")?, std.bytes.of_str("old"))?
+        provide { FullDisk } {
+            provide { Local(LocalRoot.open(t.path())?) } {
+                assert put_error("k") == .Some(.Failed { key: "k", reason: "No space left on device" })
+                let up = ObjectStore.create_multipart("k")?
+                assert (try ObjectStore.put_part(up, 1, b"abc")) is .Err(.Failed { .. })
+                ObjectStore.abort_multipart(up)?
+            }
+        }
+        assert std.sys.Fs.read_text(t.join("k")?)? == "old"
+        assert std.sys.Fs.list(t.path())?.len() == 1
+    }
+}
+
+test "unfinished writes and other file types are not objects" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        std.sys.Fs.write(t.join(".objstore-put-1-1")?, std.bytes.of_str("half"))?
+        std.sys.Fs.make_dir_all(t.join(".objstore-upload-1-1")?)?
+        std.sys.Fs.write(t.join(".objstore-upload-1-1/1-1")?, std.bytes.of_str("half"))?
+        let mkfifo = std.sys.command("mkfifo")
+        mkfifo.args.push(t.join("pipe")?)
+        let _ = std.sys.Process.run(mkfifo)?
+        provide { Local(LocalRoot.open(t.path())?) } {
+            assert list_all("")?.is_empty()
+            assert glob("**")?.is_empty()
+            assert glob(".*")?.is_empty()
+            assert (try ObjectStore.get("pipe", 10)) is .Err(.Failed { .. })
+        }
+    }
+}
+
+test "a file name that is not UTF-8 fails the listing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore")?
+        defer t.close_quiet()
+        let name = std.bytes.of_str(t.join("caf")?)
+        name.push(0xe9)
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(name), .CreateNew, 420) catch {
+            std.sys.IoError { .. } => return
+        }
+        std.sys.Fs.close(move fd)?
+        provide { Local(LocalRoot.open(t.path())?) } {
+            let e = (try list_all("")).err()
+            assert e is .Some(.Failed { .. })
+            let .Some(shown) = e else { return }
+            assert "$shown".contains("not valid UTF-8")
+        }
+    }
+}

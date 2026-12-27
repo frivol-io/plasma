@@ -21,4 +21,5 @@ Status: design only, except for the formats with a page of their own below.
 :maxdepth: 1
 
 parquet
+storage
 ```
