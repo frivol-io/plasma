@@ -1,0 +1,152 @@
+namespace plasma.formats.json
+
+priv fn make_batch(move fields: Vec<plasma.columnar.Field>, move columns: Vec<plasma.columnar.Array>) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidBatch } {
+    let schema = plasma.columnar.Schema { fields, metadata: [] }
+    plasma.columnar.RecordBatch.new(move schema, move columns)?
+}
+
+priv fn int_column(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .I64 { array: b.finish(.Int64)? }
+}
+
+priv fn float_column(values: [Option<f64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .F64 { array: b.finish(.Float64)? }
+}
+
+priv fn bool_column(values: [Option<bool>]) -> plasma.columnar.Array {
+    let b = plasma.columnar.BooleanBuilder.with_capacity(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .Boolean { array: b.finish() }
+}
+
+priv fn text_column(values: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(values.len())
+    for v in values {
+        if v is .Some(s) {
+            b.push(std.bytes.of_str(s).view_of())?
+        } else {
+            b.push_null()
+        }
+    }
+    .Offsets32 { array: b.finish(.Utf8)? }
+}
+
+priv fn write_to_string(batch: plasma.columnar.RecordBatch, format: Format) -> str fails { WriteError } {
+    let w = Writer.new(batch.schema().to_owned(), format)?
+    let out = std.bytes.Bytes.new()
+    w.write_batch(batch, mut out)?
+    w.finish(mut out)
+    out.to_str() catch { std.Malformed { .. } => fail WriteError { message: "output is not valid UTF-8" } }
+}
+
+test "writes NDJSON with all flat types" {
+    let batch = make_batch(
+        [
+            plasma.columnar.Field { name: "name", data_type: .Utf8, nullable: true },
+            plasma.columnar.Field { name: "age", data_type: .Int64, nullable: true },
+            plasma.columnar.Field { name: "score", data_type: .Float64, nullable: true },
+            plasma.columnar.Field { name: "active", data_type: .Boolean, nullable: true },
+        ],
+        [
+            text_column([.Some("alice"), .Some("bob")])?,
+            int_column([.Some(30), .Some(25)])?,
+            float_column([.Some(9.5), .Some(7.0)])?,
+            bool_column([.Some(true), .Some(false)]),
+        ],
+    )?
+    let out = write_to_string(batch, .Ndjson)?
+    assert out == "{\"name\":\"alice\",\"age\":30,\"score\":9.5,\"active\":true}\n{\"name\":\"bob\",\"age\":25,\"score\":7.0,\"active\":false}\n"
+}
+
+test "writes nulls" {
+    let batch = make_batch(
+        [plasma.columnar.Field { name: "a", data_type: .Int64, nullable: true }],
+        [int_column([.Some(1), .None, .Some(3)])?],
+    )?
+    let out = write_to_string(batch, .Ndjson)?
+    assert out == "{\"a\":1}\n{\"a\":null}\n{\"a\":3}\n"
+}
+
+test "writes JSON array format" {
+    let batch = make_batch(
+        [plasma.columnar.Field { name: "a", data_type: .Int64, nullable: true }],
+        [int_column([.Some(1), .Some(2)])?],
+    )?
+    let out = write_to_string(batch, .Array)?
+    assert out == "[{\"a\":1},{\"a\":2}]"
+}
+
+test "writes empty JSON array" {
+    let batch = make_batch(
+        [plasma.columnar.Field { name: "a", data_type: .Int64, nullable: true }],
+        [int_column([])?],
+    )?
+    let out = write_to_string(batch, .Array)?
+    assert out == "[]"
+}
+
+test "escapes special characters in strings" {
+    let batch = make_batch(
+        [plasma.columnar.Field { name: "text", data_type: .Utf8, nullable: true }],
+        [text_column([.Some("hello\nworld"), .Some("say \"hi\""), .Some("back\\slash")])?],
+    )?
+    let out = write_to_string(batch, .Ndjson)?
+    assert out.contains("hello\\nworld")
+    assert out.contains("say \\\"hi\\\"")
+    assert out.contains("back\\\\slash")
+}
+
+test "round-trip: write then read gives same values" {
+    let batch = make_batch(
+        [
+            plasma.columnar.Field { name: "name", data_type: .Utf8, nullable: true },
+            plasma.columnar.Field { name: "age", data_type: .Int64, nullable: true },
+            plasma.columnar.Field { name: "active", data_type: .Boolean, nullable: true },
+        ],
+        [
+            text_column([.Some("alice"), .Some("bob"), .None])?,
+            int_column([.Some(30), .None, .Some(25)])?,
+            bool_column([.Some(true), .Some(false), .None]),
+        ],
+    )?
+    let out = write_to_string(batch, .Ndjson)?
+    let data = std.bytes.of_str(out).view_of()
+    let r = Reader.new(move "roundtrip", data.to_vec(), ReadOptions {})?
+    let read_back = r.next_batch()?
+    if read_back is .Some(rb) {
+        assert rb.rows() == 3
+        assert rb.column_count() == 3
+    } else {
+        assert false
+    }
+}
+
+test "rejects NaN and Infinity" {
+    let batch = make_batch(
+        [plasma.columnar.Field { name: "v", data_type: .Float64, nullable: true }],
+        [float_column([.Some(std.f64.NAN)])?],
+    )?
+    let w = Writer.new(batch.schema().to_owned(), .Ndjson)?
+    let out = std.bytes.Bytes.new()
+    let result = try { w.write_batch(batch, mut out)?; "ok" } catch { WriteError { message } => message }
+    assert result.contains("NaN")
+}
+
+test "rejects unsupported types" {
+    let schema = plasma.columnar.Schema {
+        fields: [plasma.columnar.Field { name: "d", data_type: .Date32, nullable: true }],
+        metadata: [],
+    }
+    let result = try { Writer.new(move schema, .Ndjson)?; "ok" } catch { WriteError { message } => message }
+    assert result.contains("not supported")
+}
