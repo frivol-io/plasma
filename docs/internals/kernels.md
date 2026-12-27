@@ -17,6 +17,13 @@ They follow SQL rules:
 - Division or remainder by zero raises `division by zero`.
 - `%` keeps the sign of the dividend (`-7 % 3` is `-1`).
 
+`+` and `-` on every type, and `*` and `/` on floats, first run a loop without branches: it computes
+every row, null or not, and ORs an overflow flag per row (the sign bit of `(a ^ r) & (b ^ r)` for
+signed integers, the carry for unsigned ones, and an infinite or NaN result for floats). Such a loop
+compiles to vector instructions. Only when the flag is set does the kernel run again row by row,
+skipping null rows, to find out whether the overflow was real and which error to raise. Integer `*`,
+`/` and `%` always take the row-by-row path.
+
 `decimal_arith`, `decimal_arith_scalar` and `scalar_decimal_arith` do the same for Decimal128. They
 take the `DecimalType` of each operand and get the result type from `plasma.types.decimal_result`,
 the function the planner uses, so the two cannot disagree ([rules](../sql/data-types.md#decimal)).
@@ -34,6 +41,9 @@ sorts above every other value.
 
 `and`, `or` and `not` use three-valued logic: `false AND NULL` is `false`, `true OR NULL` is `true`,
 and every other combination with a null is null. `is_null` and `is_not_null` never return null.
+
+The six ordinary comparisons on primitive arrays write their result eight rows at a time into
+bytes, with no per-row branches or builder calls, and take the validity from the inputs as a whole.
 
 ## Strings
 
@@ -65,7 +75,8 @@ previous row.
 ## Filter and take
 
 `SelectionVector.from_mask` turns a boolean mask into the row numbers to keep; a null in the mask
-drops the row, as in `WHERE`. Operators can pass a selection vector along and copy rows only when a
+drops the row, as in `WHERE`. It ANDs the mask with its validity, then walks 64 bits at a time,
+skipping empty words and taking set bits with `trailing_zeros`. Operators can pass a selection vector along and copy rows only when a
 later step needs contiguous data. `take` copies the chosen rows of any `Array` (rows may repeat or
 come in any order), `filter` is `take` of a mask's selection, `slice` is `take` of a range, and
 `take_batch` / `filter_batch` do the same for every column of a `RecordBatch`. Nested arrays take the
@@ -127,6 +138,11 @@ non-null values are null. Integer `SUM` overflow raises an error. `NaN` is the l
 Strings compare byte by byte. Two choices differ from PostgreSQL, which uses exact `numeric`
 results: integer `AVG` is a `Float64`, and `SUM` of `Int64` raises on overflow.
 `COUNT(DISTINCT)` keeps a `GroupTable` of (group, value) pairs.
+
+`SUM`, `MIN` and `MAX` of an `Int64` column without nulls into a single group (an aggregate
+without `GROUP BY`) skip the per-row work. `SUM` adds the high and low 32 bits of each value in two
+separate totals, which cannot overflow for fewer than 2^31 rows and which the compiler vectorizes,
+then checks that the combined total fits in 64 bits.
 
 ## Sorting
 

@@ -1,0 +1,181 @@
+namespace plasma.kernels
+
+priv fn fast_array<T: plasma.columnar.Native + Copy>(values: [Option<T>], move data_type: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<T> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<T>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    b.finish(move data_type)?
+}
+
+priv fn arith_error<T: plasma.columnar.Native + Numeric + Copy>(op: ArithOp, a: [Option<T>], b: [Option<T>], t: plasma.columnar.DataType) -> str {
+    try {
+        let x = fast_array(a, t.clone())?
+        let y = fast_array(b, t.clone())?
+        arith(op, x.view(), y.view(), t.clone())?
+        "<no error>"
+    } catch {
+        plasma.columnar.InvalidArray { message } => message,
+        ArithmeticError { message } => message,
+    }
+}
+
+test "an overflow hidden under a null does not fail" {
+    let out = try {
+        let x = fast_array<i64>([.None, .Some(1)], .Int64)?
+        let y = fast_array<i64>([.Some(std.i64.MAX), .Some(1)], .Int64)?
+        let r = arith(.Add, x.view(), y.view(), .Int64)?
+        r.view().get(0) == .None && r.view().get(1) == .Some(2)
+    } catch {
+        plasma.columnar.InvalidArray { .. } => false,
+        ArithmeticError { .. } => false,
+    }
+    assert out
+}
+
+test "integer overflow fails at every width and sign" {
+    assert arith_error<u8>(.Add, [.Some(255)], [.Some(1)], .UInt8) == "UInt8 out of range in `+`; cast to a wider type first"
+    assert arith_error<u8>(.Sub, [.Some(0)], [.Some(1)], .UInt8) == "UInt8 out of range in `-`; cast to a wider type first"
+    assert arith_error<u64>(.Add, [.Some(std.u64.MAX)], [.Some(1)], .UInt64) == "UInt64 out of range in `+`; cast to a wider type first"
+    assert arith_error<i8>(.Sub, [.Some(-128)], [.Some(1)], .Int8) == "Int8 out of range in `-`; cast to a wider type first"
+    assert arith_error<i32>(.Add, [.Some(2147483647)], [.Some(1)], .Int32) == "Int32 out of range in `+`; cast to a wider type first"
+    assert arith_error<i64>(.Sub, [.Some(std.i64.MIN)], [.Some(1)], .Int64) == "Int64 out of range in `-`; cast to a wider type first"
+    assert arith_error<u16>(.Sub, [.Some(5)], [.Some(5)], .UInt16) == "<no error>"
+    assert arith_error<i16>(.Add, [.Some(-32768)], [.Some(32767)], .Int16) == "<no error>"
+}
+
+test "float arithmetic keeps infinities and NaN but rejects overflow and division by zero" {
+    assert arith_error<f64>(.Mul, [.Some(1.0e300)], [.Some(1.0e300)], .Float64) == "Float64 out of range in `*`; cast to a wider type first"
+    assert arith_error<f64>(.Div, [.Some(1.0)], [.Some(0.0)], .Float64) == "division by zero"
+    assert arith_error<f32>(.Add, [.Some(3.0e38f32)], [.Some(3.0e38f32)], .Float32) == "Float32 out of range in `+`; cast to a wider type first"
+    let kept = try {
+        let x = fast_array<f64>([.Some(std.f64.INFINITY), .Some(std.f64.NAN), .Some(1.5)], .Float64)?
+        let y = fast_array<f64>([.Some(1.0), .Some(1.0), .Some(0.5)], .Float64)?
+        let r = arith(.Add, x.view(), y.view(), .Float64)?
+        let v = r.values()
+        std.f64.is_infinite(v[0]) && std.f64.is_nan(v[1]) && v[2] == 2.0
+    } catch {
+        plasma.columnar.InvalidArray { .. } => false,
+        ArithmeticError { .. } => false,
+    }
+    assert kept
+}
+
+test "scalar arithmetic takes the fast path on both sides" {
+    let out = try {
+        let x = fast_array<i32>([.Some(1), .None, .Some(3)], .Int32)?
+        let left = arith_scalar(.Sub, x.view(), 1i32, .Int32)?
+        let right = scalar_arith(.Sub, 10i32, x.view(), .Int32)?
+        left.view().get(2) == .Some(2) && left.view().get(1) == .None && right.view().get(0) == .Some(9) && right.view().get(2) == .Some(7)
+    } catch {
+        plasma.columnar.InvalidArray { .. } => false,
+        ArithmeticError { .. } => false,
+    }
+    assert out
+}
+
+priv fn bits_match(r: plasma.columnar.BooleanArray, want: [Option<bool>]) -> bool {
+    if r.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if r.view().get(i) != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "float comparisons order NaN last and treat -0.0 as 0.0" {
+    let out = try {
+        let x = fast_array<f64>([.Some(std.f64.NAN), .Some(1.0), .Some(-0.0), .Some(std.f64.NAN), .None], .Float64)?
+        let y = fast_array<f64>([.Some(std.f64.NAN), .Some(std.f64.NAN), .Some(0.0), .Some(2.0), .Some(1.0)], .Float64)?
+        bits_match(compare(.Eq, x.view(), y.view()), [.Some(true), .Some(false), .Some(true), .Some(false), .None])
+            && bits_match(compare(.Lt, x.view(), y.view()), [.Some(false), .Some(true), .Some(false), .Some(false), .None])
+            && bits_match(compare(.GtEq, x.view(), y.view()), [.Some(true), .Some(false), .Some(true), .Some(true), .None])
+            && bits_match(compare(.Gt, x.view(), y.view()), [.Some(false), .Some(false), .Some(false), .Some(true), .None])
+            && bits_match(compare(.LtEq, x.view(), y.view()), [.Some(true), .Some(true), .Some(true), .Some(false), .None])
+            && bits_match(compare(.NotEq, x.view(), y.view()), [.Some(false), .Some(true), .Some(false), .Some(true), .None])
+    } catch { plasma.columnar.InvalidArray { .. } => false }
+    assert out
+}
+
+test "comparisons pack bits for lengths that are not a multiple of eight" {
+    let out = try {
+        let values = Vec.with_capacity<Option<i64>>(19)
+        let expect = Vec.with_capacity<Option<bool>>(19)
+        for i in 0..19u64 {
+            values.push(if i == 4 { .None } else { .Some(i.to_i64()) })
+            expect.push(if i == 4 { .None } else { .Some(i >= 9) })
+        }
+        let x = fast_array<i64>(values.view_of(), .Int64)?
+        let missing: Option<i64> = .None
+        bits_match(compare_scalar(.GtEq, x.view(), .Some(9i64)), expect.view_of())
+            && bits_match(compare_scalar(.Lt, x.view(), missing), [.None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None])
+    } catch { plasma.columnar.InvalidArray { .. } => false }
+    assert out
+}
+
+test "a mask selects its true rows across word boundaries and skips nulls" {
+    let b = plasma.columnar.BooleanBuilder.with_capacity(150)
+    let want = Vec.new<u32>()
+    for i in 0..150u64 {
+        if i % 7 == 0 {
+            b.push_null()
+        } else {
+            let keep = i % 3 == 0 || i == 63 || i == 64 || i == 149
+            b.push(keep)
+            if keep { want.push(i.to_u32()) }
+        }
+    }
+    let mask = b.finish()
+    let s = SelectionVector.from_mask(mask.view())
+    assert s.len() == want.len()
+    for i in 0..want.len() {
+        assert s.rows()[i] == want[i]
+    }
+    let empty = SelectionVector.from_mask(plasma.columnar.BooleanBuilder.with_capacity(0).finish().view())
+    assert empty.len() == 0
+}
+
+priv fn single_result(func: AggFunc, batches: [[i64]]) -> str {
+    try {
+        let acc = Accumulator.new(func, .Int64)?
+        for batch in batches {
+            let values: Vec<Option<i64>> = Vec.with_capacity<Option<i64>>(batch.len())
+            for v in batch {
+                values.push(.Some(v))
+            }
+            let groups = Vec.filled<u64>(batch.len(), 0)
+            acc.update(groups.view_of(), 1, .I64(fast_array<i64>(values.view_of(), .Int64)?))?
+        }
+        let out = acc.finish(1)?
+        if out is .I64(x) {
+            if x.view().get(0) is .Some(v) { "$v" } else { "null" }
+        } else {
+            "unexpected type"
+        }
+    } catch {
+        plasma.columnar.InvalidArray { message } => message,
+        AggregateError { message } => message,
+    }
+}
+
+test "single-group SUM, MIN and MAX of Int64 are exact across batches" {
+    let one: Vec<i64> = [-5, 7, std.i64.MIN / 4, -1]
+    let two: Vec<i64> = [std.i64.MAX / 4, 3, -9]
+    let batches: Vec<[i64]> = [one.view_of(), two.view_of()]
+    let expected_sum = -5 + 7 + std.i64.MIN / 4 - 1 + std.i64.MAX / 4 + 3 - 9
+    assert single_result(.Sum, batches.view_of()) == "$expected_sum"
+    assert single_result(.Min, batches.view_of()) == "${std.i64.MIN / 4}"
+    assert single_result(.Max, batches.view_of()) == "${std.i64.MAX / 4}"
+    let big: Vec<i64> = [std.i64.MAX, 1]
+    let overflow: Vec<[i64]> = [big.view_of()]
+    assert single_result(.Sum, overflow.view_of()) == "integer out of range in SUM; cast the input to Float64 first"
+    let low: Vec<i64> = [std.i64.MIN, -1]
+    let underflow: Vec<[i64]> = [low.view_of()]
+    assert single_result(.Sum, underflow.view_of()) == "integer out of range in SUM; cast the input to Float64 first"
+    let back: Vec<i64> = [std.i64.MAX, 1, -1]
+    let recovered: Vec<[i64]> = [back.view_of()]
+    assert single_result(.Sum, recovered.view_of()) == "${std.i64.MAX}"
+}
