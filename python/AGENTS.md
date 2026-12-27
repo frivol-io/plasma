@@ -5,5 +5,6 @@
   CPython's Limited API (abi3), passes data as Arrow C Data Interface, and releases the GIL
   while the engine runs. Until it exists, this package is pure Python.
 - The API is lazy and expression-based (`pm.col("x").sum()`). Every public object needs a docstring with a
-  runnable example (`pytest --doctest-modules` runs them).
-- Tests: `python -m pytest` from the repository root (config in `pytest.ini`).
+  runnable example (`uv run pytest` runs them as doctests).
+- Tests: `uv run pytest` from the repository root (config in `pytest.ini`). Add Python
+  dependencies with `uv add --package blood-plasma`, and dev tools with `uv add --group <group>`.

@@ -57,8 +57,8 @@ See [`AGENTS.md`](AGENTS.md#commands) for the toolchain install and all build, t
 commands. Short version:
 
 ```sh
-just setup    # pinned Blood toolchain + Python test/docs dependencies
-just ci       # Blood check/lint/test, Python tests, docs
+just setup    # pinned Blood toolchain, uv environment, prek git hooks
+just ci       # every check and test CI runs, through prek
 ```
 
 ## Contributing

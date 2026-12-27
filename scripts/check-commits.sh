@@ -3,34 +3,41 @@ set -euo pipefail
 
 base="${1:?usage: check-commits.sh <base> <head>}"
 head="${2:?usage: check-commits.sh <base> <head>}"
+onto="${GITHUB_BASE_REF:+origin/$GITHUB_BASE_REF}"
+onto="${onto:-$base}"
 
-ai_trailer='^[[:space:]]*co-authored-by:.*(claude|anthropic|copilot|chatgpt|openai|gemini|cursor|codex|devin|aider|codeium|windsurf|tabnine|\[bot\])'
-ai_line='(generated|written|created|authored) (with|by|using) .*(claude|anthropic|copilot|chatgpt|openai|gemini|cursor|codex|devin|aider|ai\b)|🤖'
-
-failed=0
-commits="$(git rev-list --no-merges "${base}..${head}")"
+commits="$(git rev-list --reverse "${base}..${head}")"
 if [ -z "$commits" ]; then
   echo "No commits to check in ${base}..${head}."
   exit 0
 fi
 
+message_file="$(mktemp)"
+trap 'rm -f "$message_file"' EXIT
+
+failed=0
 for sha in $commits; do
   short="$(git rev-parse --short "$sha")"
   subject="$(git log -1 --format=%s "$sha")"
-  message="$(git log -1 --format=%B "$sha")"
-  author="$(git log -1 --format='%an <%ae>' "$sha")"
+  git log -1 --format=%B "$sha" > "$message_file"
 
-  if ! grep -qixF "Signed-off-by: ${author}" <<<"$message"; then
-    echo "::error::${short} \"${subject}\": missing 'Signed-off-by: ${author}'. Fix with: git rebase --signoff ${base}"
+  if [ "$(git rev-list --no-walk --count --merges "$sha")" -ne 0 ]; then
+    echo "::error::${short} \"${subject}\" is a merge commit. Rebase instead: git rebase ${onto}"
     failed=1
+    continue
   fi
-  if grep -qiE "$ai_trailer" <<<"$message" || grep -qiE "$ai_line" <<<"$message"; then
-    echo "::error::${short} \"${subject}\": contains AI attribution, which this project does not allow. Remove it with: git rebase -i ${base}"
+
+  echo "::group::${short} ${subject}"
+  status=0
+  GIT_AUTHOR_NAME="$(git log -1 --format=%an "$sha")" \
+  GIT_AUTHOR_EMAIL="$(git log -1 --format=%ae "$sha")" \
+    prek run --stage commit-msg --commit-msg-filename "$message_file" || status=$?
+  echo "::endgroup::"
+
+  if [ "$status" -ne 0 ]; then
+    echo "::error::${short} \"${subject}\" fails the commit-msg hooks above. Reword it with: git rebase -i ${onto} (sign off all commits with: git rebase --signoff ${onto})"
     failed=1
   fi
 done
 
-if [ "$failed" -ne 0 ]; then
-  exit 1
-fi
-echo "All commits in ${base}..${head} are signed off and free of AI attribution."
+exit "$failed"
