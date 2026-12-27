@@ -1,307 +1,474 @@
 namespace plasma.exec.operators
 
+/// The value of `e` for every row of the batch. Fails if Plasma has no kernel for the expression, whatever
+/// the rows are, and if a row that needs a value cannot compute it, for example because it divides by zero.
 pub fn evaluate(e: plasma.plan.BoundExpr, batch: plasma.columnar.RecordBatch) -> plasma.columnar.Array fails { Error } {
-    eval_rows(e, batch, batch.rows())?
+    let program = compile(e)?
+    if batch.rows() == 0 { return null_array(e.data_type().to_arrow(), 0)? }
+    match run_program(program, batch)? {
+        .Rows(a) => a,
+        .Same(a) => spread(a, batch.rows())?,
+        .Column(i) => copied(batch.column(i))?,
+        .Nothing => fail Error { message: "an expression has no value. This is a bug in Plasma; please report it with the query" },
+    }
 }
 
-priv fn eval_rows(e: plasma.plan.BoundExpr, batch: plasma.columnar.RecordBatch, n: u64) -> plasma.columnar.Array fails { Error } {
-    let args = e.args()
-    match e.op() {
-        .Column(c) => copied(batch.column(c.index))?,
-        .Literal(l) => broadcast(l, n)?,
-        .Alias(_) => eval_rows(args[0], batch, n)?,
-        .Not => .Boolean(plasma.kernels.not(boolean_view(eval_rows(args[0], batch, n)?)?.view())),
-        .Negate => negate(eval_rows(args[0], batch, n)?, args[0].data_type())?,
-        .Binary(op) => match op {
-            .Comparison(c) => .Boolean(compare_arrays(cmp_op(c), eval_rows(args[0], batch, n)?, eval_rows(args[1], batch, n)?)?),
-            .Arithmetic(a) => arith_arrays(arith_op(a), eval_rows(args[0], batch, n)?, args[0].data_type(), eval_rows(args[1], batch, n)?, args[1].data_type())?,
-            .And => .Boolean(plasma.kernels.and(boolean_view(eval_rows(args[0], batch, n)?)?.view(), boolean_view(eval_rows(args[1], batch, n)?)?.view())),
-            .Or => .Boolean(plasma.kernels.or(boolean_view(eval_rows(args[0], batch, n)?)?.view(), boolean_view(eval_rows(args[1], batch, n)?)?.view())),
-        },
-        .IsNull { negated } => {
-            let a = eval_rows(args[0], batch, n)?
-            .Boolean(null_flags(a, negated))
-        },
-        .Between { negated } => {
-            let low = compare_arrays(.GtEq, eval_rows(args[0], batch, n)?, eval_rows(args[1], batch, n)?)?
-            let high = compare_arrays(.LtEq, eval_rows(args[0], batch, n)?, eval_rows(args[2], batch, n)?)?
-            let both = plasma.kernels.and(low.view(), high.view())
-            .Boolean(if negated { plasma.kernels.not(both.view()) } else { both })
-        },
-        .InList { negated } => {
-            let found = compare_arrays(.Eq, eval_rows(args[0], batch, n)?, eval_rows(args[1], batch, n)?)?
-            for i in 2..args.len() {
-                let next = compare_arrays(.Eq, eval_rows(args[0], batch, n)?, eval_rows(args[i], batch, n)?)?
-                found = plasma.kernels.or(found.view(), next.view())
-            }
-            .Boolean(if negated { plasma.kernels.not(found.view()) } else { found })
-        },
-        .Cast { target, or_null } => {
-            let a = eval_rows(args[0], batch, n)?
-            let to = target.to_arrow()
-            if or_null {
-                plasma.kernels.try_cast(a, to) catch { plasma.kernels.CastError { message } => fail Error { message } }
-            } else {
-                plasma.kernels.cast(a, to) catch { plasma.kernels.CastError { message } => fail Error { message } }
-            }
-        },
-        .Like { negated, has_escape } => {
-            let input = eval_rows(args[0], batch, n)?
-            let options = plasma.kernels.LikeOptions {}
-            if has_escape {
-                options.escape = literal_text(args[2]) ?? fail Error { message: "LIKE needs a constant ESCAPE character" }
-            }
-            let matched = try {
-                if literal_text(args[1]) is .Some(p) {
-                    plasma.kernels.like_scalar(input, plasma.kernels.LikePattern.new(std.bytes.of_str(p).view_of(), options)?)?
-                } else {
-                    plasma.kernels.like(input, eval_rows(args[1], batch, n)?, options)?
-                }
-            } catch {
-                plasma.kernels.StringError { message } => fail Error { message },
-                _ => ?,
-            }
-            .Boolean(if negated { plasma.kernels.not(matched.view()) } else { matched })
-        },
-        .Case { .. } => fail Error { message: "CASE is not supported in queries yet" },
-        .Function(f) => fail Error { message: "function ${f.name}() is not supported in queries yet" },
-        .Aggregate { function, .. } => fail Error { message: "aggregate ${function.name}() can't be computed outside an aggregation" },
-    }
+// Refuses an expression that Plasma cannot compute, whatever the rows are.
+priv fn check_expression(e: plasma.plan.BoundExpr) fails { Error } {
+    let _ = compile(e)?
 }
 
 priv fn copied(a: plasma.columnar.Array) -> plasma.columnar.Array fails { Error } {
     plasma.kernels.slice(a, 0, a.len()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
 }
 
-priv fn boolean_view(move a: plasma.columnar.Array) -> plasma.columnar.BooleanArray fails { Error } {
-    let label = plasma.kernels.type_label(a.data_type())
-    match move a {
-        .Boolean(b) => b,
-        _ => fail Error { message: "expected a boolean value, got $label" },
+priv enum Value {
+    // No row needed it.
+    Nothing,
+    // A column of the batch, for every row.
+    Column(u64),
+    Rows(plasma.columnar.Array),
+    // One row that stands for all.
+    Same(plasma.columnar.Array),
+}
+
+priv enum Selection {
+    All,
+    // Row numbers of the batch, in ascending order.
+    Part(Vec<u32>),
+}
+
+priv fn Selection.len(s: Selection, batch_rows: u64) -> u64 {
+    match s {
+        .All => batch_rows,
+        .Part(rows) => rows.len(),
     }
 }
 
-priv fn literal_text(e: plasma.plan.BoundExpr) -> Option<str> {
-    if e.op() is .Literal(l) {
-        if l.value() is .Text(s) {
-            return .Some(s.clone())
+priv fn Selection.row(s: Selection, i: u64) -> u32 {
+    match s {
+        .All => i.to_u32(),
+        .Part(rows) => rows[i],
+    }
+}
+
+priv fn run_program(p: Program, batch: plasma.columnar.RecordBatch) -> Value fails { Error } {
+    let values: Vec<Value> = Vec.filled(p.code.len(), .Nothing)
+    let selections: Vec<Selection> = Vec.filled(p.selections, .Part([]))
+    selections[ALL_ROWS] = .All
+    for i in 0..p.code.len() {
+        let step = p.code[i]
+        let count = selections[step.selection].len(batch.rows())
+        if count > 0 {
+            if step.action is .Narrow { keep, to } {
+                let next = narrowed(values[step.inputs[0]], keep, selections[step.selection], batch)?
+                selections[to] = move next
+            } else {
+                let value = computed(step, values, selections, batch)?
+                values[i] = move value
+            }
+        }
+        for v in step.done_values { values[v] = .Nothing }
+        for x in step.done_selections { selections[x] = .Part([]) }
+    }
+    std.mem.replace(mut values[p.code.len() - 1], .Nothing)
+}
+
+priv fn computed(step: Instruction, values: [Value], selections: [Selection], batch: plasma.columnar.RecordBatch) -> Value fails { Error } {
+    let selection = selections[step.selection]
+    match step.action {
+        .Column(c) => {
+            if c >= batch.column_count() { fail Error { message: "an expression uses column $c, but the batch has ${batch.column_count()} columns. This is a bug in Plasma; please report it with the query" } }
+            match selection {
+                .All => .Column(c),
+                .Part(rows) => .Rows(taken(batch.column(c), rows)?),
+            }
+        },
+        .Constant(a) => .Same(a.clone()),
+        .Narrow { .. } => .Nothing,
+        .Restrict { to } => restricted(values[step.inputs[0]], selection, selections[to], batch)?,
+        .Merge { any, right } => merged(values, step.inputs, any, selection, selections[right], batch)?,
+        .Pick { selections: parts, data_type } => picked(values, step.inputs, parts, selection, selections, data_type, batch)?,
+        _ => {
+            let same = true
+            let args: Vec<view plasma.columnar.Array> = []
+            for v in step.inputs {
+                if !(values[v] is .Same(_)) { same = false }
+                let a = array_of(values[v], batch)?
+                args.push(a)
+            }
+            let out = apply(step.action, args, [values[v] is .Same(_) for v in step.inputs])?
+            if same { .Same(move out) } else { .Rows(move out) }
+        },
+    }
+}
+
+priv fn array_of(v: Value, batch: plasma.columnar.RecordBatch) -> view plasma.columnar.Array fails { Error } {
+    match v {
+        .Column(i) if i < batch.column_count() => batch.column(i),
+        .Rows(a) | .Same(a) => a,
+        _ => fail Error { message: "an expression used a value that was never computed. This is a bug in Plasma; please report it with the query" },
+    }
+}
+
+priv fn taken(a: plasma.columnar.Array, rows: [u32]) -> plasma.columnar.Array fails { Error } {
+    plasma.kernels.take(a, rows) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+}
+
+// Where the rows of `inner`, a part of `outer`, are in a value computed for `outer`.
+priv fn positions(outer: Selection, inner: Selection, batch_rows: u64) -> Vec<u32> {
+    let count = inner.len(batch_rows)
+    let out = Vec.with_capacity<u32>(count)
+    let at: u64 = 0
+    for i in 0..count {
+        let row = inner.row(i)
+        while outer.row(at) != row { at += 1 }
+        out.push(at.to_u32())
+    }
+    out
+}
+
+priv fn boolean_of(a: plasma.columnar.Array) -> view plasma.columnar.BooleanArray fails { Error } {
+    if a is .Boolean(b) { return b }
+    fail Error { message: "a condition is ${plasma.kernels.type_label(a.data_type())}, not Boolean. This is a bug in Plasma; please report it with the query" }
+}
+
+priv fn narrowed(v: Value, keep: Keep, from: Selection, batch: plasma.columnar.RecordBatch) -> Selection fails { Error } {
+    let a = array_of(v, batch)?
+    if keep == .Null {
+        let tested = null_test(a, false)
+        return passing(boolean_of(tested)?.view(), .True, v is .Same(_), from)
+    }
+    passing(boolean_of(a)?.view(), keep, v is .Same(_), from)
+}
+
+priv fn passing(mask: plasma.columnar.BooleanView, keep: Keep, same: bool, from: Selection) -> Selection {
+    if same { return if passes(mask.get(0), keep) { from.clone() } else { .Part([]) } }
+    let rows: Vec<u32> = []
+    for i in 0..mask.len() {
+        if passes(mask.get(i), keep) { rows.push(from.row(i)) }
+    }
+    if rows.len() == mask.len() { from.clone() } else { .Part(rows) }
+}
+
+priv fn passes(v: Option<bool>, keep: Keep) -> bool {
+    match keep {
+        .True | .Null => v == .Some(true),
+        .NotTrue => v != .Some(true),
+        .NotFalse => v != .Some(false),
+    }
+}
+
+priv fn restricted(v: Value, from: Selection, to: Selection, batch: plasma.columnar.RecordBatch) -> Value fails { Error } {
+    if v is .Same(_) | .Nothing || to.len(batch.rows()) == from.len(batch.rows()) { return v.clone() }
+    if to.len(batch.rows()) == 0 { return .Nothing }
+    let rows = positions(from, to, batch.rows())
+    .Rows(taken(array_of(v, batch)?, rows)?)
+}
+
+priv fn merged(values: [Value], inputs: [u64], any: bool, selection: Selection, open: Selection, batch: plasma.columnar.RecordBatch) -> Value fails { Error } {
+    let left_value = values[inputs[0]]
+    let right_value = values[inputs[1]]
+    let guarded = open.len(batch.rows())
+    if guarded == 0 { return left_value.clone() }
+    let left = boolean_of(array_of(left_value, batch)?)?.view()
+    let right = boolean_of(array_of(right_value, batch)?)?.view()
+    if left.len() == right.len() && !(left_value is .Same(_)) && guarded == left.len() {
+        return .Rows(.Boolean(if any { plasma.kernels.or(left, right) } else { plasma.kernels.and(left, right) }))
+    }
+    let left_same = left_value is .Same(_)
+    let right_same = right_value is .Same(_)
+    let count = if left_same && right_same { 1 } else { selection.len(batch.rows()) }
+    let out = plasma.columnar.BooleanBuilder.with_capacity(count)
+    let at: u64 = 0
+    for i in 0..count {
+        let l = left.get(if left_same { 0 } else { i })
+        if l == .Some(any) {
+            out.push(any)
+            continue
+        }
+        let r = right.get(if right_same { 0 } else { at })
+        at += 1
+        if r == .Some(any) { out.push(any) } else if l is .None || r is .None { out.push_null() } else { out.push(!any) }
+    }
+    let result: plasma.columnar.Array = .Boolean(out.finish())
+    if left_same && right_same { .Same(move result) } else { .Rows(move result) }
+}
+
+priv fn picked(values: [Value], inputs: [u64], parts: [u64], selection: Selection, selections: [Selection], t: plasma.columnar.DataType, batch: plasma.columnar.RecordBatch) -> Value fails { Error } {
+    let count = selection.len(batch.rows())
+    let used = [i for i in 0..parts.len() if selections[parts[i]].len(batch.rows()) > 0]
+    if used.len() == 1 && selections[parts[used[0]]].len(batch.rows()) == count { return values[inputs[used[0]]].clone() }
+    let places = Vec.filled(count, Place { source: NOWHERE, row: 0 })
+    let sources: Vec<view plasma.columnar.Array> = []
+    for i in used {
+        let same = values[inputs[i]] is .Same(_)
+        let source = sources.len().to_u32()
+        let a = array_of(values[inputs[i]], batch)?
+        sources.push(a)
+        let at: u32 = 0
+        for p in positions(selection, selections[parts[i]], batch.rows()) {
+            places[p.to_u64()] = Place { source, row: if same { 0 } else { at } }
+            at += 1
         }
     }
-    .None
+    .Rows(pick_rows(sources, places, t) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
 }
 
-priv fn null_flags(a: plasma.columnar.Array, negated: bool) -> plasma.columnar.BooleanArray {
-    let b = plasma.columnar.BooleanBuilder.with_capacity(a.len())
-    for i in 0..a.len() {
-        b.push(a.is_valid(i) == negated)
+priv fn apply(action: Action, args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+    match action {
+        .Not => .Boolean(plasma.kernels.not(boolean_of(args[0])?.view())),
+        .IsNull { negated } => null_test(args[0], negated),
+        .Cast { target, or_null } => {
+            let out = if or_null { plasma.kernels.try_cast(args[0], target)? } else { plasma.kernels.cast(args[0], target)? } catch { plasma.kernels.CastError { message } => fail Error { message } }
+            out
+        },
+        .Like { negated, escape } => .Boolean(liked(args[0], args[1], same, negated, escape)?),
+        .Text(function) => text_result(function, args, same)?,
+        .Negate { data_type } => negated_numbers(args[0], data_type)?,
+        .Compare(op) => compared_arrays(op, args[0], args[1], same[0], same[1])?,
+        .Arithmetic { op, data_type } => arithmetic(op, args[0], args[1], same[0], same[1], data_type)?,
+        .DecimalArithmetic { op, left, right } => decimals(op, args[0], left, args[1], right, same[0], same[1])?,
+        _ => fail no_kernel(args[0], args[0]),
     }
+}
+
+priv fn no_kernel(a: plasma.columnar.Array, b: plasma.columnar.Array) -> Error {
+    Error { message: "no kernel takes ${plasma.kernels.type_label(a.data_type())} and ${plasma.kernels.type_label(b.data_type())}. This is a bug in Plasma; please report it with the query" }
+}
+
+priv fn null_test(a: plasma.columnar.Array, negated: bool) -> plasma.columnar.Array {
+    let out = plasma.columnar.BooleanBuilder.with_capacity(a.len())
+    match a {
+        .Boolean(x) => return .Boolean(test_validity(x.view().validity, x.len(), negated)),
+        .I8(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .I16(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .I32(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .I64(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .U8(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .U16(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .U32(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .U64(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .F32(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .F64(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        .I128(x) => return .Boolean(test_validity(x.validity(), x.len(), negated)),
+        _ => { for i in 0..a.len() { out.push(a.is_valid(i) == negated) } },
+    }
+    .Boolean(out.finish())
+}
+
+priv fn test_validity(validity: Option<plasma.columnar.BitmapView>, len: u64, negated: bool) -> plasma.columnar.BooleanArray {
+    if negated { plasma.kernels.is_not_null(validity, len) } else { plasma.kernels.is_null(validity, len) }
+}
+
+priv fn negated_numbers(a: plasma.columnar.Array, t: plasma.columnar.DataType) -> plasma.columnar.Array fails { Error } {
+    // Multiplying keeps the sign of a float zero, and subtracting names the operator in an overflow.
+    try {
+        match a {
+            .I8(x) => .I8(plasma.kernels.scalar_arith<i8>(.Sub, 0, x.view(), t.clone())?),
+            .I16(x) => .I16(plasma.kernels.scalar_arith<i16>(.Sub, 0, x.view(), t.clone())?),
+            .I32(x) => .I32(plasma.kernels.scalar_arith<i32>(.Sub, 0, x.view(), t.clone())?),
+            .I64(x) => .I64(plasma.kernels.scalar_arith<i64>(.Sub, 0, x.view(), t.clone())?),
+            .F32(x) => .F32(plasma.kernels.arith_scalar<f32>(.Mul, x.view(), -1.0, t.clone())?),
+            .F64(x) => .F64(plasma.kernels.arith_scalar<f64>(.Mul, x.view(), -1.0, t.clone())?),
+            .I128(x) => {
+                let own = plasma.types.SqlType.from_arrow(x.data_type())?
+                let .Decimal { spec } = own else { fail no_kernel(a, a) }
+                .I128(plasma.kernels.decimal_negate(x.view(), spec)?)
+            },
+            _ => fail no_kernel(a, a),
+        }
+    } catch {
+        plasma.types.TypeError { message } => fail Error { message },
+        plasma.kernels.ArithmeticError { message } => fail Error { message },
+        Error { message } => fail Error { message },
+    }
+}
+
+priv fn arithmetic(op: plasma.kernels.ArithOp, a: plasma.columnar.Array, b: plasma.columnar.Array, a_same: bool, b_same: bool, t: plasma.columnar.DataType) -> plasma.columnar.Array fails { Error } {
+    match (a, b) {
+        (.I8(x), .I8(y)) => .I8(plain_numbers(op, x, y, a_same, b_same, t)?),
+        (.I16(x), .I16(y)) => .I16(plain_numbers(op, x, y, a_same, b_same, t)?),
+        (.I32(x), .I32(y)) => .I32(plain_numbers(op, x, y, a_same, b_same, t)?),
+        (.I64(x), .I64(y)) => .I64(plain_numbers(op, x, y, a_same, b_same, t)?),
+        (.U8(x), .U8(y)) => .U8(plain_numbers(op, x, y, a_same, b_same, t)?),
+        (.U16(x), .U16(y)) => .U16(plain_numbers(op, x, y, a_same, b_same, t)?),
+        (.U32(x), .U32(y)) => .U32(plain_numbers(op, x, y, a_same, b_same, t)?),
+        (.U64(x), .U64(y)) => .U64(plain_numbers(op, x, y, a_same, b_same, t)?),
+        (.F32(x), .F32(y)) => .F32(plain_numbers(op, x, y, a_same, b_same, t)?),
+        (.F64(x), .F64(y)) => .F64(plain_numbers(op, x, y, a_same, b_same, t)?),
+        _ => fail no_kernel(a, b),
+    }
+}
+
+priv fn plain_numbers<T: plasma.columnar.Native + plasma.kernels.Numeric + Copy>(op: plasma.kernels.ArithOp, a: plasma.columnar.PrimitiveArray<T>, b: plasma.columnar.PrimitiveArray<T>, a_same: bool, b_same: bool, t: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<T> fails { Error } {
+    let x = a.view()
+    let y = b.view()
+    let out = try {
+        if a_same == b_same {
+            plasma.kernels.arith(op, x, y, t.clone())?
+        } else if b_same {
+            if y.get(0) is .Some(v) { plasma.kernels.arith_scalar(op, x, v, t.clone())? } else { no_numbers<T>(x.len(), t)? }
+        } else {
+            if x.get(0) is .Some(v) { plasma.kernels.scalar_arith(op, v, y, t.clone())? } else { no_numbers<T>(y.len(), t)? }
+        }
+    } catch {
+        plasma.kernels.ArithmeticError { message } => fail Error { message: outside_calendar(op, t) ?? message },
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+    }
+    out
+}
+
+priv fn outside_calendar(op: plasma.kernels.ArithOp, t: plasma.columnar.DataType) -> Option<str> {
+    let name = match t {
+        .Date32 => "date",
+        .Timestamp { .. } => "timestamp",
+        .Duration { .. } => "interval",
+        _ => return .None,
+    }
+    .Some("$name out of range in `${op.symbol()}`; use a smaller number of days or a shorter interval")
+}
+
+priv fn no_numbers<T: plasma.columnar.Native + Copy>(count: u64, t: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<T> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<T>(count)
+    for _ in 0..count { b.push_null() }
+    b.finish(t.clone())?
+}
+
+priv fn decimals(op: plasma.kernels.ArithOp, a: plasma.columnar.Array, a_type: plasma.types.DecimalType, b: plasma.columnar.Array, b_type: plasma.types.DecimalType, a_same: bool, b_same: bool) -> plasma.columnar.Array fails { Error } {
+    match (a, b) {
+        (.I128(p), .I128(q)) => .I128(decimal_numbers(op, p, a_type, q, b_type, a_same, b_same)?),
+        _ => fail no_kernel(a, b),
+    }
+}
+
+priv fn decimal_numbers(op: plasma.kernels.ArithOp, p: plasma.columnar.PrimitiveArray<plasma.columnar.Int128>, a_type: plasma.types.DecimalType, q: plasma.columnar.PrimitiveArray<plasma.columnar.Int128>, b_type: plasma.types.DecimalType, a_same: bool, b_same: bool) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { Error } {
+    let x = p.view()
+    let y = q.view()
+    let out = try {
+        if a_same == b_same {
+            plasma.kernels.decimal_arith(op, x, a_type, y, b_type)?
+        } else if b_same {
+            if y.get(0) is .Some(v) { plasma.kernels.decimal_arith_scalar(op, x, a_type, v, b_type)? } else { plasma.kernels.decimal_arith(op, no_numbers<plasma.columnar.Int128>(x.len(), p.data_type())?.view(), a_type, x, b_type)? }
+        } else {
+            if x.get(0) is .Some(v) { plasma.kernels.scalar_decimal_arith(op, v, a_type, y, b_type)? } else { plasma.kernels.decimal_arith(op, no_numbers<plasma.columnar.Int128>(y.len(), p.data_type())?.view(), a_type, y, b_type)? }
+        }
+    } catch {
+        plasma.kernels.ArithmeticError { message } => fail Error { message },
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+    }
+    out
+}
+
+priv fn mirrored(op: plasma.kernels.CmpOp) -> plasma.kernels.CmpOp {
+    match op {
+        .Lt => .Gt,
+        .LtEq => .GtEq,
+        .Gt => .Lt,
+        .GtEq => .LtEq,
+        _ => op,
+    }
+}
+
+priv fn compared_arrays(op: plasma.kernels.CmpOp, a: plasma.columnar.Array, b: plasma.columnar.Array, a_same: bool, b_same: bool) -> plasma.columnar.Array fails { Error } {
+    if a_same && !b_same { return compared_arrays(mirrored(op), b, a, false, true)? }
+    let scalar = b_same && !a_same
+    .Boolean(match (a, b) {
+        (.I8(x), .I8(y)) => compare_numbers(op, x, y, scalar),
+        (.I16(x), .I16(y)) => compare_numbers(op, x, y, scalar),
+        (.I32(x), .I32(y)) => compare_numbers(op, x, y, scalar),
+        (.I64(x), .I64(y)) => compare_numbers(op, x, y, scalar),
+        (.U8(x), .U8(y)) => compare_numbers(op, x, y, scalar),
+        (.U16(x), .U16(y)) => compare_numbers(op, x, y, scalar),
+        (.U32(x), .U32(y)) => compare_numbers(op, x, y, scalar),
+        (.U64(x), .U64(y)) => compare_numbers(op, x, y, scalar),
+        (.F32(x), .F32(y)) => compare_numbers(op, x, y, scalar),
+        (.F64(x), .F64(y)) => compare_numbers(op, x, y, scalar),
+        (.Views(x), .Views(y)) => if scalar { plasma.kernels.compare_views_scalar(op, x, y.get(0)) } else { plasma.kernels.compare_views(op, x, y) },
+        (.I128(x), .I128(y)) => compare_numbers(op, x, y, scalar),
+        (.Boolean(x), .Boolean(y)) => plasma.kernels.compare_with(op, x.len()) { i => boolean_pair(x.view().get(i), y.view().get(if scalar { 0 } else { i })) },
+        _ => fail no_kernel(a, b),
+    })
+}
+
+priv fn compare_numbers<T: plasma.columnar.Native + plasma.kernels.SqlOrd + Copy>(op: plasma.kernels.CmpOp, a: plasma.columnar.PrimitiveArray<T>, b: plasma.columnar.PrimitiveArray<T>, scalar: bool) -> plasma.columnar.BooleanArray {
+    if scalar { plasma.kernels.compare_scalar(op, a.view(), b.view().get(0)) } else { plasma.kernels.compare(op, a.view(), b.view()) }
+}
+
+priv fn boolean_pair(a: Option<bool>, b: Option<bool>) -> plasma.kernels.Pair {
+    let order: std.Ordering = if a == b { .Equal } else if b == .Some(true) { .Less } else { .Greater }
+    plasma.kernels.Pair { left_null: a is .None, right_null: b is .None, order }
+}
+
+// One row for each of `rows`, from a constant.
+priv fn spread(a: plasma.columnar.Array, rows: u64) -> plasma.columnar.Array fails { Error } {
+    taken(a, Vec.filled(rows, 0u32))?
+}
+
+priv fn liked(a: plasma.columnar.Array, patterns: plasma.columnar.Array, same: [bool], negated: bool, escape: str) -> plasma.columnar.BooleanArray fails { Error } {
+    let options = plasma.kernels.LikeOptions { escape: escape.clone() }
+    let found = try {
+        if same[1] {
+            let .Views(p) = patterns else { fail no_kernel(a, patterns) }
+            let text = p.get(0) ?? return only_nulls(a.len())
+            plasma.kernels.like_scalar(a, plasma.kernels.LikePattern.new(text, options)?)?
+        } else if same[0] {
+            plasma.kernels.like(spread(a, patterns.len())?, patterns, options)?
+        } else {
+            plasma.kernels.like(a, patterns, options)?
+        }
+    } catch {
+        plasma.kernels.StringError { message } => fail Error { message },
+        Error { message } => fail Error { message },
+    }
+    if negated { plasma.kernels.not(found.view()) } else { found }
+}
+
+priv fn only_nulls(rows: u64) -> plasma.columnar.BooleanArray {
+    let b = plasma.columnar.BooleanBuilder.with_capacity(rows)
+    for _ in 0..rows { b.push_null() }
     b.finish()
 }
 
-priv fn cmp_op(c: plasma.plan.Comparison) -> plasma.kernels.CmpOp {
-    match c {
-        .Eq => .Eq,
-        .NotEq => .NotEq,
-        .Lt => .Lt,
-        .LtEq => .LtEq,
-        .Gt => .Gt,
-        .GtEq => .GtEq,
-        .IsDistinctFrom => .Distinct,
-        .IsNotDistinctFrom => .NotDistinct,
-    }
-}
-
-priv fn arith_op(a: plasma.types.ArithmeticOp) -> plasma.kernels.ArithOp {
-    match a {
-        .Add => .Add,
-        .Sub => .Sub,
-        .Mul => .Mul,
-        .Div => .Div,
-        .Rem => .Rem,
-    }
-}
-
-priv fn mismatch(a: plasma.columnar.Array, b: plasma.columnar.Array) -> Error {
-    Error { message: "cannot combine ${plasma.kernels.type_label(a.data_type())} with ${plasma.kernels.type_label(b.data_type())}; cast one side first" }
-}
-
-priv fn compare_arrays(op: plasma.kernels.CmpOp, a: plasma.columnar.Array, b: plasma.columnar.Array) -> plasma.columnar.BooleanArray fails { Error } {
-    if a.len() != b.len() || a.data_type() != b.data_type() {
-        fail mismatch(a, b)
-    }
-    match a {
-        .I8(x) => if b is .I8(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .I16(x) => if b is .I16(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .I32(x) => if b is .I32(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .I64(x) => if b is .I64(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .U8(x) => if b is .U8(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .U16(x) => if b is .U16(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .U32(x) => if b is .U32(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .U64(x) => if b is .U64(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .F32(x) => if b is .F32(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .F64(x) => if b is .F64(y) { return plasma.kernels.compare(op, x.view(), y.view()) },
-        .Views(x) => if b is .Views(y) { return plasma.kernels.compare_views(op, x, y) },
-        .Offsets32(x) => if b is .Offsets32(y) { return plasma.kernels.compare_utf8(op, x, y) },
-        .Offsets64(x) => if b is .Offsets64(y) { return plasma.kernels.compare_utf8(op, x, y) },
-        .Boolean(x) => if b is .Boolean(y) {
-            let l = x.view()
-            let r = y.view()
-            return plasma.kernels.compare_with(op, l.len()) { i =>
-                let lv = l.get(i)
-                let rv = r.get(i)
-                plasma.kernels.Pair { left_null: lv is .None, right_null: rv is .None, order: bool_order(lv ?? false, rv ?? false) }
-            }
-        },
-        .I128(x) => if b is .I128(y) {
-            let l = x.view()
-            let r = y.view()
-            return plasma.kernels.compare_with(op, l.len()) { i =>
-                plasma.kernels.Pair { left_null: !l.is_valid(i), right_null: !r.is_valid(i), order: int128_order(l.values[i], r.values[i]) }
-            }
-        },
-        _ => {},
-    }
-    fail Error { message: "cannot compare ${plasma.kernels.type_label(a.data_type())} values yet" }
-}
-
-priv fn bool_order(a: bool, b: bool) -> std.Ordering {
-    if a == b { .Equal } else if b { .Less } else { .Greater }
-}
-
-priv fn int128_order(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> std.Ordering {
-    if a.hi != b.hi {
-        return if a.hi < b.hi { .Less } else { .Greater }
-    }
-    if a.lo == b.lo { .Equal } else if a.lo < b.lo { .Less } else { .Greater }
-}
-
-priv fn arith_arrays(op: plasma.kernels.ArithOp, a: plasma.columnar.Array, a_type: plasma.types.SqlType, b: plasma.columnar.Array, b_type: plasma.types.SqlType) -> plasma.columnar.Array fails { Error } {
-    if a.len() != b.len() {
-        fail mismatch(a, b)
-    }
+priv fn text_result(function: TextFunction, args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     try {
-        match a {
-            .I8(x) => if b is .I8(y) { return .I8(plasma.kernels.arith(op, x.view(), y.view(), .Int8)?) },
-            .I16(x) => if b is .I16(y) { return .I16(plasma.kernels.arith(op, x.view(), y.view(), .Int16)?) },
-            .I32(x) => if b is .I32(y) { return .I32(plasma.kernels.arith(op, x.view(), y.view(), .Int32)?) },
-            .I64(x) => if b is .I64(y) { return .I64(plasma.kernels.arith(op, x.view(), y.view(), .Int64)?) },
-            .U8(x) => if b is .U8(y) { return .U8(plasma.kernels.arith(op, x.view(), y.view(), .UInt8)?) },
-            .U16(x) => if b is .U16(y) { return .U16(plasma.kernels.arith(op, x.view(), y.view(), .UInt16)?) },
-            .U32(x) => if b is .U32(y) { return .U32(plasma.kernels.arith(op, x.view(), y.view(), .UInt32)?) },
-            .U64(x) => if b is .U64(y) { return .U64(plasma.kernels.arith(op, x.view(), y.view(), .UInt64)?) },
-            .F32(x) => if b is .F32(y) { return .F32(plasma.kernels.arith(op, x.view(), y.view(), .Float32)?) },
-            .F64(x) => if b is .F64(y) { return .F64(plasma.kernels.arith(op, x.view(), y.view(), .Float64)?) },
-            .I128(x) => if b is .I128(y) {
-                if a_type is .Decimal { spec: l } {
-                    if b_type is .Decimal { spec: r } {
-                        return .I128(plasma.kernels.decimal_arith(op, x.view(), l, y.view(), r)?)
-                    }
-                }
-            },
-            _ => {},
-        }
-    } catch { plasma.kernels.ArithmeticError { message } => fail Error { message } }
-    fail Error { message: "cannot compute ${plasma.kernels.type_label(a.data_type())} ${op.symbol()} ${plasma.kernels.type_label(b.data_type())} yet" }
-}
-
-priv fn negate(a: plasma.columnar.Array, t: plasma.types.SqlType) -> plasma.columnar.Array fails { Error } {
-    let zeros = zero_like(a, t)?
-    arith_arrays(.Sub, zeros, t, a, t)?
-}
-
-priv fn zero_like(a: plasma.columnar.Array, t: plasma.types.SqlType) -> plasma.columnar.Array fails { Error } {
-    let n = a.len()
-    try {
-        match a {
-            .I8(_) => .I8(filled<i8>(n, 0, .Int8)?),
-            .I16(_) => .I16(filled<i16>(n, 0, .Int16)?),
-            .I32(_) => .I32(filled<i32>(n, 0, .Int32)?),
-            .I64(_) => .I64(filled<i64>(n, 0, .Int64)?),
-            .F32(_) => .F32(filled<f32>(n, 0.0, .Float32)?),
-            .F64(_) => .F64(filled<f64>(n, 0.0, .Float64)?),
-            .I128(_) => .I128(filled<plasma.columnar.Int128>(n, plasma.columnar.Int128.from_i64(0), t.to_arrow())?),
-            _ => fail Error { message: "cannot negate ${plasma.kernels.type_label(a.data_type())}" },
+        match function {
+            .Lower => plasma.kernels.lower(args[0])?,
+            .Upper => plasma.kernels.upper(args[0])?,
+            .Trim => plasma.kernels.trim_chars_scalar(.Both, args[0], " ")?,
+            .Length => .I32(plasma.kernels.length(args[0])?),
+            .Substring => substring(args, same)?,
         }
     } catch {
-        plasma.columnar.InvalidArray { message } => fail Error { message },
-        _ => ?,
+        plasma.kernels.StringError { message } => fail Error { message },
+        Error { message } => fail Error { message },
     }
 }
 
-priv fn filled<T: plasma.columnar.Native + Copy>(n: u64, v: T, move t: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<T> fails { plasma.columnar.InvalidArray } {
-    let b = plasma.columnar.PrimitiveBuilder.with_capacity<T>(n)
-    for _ in 0..n {
-        b.push(plasma.columnar.Native.duplicate<T>(v))
-    }
-    b.finish(move t)?
-}
-
-priv fn broadcast(l: plasma.plan.Literal, n: u64) -> plasma.columnar.Array fails { Error } {
-    let t = l.data_type().to_arrow()
-    try {
-        match l.value() {
-            .Null => null_array(t, n)?,
-            .Boolean(v) => {
-                let b = plasma.columnar.BooleanBuilder.with_capacity(n)
-                for _ in 0..n {
-                    b.push(v)
-                }
-                .Boolean(b.finish())
-            },
-            .Exact(v) => match t {
-                .Int8 => .I8(filled<i8>(n, v.lo.to_i64().to_i8(), t)?),
-                .Int16 => .I16(filled<i16>(n, v.lo.to_i64().to_i16(), t)?),
-                .Int32 => .I32(filled<i32>(n, v.lo.to_i64().to_i32(), t)?),
-                .Int64 => .I64(filled<i64>(n, v.lo.to_i64(), t)?),
-                .UInt8 => .U8(filled<u8>(n, v.lo.to_u8(), t)?),
-                .UInt16 => .U16(filled<u16>(n, v.lo.to_u16(), t)?),
-                .UInt32 => .U32(filled<u32>(n, v.lo.to_u32(), t)?),
-                .UInt64 => .U64(filled<u64>(n, v.lo, t)?),
-                .Float32 => .F32(filled<f32>(n, int128_to_f64(v).to_f32(), t)?),
-                .Float64 => .F64(filled<f64>(n, int128_to_f64(v), t)?),
-                .Decimal128 { .. } => .I128(filled<plasma.columnar.Int128>(n, plasma.columnar.Int128 { lo: v.lo, hi: v.hi }, t)?),
-                _ => fail Error { message: "cannot use a number as ${plasma.kernels.type_label(t)}" },
-            },
-            .Real(v) => .F32(filled<f32>(n, v, t)?),
-            .Double(v) => .F64(filled<f64>(n, v, t)?),
-            .Text(s) => {
-                let b = plasma.columnar.ViewBuilder.with_capacity(n)
-                let bytes = std.bytes.of_str(s)
-                for _ in 0..n {
-                    b.push(bytes.view_of())
-                }
-                .Views(b.finish(.Utf8View)?)
-            },
-            .Bytea(v) => {
-                let b = plasma.columnar.ViewBuilder.with_capacity(n)
-                for _ in 0..n {
-                    b.push(v.view_of())
-                }
-                .Views(b.finish(.BinaryView)?)
-            },
-            .Date(d) => .I32(filled<i32>(n, d, t)?),
-            .Time(x) => if t is .Time32 { .. } { .I32(filled<i32>(n, x.to_i32(), t)?) } else { .I64(filled<i64>(n, x, t)?) },
-            .Timestamp(x) => .I64(filled<i64>(n, x, t)?),
-            .Interval(x) => .I64(filled<i64>(n, x, t)?),
+priv fn substring(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
+    let rows: u64 = 1
+    for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
+    let constant = true
+    for i in 1..args.len() { if !same[i] { constant = false } }
+    let start = position_values(args[1])?
+    if constant {
+        let length: Option<i64> = .None
+        if args.len() == 3 {
+            length = position_values(args[2])?.view().get(0)
+            if length is .None { return null_array(args[0].data_type(), args[0].len())? }
         }
-    } catch {
-        plasma.columnar.InvalidArray { message } => fail Error { message },
-        _ => ?,
+        let from = start.view().get(0) ?? return null_array(args[0].data_type(), args[0].len())?
+        return plasma.kernels.substring_scalar(args[0], from, length)?
     }
+    let text = if same[0] { spread(args[0], rows)? } else { args[0].to_owned() }
+    if same[1] { start = position_values(spread(args[1], rows)?)? }
+    if args.len() == 2 { return plasma.kernels.substring(text, start.view(), .None)? }
+    let lengths = position_values(if same[2] { spread(args[2], rows)? } else { args[2].to_owned() })?
+    plasma.kernels.substring(text, start.view(), .Some(lengths.view()))?
 }
 
-priv fn int128_to_f64(v: plasma.columnar.Int128) -> f64 {
-    v.hi.to_f64() * 18446744073709551616.0 + v.lo.to_f64()
-}
-
-priv fn null_array(t: plasma.columnar.DataType, n: u64) -> plasma.columnar.Array fails { Error } {
-    let b = plasma.columnar.ViewBuilder.with_capacity(n)
-    for _ in 0..n {
-        b.push_null()
-    }
-    let nulls: plasma.columnar.Array = .Views(b.finish(.Utf8View) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
-    if t == .Utf8View {
-        return nulls
-    }
-    plasma.kernels.cast(nulls, t) catch { plasma.kernels.CastError { message } => fail Error { message } }
+priv fn position_values(a: plasma.columnar.Array) -> plasma.columnar.PrimitiveArray<i64> fails { Error } {
+    let wide = plasma.kernels.cast(a, .Int64) catch { plasma.kernels.CastError { message } => fail Error { message } }
+    if wide is .I64(x) { return x }
+    fail no_kernel(a, a)
 }

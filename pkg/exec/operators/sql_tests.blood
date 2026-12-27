@@ -1,0 +1,189 @@
+namespace plasma.exec.operators
+
+priv struct Items {
+    catalog: plasma.plan.MemoryCatalog,
+    tables: Tables,
+}
+
+priv fn items_column(t: plasma.types.SqlType, cells: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.kernels.CastError } {
+    let columns = one_column(t, cells)?.into_columns()
+    columns.pop() catch { std.NotFound { .. } => fail plasma.columnar.InvalidArray { message: "no column" } }
+}
+
+priv fn items() -> Items fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.kernels.CastError, plasma.plan.NameError, plasma.types.TypeError } {
+    let money = plasma.types.SqlType.decimal(10, 2)?
+    let time: plasma.types.SqlType = .Timestamp { unit: .Microsecond, timezone: .None }
+    let names: Vec<str> = ["n", "q", "name", "day", "price", "ratio", "at"]
+    let types: Vec<plasma.types.SqlType> = [.BigInt, .BigInt, .Text, .Date, money.clone(), .Double, move time]
+    let cents = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(7)
+    let prices: Vec<Option<i64>> = [.Some(125), .Some(-300), .Some(0), .None, .Some(9999), .Some(-125), .Some(1250)]
+    for p in prices { cents.push_option(if p is .Some(v) { .Some(plasma.columnar.Int128.from_i64(v)) } else { .None }) }
+    let columns: Vec<plasma.columnar.Array> = [
+        items_column(types[0], [.Some("1"), .Some("2"), .Some("3"), .Some("4"), .Some("5"), .Some("6"), .Some("7")])?,
+        items_column(types[1], [.Some("0"), .Some("1"), .Some("2"), .None, .Some("3"), .Some("5"), .Some("-1")])?,
+        items_column(types[2], [.Some("apple"), .Some("Pear"), .None, .Some(" fig "), .Some(""), .Some("crème brûlée"), .Some("100%")])?,
+        items_column(types[3], [.Some("1998-09-02"), .Some("1998-09-03"), .Some("1998-12-01"), .None, .Some("2024-02-29"), .Some("1970-01-01"), .Some("1998-09-02")])?,
+        .I128(cents.finish(money.to_arrow())?),
+        items_column(types[5], [.Some("0"), .Some("0"), .Some("1.5"), .None, .Some("-2.25"), .Some("1e20"), .Some("3")])?,
+        items_column(types[6], [.Some("1998-09-02 10:30:00"), .Some("1998-09-03 09:00:00"), .None, .Some("2024-02-28 23:59:59.5"), .Some("2024-02-29 00:00:00"), .Some("1969-12-31 12:00:00"), .Some("1998-09-02 23:00:00")])?,
+    ]
+    let fields = [plasma.columnar.Field { name: names[i].clone(), data_type: types[i].to_arrow() } for i in 0..7]
+    let tables = Tables.new()
+    tables.add("items", [plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?])
+    let catalog = plasma.plan.MemoryCatalog.new()
+    let described = [plasma.plan.TableColumn { name: names[i].clone(), data_type: types[i].clone(), nullable: i > 0 } for i in 0..7]
+    catalog.add(plasma.plan.Table { name: ["items"], source: "items", columns: described })?
+    Items { catalog, tables }
+}
+
+priv fn answer(query: str, on: Items, workers: u64, morsel_rows: u64) -> str needs { std.tasks.Tasks, std.sys.Env } {
+    let plan = plasma.sql.plan_query(query, on.catalog) catch {
+        plasma.sql.SyntaxError { message, .. } => return "syntax error: $message",
+        plasma.sql.BindError { message, .. } => return "bind error: $message",
+    }
+    try {
+        let batches = execute(plan_pipelines(move plan)?, on.tables, plasma.exec.scheduler.Settings { workers, morsel_rows })?
+        let rows: Vec<str> = []
+        for b in batches {
+            for r in 0..b.rows() { rows.push(std.text.join([cell_text(b.column(c), r) for c in 0..b.column_count()], ",")) }
+        }
+        std.text.join(rows, ";")
+    } catch { Error { message } => "error: $message" }
+}
+
+// The answers come from PostgreSQL 16.16 in the C locale, which leaves è and û in lower case; here upper
+// changes them too. Worked out by hand: `day + CAST(q AS integer)`, the queries that return or compare
+// -price in sum, max, BETWEEN and IN, and USING.
+test "queries give the answers of PostgreSQL on one and four workers" {
+    let cases: Vec<(str, str)> = [
+        ("SELECT 1", "1"),
+        ("SELECT 1, 'a' WHERE true", "1,a"),
+        ("SELECT 1 WHERE false", ""),
+        ("SELECT count(*), sum(1)", "1,1"),
+        ("SELECT count(*) FROM items WHERE q > 2", "2"),
+        ("SELECT count(*) FROM items a, items b", "49"),
+        ("SELECT 1 FROM items a CROSS JOIN items b", "1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1"),
+        ("SELECT count(*) FROM items a JOIN items b ON a.n < b.n", "21"),
+        ("SELECT 7 FROM items WHERE q > 2", "7;7"),
+        ("SELECT CAST(DATE '2024-01-01' + 1 AS text)", "2024-01-02"),
+        ("SELECT CAST(1 + DATE '2024-01-01' AS text), CAST(DATE '2024-03-01' - 1 AS text), DATE '2024-03-01' - DATE '2024-02-01'", "2024-01-02,2024-02-29,29"),
+        ("SELECT n FROM items WHERE day <= DATE '1998-12-01' - INTERVAL '90' DAY ORDER BY n", "1;6;7"),
+        ("SELECT n, CAST(day + CAST(q AS integer) AS text) FROM items ORDER BY n", "1,1998-09-02;2,1998-09-04;3,1998-12-03;4,null;5,2024-03-03;6,1970-01-06;7,1998-09-01"),
+        ("SELECT n, CAST(at + INTERVAL '36' HOUR AS text), CAST(INTERVAL '1' SECOND + at AS text) FROM items ORDER BY n", "1,1998-09-03 22:30:00,1998-09-02 10:30:01;2,1998-09-04 21:00:00,1998-09-03 09:00:01;3,null,null;4,2024-03-01 11:59:59.5,2024-02-29 00:00:00.5;5,2024-03-01 12:00:00,2024-02-29 00:00:01;6,1970-01-02 00:00:00,1969-12-31 12:00:01;7,1998-09-04 11:00:00,1998-09-02 23:00:01"),
+        ("SELECT n FROM items WHERE at - at = INTERVAL '0' DAY ORDER BY n", "1;2;4;5;6;7"),
+        ("SELECT n FROM items WHERE at - day > INTERVAL '10' HOUR ORDER BY n", "1;7"),
+        ("SELECT n FROM items WHERE q <> 0 AND 10 / q > 1 ORDER BY n", "2;3;5;6"),
+        ("SELECT n FROM items WHERE q = 0 OR 10 / q > 4 ORDER BY n", "1;2;3"),
+        ("SELECT n FROM items WHERE NOT (q = 0 OR 10 / q > 4) ORDER BY n", "5;6;7"),
+        ("SELECT CAST(-CAST(0 AS double precision) AS text), CAST(-ratio AS text) FROM items ORDER BY n", "-0,-0;-0,-0;-0,-1.5;-0,null;-0,2.25;-0,-1e+20;-0,-3"),
+        ("SELECT n, -q, - -n FROM items ORDER BY n", "1,0,1;2,-1,2;3,-2,3;4,null,4;5,-3,5;6,-5,6;7,1,7"),
+        ("SELECT n FROM items WHERE -price < price ORDER BY n", "1;5;7"),
+        ("SELECT n FROM items WHERE price IN (1.25, 0) OR price BETWEEN -5 AND -1 ORDER BY n", "1;2;3;6"),
+        ("SELECT n FROM items WHERE price = 1.25 ORDER BY n", "1"),
+        ("SELECT CAST(sum(-price) AS text), CAST(max(-price) AS text) FROM items", "-109.49,3.00"),
+        ("SELECT n FROM items WHERE price BETWEEN -price AND price ORDER BY n", "1;3;5;7"),
+        ("SELECT n FROM items WHERE price IN (-price) ORDER BY n", "3"),
+        ("SELECT n, CASE WHEN q > 2 THEN 'many' WHEN q > 0 THEN 'few' ELSE 'none' END FROM items ORDER BY n", "1,none;2,few;3,few;4,none;5,many;6,many;7,none"),
+        ("SELECT n, CASE q WHEN 0 THEN -1 WHEN 1 THEN 10 / q END FROM items ORDER BY n", "1,-1;2,10;3,null;4,null;5,null;6,null;7,null"),
+        ("SELECT n, CASE WHEN q = 0 THEN 0 ELSE 100 / q END FROM items ORDER BY n", "1,0;2,100;3,50;4,null;5,33;6,20;7,-100"),
+        ("SELECT n, coalesce(name, 'none'), upper(name), lower(name), length(name) FROM items ORDER BY n", "1,apple,APPLE,apple,5;2,Pear,PEAR,pear,4;3,none,null,null,null;4, fig , FIG , fig ,5;5,,,,0;6,crème brûlée,CRÈME BRÛLÉE,crème brûlée,12;7,100%,100%,100%,4"),
+        ("SELECT n, substring(name, 2, 2), substring(name, 2), trim(name) FROM items ORDER BY n", "1,pp,pple,apple;2,ea,ear,Pear;3,null,null,null;4,fi,fig ,fig;5,,,;6,rè,rème brûlée,crème brûlée;7,00,00%,100%"),
+        ("SELECT n FROM items WHERE name LIKE '%p%' OR name LIKE name ORDER BY n", "1;2;4;5;6;7"),
+        ("SELECT n FROM items WHERE q + 1 BETWEEN 1 AND 10 / 5 ORDER BY n", "1;2"),
+        ("SELECT n FROM items WHERE q NOT IN (0, 3) ORDER BY n", "2;3;6;7"),
+        ("SELECT n FROM items WHERE q IN (0, NULL) ORDER BY n", "1"),
+        ("SELECT CASE WHEN q > 2 THEN 'many' ELSE 'few' END, count(*), sum(CASE WHEN q > 0 THEN 12 / q ELSE 0 END) FROM items GROUP BY 1 ORDER BY 1", "few,5,18;many,2,6"),
+        ("SELECT n FROM items ORDER BY coalesce(q, 99), n DESC", "7;1;2;3;5;6;4"),
+        ("SELECT a.n, b.n FROM items a JOIN items b ON coalesce(a.q, 5) = b.n ORDER BY a.n, b.n", "2,1;3,2;4,5;5,3;6,5"),
+        ("SELECT a.n, b.n FROM items a LEFT JOIN items b ON a.n = b.n AND a.q <> 0 AND 6 / a.q > 1 ORDER BY a.n", "1,null;2,2;3,3;4,null;5,5;6,null;7,null"),
+        ("SELECT q, a.n, b.n FROM items a FULL JOIN items b USING (q) ORDER BY q, a.n, b.n", "-1,7,7;0,1,1;1,2,2;2,3,3;3,5,5;5,6,6;null,4,null;null,null,4"),
+        ("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT CASE WHEN true THEN 3 END", "1;2;3"),
+        ("SELECT upper(name) FROM items UNION SELECT 'APPLE' ORDER BY 1", "; FIG ;100%;APPLE;CRÈME BRÛLÉE;PEAR;null"),
+        ("SELECT n FROM items WHERE CASE WHEN name IS NULL THEN true ELSE length(name) > 5 END ORDER BY n", "3;6"),
+        ("SELECT n, (q > 1) = (n > 3), q IS NOT DISTINCT FROM NULL FROM items ORDER BY n", "1,true,false;2,true,false;3,false,false;4,null,true;5,true,false;6,true,false;7,false,false"),
+        ("SELECT n, CAST(name AS text) IS NULL AND 1 / (n - 1) > 5 FROM items WHERE n > 1 ORDER BY n", "2,false;3,false;4,false;5,false;6,false;7,false"),
+    ]
+    let on = items()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for case in cases {
+            expect("one worker: ${case.0}", answer(case.0, on, 1, 1000), case.1)
+            expect("four workers: ${case.0}", answer(case.0, on, 4, 2), case.1)
+        }
+    }
+}
+
+test "errors reach the caller from every worker" {
+    let on = items()?
+    let cases: Vec<(str, str)> = [
+        ("SELECT 10 / q FROM items", "error: division by zero"),
+        ("SELECT n FROM items WHERE 10 / q > 1 OR q = 0", "error: division by zero"),
+        ("SELECT CASE WHEN q = 1 THEN 1 ELSE 10 / q END FROM items", "error: division by zero"),
+        ("SELECT CAST(name AS bigint) FROM items WHERE n = 1", "error: cannot cast 'apple' to Int64"),
+    ]
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for case in cases {
+            for workers in [1u64, 4] {
+                let got = answer(case.0, on, workers, 2)
+                std.test.assert_eq("${case.0} gave $got", got.starts_with(case.1), true)
+            }
+        }
+    }
+}
+
+test "a query with an expression that cannot run reads no data" {
+    let full = items()?
+    let on = Items { catalog: full.catalog.clone(), tables: Tables.new() }
+    let refused = "greatest(n, q)"
+    let cases: Vec<str> = [
+        "SELECT $refused FROM items",
+        "SELECT n FROM items WHERE false AND $refused > 1",
+        "SELECT count(*) FROM items GROUP BY $refused",
+        "SELECT sum($refused) FROM items",
+        "SELECT n FROM items ORDER BY $refused",
+        "SELECT n FROM items ORDER BY $refused LIMIT 1",
+        "SELECT a.n FROM items a JOIN items b ON greatest(a.n, 1) = b.n",
+        "SELECT a.n FROM items a JOIN items b ON a.n = greatest(b.n, 1)",
+        "SELECT a.n FROM items a LEFT JOIN items b ON a.n = b.n AND greatest(a.q, b.q) > 1",
+        "SELECT count(*) FROM items a JOIN items b ON greatest(a.n, 1) < b.n",
+        "SELECT count(*) FROM items a LEFT JOIN items b ON greatest(a.n, 1) > 1",
+        "SELECT n FROM items UNION ALL SELECT $refused FROM items",
+        "SELECT n FROM items UNION ALL SELECT greatest(1, 2)",
+    ]
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for query in cases {
+            let got = answer(query, on, 4, 2)
+            std.test.assert_eq("$query gave $got", got.starts_with("error: Plasma cannot run the function greatest yet; rewrite greatest("), true)
+        }
+        assert answer("SELECT n FROM items", on, 4, 2).contains("is not registered")
+    }
+}
+
+test "random expressions give the same answers in a query on one and four workers" {
+    let cells: Vec<plasma.columnar.RecordBatch> = [a_and_b(pairs())?]
+    let tables = Tables.new()
+    tables.add("pairs", move cells)
+    let fields = [plasma.plan.Field { name: plasma.plan.ColumnName.new("c$i"), data_type: .BigInt, nullable: true } for i in 0..2]
+    let d = Dice { state: 11 }
+    let finished: u64 = 0
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for round in 0..300 {
+            let condition = random_condition(mut d, round % 4)?
+            let number = random_number(mut d, round % 4)?
+            let want: Vec<str> = []
+            let raised = false
+            for r in pairs() {
+                try {
+                    if slow(condition, r)? == .Some(1) { want.push(if slow(number, r)? is .Some(v) { "$v" } else { "null" }) }
+                } catch { Raised {} => raised = true }
+            }
+            let scan = plasma.plan.Plan.scan("pairs", fields.clone(), [0, 1])?
+            let plan = plasma.plan.Plan.project(plasma.plan.Plan.filter(move scan, move condition)?, [move number])?
+            for workers in [1u64, 4] {
+                let got = run_plan(plan, tables, workers, 3)
+                if raised { assert got.starts_with("error: ") && got.contains("zero") } else { expect("round $round", got, std.text.join(want, ";")) }
+            }
+            if !raised { finished += 1 }
+        }
+    }
+    assert finished > 50 && finished < 290
+}
