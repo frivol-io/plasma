@@ -1,0 +1,137 @@
+namespace plasma.exec.operators
+
+priv fn agg_call(name: str, move args: Vec<plasma.plan.BoundExpr>, distinct: bool) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.bind_aggregate(name, move args, distinct, .None) catch {
+        plasma.plan.NameError { message, .. } => fail plasma.types.TypeError { message },
+        plasma.types.TypeError { message } => fail plasma.types.TypeError { message },
+    }
+}
+
+priv fn grouped_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan("t")?
+    let groups: Vec<plasma.plan.BoundExpr> = [col(t, 2)?]
+    let calls: Vec<plasma.plan.BoundExpr> = [
+        agg_call("count", [], false)?,
+        agg_call("sum", [col(t, 1)?], false)?,
+        agg_call("min", [col(t, 0)?], false)?,
+        agg_call("max", [col(t, 1)?], false)?,
+        agg_call("count", [col(t, 1)?], true)?,
+    ]
+    plasma.plan.Plan.aggregate(move t, move groups, move calls)?
+}
+
+priv fn grouped_expected() -> str {
+    let lines = Vec.new<str>()
+    for g in 0..5u64 {
+        let count: u64 = 0
+        let sum: u64 = 0
+        let min: u64 = std.u64.MAX
+        let max: u64 = 0
+        let seen = Vec.filled<bool>(7, false)
+        for i in 0..DRIVER_ROWS {
+            if i % 5 == g {
+                count = count + 1
+                min = if i < min { i } else { min }
+                if i % 11 != 0 {
+                    sum = sum + i % 7
+                    max = if i % 7 > max { i % 7 } else { max }
+                    seen[i % 7] = true
+                }
+            }
+        }
+        let distinct: u64 = 0
+        for x in seen {
+            if x { distinct = distinct + 1 }
+        }
+        lines.push("s$g,$count,$sum,$min,$max,$distinct")
+    }
+    agg_join(move lines)
+}
+
+priv fn agg_join(move lines: Vec<str>) -> str {
+    std.slice.sort(mut lines)
+    let out = ""
+    for l in lines {
+        if out.len() > 0 { out.push(";") }
+        out.push(l)
+    }
+    out
+}
+
+priv fn agg_sorted(text: str) -> str {
+    let lines = Vec.new<str>()
+    for part in text.split(";") {
+        lines.push(part.clone())
+    }
+    agg_join(move lines)
+}
+
+test "GROUP BY gives the same groups on one and many workers" {
+    let tables = driver_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let plan = grouped_plan() catch { plasma.types.TypeError { message } => { assert message == ""; return } }
+    let want = grouped_expected()
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert agg_sorted(run_plan(plan, tables, 1, 1000)) == want
+        assert agg_sorted(run_plan(plan, tables, 4, 333)) == want
+        assert agg_sorted(run_plan(plan, tables, 0, 97)) == want
+    }
+}
+
+priv fn totals_plan(table: str) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan(table)?
+    let calls: Vec<plasma.plan.BoundExpr> = [agg_call("count", [], false)?, agg_call("sum", [col(t, 1)?], false)?, agg_call("avg", [col(t, 1)?], false)?]
+    plasma.plan.Plan.aggregate(move t, [], move calls)?
+}
+
+test "aggregates without GROUP BY return one row, also for no input" {
+    let tables = driver_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let full = totals_plan("t") catch { plasma.types.TypeError { message } => { assert message == ""; return } }
+    let none = totals_plan("empty") catch { plasma.types.TypeError { message } => { assert message == ""; return } }
+    let count: u64 = 0
+    let sum: u64 = 0
+    for i in 0..DRIVER_ROWS {
+        if i % 11 != 0 {
+            count = count + 1
+            sum = sum + i % 7
+        }
+    }
+    let avg = sum.to_f64() / count.to_f64()
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert run_plan(full, tables, 1, 1000) == "$DRIVER_ROWS,$sum,$avg"
+        assert run_plan(full, tables, 8, 100) == "$DRIVER_ROWS,$sum,$avg"
+        assert run_plan(none, tables, 4, 100) == "0,null,null"
+    }
+}
+
+priv fn having_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan("t")?
+    let groups: Vec<plasma.plan.BoundExpr> = [col(t, 1)?]
+    let calls: Vec<plasma.plan.BoundExpr> = [agg_call("count", [], false)?]
+    let a = plasma.plan.Plan.aggregate(move t, move groups, move calls)?
+    let cond = bin(.Or, plasma.plan.BoundExpr.is_null(col(a, 0)?, false)?, bin(.Comparison(.GtEq), col(a, 0)?, big(5)?)?)?
+    plasma.plan.Plan.filter(move a, move cond)?
+}
+
+test "null keys form one group and HAVING filters the groups" {
+    let tables = driver_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let plan = having_plan() catch { plasma.types.TypeError { message } => { assert message == ""; return } }
+    let counts = Vec.filled<u64>(7, 0)
+    let nulls: u64 = 0
+    for i in 0..DRIVER_ROWS {
+        if i % 11 == 0 { nulls = nulls + 1 } else { counts[i % 7] = counts[i % 7] + 1 }
+    }
+    let want = agg_join(["null,$nulls", "5,${counts[5]}", "6,${counts[6]}"])
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert agg_sorted(run_plan(plan, tables, 1, 500)) == want
+        assert agg_sorted(run_plan(plan, tables, 6, 77)) == want
+    }
+}
