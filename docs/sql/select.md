@@ -136,10 +136,23 @@ Put parentheses around a lower bound of `BETWEEN` that uses `AND`, `OR`, `NOT`, 
 Expressions can nest 250 levels deep. Each pair of parentheses, function call or right-hand operand is a
 level. A chain such as `a + b + c + ...` or `a OR b OR ...` does not count, so it can be any length.
 
+## Set operations
+
+`UNION` and `UNION ALL` combine the rows of any number of `SELECT`s. Branches must have the same
+number of columns; differing types are cast to their common type, and the output takes the names
+of the first branch. `UNION` removes duplicate rows, `UNION ALL` keeps them. `ORDER BY` and `LIMIT`
+after the last branch apply to the whole result, and `ORDER BY` there can only name output columns:
+
+```sql
+SELECT a FROM t UNION SELECT 10 ORDER BY 1 LIMIT 3;
+```
+
+`INTERSECT` and `EXCEPT` are not supported yet.
+
 ## Not supported yet
 
 These give an error that names the feature: subqueries, `EXISTS`,
-`ANY` and `ALL`; `WITH`; `UNION`, `INTERSECT` and `EXCEPT`; window functions; `GROUPING SETS`, `ROLLUP`
+`ANY` and `ALL`; `WITH`; `INTERSECT` and `EXCEPT`; window functions; `GROUPING SETS`, `ROLLUP`
 and `CUBE`; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words; and functions with their own syntax, such as

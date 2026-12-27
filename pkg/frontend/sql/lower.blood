@@ -36,33 +36,82 @@ priv struct Outputs {
 /// Parses one SELECT statement, resolves its names in `catalog` and returns its logical plan.
 pub fn plan_query<C: plasma.plan.Catalog>(source: str, catalog: C) -> plasma.plan.Plan fails { SyntaxError, BindError } {
     let ast = parse(source)?
-    lower(ast, catalog)?
+    lower(move ast, catalog)?
 }
 
 /// The logical plan of a parsed SELECT statement.
-pub fn lower<C: plasma.plan.Catalog>(ast: Ast, catalog: C) -> plasma.plan.Plan fails { BindError } {
-    let query = ast.query
-    let select = query.select
-    let BoundFrom { tables, scope } = bind_from(ast, catalog)?
-    let plan = from_plan(ast, move tables)?
-    if select.filter is .Some(e) {
-        let condition = bind_labelled(ast, e, scope, .Where, true)?
+pub fn lower<C: plasma.plan.Catalog>(move ast: Ast, catalog: C) -> plasma.plan.Plan fails { BindError } {
+    let set_ops = ast.query.set_ops.clone()
+    let order_by = ast.query.order_by.clone()
+    let limit = ast.query.limit
+    let offset = ast.query.offset
+    let query_span = ast.query.span
+    let first_select = ast.query.select.clone()
+    let first_items = ast.query.select.items.clone()
+    let (bound, rest) = bind_all(move ast, catalog)?
+    let tables = bound.tables
+    let scopes = bound.scopes
+    let plain = set_ops.is_empty()
+    let (plan0, outputs) = select_core(rest, mut tables, mut scopes, move first_select,
+        if plain { order_by } else { Vec.new<OrderItem>() },
+        if plain { limit } else { .None },
+        if plain { offset } else { .None })?
+    let plan = if plain {
+        plan0
+    } else {
+        let acc = plan0
+        for (op, branch) in move set_ops {
+            let span = branch.span
+            let (other, _) = select_core(rest, mut tables, mut scopes, move branch, [], .None, .None)?
+            let u = with_type_span(try plasma.plan.Plan.union([move acc, move other]), span)?
+            acc = match op {
+                .Union { distinct } => if distinct { with_type_span(try plasma.plan.Plan.distinct(move u), span)? } else { u },
+            }
+        }
+        // After a set operation ORDER BY sees only the output columns of the union.
+        let scope = plasma.plan.Scope.empty()
+        let keys: Vec<plasma.plan.SortKey> = []
+        let sorted = std.Set.new<u64>()
+        for item in order_by {
+            let at = sort_output(rest, first_items, item.expr, scope, mut outputs)?
+            if sorted.contains(at) { continue }
+            sorted.insert(at)
+            let descending = item.direction == .Descending
+            let nulls_first = if item.nulls is .Some(order) { order == .First } else { descending }
+            keys.push(plasma.plan.SortKey { expr: position_of(outputs, at), descending, nulls_first })
+        }
+        let acc2 = if !keys.is_empty() { with_type_span(try plasma.plan.Plan.sort(move acc, move keys), query_span)? } else { acc }
+        let (count, skip) = limits(rest, limit, offset)?
+        if count.is_some() || skip > 0 { with_type_span(try plasma.plan.Plan.limit(move acc2, count, skip), query_span)? } else { acc2 }
+    }
+    plan
+}
+
+/// One branch of a query: FROM, WHERE, GROUP BY, HAVING, the select list and DISTINCT, then its own
+/// ORDER BY, LIMIT and OFFSET (empty for the branches of a set operation, where those clauses apply
+/// to the whole result). Returns the plan and the outputs, for a query-level ORDER BY.
+priv fn select_core(ast: Ast, mut tables: Vec<Option<BoundTable>>, mut scopes: Vec<Option<plasma.plan.Scope>>, move select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>) -> (plasma.plan.Plan, Outputs) fails { BindError } {
+    let Select { distinct, items, from, filter, group_by, having: having_id, span } = move select
+    let scope = scope_of(mut scopes, from, ast)?
+    let plan = from_plan(ast, mut tables, from, span)?
+    if filter is .Some(e) {
+        let condition = bind_labelled(ast, items, e, scope, .Where, true)?
         plan = with_type_span(try plasma.plan.Plan.filter(move plan, move condition), ast.expr(e).span)?
     }
-    let outputs = select_outputs(ast, scope)?
+    let outputs = select_outputs(ast, items, scope)?
     let groups: Vec<plasma.plan.BoundExpr> = []
     let chosen = std.Set.new<u64>()
-    for e in select.group_by {
-        if group_expr(ast, e, scope, outputs, mut chosen)? is .Some(group) { groups.push(group) }
+    for e in group_by {
+        if group_expr(ast, items, e, scope, outputs, mut chosen)? is .Some(group) { groups.push(group) }
     }
     let having: Option<plasma.plan.BoundExpr> = .None
-    if select.having is .Some(e) { having = .Some(bind_labelled(ast, e, scope, .Having, true)?) }
+    if having_id is .Some(e) { having = .Some(bind_labelled(ast, items, e, scope, .Having, true)?) }
     let visible = outputs.visible
     let keys: Vec<plasma.plan.SortKey> = []
     let sorted = std.Set.new<u64>()
-    for item in query.order_by {
-        let at = sort_output(ast, item.expr, scope, mut outputs)?
-        if select.distinct && at >= visible {
+    for item in order_by {
+        let at = sort_output(ast, items, item.expr, scope, mut outputs)?
+        if distinct && at >= visible {
             fail BindError { message: "with SELECT DISTINCT, ORDER BY can only use what is in the select list; add this expression to the select list", span: item.span }
         }
         if sorted.contains(at) { continue }
@@ -71,9 +120,9 @@ pub fn lower<C: plasma.plan.Catalog>(ast: Ast, catalog: C) -> plasma.plan.Plan f
         let nulls_first = if item.nulls is .Some(order) { order == .First } else { descending }
         keys.push(plasma.plan.SortKey { expr: position_of(outputs, at), descending, nulls_first })
     }
-    let (count, offset) = limits(ast)?
+    let (count, skip) = limits(ast, limit, offset)?
 
-    let items = std.mem.take(mut outputs.items)
+    let items = outputs.items.clone()
     let grouped = !groups.is_empty() || having.is_some()
     for item in items { grouped = grouped || has_aggregate(item.expr) }
     if grouped {
@@ -85,41 +134,23 @@ pub fn lower<C: plasma.plan.Catalog>(ast: Ast, catalog: C) -> plasma.plan.Plan f
         let Output { expr, name, .. } = move item
         exprs.push(plasma.plan.NamedExpr { expr, name })
     }
-    let span = select.span
     plan = with_type_span(try plasma.plan.Plan.from_parts(.Project { exprs: move exprs }, [move plan]), span)?
-    if select.distinct {
+    if distinct {
         if visible == 0 { fail BindError { message: "SELECT DISTINCT needs at least one column, but these tables have none; select a value", span } }
         plan = with_type_span(try plasma.plan.Plan.distinct(move plan), span)?
     }
     if !keys.is_empty() { plan = with_type_span(try plasma.plan.Plan.sort(move plan, move keys), span)? }
-    if count.is_some() || offset > 0 { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, offset), span)? }
+    if count.is_some() || skip > 0 { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, skip), span)? }
     if names.len() > visible { plan = with_type_span(try first_columns(move plan, names[0..visible]), span)? }
-    plan
+    (plan, outputs)
 }
 
-priv fn from_plan(ast: Ast, move tables: Vec<BoundTable>) -> plasma.plan.Plan fails { BindError } {
-    let plans: Vec<Option<plasma.plan.Plan>> = []
-    let total: u64 = 0
-    for table in move tables {
-        let t = ast.tables[plans.len()]
-        let plan = match move table {
-            .Table { source, fields } => {
-                let columns = [i for i in 0..fields.len()]
-                with_type_span(try plasma.plan.Plan.scan(source, move fields, move columns), t.span)?
-            },
-            .Join { kind, condition } => {
-                let .Join { left, right, .. } = t.kind else { fail used_twice(t) }
-                let l = std.mem.take(mut plans[left.index]) ?? fail used_twice(t)
-                let r = std.mem.take(mut plans[right.index]) ?? fail used_twice(t)
-                joined_plan(move l, move r, kind, move condition, mut total, t.span)?
-            },
-        }
-        plans.push(.Some(move plan))
-    }
+priv fn from_plan(ast: Ast, mut tables: Vec<Option<BoundTable>>, from: [TableId], span: Span) -> plasma.plan.Plan fails { BindError } {
     let all: Option<plasma.plan.Plan> = .None
-    for id in ast.query.select.from {
+    let total: u64 = 0
+    for id in from {
         let t = ast.table(id)
-        let next = std.mem.take(mut plans[id.index]) ?? fail used_twice(t)
+        let next = table_plan(ast, mut tables, id, mut total)?
         all = match move all {
             .None => .Some(move next),
             .Some(plan) => .Some(joined_plan(move plan, move next, .Inner, .None, mut total, t.span)?),
@@ -127,7 +158,24 @@ priv fn from_plan(ast: Ast, move tables: Vec<BoundTable>) -> plasma.plan.Plan fa
     }
     if move all is .Some(plan) { return plan }
     let row: Vec<Vec<plasma.plan.BoundExpr>> = [[]]
-    with_type_span(try plasma.plan.Plan.values(move row), ast.query.select.span)?
+    with_type_span(try plasma.plan.Plan.values(move row), span)?
+}
+
+priv fn table_plan(ast: Ast, mut tables: Vec<Option<BoundTable>>, id: TableId, mut total: u64) -> plasma.plan.Plan fails { BindError } {
+    let t = ast.table(id)
+    let bound = std.mem.take(mut tables[id.index]) ?? fail used_twice(t)
+    match move bound {
+        .Table { source, fields } => {
+            let columns = [i for i in 0..fields.len()]
+            with_type_span(try plasma.plan.Plan.scan(source, move fields, move columns), t.span)?
+        },
+        .Join { kind, condition } => {
+            let .Join { left, right, .. } = t.kind else { fail used_twice(t) }
+            let l = table_plan(ast, mut tables, left, mut total)?
+            let r = table_plan(ast, mut tables, right, mut total)?
+            joined_plan(move l, move r, kind, move condition, mut total, t.span)?
+        },
+    }
 }
 
 priv fn joined_plan(move left: plasma.plan.Plan, move right: plasma.plan.Plan, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, mut total: u64, span: Span) -> plasma.plan.Plan fails { BindError } {
@@ -138,9 +186,9 @@ priv fn joined_plan(move left: plasma.plan.Plan, move right: plasma.plan.Plan, k
     with_type_span(try plasma.plan.Plan.join(move left, move right, kind, move condition), span)?
 }
 
-priv fn select_outputs(ast: Ast, scope: plasma.plan.Scope) -> Outputs fails { BindError } {
+priv fn select_outputs(ast: Ast, items: [SelectItem], scope: plasma.plan.Scope) -> Outputs fails { BindError } {
     let out = Outputs { items: [], exprs: plasma.plan.ExprSet.new(), first: [], visible: 0, nodes: 0, by_name: std.BTreeMap.new() }
-    for item in ast.query.select.items {
+    for item in items.to_vec() {
         match item.kind {
             .Wildcard { qualifier } => {
                 for column in move bind_wildcard(qualifier, scope, item.span)? {
@@ -202,13 +250,13 @@ priv fn position_of(outputs: Outputs, at: u64) -> plasma.plan.BoundExpr {
 // PostgreSQL looks up a name alone in GROUP BY as an input column first, and in ORDER BY as a label
 // first. Inside a bigger expression names are always input columns. A select item that is grouped by twice
 // is returned once.
-priv fn group_expr(ast: Ast, id: ExprId, scope: plasma.plan.Scope, outputs: Outputs, mut used: std.Set<u64>) -> Option<plasma.plan.BoundExpr> fails { BindError } {
+priv fn group_expr(ast: Ast, items: [SelectItem], id: ExprId, scope: plasma.plan.Scope, outputs: Outputs, mut used: std.Set<u64>) -> Option<plasma.plan.BoundExpr> fails { BindError } {
     let e = ast.expr(id)
     let chosen = by_position(ast, id, .GroupBy, outputs)?
     if chosen.is_none() && e.kind is .Column(name) && name.len() == 1 && !scope.has_column(name[0].text) {
         chosen = by_label(name[0], .GroupBy, outputs)?
     }
-    let .Some(at) = chosen else { return .Some(typed(bind_labelled(ast, id, scope, .GroupBy, false)?, e.span)?) }
+    let .Some(at) = chosen else { return .Some(typed(bind_labelled(ast, items, id, scope, .GroupBy, false)?, e.span)?) }
     if used.contains(at) { return .None }
     used.insert(at)
     let output = outputs.items[at]
@@ -218,13 +266,13 @@ priv fn group_expr(ast: Ast, id: ExprId, scope: plasma.plan.Scope, outputs: Outp
     .Some(output.expr.clone())
 }
 
-priv fn sort_output(ast: Ast, id: ExprId, scope: plasma.plan.Scope, mut outputs: Outputs) -> u64 fails { BindError } {
+priv fn sort_output(ast: Ast, items: [SelectItem], id: ExprId, scope: plasma.plan.Scope, mut outputs: Outputs) -> u64 fails { BindError } {
     let e = ast.expr(id)
     if by_position(ast, id, .OrderBy, outputs)? is .Some(at) { return at }
     if e.kind is .Column(name) && name.len() == 1 {
         if by_label(name[0], .OrderBy, outputs)? is .Some(at) { return at }
     }
-    let expr = typed(bind_labelled(ast, id, scope, .OrderBy, false)?, e.span)?
+    let expr = typed(bind_labelled(ast, items, id, scope, .OrderBy, false)?, e.span)?
     if outputs.exprs.find(expr) is .Some(known) { return outputs.first[known] }
     let name = output_name(ast, id, .None, expr)
     let at = add_output(mut outputs, Output { expr: move expr, name, written: .Some(id), span: e.span })?
@@ -270,12 +318,12 @@ priv fn by_label(name: Name, clause: Clause, outputs: Outputs) -> Option<u64> fa
 }
 
 // Labels are not names that an expression can use, which is a common surprise.
-priv fn bind_labelled(ast: Ast, id: ExprId, scope: plasma.plan.Scope, clause: Clause, condition: bool) -> plasma.plan.BoundExpr fails { BindError } {
+priv fn bind_labelled(ast: Ast, items: [SelectItem], id: ExprId, scope: plasma.plan.Scope, clause: Clause, condition: bool) -> plasma.plan.BoundExpr fails { BindError } {
     let bound = if condition { try bind_condition(ast, id, scope, clause) } else { try bind_expr(ast, id, scope, clause) }
     match move bound {
         .Ok(e) => e,
         .Err(e) => {
-            let .Some(name) = misplaced_label(ast, e.span, scope) else { fail e }
+            let .Some(name) = misplaced_label(ast, items, e.span, scope) else { fail e }
             let label = plasma.plan.ColumnName.new(name).to_sql()
             let rule = if clause is .GroupBy | .OrderBy { "which ${clause.name()} can use alone but not inside an expression" } else { "which ${clause.name()} cannot use" }
             fail BindError { message: "column $label does not exist; $label is a label in the select list, $rule, so write out what it stands for", span: e.span }
@@ -283,12 +331,12 @@ priv fn bind_labelled(ast: Ast, id: ExprId, scope: plasma.plan.Scope, clause: Cl
     }
 }
 
-priv fn misplaced_label(ast: Ast, span: Span, scope: plasma.plan.Scope) -> Option<str> {
+priv fn misplaced_label(ast: Ast, items: [SelectItem], span: Span, scope: plasma.plan.Scope) -> Option<str> {
     for e in ast.exprs {
         if e.span != span { continue }
         let .Column(name) = e.kind else { continue }
         if name.len() != 1 || scope.has_column(name[0].text) { continue }
-        for item in ast.query.select.items {
+        for item in items {
             if item.kind is .Expr { alias: .Some(alias), .. } && alias.text == name[0].text { return .Some(alias.text.clone()) }
         }
     }
@@ -368,10 +416,10 @@ priv fn first_columns(move plan: plasma.plan.Plan, names: [plasma.plan.ColumnNam
     plasma.plan.Plan.from_parts(.Project { exprs }, [move plan])?
 }
 
-priv fn limits(ast: Ast) -> (Option<u64>, u64) fails { BindError } {
-    let count: Option<u64> = if ast.query.limit is .Some(id) { row_count(ast, id, "LIMIT")? } else { .None }
-    let offset: Option<u64> = if ast.query.offset is .Some(id) { row_count(ast, id, "OFFSET")? } else { .None }
-    (count, offset ?? 0)
+priv fn limits(ast: Ast, limit: Option<ExprId>, offset: Option<ExprId>) -> (Option<u64>, u64) fails { BindError } {
+    let count: Option<u64> = if limit is .Some(id) { row_count(ast, id, "LIMIT")? } else { .None }
+    let skip: Option<u64> = if offset is .Some(id) { row_count(ast, id, "OFFSET")? } else { .None }
+    (count, skip ?? 0)
 }
 
 // Null means no limit, or no offset.
