@@ -1,0 +1,119 @@
+# Design
+
+The design choices behind Plasma and the reasons for them. When you change one of these, update
+this page in the same pull request.
+
+(design-language)=
+## Written in Blood
+
+Plasma is written in [Blood](https://github.com/anomalyco/blood): compile-time ownership without a
+garbage collector, an LLVM backend (`-O3`, LTO, PGO), `std.simd`, thread pools with work stealing,
+io_uring/kqueue, mmap, built-in test, bench and profile tools, and C-ABI shared libraries.
+
+Blood is pre-alpha: no backward compatibility before 1.0, no outside pull requests, unaudited TLS
+and crypto, and no coverage tool yet. The compiler version is pinned in `workspace.blood`, upgraded
+only in dedicated pull requests, and compiler bugs are reported upstream with a minimal reproduction.
+
+(design-columnar)=
+## Arrow-compatible columnar core
+
+`pkg/core/columnar` follows the Arrow memory layout byte for byte, including string views, nested types,
+`Map` and `Decimal256`, so data moves to and from pyarrow, pandas and other Arrow-based tools without
+copying. Plasma owns this layer and its Parquet reader and writer because Blood's first-party
+`arrow` and `parquet` packages lack parts of the specification and cannot take outside changes.
+Operators may use internal encodings (dictionary, constant, run-end), but everything crossing the
+C API is Arrow C Data Interface. Blood's codecs (zstd, gzip, deflate, snappy, lz4) are reused.
+
+(design-plan)=
+## One plan, lazy first
+
+SQL (`pkg/frontend/sql`) and the DataFrame API (`pkg/frontend/dataframe`) both build the same
+logical plan (`pkg/planner/plan`), which goes
+through one optimizer and one executor, so every feature is built once. Queries are lazy:
+operations build a plan, and `collect()` or a sink runs it. Eager use is `lazy().collect()`.
+
+`pm.sql(...)` resolves table names automatically, so DataFrames need no registration. A name is
+looked up in this order: tables passed explicitly (`pm.sql(q, orders=df)`), tables registered on
+the session, the caller's local variables, then the caller's globals. The first match wins; a name
+that matches nothing raises an error listing the places it looked.
+
+(design-execution)=
+## Vectorized, morsel-driven execution
+
+Operators work on batches of about 2,048 values per column. The physical plan is cut into
+pipelines at pipeline breakers (hash build, sort, aggregate). Sources are split into morsels;
+worker threads take morsels from a shared atomic cursor and push each one through the whole
+pipeline, so the same code runs on one core or many and balances load by itself
+(Leis et al., "Morsel-Driven Parallelism", SIGMOD 2014). There is no JIT compiler.
+
+Priority while building the proof of concept: single-core speed first, then multi-core, then
+streaming and out-of-core.
+
+(design-memory)=
+## Streaming and spilling
+
+Pipelines hold only the morsels in flight, so scans, filters and projections stream data larger
+than memory. A global memory manager (`pkg/core/memory`) enforces a budget (`memory_limit`, default 80%
+of RAM). Hash join, hash aggregate, sort and window reserve memory from it and spill partitions to
+local disk as Arrow IPC files when the budget runs out. Every one of these operators has tests that
+force spilling with a tiny budget.
+
+(design-python)=
+## Python through a stable C API
+
+`pkg/bindings/capi` exports a C API (`libplasma` plus a generated `plasma.h`). A small C extension written
+against CPython's Limited API (abi3, Python 3.11+) wraps it: one wheel per platform covers every
+supported Python version. Data crosses as Arrow C Data Interface, the GIL is released while the
+engine runs, and Blood traps become Python exceptions. The same C API will serve ADBC, R, Node and
+Java bindings. Tier-1 platforms: Linux x86_64 and arm64, macOS arm64.
+
+(design-sql)=
+## SQL dialect
+
+Plasma targets the SQL:2016 query language: all joins, correlated subqueries (decorrelated by the
+optimizer), recursive CTEs, window functions with full frames, GROUPING SETS/ROLLUP/CUBE, set
+operations, and the standard types and functions. Statements: CTAS, INSERT, COPY, views, and
+UPDATE/DELETE/MERGE on Delta and Iceberg tables. Not planned: multi-statement transactions, users
+and grants, stored procedures, triggers, MATCH_RECOGNIZE, temporal tables. Where the standard leaves
+behaviour open, Plasma follows PostgreSQL. Conformance is measured with sqllogictest.
+
+(design-tls)=
+## Remote storage and TLS
+
+S3, GCS, Azure and HTTPS use Blood's TLS and crypto behind `Tls` and `Crypto` services in
+`pkg/libs/objstore`. Blood's maintainers say these are unaudited and not for production, so remote
+storage carries that warning in the README, `SECURITY.md` and these docs, and Plasma prints it once
+when it opens its first remote connection. The warning goes away when Blood's TLS passes an audit
+or a vetted backend (for example aws-lc through FFI) replaces it.
+
+(design-libraries)=
+## Generic Blood libraries
+
+`pkg/libs/` holds libraries useful to any Blood program: `thrift` (Parquet metadata), `avro`
+(Iceberg manifests) and `objstore` (remote storage). They must not depend on any `plasma.*`
+package, and each moves to its own `frivol-io/blood-*` repository once its API settles.
+Table formats (Delta Lake, Iceberg) live in `pkg/formats/` with the file formats, because they
+build on Plasma's Parquet and JSON readers.
+
+(design-explain)=
+## Plan inspection
+
+`EXPLAIN [ANALYZE]` and `df.explain(analyze=True)` show the logical, optimized and physical plans,
+and for ANALYZE the rows, time, memory and spill of every operator, as text and JSON. Operators
+report to a metrics bus and the JSON plan has a versioned schema, so visual plans, live progress
+and a profiler can be added later without changing operators.
+
+(design-distributed)=
+## Distributed execution later
+
+Multi-node execution is out of scope for now, but nothing blocks it: physical plans split into
+serializable fragments, the executor has an Exchange (repartition) operator, and spill files are
+Arrow IPC, which can travel over a network.
+
+(design-ai)=
+## Agents
+
+`plasma mcp` (from `blood-plasma[mcp]`) is an MCP server with tools to run SQL, list and describe
+sources, sample rows and explain queries. It is read-only by default, with row and byte limits and
+a path allowlist; `--allow-write` opts in. `skills/plasma/` is an Agent Skill for Plasma users,
+with examples run in CI. `AGENTS.md` gives contributors and their coding agents the same rules.

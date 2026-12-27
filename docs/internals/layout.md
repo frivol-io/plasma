@@ -1,0 +1,66 @@
+# Code layout
+
+Plasma's Blood code lives in `pkg/`, one package per folder, grouped by layer. The groups follow the
+path a query takes through the engine.
+
+```text
+pkg/
+├── core/            building blocks every layer uses
+│   ├── columnar/    plasma.columnar      Arrow-compatible arrays, bitmaps, string views, nested types,
+│   │                                     Arrow C Data / C Stream Interface
+│   ├── types/       plasma.types         logical types with SQL semantics (coercion, nullability, decimals)
+│   ├── kernels/     plasma.kernels       vectorized compute: arithmetic, comparison, cast, hash, filter, take
+│   └── memory/      plasma.memory        memory manager, budgets, reservations, spill files
+├── frontend/        ways to describe a query
+│   ├── sql/         plasma.sql           lexer, parser, lowering of SQL to the logical plan
+│   └── dataframe/   plasma.dataframe     expression API core used by the Python package
+├── planner/         what to compute
+│   ├── plan/        plasma.plan          logical plan, expressions, binder (names and types)
+│   └── optimizer/   plasma.optimizer     rewrites: pushdowns, folding, decorrelation, join order
+├── exec/            how to compute it
+│   ├── operators/   plasma.exec.operators  physical planner, pipelines, operators, metrics
+│   ├── scheduler/   plasma.exec.scheduler  morsel-driven worker threads, 1 to N cores
+│   └── explain/     plasma.exec.explain    EXPLAIN and EXPLAIN ANALYZE, text and JSON
+├── formats/         reading and writing data
+│   ├── csv/         plasma.formats.csv
+│   ├── json/        plasma.formats.json
+│   ├── parquet/     plasma.formats.parquet
+│   ├── delta/       plasma.formats.delta     Delta Lake tables (Parquet checkpoints, JSON log)
+│   └── iceberg/     plasma.formats.iceberg   Apache Iceberg tables (Parquet data, Avro manifests)
+├── bindings/        how other languages reach the engine
+│   └── capi/        plasma.capi          stable C API: libplasma and plasma.h
+└── libs/            generic Blood libraries, no Plasma dependencies
+    ├── thrift/      thrift               Thrift compact protocol (Parquet metadata)
+    ├── avro/        avro                 Avro container files (Iceberg manifests)
+    └── objstore/    objstore             local, S3, GCS, Azure and HTTP storage
+```
+
+Every package has an `AGENTS.md` with its scope and tracking epic, and its unit tests sit next to
+the code.
+
+## Dependency rules
+
+Dependencies point down this list, never up:
+
+| Layer | May depend on |
+|---|---|
+| `libs/` | Blood's standard library and first-party packages only. **Never** a `plasma.*` package |
+| `core/` | other `core/` packages |
+| `planner/` | `core/` |
+| `frontend/` | `planner/`, `core/` |
+| `formats/` | `core/`, `libs/`, and other `formats/` (Delta and Iceberg build on Parquet and JSON) |
+| `exec/` | `core/`, `planner/`, `formats/` |
+| `bindings/` | anything |
+
+Keeping `libs/` free of Plasma code means each library can move to its own `frivol-io/blood-*`
+repository without changes (see [the design notes](design.md#generic-blood-libraries)).
+
+## Outside `pkg/`
+
+| Path | What lives there |
+|---|---|
+| `python/` | the `blood-plasma` Python package, its C extension and tests |
+| `tests/` | sqllogictest files, golden files and test data |
+| `bench/` | benchmark harness |
+| `docs/` | this documentation |
+| `skills/plasma/` | Agent Skill for Plasma users |

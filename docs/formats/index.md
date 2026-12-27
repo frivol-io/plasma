@@ -1,0 +1,18 @@
+# Formats and storage
+
+:::{note}
+Status: design only.
+:::
+
+| Format | Read | Write |
+|---|---|---|
+| CSV | planned (M1) | planned (M1) |
+| Parquet | planned (M1) | planned (M1) |
+| JSON / NDJSON | planned (M4) | planned (M4) |
+| Delta Lake | planned (M7) | planned (M7) |
+| Apache Iceberg | planned (M8) | planned (M8) |
+
+| Storage | Status |
+|---|---|
+| Local files | planned (M1) |
+| S3, GCS, Azure Blob/ADLS, HTTP(S) | planned (M5), **not for production** until Blood's TLS is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)) |
