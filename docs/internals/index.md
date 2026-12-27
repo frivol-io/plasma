@@ -9,6 +9,7 @@ layout
 design
 columnar
 kernels
+execution
 ```
 
 ## Query lifecycle
