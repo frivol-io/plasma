@@ -1,0 +1,335 @@
+namespace plasma.formats.parquet
+
+@derive(Copy)
+pub struct WriteOptions {
+    pub compression: Compression = .Snappy,
+    /// Most rows in a row group.
+    pub row_group_rows: u64 = 1_048_576,
+    /// Ends a row group when this many bytes of it are waiting in memory.
+    pub row_group_bytes: u64 = 134_217_728,
+    /// Most rows in a page.
+    pub page_rows: u64 = 20_480,
+    /// Most bytes of plain values in a page before compression. A page holds at least one value.
+    pub page_bytes: u64 = 1_048_576,
+    /// Most bytes in the dictionary of a column chunk; 0 turns dictionaries off. The rest of a column
+    /// chunk whose dictionary would be larger is written plain.
+    pub dictionary_bytes: u64 = 1_048_576,
+    pub statistics: bool = true,
+    /// Longest string bound to store in the statistics. Longer ones are shortened.
+    pub statistics_bytes: u64 = 64,
+}
+
+/// Turns record batches into the bytes of a Parquet file. It does no I/O: take the bytes that are
+/// ready with `take_output` and store them in order.
+pub struct Writer {
+    priv schema: plasma.columnar.Schema,
+    priv options: WriteOptions,
+    priv field_ids: Vec<Option<i32>>,
+    priv columns: Vec<ColumnWriter>,
+    priv scratch: Scratch,
+    priv output: Vec<u8>,
+    /// Position in the file of the start of `output`.
+    priv taken: u64,
+    priv group_rows: u64,
+    priv groups: Vec<GroupSummary>,
+    priv failed: bool,
+}
+
+priv struct GroupSummary {
+    rows: u64,
+    chunks: Vec<ChunkSummary>,
+}
+
+/// Rows between two checks of the memory in use.
+priv const STEP_ROWS: u64 = 2_048
+
+priv const MAX_PAGE_BYTES: u64 = 1 << 30
+
+pub fn Writer.new(move schema: plasma.columnar.Schema, options: WriteOptions) -> Writer fails { Error } {
+    if schema.fields.len() == 0 { fail invalid_request("the schema has no columns; a Parquet file needs at least one") }
+    for (name, value) in [("row_group_rows", options.row_group_rows), ("row_group_bytes", options.row_group_bytes), ("page_rows", options.page_rows), ("page_bytes", options.page_bytes)] {
+        if value == 0 { fail invalid_request("$name is 0; it must be at least 1") }
+    }
+    let largest = std.i32.MAX.to_u64()
+    if options.page_rows > largest { fail invalid_request("page_rows is ${options.page_rows}; the format allows at most $largest") }
+    if options.page_bytes > MAX_PAGE_BYTES || options.dictionary_bytes > MAX_PAGE_BYTES {
+        fail invalid_request("page_bytes and dictionary_bytes can be at most $MAX_PAGE_BYTES")
+    }
+    let columns = Vec.with_capacity<ColumnWriter>(schema.fields.len())
+    let field_ids: Vec<Option<i32>> = []
+    let names: std.Set<str> = std.Set.new<str>()
+    for field in schema.fields {
+        if !names.insert(field.name.clone()) {
+            fail invalid_request("two columns are called `${field.name}`; most readers cannot tell them apart, so rename one")
+        }
+        columns.push(ColumnWriter { layout: layout_of(field)?, interning: options.dictionary_bytes > 0 })
+        field_ids.push(field_id(field)?)
+    }
+    let scratch = Scratch { compressor: Compressor { codec: options.compression } }
+    let output: Vec<u8> = []
+    output.push_bytes(MAGIC)
+    Writer { schema, options, field_ids, columns, scratch, output, taken: 0, group_rows: 0, groups: [], failed: false }
+}
+
+/// Adds the rows of `batch`, whose columns must have the names and types of the schema. After a
+/// failure the file cannot be finished and every later call fails.
+pub fn Writer.write(mut w: Writer, batch: plasma.columnar.RecordBatch) fails { Error } {
+    w.check_usable()?
+    w.check_batch(batch)?
+    w.failed = true
+    let limits = page_limits(w.options)
+    let at: u64 = 0
+    while at < batch.rows() {
+        let n = std.num.min(std.num.min(STEP_ROWS, batch.rows() - at), w.options.row_group_rows - w.group_rows)
+        let waiting: u64 = 0
+        for i in 0..w.columns.len() {
+            append_rows(mut w.columns[i], batch.column(i), at, at + n, limits, mut w.scratch) catch {
+                Error { kind, message } => fail Error { kind, message: "column `${w.schema.fields[i].name}`: $message" }
+            }
+            waiting += buffered(w.columns[i])
+        }
+        w.group_rows += n
+        at += n
+        if w.group_rows == w.options.row_group_rows || waiting >= w.options.row_group_bytes { w.end_row_group()? }
+    }
+    w.failed = false
+}
+
+/// Ends the current row group. Does nothing if it has no rows.
+pub fn Writer.flush(mut w: Writer) fails { Error } {
+    w.check_usable()?
+    w.failed = true
+    w.end_row_group()?
+    w.failed = false
+}
+
+/// Returns the bytes that are ready and were not taken before. They never change afterwards.
+pub fn Writer.take_output(mut w: Writer) -> Vec<u8> {
+    w.taken += w.output.len()
+    std.mem.take(mut w.output)
+}
+
+/// Ends the last row group and returns the rest of the file, footer included.
+pub fn Writer.finish(move w: Writer) -> Vec<u8> fails { Error } {
+    w.check_usable()?
+    w.end_row_group()?
+    let before = w.output.len()
+    let t = thrift.Writer.append_to(std.mem.take(mut w.output))
+    write_footer(mut t, w) catch { e => fail cannot_encode(e) }
+    let out = t.finish() catch { e => fail cannot_encode(e) }
+    let size = out.len() - before
+    if size > std.i32.MAX.to_u64() {
+        fail Error { kind: .LimitExceeded, message: "the footer has $size bytes, more than readers accept; use larger row groups" }
+    }
+    out.push_u32_le(size.to_u32())
+    out.push_bytes(MAGIC)
+    out
+}
+
+priv fn page_limits(o: WriteOptions) -> PageLimits {
+    PageLimits { rows: o.page_rows, bytes: o.page_bytes, dictionary: o.dictionary_bytes, observe: o.statistics }
+}
+
+priv fn Writer.check_usable(w: Writer) fails { Error } {
+    if w.failed { fail invalid_request("an earlier write to this file failed; start a new file") }
+}
+
+priv fn Writer.check_batch(w: Writer, batch: plasma.columnar.RecordBatch) fails { Error } {
+    let fields = batch.schema().fields
+    if fields.len() != w.schema.fields.len() {
+        fail invalid_request("the batch has ${fields.len()} columns but the file has ${w.schema.fields.len()}")
+    }
+    for i in 0..fields.len() {
+        let want = w.schema.fields[i]
+        if fields[i].name != want.name || fields[i].data_type != want.data_type {
+            fail invalid_request("column $i of the batch is `${fields[i].name}` of type ${fields[i].data_type} but the file has `${want.name}` of type ${want.data_type}")
+        }
+        if !want.nullable && batch.column(i).null_count() > 0 {
+            fail invalid_request("the column `${want.name}` has nulls but the schema of the file does not allow them")
+        }
+    }
+}
+
+priv fn Writer.end_row_group(mut w: Writer) fails { Error } {
+    if w.group_rows == 0 { return }
+    let limits = page_limits(w.options)
+    let chunks = Vec.with_capacity<ChunkSummary>(w.columns.len())
+    for i in 0..w.columns.len() {
+        let offset = w.taken + w.output.len()
+        chunks.push(finish_chunk(mut w.columns[i], offset, w.options.dictionary_bytes > 0, limits, w.options.statistics_bytes, mut w.scratch, mut w.output)?)
+    }
+    w.groups.push(GroupSummary { rows: w.group_rows, chunks })
+    w.group_rows = 0
+}
+
+priv const CREATED_BY: str = "plasma version 0.0.0"
+
+/// Describes another schema once the types are mapped, so it is not copied.
+priv const ARROW_SCHEMA: str = "ARROW:schema"
+
+priv fn write_footer(mut t: thrift.Writer, w: Writer) fails { thrift.Error } {
+    let rows: u64 = 0
+    for g in w.groups {
+        rows += g.rows
+    }
+    t.begin_struct()?
+    t.field(1)?
+    t.write_i32(1)?
+    t.field(2)?
+    t.begin_list(.Struct, w.schema.fields.len() + 1)?
+    t.begin_struct()?
+    t.field(4)?
+    t.write_string("schema")?
+    t.field(5)?
+    t.write_i32(w.schema.fields.len().to_i32())?
+    t.end_struct()?
+    for i in 0..w.schema.fields.len() {
+        write_column_schema(mut t, w.schema.fields[i], w.field_ids[i], w.columns[i].layout.leaf)?
+    }
+    t.field(3)?
+    t.write_i64(rows.to_i64())?
+    t.field(4)?
+    t.begin_list(.Struct, w.groups.len())?
+    for g in w.groups {
+        write_row_group(mut t, w, g)?
+    }
+    let kept: u64 = 0
+    for (key, _) in w.schema.metadata {
+        if key != ARROW_SCHEMA { kept += 1 }
+    }
+    if kept > 0 {
+        t.field(5)?
+        t.begin_list(.Struct, kept)?
+        for (key, value) in w.schema.metadata {
+            if key == ARROW_SCHEMA { continue }
+            t.begin_struct()?
+            t.field(1)?
+            t.write_string(key)?
+            t.field(2)?
+            t.write_string(value)?
+            t.end_struct()?
+        }
+    }
+    t.field(6)?
+    t.write_string(CREATED_BY)?
+    t.field(7)?
+    t.begin_list(.Struct, w.columns.len())?
+    for _ in 0..w.columns.len() {
+        // The order that the type defines.
+        t.begin_struct()?
+        t.field(1)?
+        t.begin_struct()?
+        t.end_struct()?
+        t.end_struct()?
+    }
+    t.end_struct()?
+}
+
+priv fn write_row_group(mut t: thrift.Writer, w: Writer, g: GroupSummary) fails { thrift.Error } {
+    let compressed: u64 = 0
+    let uncompressed: u64 = 0
+    t.begin_struct()?
+    t.field(1)?
+    t.begin_list(.Struct, g.chunks.len())?
+    for i in 0..g.chunks.len() {
+        let c = g.chunks[i]
+        compressed += c.compressed
+        uncompressed += c.uncompressed
+        t.begin_struct()?
+        t.field(2)?
+        t.write_i64(0)?
+        t.field(3)?
+        write_chunk(mut t, w.schema.fields[i].name, w.columns[i].layout.leaf, compression_code(w.options.compression), c)?
+        t.end_struct()?
+    }
+    t.field(2)?
+    t.write_i64(uncompressed.to_i64())?
+    t.field(3)?
+    t.write_i64(g.rows.to_i64())?
+    t.field(5)?
+    t.write_i64(g.chunks[0].offset.to_i64())?
+    t.field(6)?
+    t.write_i64(compressed.to_i64())?
+    t.end_struct()?
+}
+
+priv fn write_chunk(mut t: thrift.Writer, name: str, leaf: Leaf, codec: i32, c: ChunkSummary) fails { thrift.Error } {
+    let encodings: Vec<i32> = []
+    if c.plain_pages > 0 || c.dictionary_pages > 0 { encodings.push(PLAIN) }
+    if leaf.optional { encodings.push(RLE) }
+    if c.dictionary_pages > 0 { encodings.push(RLE_DICTIONARY) }
+    t.begin_struct()?
+    t.field(1)?
+    t.write_i32(physical_code(leaf.physical))?
+    t.field(2)?
+    t.begin_list(.I32, encodings.len())?
+    for e in encodings {
+        t.write_i32(e)?
+    }
+    t.field(3)?
+    t.begin_list(.Binary, 1)?
+    t.write_string(name)?
+    t.field(4)?
+    t.write_i32(codec)?
+    t.field(5)?
+    t.write_i64(c.rows.to_i64())?
+    t.field(6)?
+    t.write_i64(c.uncompressed.to_i64())?
+    t.field(7)?
+    t.write_i64(c.compressed.to_i64())?
+    t.field(9)?
+    t.write_i64((c.offset + c.dictionary_bytes).to_i64())?
+    if c.dictionary_pages > 0 {
+        t.field(11)?
+        t.write_i64(c.offset.to_i64())?
+    }
+    if c.statistics is .Some(s) {
+        t.field(12)?
+        write_statistics(mut t, s)?
+    }
+    t.field(13)?
+    write_page_counts(mut t, c)?
+    t.end_struct()?
+}
+
+priv fn write_statistics(mut t: thrift.Writer, s: ColumnStatistics) fails { thrift.Error } {
+    t.begin_struct()?
+    t.field(3)?
+    t.write_i64(s.nulls.to_i64())?
+    if s.range is .Some(r) {
+        t.field(5)?
+        t.write_binary(r.high)?
+        t.field(6)?
+        t.write_binary(r.low)?
+        t.field(7)?
+        t.write_bool(r.high_exact)?
+        t.field(8)?
+        t.write_bool(r.low_exact)?
+    }
+    if s.nans is .Some(n) {
+        t.field(9)?
+        t.write_i64(n.to_i64())?
+    }
+    t.end_struct()?
+}
+
+/// Lets readers see whether every value of the chunk is in its dictionary.
+priv fn write_page_counts(mut t: thrift.Writer, c: ChunkSummary) fails { thrift.Error } {
+    let counts: Vec<(i32, i32, u64)> = []
+    if c.dictionary_pages > 0 {
+        counts.push((DICTIONARY_PAGE, PLAIN, 1))
+        counts.push((DATA_PAGE, RLE_DICTIONARY, c.dictionary_pages))
+    }
+    if c.plain_pages > 0 { counts.push((DATA_PAGE, PLAIN, c.plain_pages)) }
+    t.begin_list(.Struct, counts.len())?
+    for (kind, encoding, count) in counts {
+        t.begin_struct()?
+        t.field(1)?
+        t.write_i32(kind)?
+        t.field(2)?
+        t.write_i32(encoding)?
+        t.field(3)?
+        t.write_i32(count.to_i32())?
+        t.end_struct()?
+    }
+}

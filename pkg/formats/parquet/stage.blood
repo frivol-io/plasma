@@ -1,0 +1,151 @@
+namespace plasma.formats.parquet
+
+priv trait Word {
+    fn to_word(x: Self) -> u64
+}
+
+impl Word for i8 { fn to_word(x: i8) -> u64 { x.to_i64().to_u64() } }
+impl Word for i16 { fn to_word(x: i16) -> u64 { x.to_i64().to_u64() } }
+impl Word for i32 { fn to_word(x: i32) -> u64 { x.to_i64().to_u64() } }
+impl Word for i64 { fn to_word(x: i64) -> u64 { x.to_u64() } }
+impl Word for u8 { fn to_word(x: u8) -> u64 { x.to_u64() } }
+impl Word for u16 { fn to_word(x: u16) -> u64 { x.to_u64() } }
+impl Word for u32 { fn to_word(x: u32) -> u64 { x.to_u64() } }
+impl Word for u64 { fn to_word(x: u64) -> u64 { x } }
+impl Word for f32 { fn to_word(x: f32) -> u64 { x.to_bits().to_u64() } }
+impl Word for f64 { fn to_word(x: f64) -> u64 { x.to_bits() } }
+
+/// Appends the present values of rows `at..at + n` as words of 64 bits, and which rows are present to
+/// `valid`.
+priv fn stage_words(layout: Layout, array: plasma.columnar.Array, at: u64, n: u64, mut valid: Bits, mut out: Vec<u64>) fails { Error } {
+    match array {
+        .I8(x) => gather(x.slice(at, n), mut valid, mut out),
+        .I16(x) => gather(x.slice(at, n), mut valid, mut out),
+        .I32(x) => gather(x.slice(at, n), mut valid, mut out),
+        .I64(x) => gather(x.slice(at, n), mut valid, mut out),
+        .U8(x) => gather(x.slice(at, n), mut valid, mut out),
+        .U16(x) => gather(x.slice(at, n), mut valid, mut out),
+        .U32(x) => gather(x.slice(at, n), mut valid, mut out),
+        .U64(x) => gather(x.slice(at, n), mut valid, mut out),
+        .F32(x) => gather(x.slice(at, n), mut valid, mut out),
+        .F64(x) => gather(x.slice(at, n), mut valid, mut out),
+        .I128(x) => gather_decimals(layout, x.slice(at, n), mut valid, mut out)?,
+        .Boolean(_) | .Offsets32(_) | .Offsets64(_) | .Views(_) => {},
+    }
+    match layout.adjust {
+        .None => {},
+        .SecondsToMillis => {
+            let highest = if layout.leaf.physical is .Int32 { std.i32.MAX.to_i64() } else { std.i64.MAX }
+            let limit = highest / 1000
+            for i in 0..out.len() {
+                let x = out[i].to_i64()
+                if x > limit || x < -limit {
+                    fail invalid_request("the value $x in seconds does not fit in milliseconds, which is the coarsest unit Parquet has")
+                }
+                out[i] = (x * 1000).to_u64()
+            }
+        },
+        .MillisToDays => {
+            for i in 0..out.len() {
+                let x = out[i].to_i64()
+                let days = floor_div(x, 86_400_000)
+                if days * 86_400_000 != x || days > std.i32.MAX.to_i64() || days < std.i32.MIN.to_i64() {
+                    fail invalid_request("the Date64 value $x is not a whole number of days that Parquet can store")
+                }
+                out[i] = days.to_u64()
+            }
+        },
+    }
+}
+
+priv fn push_validity(valid: Option<plasma.columnar.BitmapView>, n: u64, mut out: Bits) {
+    if valid is .Some(v) { push_bits(mut out, v.bytes, v.offset, v.len) } else { push_run(mut out, true, n) }
+}
+
+priv fn gather<T: Word + Copy>(v: plasma.columnar.PrimitiveView<T>, mut present: Bits, mut out: Vec<u64>) {
+    push_validity(v.validity, v.values.len(), mut present)
+    out.reserve(v.values.len())
+    let .Some(valid) = v.validity else {
+        for x in v.values {
+            out.push(Word.to_word<T>(x))
+        }
+        return
+    }
+    for i in 0..v.values.len() {
+        if valid.get(i) { out.push(Word.to_word<T>(v.values[i])) }
+    }
+}
+
+priv fn check_decimal(x: plasma.columnar.Int128, limit: (u64, u64), logical: Option<LogicalType>) fails { Error } {
+    let negative = x.hi < 0
+    let hi = if negative { ~x.hi.to_u64() } else { x.hi.to_u64() }
+    let lo = if negative { ~x.lo } else { x.lo }
+    // The magnitude of a negative value is one more than its complement.
+    let low = lo.wrapping_add(if negative { 1 } else { 0 })
+    let high = hi + if negative && low == 0 { 1 } else { 0 }
+    if high > limit.0 || high == limit.0 && low >= limit.1 {
+        let digits: i32 = if logical is .Some(.Decimal { precision, .. }) { precision } else { 0 }
+        fail invalid_request("a decimal value has more than the $digits digits of its column")
+    }
+}
+
+priv fn decimal_limit(layout: Layout) -> (u64, u64) {
+    if layout.leaf.logical is .Some(.Decimal { precision, .. }) { power_of_ten(precision.to_u64()) } else { (0, 0) }
+}
+
+priv fn gather_decimals(layout: Layout, v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, mut present: Bits, mut out: Vec<u64>) fails { Error } {
+    push_validity(v.validity, v.len(), mut present)
+    let limit = decimal_limit(layout)
+    for i in 0..v.len() {
+        if v.get(i) is .Some(x) {
+            check_decimal(x, limit, layout.leaf.logical)?
+            out.push(x.lo)
+        }
+    }
+}
+
+/// Like `stage_words` for values that are bytes. `ends` gets where each one ends in `out`.
+priv fn stage_bytes(layout: Layout, array: plasma.columnar.Array, at: u64, n: u64, mut valid: Bits, mut out: Vec<u8>, mut ends: Vec<u64>) fails { Error } {
+    match array {
+        .Offsets32(x) => gather_strings(x, at, n, mut valid, mut out, mut ends),
+        .Offsets64(x) => gather_strings(x, at, n, mut valid, mut out, mut ends),
+        .Views(x) => {
+            for i in at..at + n {
+                let value = x.get(i)
+                push_word(mut valid, if value.is_some() { 1 } else { 0 }, 1)
+                if value is .Some(bytes) {
+                    out.push_bytes(bytes)
+                    ends.push(out.len())
+                }
+            }
+        },
+        .I128(x) => {
+            let limit = decimal_limit(layout)
+            let width = layout.leaf.width
+            let v = x.slice(at, n)
+            push_validity(v.validity, n, mut valid)
+            for i in 0..n {
+                let .Some(d) = v.get(i) else { continue }
+                check_decimal(d, limit, layout.leaf.logical)?
+                let start = out.len()
+                out.push_u64_be(d.hi.to_u64())
+                out.push_u64_be(d.lo)
+                out.copy_within(start, start + 16 - width, width)
+                out.truncate(start + width)
+                ends.push(out.len())
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn gather_strings<O: plasma.columnar.Offset + Copy>(x: plasma.columnar.VarBinaryArray<O>, at: u64, n: u64, mut valid: Bits, mut out: Vec<u8>, mut ends: Vec<u64>) {
+    for i in at..at + n {
+        let value = x.get(i)
+        push_word(mut valid, if value.is_some() { 1 } else { 0 }, 1)
+        if value is .Some(bytes) {
+            out.push_bytes(bytes)
+            ends.push(out.len())
+        }
+    }
+}

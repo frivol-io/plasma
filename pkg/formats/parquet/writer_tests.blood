@@ -1,0 +1,291 @@
+namespace plasma.formats.parquet
+
+priv fn field(name: str, move data_type: plasma.columnar.DataType, nullable: bool) -> plasma.columnar.Field {
+    plasma.columnar.Field { name: name.clone(), data_type, nullable }
+}
+
+priv fn numbers<T: plasma.columnar.Native + Copy>(move data_type: plasma.columnar.DataType, values: [T], nulls: bool) -> plasma.columnar.PrimitiveArray<T> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<T>(values.len())
+    for i in 0..values.len() {
+        if nulls && i % 3 == 1 { b.push_null() } else { b.push(values[i]) }
+    }
+    b.finish(move data_type)?
+}
+
+priv fn texts<O: plasma.columnar.Offset + Copy>(move data_type: plasma.columnar.DataType, values: [str], nulls: bool) -> plasma.columnar.VarBinaryArray<O> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<O>(values.len())
+    for i in 0..values.len() {
+        if nulls && i % 3 == 1 { b.push_null() } else { b.push(std.bytes.of_str(values[i]))? }
+    }
+    b.finish(move data_type)?
+}
+
+priv fn one_column(f: plasma.columnar.Field, move column: plasma.columnar.Array) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidBatch } {
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: [f.clone()] }, [column])?
+}
+
+priv fn written(batch: plasma.columnar.RecordBatch, options: WriteOptions) -> Vec<u8> fails { Error } {
+    let w = Writer.new(batch.schema().to_owned(), options)?
+    w.write(batch)?
+    let out = w.take_output()
+    out.push_bytes(w.finish()?)
+    out
+}
+
+priv fn refusal(batch: plasma.columnar.RecordBatch) -> str {
+    let _ = written(batch, WriteOptions {}) catch { Error { kind, message } => return "$kind: $message".replace("ErrorKind.", "") }
+    "ok"
+}
+
+priv const CODECS: [Compression; 5] = [.Uncompressed, .Snappy, .Gzip, .Zstd, .Lz4Raw]
+
+/// Writes `column` with every codec, with and without dictionaries, and returns how it reads back.
+priv fn round_trip(move data_type: plasma.columnar.DataType, move column: plasma.columnar.Array) -> str fails { Error, plasma.columnar.InvalidBatch } {
+    let batch = one_column(field("x", move data_type, true), move column)?
+    let first = ""
+    for codec in CODECS {
+        for dictionary_bytes in [0u64, 1 << 20] {
+            let file = written(batch, WriteOptions { compression: codec, dictionary_bytes, page_rows: 4 })?
+            let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+            let r = Reader.new(file, metadata, ReadOptions {})?
+            let text = "${r.schema().fields[0].data_type}: ${render(file, ReadOptions {})?}".replace("DataType.", "").replace("TimeUnit.", "")
+            if first.len() == 0 { first = text.clone() }
+            assert text == first
+        }
+    }
+    first
+}
+
+test "integers and floats of every width" {
+    assert round_trip(.Int8, .I8(numbers(.Int8, [-128i8, 0, 127, 5, 5, 5], true)?))? == "Int8: -128 null 127 5 null 5"
+    assert round_trip(.Int16, .I16(numbers(.Int16, [-32768i16, 32767], false)?))? == "Int16: -32768 32767"
+    assert round_trip(.Int32, .I32(numbers(.Int32, [std.i32.MIN, 0, std.i32.MAX], true)?))? == "Int32: -2147483648 null 2147483647"
+    assert round_trip(.Int64, .I64(numbers(.Int64, [std.i64.MIN, std.i64.MAX], false)?))? == "Int64: -9223372036854775808 9223372036854775807"
+    assert round_trip(.UInt8, .U8(numbers(.UInt8, [255u8, 0, 1], false)?))? == "UInt8: 255 0 1"
+    assert round_trip(.UInt16, .U16(numbers(.UInt16, [65535u16, 0], false)?))? == "UInt16: 65535 0"
+    assert round_trip(.UInt32, .U32(numbers(.UInt32, [std.u32.MAX, 0], false)?))? == "UInt32: 4294967295 0"
+    assert round_trip(.UInt64, .U64(numbers(.UInt64, [std.u64.MAX, 0], false)?))? == "UInt64: 18446744073709551615 0"
+    assert round_trip(.Float32, .F32(numbers(.Float32, [1.5f32, -0.0], false)?))? == "Float32: 1.5 -0.0"
+    assert round_trip(.Float64, .F64(numbers(.Float64, [0.1, 1e300, -2.0], true)?))? == "Float64: 0.1 null -2.0"
+}
+
+test "dates, times and timestamps" {
+    let utc: Option<str> = .Some("Europe/Amsterdam")
+    assert round_trip(.Date32, .I32(numbers(.Date32, [-1i32, 20000], false)?))? == "Date32: -1 20000"
+    assert round_trip(.Date64, .I64(numbers(.Date64, [-86_400_000i64, 172_800_000], false)?))? == "Date32: -1 2"
+    assert round_trip(.Time32 { unit: .Second }, .I32(numbers(.Time32 { unit: .Second }, [1i32, 86_399], false)?))? == "Time32 { unit: Millisecond }: 1000 86399000"
+    assert round_trip(.Time64 { unit: .Nanosecond }, .I64(numbers(.Time64 { unit: .Nanosecond }, [1i64], false)?))? == "Time64 { unit: Nanosecond }: 1"
+    assert round_trip(.Timestamp { unit: .Second, timezone: .None }, .I64(numbers(.Timestamp { unit: .Second, timezone: .None }, [-1i64], false)?))? == "Timestamp { unit: Millisecond, timezone: Option.None }: -1000"
+    assert round_trip(.Timestamp { unit: .Microsecond, timezone: utc.clone() }, .I64(numbers(.Timestamp { unit: .Microsecond, timezone: utc.clone() }, [7i64], false)?))? == "Timestamp { unit: Microsecond, timezone: Option.Some { value: UTC } }: 7"
+}
+
+test "decimals in 32, 64 and 128 bits" {
+    let values = [plasma.columnar.Int128.from_i64(-99), plasma.columnar.Int128.from_i64(0), plasma.columnar.Int128.from_i64(12)]
+    for precision in [2u8, 9, 10, 18, 19, 38] {
+        let t: plasma.columnar.DataType = .Decimal128 { precision, scale: 1 }
+        let text = round_trip(t.clone(), .I128(numbers(t.clone(), values, false)?))?
+        assert text == "Decimal128 { precision: $precision, scale: 1 }: -1:18446744073709551517 0:0 0:12"
+    }
+}
+
+test "strings in every layout and booleans" {
+    let words = ["b", "", "héllo", "a", "x", "b"]
+    assert round_trip(.Utf8, .Offsets32(texts(.Utf8, words, true)?))? == "Utf8: b null héllo a null b"
+    assert round_trip(.LargeUtf8, .Offsets64(texts(.LargeUtf8, words, true)?))? == "Utf8: b null héllo a null b"
+    assert round_trip(.Binary, .Offsets32(texts(.Binary, words, false)?))? == "Binary: b  héllo a x b"
+    let views = plasma.columnar.ViewBuilder.with_capacity(3)
+    views.push(b"longer than twelve bytes")
+    views.push_null()
+    views.push(b"short")
+    assert round_trip(.Utf8View, .Views(views.finish(.Utf8View)?))? == "Utf8: longer than twelve bytes null short"
+    let bits = plasma.columnar.BooleanBuilder.with_capacity(4)
+    for v in [Option.Some(true), .None, .Some(false), .Some(true), .Some(true)] {
+        bits.push_option(v)
+    }
+    assert round_trip(.Boolean, .Boolean(bits.finish()))? == "Boolean: true null false true true"
+}
+
+priv fn counting(n: i64) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let numbers_out = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n.to_u64())
+    let words = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n.to_u64())
+    for i in 0..n {
+        numbers_out.push(i)
+        if i % 5 == 0 { words.push_null() } else { words.push(std.bytes.of_str("word ${i % 11}"))? }
+    }
+    let schema = plasma.columnar.Schema { fields: [field("n", .Int64, false), field("w", .Utf8, true)] }
+    plasma.columnar.RecordBatch.new(move schema, [.I64(numbers_out.finish(.Int64)?), .Offsets32(words.finish(.Utf8)?)])?
+}
+
+priv fn expect_counting(file: [u8], n: u64) fails { Error } {
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    assert metadata.rows == n
+    let r = Reader.new(file, metadata, ReadOptions {})?
+    let row: u64 = 0
+    while r.next_batch()? is .Some(b) {
+        for i in 0..b.rows() {
+            assert cell(b.column(0), i) == "$row"
+            assert cell(b.column(1), i) == if row % 5 == 0 { "null" } else { "word ${row % 11}" }
+            row += 1
+        }
+    }
+    assert row == n
+}
+
+test "row groups and pages end where the options say" {
+    let batch = counting(5_000)?
+    for (row_group_rows, row_group_bytes, page_rows, page_bytes, dictionary_bytes) in [
+        (1_000u64, 1u64 << 27, 100u64, 1u64 << 20, 1u64 << 20),
+        (1_700, 1 << 27, 1 << 20, 50, 0),
+        (1 << 20, 1, 333, 1 << 20, 40),
+        (1 << 20, 1 << 27, 1, 1, 30),
+    ] {
+        let w = Writer.new(batch.schema().to_owned(), WriteOptions { row_group_rows, row_group_bytes, page_rows, page_bytes, dictionary_bytes })?
+        w.write(batch)?
+        w.write(batch)?
+        let out = w.take_output()
+        out.push_bytes(w.finish()?)
+        let metadata = read_metadata(out, DEFAULT_MAX_MEMORY)?
+        let sizes = [g.rows for g in metadata.row_groups]
+        assert sizes.all { n => n <= row_group_rows }
+        if row_group_bytes == 1 { assert sizes == [2048u64, 2048, 904, 2048, 2048, 904] }
+        assert metadata.rows == 10_000
+        let first = Writer.new(batch.schema().to_owned(), WriteOptions { row_group_rows, row_group_bytes, page_rows, page_bytes, dictionary_bytes })?
+        first.write(batch)?
+        let one = first.take_output()
+        one.push_bytes(first.finish()?)
+        expect_counting(one, 5_000)?
+    }
+}
+
+test "a dictionary is kept only when it helps" {
+    let file = written(counting(5_000)?, WriteOptions { compression: .Uncompressed })?
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    assert metadata.row_groups[0].chunks[0].dictionary_page_offset.is_none()
+    assert metadata.row_groups[0].chunks[1].dictionary_page_offset.is_some()
+    // 4000 indices of 4 bits, 5000 levels and 11 words, against 40000 bytes of plain strings.
+    assert metadata.row_groups[0].chunks[1].compressed_bytes < 3_000
+}
+
+test "an empty file has a schema and no row groups" {
+    let schema = plasma.columnar.Schema { fields: [field("x", .Utf8, true)] }
+    let w = Writer.new(move schema, WriteOptions {})?
+    w.flush()?
+    let file = w.finish()?
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    assert metadata.rows == 0 && metadata.row_groups.len() == 0 && metadata.columns[0].name == "x"
+}
+
+test "field IDs and schema metadata are kept" {
+    let f = plasma.columnar.Field { name: "x", data_type: .Int32, metadata: [("PARQUET:field_id", "-7")] }
+    let schema = plasma.columnar.Schema { fields: [f], metadata: [("a", "b"), ("ARROW:schema", "of another file")] }
+    let w = Writer.new(schema.clone(), WriteOptions {})?
+    let file = w.finish()?
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    assert metadata.columns[0].field_id == .Some(-7i32)
+    assert metadata.key_values.len() == 1 && metadata.key_values[0].0 == "a"
+    schema.fields[0].metadata = [("PARQUET:field_id", "seven")]
+    assert (try Writer.new(move schema, WriteOptions {})) is .Err(e) && e.message.contains("field ID `seven`")
+}
+
+test "types and values that Parquet cannot hold are refused" {
+    let duration: plasma.columnar.DataType = .Duration { unit: .Second }
+    assert refusal(one_column(field("x", duration.clone(), true), .I64(numbers(duration.clone(), [1i64], false)?))?).ends_with("Parquet has no type for durations; cast the column to Int64")
+    let scaled: plasma.columnar.DataType = .Decimal128 { precision: 3, scale: -1 }
+    let ten = [plasma.columnar.Int128.from_i64(1000)]
+    assert refusal(one_column(field("x", scaled.clone(), true), .I128(numbers(scaled.clone(), ten, false)?))?).contains("a scale from 0 to the precision")
+    for (precision, value) in [(3u8, 1000i64), (3, -1000), (12, 1_000_000_000_000)] {
+        let t: plasma.columnar.DataType = .Decimal128 { precision, scale: 0 }
+        let batch = one_column(field("x", t.clone(), true), .I128(numbers(t.clone(), [plasma.columnar.Int128.from_i64(value)], false)?))?
+        assert refusal(batch) == "InvalidRequest: column `x`: a decimal value has more than the $precision digits of its column"
+    }
+    let wide: plasma.columnar.DataType = .Decimal128 { precision: 38, scale: 0 }
+    let lowest = [plasma.columnar.Int128 { lo: 0, hi: std.i64.MIN }]
+    assert refusal(one_column(field("x", wide.clone(), true), .I128(numbers(wide.clone(), lowest, false)?))?).contains("more than the 38 digits")
+    assert refusal(one_column(field("x", .Date64, true), .I64(numbers(.Date64, [5i64], false)?))?).contains("is not a whole number of days")
+    let seconds: plasma.columnar.DataType = .Timestamp { unit: .Second, timezone: .None }
+    assert refusal(one_column(field("x", seconds.clone(), true), .I64(numbers(seconds.clone(), [std.i64.MAX], false)?))?).contains("does not fit in milliseconds")
+}
+
+test "batches must match the schema, and a failed file stays failed" {
+    let t: plasma.columnar.DataType = .Decimal128 { precision: 3, scale: 0 }
+    let good = one_column(field("x", t.clone(), true), .I128(numbers(t.clone(), [plasma.columnar.Int128.from_i64(1)], false)?))?
+    let bad = one_column(field("x", t.clone(), true), .I128(numbers(t.clone(), [plasma.columnar.Int128.from_i64(1000)], false)?))?
+    let other = one_column(field("y", t.clone(), true), .I128(numbers(t.clone(), [plasma.columnar.Int128.from_i64(1)], false)?))?
+    let nulls = one_column(field("x", t.clone(), true), .I128(numbers(t.clone(), [plasma.columnar.Int128.from_i64(1), plasma.columnar.Int128.from_i64(1)], true)?))?
+    let w = Writer.new(plasma.columnar.Schema { fields: [field("x", t.clone(), false)] }, WriteOptions {})?
+    assert (try w.write(other)) is .Err(a) && a.message.contains("column 0 of the batch is `y`")
+    assert (try w.write(nulls)) is .Err(b) && b.message.contains("does not allow them")
+    w.write(good)?
+    assert (try w.write(bad)).is_err()
+    assert (try w.write(good)) is .Err(c) && c.message.contains("start a new file")
+    assert (try w.finish()).is_err()
+}
+
+test "options that make no sense are refused" {
+    for options in [WriteOptions { page_rows: 0 }, WriteOptions { row_group_bytes: 0 }, WriteOptions { page_bytes: 1 << 31 }, WriteOptions { page_rows: 1 << 31 }] {
+        let schema = plasma.columnar.Schema { fields: [field("x", .Int32, true)] }
+        assert (try Writer.new(move schema, options)) is .Err(e) && e.kind == .InvalidRequest
+    }
+    assert (try Writer.new(plasma.columnar.Schema { fields: [] }, WriteOptions {})).is_err()
+    let twice = plasma.columnar.Schema { fields: [field("x", .Int32, true), field("x", .Utf8, true)] }
+    assert (try Writer.new(move twice, WriteOptions {})) is .Err(e) && e.message.starts_with("two columns are called `x`")
+}
+
+/// The rows that testdata/check_written.py expects.
+priv fn sample_batch() -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let n: i64 = 300
+    let small = plasma.columnar.PrimitiveBuilder.with_capacity<i8>(300)
+    let unsigned = plasma.columnar.PrimitiveBuilder.with_capacity<u64>(300)
+    let real = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(300)
+    let day = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(300)
+    let instant = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(300)
+    let price = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(300)
+    let total = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(300)
+    let flag = plasma.columnar.BooleanBuilder.with_capacity(300)
+    let label = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(300)
+    for i in 0..n {
+        small.push((i % 256 - 128).to_i8())
+        unsigned.push(std.u64.MAX - i.to_u64())
+        if i % 7 == 0 { real.push_null() } else { real.push(if i % 7 == 1 { std.f64.NAN } else { i.to_f64() / 4.0 }) }
+        day.push((i - 150).to_i32())
+        instant.push(i * 1_000_001)
+        price.push(plasma.columnar.Int128.from_i64(i - 150))
+        total.push(plasma.columnar.Int128.from_i64((i - 150) * 1_000_000_007))
+        if i % 3 == 0 { flag.push_null() } else { flag.push(i % 2 == 0) }
+        if i >= 200 { label.push_null() } else { label.push(std.bytes.of_str("é".repeat(1 + (i % 4 * 20).to_u64())))? }
+    }
+    let utc: plasma.columnar.DataType = .Timestamp { unit: .Microsecond, timezone: .Some("UTC") }
+    let short: plasma.columnar.DataType = .Decimal128 { precision: 9, scale: 2 }
+    let long: plasma.columnar.DataType = .Decimal128 { precision: 25, scale: 5 }
+    let schema = plasma.columnar.Schema {
+        fields: [
+            field("small", .Int8, false),
+            field("unsigned", .UInt64, false),
+            field("real", .Float64, true),
+            field("day", .Date32, false),
+            field("instant", utc.clone(), false),
+            field("price", short.clone(), false),
+            field("total", long.clone(), false),
+            field("flag", .Boolean, true),
+            field("label", .Utf8, true),
+        ],
+    }
+    plasma.columnar.RecordBatch.new(move schema, [
+        .I8(small.finish(.Int8)?),
+        .U64(unsigned.finish(.UInt64)?),
+        .F64(real.finish(.Float64)?),
+        .I32(day.finish(.Date32)?),
+        .I64(instant.finish(move utc)?),
+        .I128(price.finish(move short)?),
+        .I128(total.finish(move long)?),
+        .Boolean(flag.finish()),
+        .Offsets32(label.finish(.Utf8)?),
+    ])?
+}
+
+test "the writer still gives the file that pyarrow and DuckDB checked" {
+    provide { std.sys.Host } {
+        let file = written(sample_batch()?, WriteOptions { compression: .Uncompressed, row_group_rows: 200, page_rows: 64 })?
+        assert file == std.sys.Fs.read("pkg/formats/parquet/testdata/written_by_plasma.parquet")?
+    }
+}
