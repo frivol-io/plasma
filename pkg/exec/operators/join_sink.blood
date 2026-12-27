@@ -1,0 +1,358 @@
+namespace plasma.exec.operators
+
+priv struct BuiltJoin {
+    batch: plasma.columnar.RecordBatch,
+    parts: Vec<plasma.kernels.JoinTable>,
+    key_types: Vec<plasma.columnar.DataType>,
+    matched: Vec<bool>,
+}
+
+priv struct ProbeScratch {
+    matches: plasma.kernels.JoinMatches,
+    marks: Vec<Vec<bool>>,
+}
+
+priv struct KeyJob {
+    batches: Vec<plasma.columnar.RecordBatch>,
+    starts: Vec<u64>,
+    keys: Vec<JoinKey>,
+    types: Vec<plasma.columnar.DataType>,
+}
+
+priv struct KeyState {
+    builder: Option<plasma.kernels.JoinBuilder>,
+    error: Option<str>,
+}
+
+priv struct TableJob {
+    builders: Vec<plasma.kernels.JoinBuilder>,
+}
+
+priv struct TablePiece {
+    index: u64,
+    table: plasma.kernels.JoinTable,
+}
+
+priv struct TableState {
+    pieces: Vec<TablePiece>,
+    error: Option<str>,
+}
+
+impl plasma.exec.scheduler.MorselWork<KeyState> for KeyJob {
+    fn start(job: KeyJob, worker: u64) -> KeyState {
+        let b = plasma.kernels.JoinBuilder.new(clone_types(job.types), nulls_flags(job.keys)) catch {
+            plasma.kernels.JoinError { message } => return KeyState { builder: .None, error: .Some(message) },
+        }
+        KeyState { builder: .Some(b), error: .None }
+    }
+
+    fn step(job: KeyJob, mut state: KeyState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        if state.error is .Some(_) {
+            return .Stop
+        }
+        let keys = key_arrays(job.keys, job.types, job.batches[m.index]) catch {
+            Error { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        if std.mem.take(mut state.builder) is .Some(b) {
+            b.insert(keys.view_of(), job.starts[m.index]) catch {
+                plasma.kernels.JoinError { message } => {
+                    state.error = .Some(message)
+                    return .Stop
+                },
+            }
+            state.builder = .Some(b)
+        }
+        .Continue
+    }
+}
+
+impl plasma.exec.scheduler.MorselWork<TableState> for TableJob {
+    fn start(job: TableJob, worker: u64) -> TableState {
+        TableState { pieces: Vec.new<TablePiece>(), error: .None }
+    }
+
+    fn step(job: TableJob, mut state: TableState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let partitions = job.builders.len()
+        if partitions == 0 || m.index >= partitions || partitions > 0xffffffff {
+            return .Stop
+        }
+        let table = plasma.kernels.JoinTable.build(job.builders.view_of(), m.index, partitions) catch {
+            plasma.kernels.JoinError { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        state.pieces.push(TablePiece { index: m.index, table })
+        .Continue
+    }
+}
+
+priv fn build_join(move batches: Vec<plasma.columnar.RecordBatch>, keys: [JoinKey], schema: plasma.plan.Schema, settings: plasma.exec.scheduler.Settings) -> BuiltJoin needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let types = Vec.with_capacity<plasma.columnar.DataType>(keys.len())
+    for k in keys {
+        types.push(k.expr.data_type().to_arrow())
+    }
+    let starts = Vec.with_capacity<u64>(batches.len())
+    let total: u64 = 0
+    for b in batches {
+        starts.push(total)
+        total = total + b.rows()
+    }
+    if total > 0xffffffff {
+        fail Error { message: "the hash table of a join would hold $total rows, more than the 4294967295 it can; filter the side it is built from first" }
+    }
+    let unit_settings = plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }
+    let builders = Vec.new<plasma.kernels.JoinBuilder>()
+    let count = batches.len()
+    if count == 0 {
+        builders.push(plasma.kernels.JoinBuilder.new(clone_types(types), nulls_flags(keys)) catch { plasma.kernels.JoinError { message } => fail Error { message } })
+    } else {
+        let job = KeyJob { batches, starts, keys: clone_keys(keys), types: clone_types(types) }
+        let states = plasma.exec.scheduler.run(job, unit_settings, count) catch {
+            plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+        }
+        for s in 0..states.len() {
+            if states[s].error is .Some(message) {
+                fail Error { message: message.clone() }
+            }
+            if std.mem.take(mut states[s].builder) is .Some(b) {
+                builders.push(b)
+            }
+        }
+        batches = std.mem.take(mut job.batches)
+    }
+    let partitions = builders.len()
+    let table_job = TableJob { builders }
+    let table_states = plasma.exec.scheduler.run(table_job, unit_settings, partitions) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let slots = Vec.with_capacity<Option<plasma.kernels.JoinTable>>(partitions)
+    for _ in 0..partitions {
+        slots.push(.None)
+    }
+    for s in 0..table_states.len() {
+        if table_states[s].error is .Some(message) {
+            fail Error { message: message.clone() }
+        }
+        let pieces = std.mem.take(mut table_states[s].pieces)
+        for piece in move pieces {
+            let TablePiece { index, table } = move piece
+            slots[index] = .Some(move table)
+        }
+    }
+    let parts = Vec.with_capacity<plasma.kernels.JoinTable>(partitions)
+    for i in 0..partitions {
+        if std.mem.take(mut slots[i]) is .Some(t) {
+            parts.push(t)
+        } else {
+            fail Error { message: "partition $i of a join's hash table was not built" }
+        }
+    }
+    let batch = if count == 0 { empty_batch(schema)? } else {
+        plasma.kernels.concat_batches(batches.view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+    }
+    BuiltJoin { batch, parts, key_types: types, matched: Vec.new<bool>() }
+}
+
+priv fn probe_batch(probe: Probe, built: BuiltJoin, batch: plasma.columnar.RecordBatch, mut matches: plasma.kernels.JoinMatches, mut marks: Vec<bool>) -> plasma.columnar.RecordBatch fails { Error } {
+    let keys = key_arrays(probe.keys, built.key_types, batch)?
+    plasma.kernels.probe(built.parts.view_of(), keys.view_of(), mut matches) catch {
+        plasma.kernels.JoinError { message } => fail Error { message },
+    }
+    let n = matches.probe_rows.len()
+    let build_rows = Vec.with_capacity<u32>(n)
+    for r in matches.build_rows {
+        build_rows.push(r.to_u32())
+    }
+    let pass = Vec.filled<bool>(n, true)
+    if probe.leftover is .Some(condition) {
+        let pairs = pair_rows(probe.kind, batch, matches.probe_rows.view_of(), built.batch, build_rows.view_of(), .None)?
+        let mask = evaluate(condition, pairs)?
+        if mask is .Boolean(m) {
+            let v = m.view()
+            for i in 0..n {
+                pass[i] = v.get(i) ?? false
+            }
+            if probe.kind == .Inner {
+                return plasma.kernels.filter_batch(pairs, v) catch {
+                    plasma.columnar.InvalidArray { message } => fail Error { message },
+                    plasma.columnar.InvalidBatch { message } => fail Error { message },
+                }
+            }
+        } else {
+            fail Error { message: "a join condition must be boolean" }
+        }
+    }
+    let probe_rows = matches.probe_rows.view_of()
+    match probe.kind {
+        .Inner => pair_rows(.Inner, batch, probe_rows, built.batch, build_rows.view_of(), .None)?,
+        .Semi | .Anti => {
+            let hit = Vec.filled<bool>(batch.rows(), false)
+            for i in 0..n {
+                if pass[i] {
+                    hit[probe_rows[i].to_u64()] = true
+                }
+            }
+            let want = probe.kind == .Semi
+            let rows = Vec.new<u32>()
+            for r in 0..batch.rows() {
+                if hit[r] == want {
+                    rows.push(r.to_u32())
+                }
+            }
+            plasma.kernels.take_batch(batch, rows.view_of()) catch {
+                plasma.columnar.InvalidArray { message } => fail Error { message },
+                plasma.columnar.InvalidBatch { message } => fail Error { message },
+            }
+        },
+        .Left | .Right | .Full => {
+            let full = probe.kind == .Full
+            if full && marks.len() == 0 {
+                marks = Vec.filled<bool>(built.batch.rows(), false)
+            }
+            let out_probe = Vec.with_capacity<u32>(n)
+            let out_build = Vec.with_capacity<u32>(n)
+            let valid = plasma.columnar.BitmapBuilder.with_capacity(n)
+            let i: u64 = 0
+            for r in 0..batch.rows() {
+                let row = r.to_u32()
+                let any = false
+                while i < n && probe_rows[i] == row {
+                    if pass[i] {
+                        out_probe.push(row)
+                        out_build.push(build_rows[i])
+                        valid.push(true)
+                        any = true
+                        if full {
+                            marks[build_rows[i].to_u64()] = true
+                        }
+                    }
+                    i = i + 1
+                }
+                if !any {
+                    out_probe.push(row)
+                    out_build.push(0)
+                    valid.push(false)
+                }
+            }
+            let bits = valid.finish()
+            pair_rows(probe.kind, batch, out_probe.view_of(), built.batch, out_build.view_of(), .Some(bits.view()))?
+        },
+    }
+}
+
+priv fn pair_rows(kind: plasma.plan.JoinKind, probe_side: plasma.columnar.RecordBatch, probe_rows: [u32], build_side: plasma.columnar.RecordBatch, build_rows: [u32], valid: Option<plasma.columnar.BitmapView>) -> plasma.columnar.RecordBatch fails { Error } {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(probe_side.column_count() + build_side.column_count())
+    let columns = Vec.with_capacity<plasma.columnar.Array>(probe_side.column_count() + build_side.column_count())
+    if kind == .Right {
+        gather(build_side, build_rows, valid, mut fields, mut columns)?
+        gather(probe_side, probe_rows, .None, mut fields, mut columns)?
+    } else {
+        gather(probe_side, probe_rows, .None, mut fields, mut columns)?
+        gather(build_side, build_rows, valid, mut fields, mut columns)?
+    }
+    new_batch(move fields, move columns)?
+}
+
+priv fn gather(b: plasma.columnar.RecordBatch, rows: [u32], valid: Option<plasma.columnar.BitmapView>, mut fields: Vec<plasma.columnar.Field>, mut columns: Vec<plasma.columnar.Array>) fails { Error } {
+    for c in 0..b.column_count() {
+        let a = b.column(c)
+        let taken = try {
+            if valid is .Some(v) { plasma.kernels.take_nullable(a, rows, v)? } else { plasma.kernels.take(a, rows)? }
+        } catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+        }
+        let f = b.schema().fields[c]
+        fields.push(plasma.columnar.Field { name: f.name.clone(), data_type: taken.data_type(), nullable: f.nullable || valid is .Some(_) })
+        columns.push(move taken)
+    }
+}
+
+priv fn unmatched_units(p: Pipeline, built: BuiltJoin, morsel_rows: u64) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    let rows = Vec.new<u32>()
+    for r in 0..built.batch.rows() {
+        if built.matched.len() == 0 || !built.matched[r] {
+            rows.push(r.to_u32())
+        }
+    }
+    let right = built.batch.column_count()
+    if p.input.len() < right {
+        fail Error { message: "a full join's unmatched rows have ${p.input.len()} columns, fewer than the ${right} of its hash table" }
+    }
+    let left = p.input.len() - right
+    let fields = Vec.with_capacity<plasma.columnar.Field>(p.input.len())
+    let columns = Vec.with_capacity<plasma.columnar.Array>(p.input.len())
+    for c in 0..left {
+        let a = null_array(p.input.fields[c].data_type.to_arrow(), rows.len())?
+        fields.push(plasma.columnar.Field { name: p.input.fields[c].name.name.clone(), data_type: a.data_type(), nullable: true })
+        columns.push(move a)
+    }
+    gather(built.batch, rows.view_of(), .None, mut fields, mut columns)?
+    let units = Vec.new<plasma.columnar.RecordBatch>()
+    split_into(mut units, new_batch(move fields, move columns)?, morsel_rows)?
+    units
+}
+
+priv fn merge_marks(mut built: BuiltJoin, marks: [bool]) {
+    if marks.len() == 0 {
+        return
+    }
+    if built.matched.len() == 0 {
+        built.matched = Vec.filled<bool>(built.batch.rows(), false)
+    }
+    for r in 0..marks.len() {
+        if marks[r] {
+            built.matched[r] = true
+        }
+    }
+}
+
+priv fn key_arrays(keys: [JoinKey], types: [plasma.columnar.DataType], batch: plasma.columnar.RecordBatch) -> Vec<plasma.columnar.Array> fails { Error } {
+    let out = Vec.with_capacity<plasma.columnar.Array>(keys.len())
+    for i in 0..keys.len() {
+        let a = evaluate(keys[i].expr, batch)?
+        if a.data_type() == types[i] {
+            out.push(move a)
+        } else {
+            out.push(plasma.kernels.cast(a, types[i].clone()) catch { plasma.kernels.CastError { message } => fail Error { message: "join key ${i + 1}: $message" } })
+        }
+    }
+    out
+}
+
+priv fn empty_batch(schema: plasma.plan.Schema) -> plasma.columnar.RecordBatch fails { Error } {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(schema.len())
+    let columns = Vec.with_capacity<plasma.columnar.Array>(schema.len())
+    for f in schema.fields {
+        let a = null_array(f.data_type.to_arrow(), 0)?
+        fields.push(plasma.columnar.Field { name: f.name.name.clone(), data_type: a.data_type(), nullable: f.nullable })
+        columns.push(move a)
+    }
+    new_batch(move fields, move columns)?
+}
+
+priv fn new_scratch(operators: [Operator]) -> ProbeScratch {
+    let marks = Vec.with_capacity<Vec<bool>>(operators.len())
+    for _ in operators {
+        marks.push(Vec.new<bool>())
+    }
+    ProbeScratch { matches: plasma.kernels.JoinMatches.new(), marks }
+}
+
+priv fn nulls_flags(keys: [JoinKey]) -> Vec<bool> {
+    [k.nulls_equal for k in keys]
+}
+
+priv fn clone_types(types: [plasma.columnar.DataType]) -> Vec<plasma.columnar.DataType> {
+    [t.clone() for t in types]
+}
+
+priv fn clone_keys(keys: [JoinKey]) -> Vec<JoinKey> {
+    [k.clone() for k in keys]
+}

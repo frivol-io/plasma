@@ -1,0 +1,111 @@
+namespace plasma.exec.operators
+
+priv fn model_batches(name: str, per_batch: u64) -> Vec<plasma.columnar.RecordBatch> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } requires per_batch > 0 {
+    let rows = table_rows(name)
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    let at: u64 = 0
+    while at < rows.len() {
+        let end = if at + per_batch < rows.len() { at + per_batch } else { rows.len() }
+        let k = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - at)
+        let v = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - at)
+        for r in at..end {
+            k.push_option(rows[r].cells[0])
+            v.push_option(rows[r].cells[1])
+        }
+        let fields: Vec<plasma.columnar.Field> = [
+            plasma.columnar.Field { name: "k", data_type: .Int64 },
+            plasma.columnar.Field { name: "v", data_type: .Int64 },
+        ]
+        let columns: Vec<plasma.columnar.Array> = [.I64(k.finish(.Int64)?), .I64(v.finish(.Int64)?)]
+        out.push(plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?)
+        at = end
+    }
+    out
+}
+
+priv fn model_tables() -> Tables fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let t = Tables.new()
+    t.add("a", model_batches("a", 2)?)
+    t.add("b", model_batches("b", 1)?)
+    t.add("none", Vec.new<plasma.columnar.RecordBatch>())
+    t
+}
+
+priv fn batch_rows(batches: [plasma.columnar.RecordBatch]) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for b in batches {
+        for r in 0..b.rows() {
+            let cells: Vec<Option<i64>> = []
+            for c in 0..b.column_count() {
+                let a = b.column(c)
+                cells.push(if a.is_valid(r) && a is .I64(x) { .Some(x.values()[r]) } else { .None })
+            }
+            out.push(Row { cells })
+        }
+    }
+    out
+}
+
+priv fn agrees_with_model(p: plasma.plan.Plan, tables: Tables) needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let want = texts(logical_rows(p))
+    want.sort()
+    for workers in [1u64, 4] {
+        let physical = plan_pipelines(p.clone())?
+        let batches = execute(physical, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 2 })?
+        let got = texts(batch_rows(batches.view_of()))
+        got.sort()
+        std.test.assert_eq("${physical.outline(9)}\non $workers workers", std.text.join(got, "\n"), std.text.join(want, "\n"))
+    }
+}
+
+test "every join kind returns the model's rows on one and many workers" {
+    let tables = model_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for kind in KINDS {
+            for on in conditions()? {
+                for left in ["a", "none"] {
+                    for right in ["b", "none"] {
+                        agrees_with_model(plasma.plan.Plan.join(both(left)?, both(right)?, kind, .Some(on.clone()))?, tables)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "joins run below unions, aggregates and other joins" {
+    let tables = model_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for kind in KINDS {
+            let j = plasma.plan.Plan.join(both("a")?, both("b")?, kind, .Some(same_key()?))?
+            let twice = plasma.plan.Plan.union([small_values(j.clone())?, move j])?
+            agrees_with_model(twice, tables)?
+            agrees_with_model(plasma.plan.Plan.distinct(twice.clone())?, tables)?
+            agrees_with_model(plasma.plan.Plan.aggregate(twice.clone(), [], [count_rows()?])?, tables)?
+            let k = twice.schema().column(0)?
+            agrees_with_model(plasma.plan.Plan.join(plasma.plan.Plan.project(move twice, [k.clone(), move k])?, both("b")?, kind, .Some(same_key()?))?, tables)?
+            agrees_with_model(plasma.plan.Plan.join(both("a")?, plasma.plan.Plan.union([both("b")?, small_values(both("a")?)?])?, kind, .Some(same_key()?))?, tables)?
+        }
+    }
+}
+
+test "a probe under a limit stops early" {
+    let tables = model_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let j = plasma.plan.Plan.join(both("a")?, both("b")?, .Inner, .Some(same_key()?))?
+        let p = plasma.plan.Plan.limit(move j, .Some(1), 0)?
+        let physical = plan_pipelines(p)?
+        let batches = execute(physical, tables, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 2 })?
+        let rows = batch_rows(batches.view_of())
+        assert rows.len() == 1
+    }
+}
