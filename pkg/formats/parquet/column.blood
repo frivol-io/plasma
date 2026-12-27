@@ -42,6 +42,12 @@ priv struct Cursor {
     encoded: Encoded = .Plain,
     plain_at: u64 = 0,
     runs: Hybrid = Hybrid {},
+    /// Start of each data page, if the file says so and rows are skipped.
+    pages: Vec<PageStart> = [],
+    /// Rows that the page index gives the page at `at`.
+    indexed_rows: Option<u64> = .None,
+    pages_read: u64 = 0,
+    pages_skipped: u64 = 0,
 }
 
 priv const SMALL_BUFFER: u64 = 65_536
@@ -60,17 +66,22 @@ priv fn open_chunk(file: [u8], leaf: Leaf, chunk: ColumnChunk, max_def: u32, max
         fail malformed("the column chunk holds ${chunk.values} values but the row group has ${rows ?? 0} rows")
     }
     let codec = codec_of(chunk.codec)?
-    let start = chunk.data_page_offset
-    let dictionary = chunk.dictionary_page_offset ?? 0
-    if dictionary > 0 && dictionary < start { start = dictionary }
-    if start < 4 || chunk.compressed_bytes < 0 || start.to_u64() > file.len() || chunk.compressed_bytes.to_u64() > file.len() - start.to_u64() {
-        fail malformed("the column chunk claims ${chunk.compressed_bytes} bytes at offset $start, which is outside the file")
-    }
-    let at = start.to_u64()
-    let end = at + chunk.compressed_bytes.to_u64()
+    let (at, end) = chunk_span(file, chunk) ?? fail malformed("the column chunk claims ${chunk.compressed_bytes} bytes at offset ${chunk_start(chunk)}, which is outside the file")
     let slack = std.num.min(MAX_UNCOUNTED_HEADER, file.len() - end)
     let values = chunk.values.to_u64()
     Cursor { leaf, max_def, max_rep, codec, verify, at, end, slack, values, values_left: values }
+}
+
+priv fn chunk_start(chunk: ColumnChunk) -> i64 {
+    let dictionary = chunk.dictionary_page_offset ?? 0
+    if dictionary > 0 { std.num.min(dictionary, chunk.data_page_offset) } else { chunk.data_page_offset }
+}
+
+/// Where the pages of `chunk` are, or `.None` if that is outside the file.
+priv fn chunk_span(file: [u8], chunk: ColumnChunk) -> Option<(u64, u64)> {
+    let start = chunk_start(chunk)
+    if start < 4 || chunk.compressed_bytes < 0 || start.to_u64() > file.len() || chunk.compressed_bytes.to_u64() > file.len() - start.to_u64() { return .None }
+    .Some((start.to_u64(), start.to_u64() + chunk.compressed_bytes.to_u64()))
 }
 
 /// Reads the next `rows` rows: which are present into `valid`, and the present values into `out`.
@@ -78,7 +89,7 @@ priv fn read_rows(file: [u8], mut c: Cursor, rows: u64, mut indices: Vec<u32>, m
     let left = rows
     while left > 0 {
         if c.page_left == 0 {
-            load_page(file, mut c, mut memory)?
+            load_page(file, mut c, 0, mut memory)?
             continue
         }
         let n = std.num.min(left, c.page_left)
@@ -92,6 +103,69 @@ priv fn read_rows(file: [u8], mut c: Cursor, rows: u64, mut indices: Vec<u32>, m
         c.page_left -= n
         left -= n
     }
+}
+
+priv const SKIP_ROWS: u64 = 4_096
+
+/// Moves a flat column to row `row` of the row group, decoding as little as possible.
+priv fn skip_to(file: [u8], mut c: Cursor, row: u64, mut indices: Vec<u32>, mut memory: Memory) fails { Error } {
+    while next_row(c) < row {
+        if c.page_left == 0 {
+            jump(mut c, row)
+            load_page(file, mut c, row - next_row(c), mut memory)?
+            continue
+        }
+        let n = row - next_row(c)
+        if n >= c.page_left {
+            c.page_left = 0
+            continue
+        }
+        n = std.num.min(n, SKIP_ROWS)
+        let present = n
+        if c.leaf.optional {
+            let valid = Bits {}
+            read_run_bits(mut c.levels, bytes_of(c.level_span, file, c.page, c.level_bytes, c.decoded), n, mut valid)?
+            present = count_set_from(valid, 0)
+        }
+        let used = memory.used
+        let unwanted = Values {}
+        read_values(file, mut c, present, mut indices, mut memory, mut unwanted)?
+        release(mut memory, memory.used - used)
+        c.page_left -= n
+    }
+}
+
+@inline
+priv fn next_row(c: Cursor) -> u64 {
+    c.values - c.values_left - c.page_left
+}
+
+/// Moves from the end of a page to the page with `row`, if the page index says where that is.
+priv fn jump(mut c: Cursor, row: u64) requires c.page_left == 0 {
+    if c.pages.len() == 0 || c.at < c.pages[0].offset { return }
+    let next = next_row(c)
+    let here = last_page(c.pages) { p => p.row <= next }
+    if c.pages[here].row != next || c.pages[here].offset != c.at {
+        c.pages = []
+        return
+    }
+    let there = last_page(c.pages) { p => p.row <= row }
+    let end = if there + 1 < c.pages.len() { c.pages[there + 1].row } else { c.values }
+    c.pages_skipped += there - here
+    c.at = c.pages[there].offset
+    c.values_left = c.values - c.pages[there].row
+    c.indexed_rows = .Some(end - c.pages[there].row)
+}
+
+/// The last page for which `before` holds, or the first one.
+priv fn last_page(pages: Vec<PageStart>, before: PageStart -> bool) -> u64 requires pages.len() > 0 {
+    let low: u64 = 0
+    let high = pages.len()
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if before(pages[middle]) { low = middle } else { high = middle }
+    }
+    low
 }
 
 priv fn bytes_of(s: Span, file: [u8], page: Vec<u8>, levels: Vec<u8>, decoded: Vec<u8>) -> [u8] {
@@ -118,8 +192,9 @@ priv fn read_values(file: [u8], mut c: Cursor, n: u64, mut indices: Vec<u32>, mu
     }
 }
 
-/// Reads the next page. Pages without values leave `page_left` at 0.
-priv fn load_page(file: [u8], mut c: Cursor, mut memory: Memory) fails { Error } {
+/// Reads the next page, or only its header if it has at most `skip` values. Pages that are skipped or
+/// have no values leave `page_left` at 0.
+priv fn load_page(file: [u8], mut c: Cursor, skip: u64, mut memory: Memory) fails { Error } {
     if c.at >= c.end {
         fail malformed("the column chunk ends after ${c.values - c.values_left} of ${c.values} values")
     }
@@ -139,6 +214,17 @@ priv fn load_page(file: [u8], mut c: Cursor, mut memory: Memory) fails { Error }
     let values = h.values.to_u64()
     if h.kind != DICTIONARY_PAGE && values > c.values_left {
         fail malformed("the page holds $values values but the column chunk has room for ${c.values_left}")
+    }
+    if h.kind != DICTIONARY_PAGE {
+        let expected = c.indexed_rows ?? values
+        if values != expected { fail malformed("the page holds $values values but the page index gives it $expected") }
+        c.indexed_rows = .None
+        if values > 0 && values <= skip {
+            c.values_left -= values
+            c.pages_skipped += 1
+            return
+        }
+        c.pages_read += 1
     }
     if c.verify && h.crc.is_some() {
         let want = (h.crc ?? 0).to_u32()
@@ -364,7 +450,7 @@ priv fn read_leaf(file: [u8], mut c: Cursor, mut indices: Vec<u32>, mut memory: 
     let done: u64 = 0
     while done < total {
         if c.page_left == 0 {
-            load_page(file, mut c, mut memory)?
+            load_page(file, mut c, 0, mut memory)?
             continue
         }
         let n = std.num.min(c.page_left, total - done)

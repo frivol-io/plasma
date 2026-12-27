@@ -1,0 +1,221 @@
+namespace plasma.formats.parquet
+
+/// Rows `start` to `end` of a row group, without `end`.
+@derive(Copy, Eq)
+priv struct RowRange {
+    start: u64,
+    end: u64,
+}
+
+@derive(Copy)
+priv struct PageStart {
+    offset: u64,
+    row: u64,
+}
+
+/// What the page index says about one checked column. Both are empty if it says nothing.
+priv struct ColumnPages {
+    starts: Vec<PageStart> = [],
+    facts: Vec<Facts> = [],
+}
+
+/// Reads where the data pages of a flat column chunk start. The result is empty if the file does not
+/// say, or if what it says cannot be right.
+priv fn read_offset_index(file: [u8], chunk: ColumnChunk, rows: u64, max_memory: u64) -> Vec<PageStart> {
+    let part = locate(file, chunk.offset_index) ?? return []
+    let starts = read_page_starts(file[part.start..part.end], max_memory) catch { thrift.Error { .. } => return [] }
+    if starts.len() == 0 || starts[0].row != 0 || starts[starts.len() - 1].row >= rows { return [] }
+    let (from, to) = chunk_span(file, chunk) ?? return []
+    if starts[0].offset < from || starts[starts.len() - 1].offset >= to { return [] }
+    for i in 1..starts.len() {
+        if starts[i].row <= starts[i - 1].row || starts[i].offset <= starts[i - 1].offset { return [] }
+    }
+    starts
+}
+
+priv fn locate(file: [u8], s: Stored) -> Option<Span> {
+    if s.offset < 4 || s.bytes <= 0 || s.offset.to_u64() > file.len() { return .None }
+    let start = s.offset.to_u64()
+    if s.bytes.to_u64() > file.len() - start { return .None }
+    .Some(Span { start, end: start + s.bytes.to_u64() })
+}
+
+priv fn read_page_starts(src: [u8], max_memory: u64) -> Vec<PageStart> fails { thrift.Error } {
+    let r = thrift.Reader.with_limits(src, thrift.Limits { max_alloc: max_memory })
+    let starts: Vec<PageStart> = []
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        if field.id == 1 {
+            let n = r.begin_list()?.len
+            starts = r.new_vec<PageStart>(n)?
+            for _ in 0..n {
+                let (offset, row) = read_page_start(mut r)?
+                if offset < 0 || row < 0 { return [] }
+                starts.push(PageStart { offset: offset.to_u64(), row: row.to_u64() })
+            }
+        }
+    }
+    starts
+}
+
+priv fn read_page_start(mut r: thrift.Reader) -> (i64, i64) fails { thrift.Error } {
+    let offset: i64 = -1
+    let row: i64 = -1
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => offset = r.read_i64()?,
+            3 => row = r.read_i64()?,
+            _ => {},
+        }
+    }
+    (offset, row)
+}
+
+priv struct PageStatistics {
+    nulls_only: Vec<bool> = [],
+    lows: Vec<Span> = [],
+    highs: Vec<Span> = [],
+    nulls: Vec<i64> = [],
+    nans: Vec<i64> = [],
+}
+
+priv fn read_pages(file: [u8], column: CheckedColumn, group: RowGroup, max_memory: u64) -> ColumnPages {
+    let chunk = group.chunks[column.chunk]
+    if !describes(chunk, column.leaf, group.rows) { return ColumnPages {} }
+    let part = locate(file, chunk.column_index) ?? return ColumnPages {}
+    let starts = read_offset_index(file, chunk, group.rows, max_memory)
+    let n = starts.len()
+    let s = read_page_statistics(file[part.start..part.end], part.start, max_memory) catch { thrift.Error { .. } => return ColumnPages {} }
+    if n == 0 || s.nulls_only.len() != n || s.lows.len() != n || s.highs.len() != n { return ColumnPages {} }
+    let known = Vec.with_capacity<Facts>(n)
+    for i in 0..n {
+        let rows = (if i + 1 < n { starts[i + 1].row } else { group.rows }) - starts[i].row
+        let nulls: Option<i64> = if s.nulls.len() == n { .Some(s.nulls[i]) } else { .None }
+        let nans: Option<i64> = if s.nans.len() == n { .Some(s.nans[i]) } else { .None }
+        let all_null = nulls == .Some(rows.to_i64())
+        known.push(if s.nulls_only[i] && column.leaf.optional && (all_null || nulls.is_none()) {
+            Facts { values: false }
+        } else if s.nulls_only[i] || all_null {
+            Facts {}
+        } else {
+            facts(file, column.leaf, rows, Statistics { nulls, nans, low: .Some(s.lows[i]), high: .Some(s.highs[i]) })
+        })
+    }
+    ColumnPages { starts, facts: known }
+}
+
+/// `base` is where `src` is in the file.
+priv fn read_page_statistics(src: [u8], base: u64, max_memory: u64) -> PageStatistics fails { thrift.Error } {
+    let r = thrift.Reader.with_limits(src, thrift.Limits { max_alloc: max_memory })
+    let s = PageStatistics {}
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => {
+                let n = r.begin_list()?.len
+                s.nulls_only = r.new_vec<bool>(n)?
+                for _ in 0..n {
+                    s.nulls_only.push(r.read_bool()?)
+                }
+            },
+            2 => s.lows = read_spans(mut r, base)?,
+            3 => s.highs = read_spans(mut r, base)?,
+            5 => s.nulls = read_counts(mut r)?,
+            8 => s.nans = read_counts(mut r)?,
+            _ => {},
+        }
+    }
+    s
+}
+
+priv fn read_spans(mut r: thrift.Reader, base: u64) -> Vec<Span> fails { thrift.Error } {
+    let n = r.begin_list()?.len
+    let out = r.new_vec<Span>(n)?
+    for _ in 0..n {
+        out.push(read_span(mut r, base)?)
+    }
+    out
+}
+
+priv fn read_counts(mut r: thrift.Reader) -> Vec<i64> fails { thrift.Error } {
+    let n = r.begin_list()?.len
+    let out = r.new_vec<i64>(n)?
+    for _ in 0..n {
+        out.push(r.read_i64()?)
+    }
+    out
+}
+
+/// The rows that may meet the condition, in order and without gaps of zero rows between ranges.
+/// `known` and `pages` have one entry per checked column.
+priv fn matching_rows(check: Check, known: Vec<Facts>, pages: Vec<ColumnPages>, rows: u64) -> Vec<RowRange> {
+    match check {
+        .All { parts } => {
+            let out = [RowRange { start: 0, end: rows }]
+            for p in parts {
+                out = intersect(out, matching_rows(p, known, pages, rows))
+            }
+            out
+        },
+        .Any { parts } => {
+            let out: Vec<RowRange> = []
+            for p in parts {
+                out = unite(out, matching_rows(p, known, pages, rows))
+            }
+            out
+        },
+        .Open => [RowRange { start: 0, end: rows }],
+        .Compare { column, .. } | .IsNull { column } | .IsNotNull { column } => {
+            if !may_match(check, known) { return [] }
+            let of = pages[column]
+            if of.facts.len() == 0 { return [RowRange { start: 0, end: rows }] }
+            let out: Vec<RowRange> = []
+            for i in 0..of.facts.len() {
+                if row_may_match(check, of.facts[i]) {
+                    append_range(mut out, RowRange { start: of.starts[i].row, end: if i + 1 < of.starts.len() { of.starts[i + 1].row } else { rows } })
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Adds a range that does not start before the last one.
+priv fn append_range(mut out: Vec<RowRange>, range: RowRange) {
+    let n = out.len()
+    if n > 0 && range.start <= out[n - 1].end {
+        out[n - 1].end = std.num.max(out[n - 1].end, range.end)
+    } else {
+        out.push(range)
+    }
+}
+
+priv fn intersect(a: Vec<RowRange>, b: Vec<RowRange>) -> Vec<RowRange> {
+    let out: Vec<RowRange> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let start = std.num.max(a[i].start, b[j].start)
+        let end = std.num.min(a[i].end, b[j].end)
+        if start < end { out.push(RowRange { start, end }) }
+        if a[i].end < b[j].end { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+priv fn unite(a: Vec<RowRange>, b: Vec<RowRange>) -> Vec<RowRange> {
+    let out: Vec<RowRange> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if j == b.len() || i < a.len() && a[i].start <= b[j].start {
+            append_range(mut out, a[i])
+            i += 1
+        } else {
+            append_range(mut out, b[j])
+            j += 1
+        }
+    }
+    out
+}
