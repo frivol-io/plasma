@@ -2,8 +2,9 @@
 
 :::{note}
 Status: `pkg/formats/json` reads NDJSON (one JSON object per line) into record batches with schema
-inference from a sample. Nested objects and arrays are currently read as raw JSON text; Struct and
-List columns arrive in a follow-up. There is no Python or SQL API yet.
+inference from a sample, and writes record batches as NDJSON or a JSON array. Nested objects and
+arrays are currently read as raw JSON text; Struct and List columns arrive in a follow-up. There is
+no Python or SQL API yet.
 :::
 
 ## Reading NDJSON
@@ -42,3 +43,15 @@ and any other conflict becomes Utf8. A field missing from a line reads as null.
 A line that is not valid JSON, is not an object, or has trailing bytes after the value gives an
 error with the file name and line number. After an error, every later call to `next_batch()` fails
 too.
+
+## Writing
+
+```text
+let w = plasma.formats.json.Writer.new(schema, plasma.formats.json.Format.Ndjson)?
+w.write_batch(batch, mut out)?
+w.finish(mut out)
+```
+
+`Format.Ndjson` writes one JSON object per line. `Format.Array` writes a single JSON array.
+Boolean, integer, float and string columns are supported; NaN and Infinity are rejected because
+JSON has no representation for them. Strings are escaped per RFC 8259.
