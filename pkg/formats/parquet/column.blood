@@ -1,0 +1,311 @@
+namespace plasma.formats.parquet
+
+@derive(Copy)
+priv enum Source { File, Page, Levels, Decoded }
+
+@derive(Copy)
+priv struct Span {
+    source: Source = .File,
+    start: u64 = 0,
+    end: u64 = 0,
+}
+
+@derive(Copy)
+priv enum Encoded { Plain, Runs, Indices }
+
+/// Reads one column chunk page by page.
+priv struct Cursor {
+    leaf: Leaf,
+    codec: Codec,
+    verify: bool,
+    at: u64,
+    end: u64,
+    slack: u64,
+    values: u64,
+    values_left: u64,
+    dictionary: Values = Values {},
+    dictionary_len: Option<u64> = .None,
+    dictionary_memory: u64 = 0,
+    page_at: u64 = 0,
+    page_left: u64 = 0,
+    page_memory: u64 = 0,
+    page: Vec<u8> = [],
+    level_bytes: Vec<u8> = [],
+    decoded: Vec<u8> = [],
+    level_span: Span = Span {},
+    levels: Hybrid = Hybrid {},
+    value_span: Span = Span {},
+    encoded: Encoded = .Plain,
+    plain_at: u64 = 0,
+    runs: Hybrid = Hybrid {},
+}
+
+priv const SMALL_BUFFER: u64 = 65_536
+
+/// Old writers leave the header of the dictionary page out of the size of the column chunk, so the
+/// last page may end this far past it. See https://issues.apache.org/jira/browse/PARQUET-816.
+priv const MAX_UNCOUNTED_HEADER: u64 = 100
+
+priv fn open_chunk(file: [u8], leaf: Leaf, chunk: ColumnChunk, rows: u64, verify: bool) -> Cursor fails { Error } {
+    if chunk.encrypted { fail unsupported("the column is encrypted; Plasma cannot read encrypted columns") }
+    if chunk.external_file { fail unsupported("the column is stored in another file, which Plasma does not support") }
+    if physical_type(chunk.physical) != .Some(leaf.physical) {
+        fail malformed("the column chunk has physical type ${chunk.physical}, which differs from the schema")
+    }
+    if chunk.values < 0 || chunk.values.to_u64() != rows {
+        fail malformed("the column chunk holds ${chunk.values} values but the row group has $rows rows")
+    }
+    let codec = codec_of(chunk.codec)?
+    let start = chunk.data_page_offset
+    let dictionary = chunk.dictionary_page_offset ?? 0
+    if dictionary > 0 && dictionary < start { start = dictionary }
+    if start < 4 || chunk.compressed_bytes < 0 || start.to_u64() > file.len() || chunk.compressed_bytes.to_u64() > file.len() - start.to_u64() {
+        fail malformed("the column chunk claims ${chunk.compressed_bytes} bytes at offset $start, which is outside the file")
+    }
+    let at = start.to_u64()
+    let end = at + chunk.compressed_bytes.to_u64()
+    let slack = std.num.min(MAX_UNCOUNTED_HEADER, file.len() - end)
+    Cursor { leaf, codec, verify, at, end, slack, values: rows, values_left: rows }
+}
+
+/// Reads the next `rows` rows: which are present into `valid`, and the present values into `out`.
+priv fn read_rows(file: [u8], mut c: Cursor, rows: u64, mut indices: Vec<u32>, mut memory: Memory, mut valid: Bits, mut out: Values) fails { Error } {
+    let left = rows
+    while left > 0 {
+        if c.page_left == 0 {
+            load_page(file, mut c, mut memory)?
+            continue
+        }
+        let n = std.num.min(left, c.page_left)
+        let present = n
+        if c.leaf.optional {
+            let from = valid.len
+            read_run_bits(mut c.levels, bytes_of(c.level_span, file, c.page, c.level_bytes, c.decoded), n, mut valid)?
+            present = count_set_from(valid, from)
+        }
+        read_values(file, mut c, present, mut indices, mut memory, mut out)?
+        c.page_left -= n
+        left -= n
+    }
+}
+
+priv fn bytes_of(s: Span, file: [u8], page: Vec<u8>, levels: Vec<u8>, decoded: Vec<u8>) -> [u8] {
+    match s.source {
+        .File => file[s.start..s.end],
+        .Page => page.view_of()[s.start..s.end],
+        .Levels => levels.view_of()[s.start..s.end],
+        .Decoded => decoded.view_of()[s.start..s.end],
+    }
+}
+
+priv fn read_values(file: [u8], mut c: Cursor, n: u64, mut indices: Vec<u32>, mut memory: Memory, mut out: Values) fails { Error } {
+    if n == 0 { return }
+    let src = bytes_of(c.value_span, file, c.page, c.level_bytes, c.decoded)
+    match c.encoded {
+        .Plain => append_plain(c.leaf, src, mut c.plain_at, n, mut memory, mut out)?,
+        .Runs => read_run_bits(mut c.runs, src, n, mut out.bits)?,
+        .Indices => {
+            let len = c.dictionary_len ?? fail malformed("the page uses a dictionary but the column chunk has none")
+            indices.clear()
+            read_runs(mut c.runs, src, n, mut indices)?
+            append_looked_up(c.leaf, c.dictionary, len, indices, mut memory, mut out)?
+        },
+    }
+}
+
+/// Reads the next page. Pages without values leave `page_left` at 0.
+priv fn load_page(file: [u8], mut c: Cursor, mut memory: Memory) fails { Error } {
+    if c.at >= c.end {
+        fail malformed("the column chunk ends after ${c.values - c.values_left} of ${c.values} values")
+    }
+    c.page_at = c.at
+    let limit = c.end + c.slack
+    let (h, len) = read_page_header(file[c.at..limit]) catch { e => fail metadata_error("page header", e) }
+    let start = c.at + len
+    if h.size < 0 || h.stored < 0 || h.stored.to_u64() > limit - start {
+        fail malformed("the page header claims ${h.stored} stored and ${h.size} uncompressed bytes, but the column chunk ends at byte ${c.end}")
+    }
+    let end = start + h.stored.to_u64()
+    c.at = end
+    if h.kind != DATA_PAGE && h.kind != DATA_PAGE_V2 && h.kind != DICTIONARY_PAGE { return }
+    if !h.body || h.values < 0 {
+        fail malformed("the page header has a missing or negative value count")
+    }
+    let values = h.values.to_u64()
+    if h.kind != DICTIONARY_PAGE && values > c.values_left {
+        fail malformed("the page holds $values values but the column chunk has room for ${c.values_left}")
+    }
+    if c.verify && h.crc.is_some() {
+        let want = (h.crc ?? 0).to_u32()
+        let got = std.hash.crc32(file[start..end])
+        if want != got {
+            fail malformed("the page checksum is $want but its data gives $got; the file is damaged")
+        }
+    }
+    release(mut memory, c.page_memory)
+    c.page_memory = 0
+    let before = memory.used
+    if h.kind == DICTIONARY_PAGE {
+        load_dictionary(file, mut c, h, start, end, mut memory)?
+        return
+    }
+    c.values_left -= values
+    c.page_left = values
+    if values == 0 { return }
+    if h.kind == DATA_PAGE {
+        load_data_page(file, mut c, h, start, end, mut memory)?
+    } else {
+        load_data_page_v2(file, mut c, h, start, end, mut memory)?
+    }
+    c.page_memory = memory.used - before
+}
+
+priv fn load_dictionary(file: [u8], mut c: Cursor, h: PageHeader, start: u64, end: u64, mut memory: Memory) fails { Error } {
+    if c.dictionary_len.is_some() || c.values_left < c.values {
+        fail malformed("the column chunk has a dictionary page that is not its first page")
+    }
+    if h.encoding != PLAIN && h.encoding != PLAIN_DICTIONARY {
+        fail unsupported("the dictionary page uses encoding ${h.encoding}; Plasma reads only plain dictionaries")
+    }
+    let values = h.values.to_u64()
+    let before = memory.used
+    let span = decompress_span(file, mut c, start, end, h.size.to_u64(), true, mut memory)?
+    let page = memory.used - before
+    let src = bytes_of(span, file, c.page, c.level_bytes, c.decoded)
+    if c.leaf.physical is .Boolean {
+        if values > 8 * src.len() { fail page_cut(values) }
+    } else {
+        let least: u64 = if c.leaf.physical is .ByteArray { 4 } else { plain_width(c.leaf) }
+        if values > src.len() / least { fail page_cut(values) }
+        grow(mut memory, values * least)?
+    }
+    let at: u64 = 0
+    append_plain(c.leaf, src, mut at, values, mut memory, mut c.dictionary)?
+    c.dictionary_len = .Some(values)
+    release(mut memory, page)
+    c.dictionary_memory = memory.used - before
+    c.page = []
+}
+
+/// Makes the uncompressed form of `file[start..end]`, which must have `size` bytes, available.
+priv fn decompress_span(file: [u8], mut c: Cursor, start: u64, end: u64, size: u64, compressed: bool, mut memory: Memory) -> Span fails { Error } {
+    if !compressed || c.codec is .Uncompressed || size == 0 && start == end {
+        if end - start != size {
+            fail malformed("an uncompressed page stores ${end - start} bytes but declares $size")
+        }
+        return Span { source: .File, start, end }
+    }
+    grow(mut memory, size)?
+    reuse(mut c.page, size)
+    decompress(c.codec, file[start..end], size, mut c.page)?
+    Span { source: .Page, start: 0, end: size }
+}
+
+/// Empties `v`, and gives its memory back if that is far more than the `want` bytes needed next.
+priv fn reuse(mut v: Vec<u8>, want: u64) {
+    if v.cap() > 2 * want + SMALL_BUFFER { v = [] } else { v.clear() }
+}
+
+priv fn load_data_page(file: [u8], mut c: Cursor, h: PageHeader, start: u64, end: u64, mut memory: Memory) fails { Error } {
+    let body = decompress_span(file, mut c, start, end, h.size.to_u64(), true, mut memory)?
+    let at = body.start
+    if c.leaf.optional {
+        let src = bytes_of(body, file, c.page, c.level_bytes, c.decoded)
+        match h.level_encoding {
+            RLE => {
+                let len = prefixed_length(src)?
+                set_levels(mut c, Span { source: body.source, start: at + 4, end: at + 4 + len })
+                at += 4 + len
+            },
+            BIT_PACKED => {
+                let n = h.values.to_u64()
+                let len = (n + 7) / 8
+                if len > src.len() { fail malformed("the page is too short for its definition levels") }
+                grow(mut memory, len)?
+                let levels: Vec<u8> = Vec.with_capacity<u8>(len)
+                reverse_each_byte(src[..len], mut levels)
+                c.level_bytes = move levels
+                c.level_span = Span { source: .Levels, start: 0, end: len }
+                c.levels = Hybrid { at: len, width: 1, left: n, packed: true }
+                at += len
+            },
+            _ => fail unsupported("the definition levels use encoding ${h.level_encoding}, which the format does not allow"),
+        }
+    }
+    begin_values(file, mut c, h, Span { source: body.source, start: at, end: body.end }, mut memory)?
+}
+
+priv fn load_data_page_v2(file: [u8], mut c: Cursor, h: PageHeader, start: u64, end: u64, mut memory: Memory) fails { Error } {
+    if h.definition_bytes < 0 || h.repetition_bytes < 0 {
+        fail malformed("the page header has a missing or negative length of its levels")
+    }
+    let levels = start + h.repetition_bytes.to_u64()
+    let values = levels + h.definition_bytes.to_u64()
+    if values > end || values - start > h.size.to_u64() {
+        fail malformed("the page is too short for its levels")
+    }
+    if c.leaf.optional {
+        set_levels(mut c, Span { source: .File, start: levels, end: values })
+    }
+    let body = decompress_span(file, mut c, values, end, h.size.to_u64() - (values - start), h.compressed, mut memory)?
+    begin_values(file, mut c, h, body, mut memory)?
+}
+
+priv fn set_levels(mut c: Cursor, span: Span) {
+    c.level_span = span
+    c.levels = Hybrid { width: 1 }
+}
+
+priv fn prefixed_length(src: [u8]) -> u64 fails { Error } {
+    if src.len() < 4 { fail malformed("the page is too short for the length of its run-length data") }
+    let len = std.bytes.load_u32_le(src, 0).to_u64()
+    if len > src.len() - 4 {
+        fail malformed("the run-length data claims $len bytes but the page has ${src.len() - 4} left")
+    }
+    len
+}
+
+priv fn begin_values(file: [u8], mut c: Cursor, h: PageHeader, span: Span, mut memory: Memory) fails { Error } {
+    let leaf = c.leaf
+    let physical = leaf.physical
+    let width = plain_width(leaf)
+    let most = h.values.to_u64()
+    c.value_span = span
+    c.plain_at = 0
+    c.encoded = .Plain
+    if span.start == span.end { return }
+    let src = bytes_of(span, file, c.page, c.level_bytes, c.decoded)
+    match h.encoding {
+        PLAIN => return,
+        PLAIN_DICTIONARY | RLE_DICTIONARY => {
+            let bits = src[0].to_u64()
+            if bits > 32 { fail malformed("dictionary indices of $bits bits are wider than the 32 the format allows") }
+            c.runs = Hybrid { at: 1, width: bits }
+            c.encoded = .Indices
+            return
+        },
+        RLE => {
+            if physical is .Boolean {
+                let len = prefixed_length(src)?
+                c.value_span = Span { source: span.source, start: span.start + 4, end: span.start + 4 + len }
+                c.runs = Hybrid { width: 1 }
+                c.encoded = .Runs
+                return
+            }
+        },
+        _ => {},
+    }
+    let out = std.mem.take(mut c.decoded)
+    reuse(mut out, span.end - span.start)
+    let data = bytes_of(span, file, c.page, c.level_bytes, c.decoded)
+    match h.encoding {
+        DELTA_BINARY_PACKED if physical is .Int32 | .Int64 => delta_integers(data, width, most, mut memory, mut out)?,
+        DELTA_LENGTH_BYTE_ARRAY if physical is .ByteArray => delta_length_strings(data, most, mut memory, mut out)?,
+        DELTA_BYTE_ARRAY if physical is .ByteArray | .FixedLenByteArray => delta_strings(data, width, most, mut memory, mut out)?,
+        BYTE_STREAM_SPLIT if physical is .Int32 | .Int64 | .Float | .Double | .FixedLenByteArray => join_streams(data, width, mut memory, mut out)?,
+        ALP if physical is .Float | .Double => alp_floats(data, width, most, mut memory, mut out)?,
+        _ => fail unsupported("the page uses encoding ${h.encoding} for ${type_name(physical)} values, which Plasma does not support"),
+    }
+    c.value_span = Span { source: .Decoded, start: 0, end: out.len() }
+    c.decoded = move out
+}

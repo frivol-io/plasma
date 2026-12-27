@@ -1,0 +1,170 @@
+namespace plasma.formats.parquet
+
+test "a file put together by hand reads back" {
+    let file = build_file(Sample { rows: 3, pages: [SamplePage { values: 3, body: int32s([7, -8, 9]) }] })?
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    assert metadata.rows == 3 && metadata.version == 1
+    assert metadata.columns[0].name == "x"
+    assert metadata.columns[0].shape is .Flat { leaf: Leaf { physical: .Int32, optional: false, .. } }
+    assert render(file, ReadOptions {})? == "7 -8 9"
+}
+
+test "definition levels in both encodings" {
+    // Values are present in rows 1, 2 and 4.
+    let packed = hex("68")
+    packed.push_bytes(int32s([1, 2, 4]))
+    let old = SamplePage { values: 5, level_encoding: BIT_PACKED, body: move packed }
+    assert render(build_file(Sample { repetition: 1, rows: 5, pages: [move old] })?, ReadOptions {})? == "null 1 2 null 4"
+    let runs = hex("02000000 0316")
+    runs.push_bytes(int32s([1, 2, 4]))
+    let new = SamplePage { values: 5, body: move runs }
+    assert render(build_file(Sample { repetition: 1, rows: 5, pages: [move new] })?, ReadOptions {})? == "null 1 2 null 4"
+}
+
+test "a run of values far larger than the page counts against max_memory" {
+    // 5 bytes declare 2^31 - 2 values that are all true.
+    let run = hex("06000000 fcffffff0f 01")
+    let rows: i64 = 2_147_483_646
+    let page = SamplePage { values: rows.to_i32(), encoding: RLE, body: move run }
+    let file = build_file(Sample { physical: 0, rows, pages: [move page] })?
+    let all = ReadOptions { batch_rows: std.u64.MAX, max_memory: 1 << 24 }
+    assert outcome(file, all) == "LimitExceeded: row group 0, column `x`, page at byte 0: decoding needs 25769803752 more bytes but 0 of the 16777216 in max_memory are in use; read fewer columns or rows at once, or raise the limit if you trust the file"
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    let r = Reader.new(file, metadata, ReadOptions { max_memory: 1 << 24 })?
+    let batch = r.next_batch()? ?? fail malformed("no rows")
+    assert batch.rows() == 2048 && cell(batch.column(0), 2047) == "true"
+}
+
+priv fn repeated_string(len: u32, values: i32) -> Vec<u8> fails { thrift.Error } {
+    let dictionary: Vec<u8> = []
+    dictionary.push_u32_le(len)
+    dictionary.resize_u8(4 + len.to_u64(), 'a')
+    // Index 0 in 1 bit, as one run.
+    let indices = hex("01")
+    let header = (values.to_u32()) << 1
+    while header >= 128 {
+        indices.push((header & 127).to_u8() | 128)
+        header >>= 7
+    }
+    indices.push(header.to_u8())
+    indices.push(0)
+    let pages: Vec<SamplePage> = [
+        SamplePage { kind: DICTIONARY_PAGE, values: 1, body: move dictionary },
+        SamplePage { values, encoding: RLE_DICTIONARY, body: move indices },
+    ]
+    build_file(Sample { physical: 6, rows: values.to_i64(), pages: move pages })?
+}
+
+test "8-bit columns count the wider values they are decoded from" {
+    // 5 bytes of indices describe 10 million rows. Each needs an index, an INT32 and a byte.
+    let pages: Vec<SamplePage> = [
+        SamplePage { kind: DICTIONARY_PAGE, values: 1, body: int32s([7]) },
+        SamplePage { values: 10_000_000, encoding: RLE_DICTIONARY, body: hex("01 80dac409 00") },
+    ]
+    let file = build_file(Sample { converted: .Some(11), rows: 10_000_000, pages: move pages })?
+    assert outcome(file, ReadOptions { batch_rows: std.u64.MAX, max_memory: 1 << 24 }).starts_with("LimitExceeded")
+    assert outcome(file, ReadOptions { max_memory: 1 << 24 }) == "ok"
+}
+
+test "dictionary indices that each expand to a long string count against max_memory" {
+    // 100 kB of dictionary and 5 bytes of indices describe 200 MB of text.
+    let file = repeated_string(100_000, 2_000)?
+    let message = outcome(file, ReadOptions { max_memory: 1 << 24 })
+    assert message.starts_with("LimitExceeded: row group 0, column `x`, page at byte ")
+    assert message.contains("decoding needs 200000000 more bytes")
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    let r = Reader.new(file, metadata, ReadOptions { max_memory: 1 << 24, batch_rows: 50 })?
+    let rows: u64 = 0
+    while r.next_batch()? is .Some(batch) {
+        rows += batch.rows()
+    }
+    assert rows == 2_000
+}
+
+test "decompressed pages count against max_memory" {
+    let page = SamplePage { values: 1, size: .Some(1 << 30), body: hex("00000000") }
+    let file = build_file(Sample { codec: 6, rows: 1, pages: [move page] })?
+    assert outcome(file, ReadOptions { max_memory: 1 << 24 }).contains("decoding needs 1073741824 more bytes")
+    assert outcome(file, ReadOptions { max_memory: 1 << 31 }).contains("the compressed data is damaged")
+}
+
+priv fn one_page(move page: SamplePage) -> str fails { thrift.Error } {
+    outcome(build_file(Sample { rows: 2, pages: [move page] })?, ReadOptions {})
+}
+
+test "pages that do not match their header" {
+    let at = "Malformed: row group 0, column `x`, page at byte 4: "
+    assert one_page(SamplePage { values: 2, body: int32s([1]) })? == "${at}the page ends before its next 2 values"
+    assert one_page(SamplePage { values: 3, body: int32s([1, 2, 3]) })? == "${at}the page holds 3 values but the column chunk has room for 2"
+    assert one_page(SamplePage { values: -1, body: [] })? == "${at}the page header has a missing or negative value count"
+    assert one_page(SamplePage { values: 2, size: .Some(9), body: int32s([1, 2]) })? == "${at}an uncompressed page stores 8 bytes but declares 9"
+    assert one_page(SamplePage { values: 2, size: .Some(-1), body: int32s([1, 2]) })?.contains("claims 8 stored and -1 uncompressed bytes")
+    assert one_page(SamplePage { values: 1, body: int32s([1]) })?.contains("the column chunk ends after 1 of 2 values")
+    assert one_page(SamplePage { values: 2, crc: .Some(1), body: int32s([1, 2]) })?.contains("the page checksum is 1 but")
+    assert one_page(SamplePage { values: 2, encoding: RLE_DICTIONARY, body: hex("010400") })? == "${at}the page uses a dictionary but the column chunk has none"
+    assert one_page(SamplePage { values: 2, encoding: RLE_DICTIONARY, body: hex("210400") })? == "${at}dictionary indices of 33 bits are wider than the 32 the format allows"
+    assert one_page(SamplePage { values: 2, encoding: DELTA_BYTE_ARRAY, body: int32s([1, 2]) })? == "Unsupported: row group 0, column `x`, page at byte 4: the page uses encoding 7 for INT32 values, which Plasma does not support"
+    assert one_page(SamplePage { kind: DATA_PAGE_V2, values: 2, definition_bytes: 9, body: int32s([1, 2]) })? == "${at}the page is too short for its levels"
+}
+
+test "checksums above the largest i32 are compared as unsigned" {
+    let body = int32s([1, 2])
+    let crc = std.hash.crc32(body).to_i32()
+    assert one_page(SamplePage { values: 2, crc: .Some(crc), body: move body })? == "ok"
+}
+
+test "dictionary indices must be in range" {
+    let pages: Vec<SamplePage> = [
+        SamplePage { kind: DICTIONARY_PAGE, values: 2, body: int32s([5, 6]) },
+        SamplePage { values: 2, encoding: PLAIN_DICTIONARY, body: hex("02 04 02") },
+    ]
+    let message = outcome(build_file(Sample { rows: 2, pages: move pages })?, ReadOptions {})
+    assert message.ends_with("dictionary index 2 is out of range; the dictionary has 2 values")
+}
+
+test "dictionary pages must come first and hold what they claim" {
+    let late: Vec<SamplePage> = [
+        SamplePage { values: 1, body: int32s([5]) },
+        SamplePage { kind: DICTIONARY_PAGE, values: 1, body: int32s([5]) },
+    ]
+    assert outcome(build_file(Sample { rows: 2, pages: move late })?, ReadOptions {}).contains("a dictionary page that is not its first page")
+    let short = SamplePage { kind: DICTIONARY_PAGE, values: std.i32.MAX, body: int32s([5]) }
+    assert one_page(move short)?.ends_with("the page ends before its next 2147483647 values")
+}
+
+test "strings must fit in their page and be UTF-8" {
+    let long = SamplePage { values: 1, body: hex("05000000 61") }
+    assert outcome(build_file(Sample { physical: 6, rows: 1, pages: [move long] })?, ReadOptions {}).contains("a string claims 5 bytes but 1 are left in the page")
+    let invalid: Vec<SamplePage> = [SamplePage { values: 1, body: hex("01000000 ff") }]
+    assert outcome(build_file(Sample { physical: 6, converted: .Some(0), rows: 1, pages: move invalid })?, ReadOptions {}).starts_with("Malformed: row group 0, column `x`")
+}
+
+test "column chunks that do not match their row group" {
+    let page = SamplePage { values: 2, body: int32s([1, 2]) }
+    let counted = Sample { rows: 2, values: .Some(3), pages: [move page] }
+    assert outcome(build_file(counted)?, ReadOptions {}) == "Malformed: row group 0, column `x`: the column chunk holds 3 values but the row group has 2 rows"
+    let outside = Sample { rows: 2, chunk_bytes: .Some(std.i64.MAX), pages: [] }
+    assert outcome(build_file(outside)?, ReadOptions {}).ends_with("claims 9223372036854775807 bytes at offset 4, which is outside the file")
+}
+
+test "codecs that Plasma does not have" {
+    for (codec, name) in [(3i32, "LZO"), (4, "Brotli")] {
+        let page = SamplePage { values: 2, body: int32s([1, 2]) }
+        let message = outcome(build_file(Sample { rows: 2, codec, pages: [move page] })?, ReadOptions {})
+        assert message == "Unsupported: row group 0, column `x`: $name compression is not supported; rewrite the file with zstd or snappy"
+    }
+}
+
+test "after a failure every call fails" {
+    let file = build_file(Sample { rows: 2, pages: [] })?
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    let r = Reader.new(file, metadata, ReadOptions {})?
+    assert (try r.next_batch()).is_err()
+    assert (try r.next_batch()) is .Err(e) && e.kind == .InvalidRequest
+}
+
+test "narrow integers keep their low bits" {
+    let page = SamplePage { values: 3, body: int32s([-1, 200, 70_000]) }
+    let file = build_file(Sample { converted: .Some(11), rows: 3, pages: [move page] })?
+    assert render(file, ReadOptions {})? == "255 200 112"
+}
