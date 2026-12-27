@@ -1,0 +1,338 @@
+namespace plasma.kernels
+
+pub struct GroupError {
+    message: str,
+}
+
+pub struct GroupTable {
+    priv types: Vec<plasma.columnar.DataType>,
+    priv slots: Vec<u64>,
+    priv hashes: Vec<u64>,
+    priv rows: Vec<u8>,
+    priv starts: Vec<u64>,
+    priv scratch: Vec<u8>,
+    priv offsets: Vec<u64>,
+}
+
+priv const FIXED_WIDTH: u64 = 9
+priv const INITIAL_SLOTS: u64 = 1024
+
+pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable fails { GroupError } {
+    for t in types {
+        if !groupable(t) {
+            fail GroupError { message: "cannot group by ${type_label(t)} keys yet; cast them to another type first" }
+        }
+    }
+    let starts = Vec.new<u64>()
+    starts.push(0)
+    GroupTable {
+        types,
+        slots: Vec.filled<u64>(INITIAL_SLOTS, 0),
+        hashes: Vec.new<u64>(),
+        rows: Vec.new<u8>(),
+        starts,
+        scratch: Vec.new<u8>(),
+        offsets: Vec.new<u64>(),
+    }
+}
+
+pub fn GroupTable.len(t: GroupTable) -> u64 {
+    t.hashes.len()
+}
+
+pub fn GroupTable.insert(mut t: GroupTable, keys: [plasma.columnar.Array], mut ids: Vec<u64>) fails { GroupError } {
+    if keys.len() != t.types.len() {
+        fail GroupError { message: "expected ${t.types.len()} key columns, got ${keys.len()}" }
+    }
+    let n = if keys.len() == 0 { 0 } else { keys[0].len() }
+    for c in 0..keys.len() {
+        if keys[c].len() != n {
+            fail GroupError { message: "key column ${c} has ${keys[c].len()} rows, expected ${n}" }
+        }
+        if keys[c].data_type() != t.types[c] {
+            fail GroupError { message: "key column ${c} is ${type_label(keys[c].data_type())}, expected ${type_label(t.types[c])}" }
+        }
+    }
+    encode(keys, n, mut t.offsets, mut t.scratch)
+    ids.clear()
+    ids.reserve(n)
+    for r in 0..n {
+        let key = t.scratch[t.offsets[r]..t.offsets[r + 1]]
+        ids.push(find_or_add(mut t, key, hash_bytes(key)))
+    }
+}
+
+pub fn GroupTable.keys(t: GroupTable) -> Vec<plasma.columnar.Array> fails { GroupError } {
+    let out = Vec.with_capacity<plasma.columnar.Array>(t.types.len())
+    for c in 0..t.types.len() {
+        out.push(decode(t, c)?)
+    }
+    out
+}
+
+pub fn GroupTable.merge(mut t: GroupTable, other: GroupTable, mut ids: Vec<u64>) fails { GroupError } {
+    if other.types != t.types {
+        fail GroupError { message: "cannot merge group tables with different key types" }
+    }
+    ids.clear()
+    ids.reserve(other.len())
+    for g in 0..other.len() {
+        let key = other.rows[other.starts[g]..other.starts[g + 1]]
+        ids.push(find_or_add(mut t, key, other.hashes[g]))
+    }
+}
+
+priv fn find_or_add(mut t: GroupTable, key: [u8], h: u64) -> u64 {
+    let mask = t.slots.len() - 1
+    let slot = h & mask
+    loop {
+        let entry = t.slots[slot]
+        if entry == 0 {
+            break
+        }
+        let g = entry - 1
+        if t.hashes[g] == h && std.bytes.eq(t.rows[t.starts[g]..t.starts[g + 1]], key) {
+            return g
+        }
+        slot = (slot + 1) & mask
+    }
+    let g = t.hashes.len()
+    t.hashes.push(h)
+    t.rows.push_bytes(key)
+    t.starts.push(t.rows.len())
+    t.slots[slot] = g + 1
+    if 2 * t.hashes.len() > t.slots.len() {
+        grow(mut t)
+    }
+    g
+}
+
+priv fn grow(mut t: GroupTable) {
+    let size = 2 * t.slots.len()
+    let mask = size - 1
+    let slots = Vec.filled<u64>(size, 0)
+    for g in 0..t.hashes.len() {
+        let slot = t.hashes[g] & mask
+        while slots[slot] != 0 {
+            slot = (slot + 1) & mask
+        }
+        slots[slot] = g + 1
+    }
+    t.slots = slots
+}
+
+priv fn encode(keys: [plasma.columnar.Array], n: u64, mut offsets: Vec<u64>, mut out: Vec<u8>) {
+    offsets.clear()
+    for _ in 0..n + 1 {
+        offsets.push(0)
+    }
+    for k in keys {
+        add_widths(k, mut offsets)
+    }
+    let total = 0u64
+    for r in 0..n + 1 {
+        let w = offsets[r]
+        offsets[r] = total
+        total = total + w
+    }
+    out.clear()
+    std.Vec.resize_u8(mut out, total, 0)
+    let at = Vec.with_capacity<u64>(n)
+    for r in 0..n {
+        at.push(offsets[r])
+    }
+    for k in keys {
+        write_column(k, mut at, mut out)
+    }
+}
+
+priv fn add_widths(a: plasma.columnar.Array, mut widths: Vec<u64>) {
+    match a {
+        .Offsets32(x) => add_byte_widths(x.len(), mut widths) { i => x.get(i) },
+        .Offsets64(x) => add_byte_widths(x.len(), mut widths) { i => x.get(i) },
+        .Views(x) => add_byte_widths(x.len(), mut widths) { i => x.get(i) },
+        _ => {
+            for r in 0..a.len() {
+                widths[r] = widths[r] + FIXED_WIDTH
+            }
+        },
+    }
+}
+
+priv fn add_byte_widths(n: u64, mut widths: Vec<u64>, value: u64 -> Option<[u8]>) {
+    for r in 0..n {
+        let len = if value(r) is .Some(b) { b.len() } else { 0 }
+        widths[r] = widths[r] + 5 + len
+    }
+}
+
+priv fn write_column(a: plasma.columnar.Array, mut at: Vec<u64>, mut out: Vec<u8>) {
+    match a {
+        .Boolean(x) => {
+            let v = x.view()
+            for r in 0..v.len() {
+                let b = v.get(r)
+                put_fixed(mut out, mut at, r, b is .Some(_), if b == .Some(true) { 1 } else { 0 })
+            }
+        },
+        .I8(x) => write_fixed(x.view(), mut at, mut out),
+        .I16(x) => write_fixed(x.view(), mut at, mut out),
+        .I32(x) => write_fixed(x.view(), mut at, mut out),
+        .I64(x) => write_fixed(x.view(), mut at, mut out),
+        .U8(x) => write_fixed(x.view(), mut at, mut out),
+        .U16(x) => write_fixed(x.view(), mut at, mut out),
+        .U32(x) => write_fixed(x.view(), mut at, mut out),
+        .U64(x) => write_fixed(x.view(), mut at, mut out),
+        .F32(x) => write_fixed(x.view(), mut at, mut out),
+        .F64(x) => write_fixed(x.view(), mut at, mut out),
+        .I128(_) => {},
+        .Offsets32(x) => write_bytes(x.len(), mut at, mut out) { i => x.get(i) },
+        .Offsets64(x) => write_bytes(x.len(), mut at, mut out) { i => x.get(i) },
+        .Views(x) => write_bytes(x.len(), mut at, mut out) { i => x.get(i) },
+    }
+}
+
+priv fn write_fixed<T: HashKey + Copy>(v: plasma.columnar.PrimitiveView<T>, mut at: Vec<u64>, mut out: Vec<u8>) {
+    for r in 0..v.len() {
+        let valid = v.is_valid(r)
+        put_fixed(mut out, mut at, r, valid, if valid { HashKey.key_bits<T>(v.values[r]) } else { 0 })
+    }
+}
+
+priv fn put_fixed(mut out: Vec<u8>, mut at: Vec<u64>, r: u64, valid: bool, bits: u64) {
+    let p = at[r]
+    out[p] = if valid { 1 } else { 0 }
+    for k in 0..8u64 {
+        out[p + 1 + k] = ((bits >> (8 * k)) & 255).to_u8()
+    }
+    at[r] = p + FIXED_WIDTH
+}
+
+priv fn write_bytes(n: u64, mut at: Vec<u64>, mut out: Vec<u8>, value: u64 -> Option<[u8]>) {
+    for r in 0..n {
+        let p = at[r]
+        if value(r) is .Some(b) {
+            out[p] = 1
+            put_len(mut out, p + 1, b.len())
+            for k in 0..b.len() {
+                out[p + 5 + k] = b[k]
+            }
+            at[r] = p + 5 + b.len()
+        } else {
+            out[p] = 0
+            at[r] = p + 5
+        }
+    }
+}
+
+priv fn put_len(mut out: Vec<u8>, p: u64, len: u64) {
+    for k in 0..4u64 {
+        out[p + k] = ((len >> (8 * k)) & 255).to_u8()
+    }
+}
+
+priv fn read_u64(b: [u8], p: u64, width: u64) -> u64 {
+    let v = 0u64
+    for k in 0..width {
+        v = v | (b[p + k].to_u64() << (8 * k))
+    }
+    v
+}
+
+priv fn field_start(t: GroupTable, g: u64, column: u64) -> u64 {
+    let p = t.starts[g]
+    for c in 0..column {
+        p = p + field_width(t, c, p)
+    }
+    p
+}
+
+priv fn field_width(t: GroupTable, column: u64, p: u64) -> u64 {
+    if is_bytes(t.types[column]) { 5 + read_u64(t.rows, p + 1, 4) } else { FIXED_WIDTH }
+}
+
+priv fn decode(t: GroupTable, column: u64) -> plasma.columnar.Array fails { GroupError } {
+    let ty = t.types[column]
+    let n = t.len()
+    if is_bytes(ty) {
+        let b = plasma.columnar.ViewBuilder.with_capacity(n)
+        for g in 0..n {
+            let p = field_start(t, g, column)
+            if t.rows[p] == 1 {
+                let len = read_u64(t.rows, p + 1, 4)
+                b.push(t.rows[p + 5..p + 5 + len])
+            } else {
+                b.push_null()
+            }
+        }
+        let views = b.finish(if ty == .Binary || ty == .LargeBinary || ty == .BinaryView { .BinaryView } else { .Utf8View }) catch {
+            plasma.columnar.InvalidArray { message } => fail GroupError { message },
+        }
+        return to_bytes_type(move views, ty)?
+    }
+    let bits = Vec.with_capacity<Option<u64>>(n)
+    for g in 0..n {
+        let p = field_start(t, g, column)
+        bits.push(if t.rows[p] == 1 { .Some(read_u64(t.rows, p + 1, 8)) } else { .None })
+    }
+    from_bits(bits, ty)?
+}
+
+priv fn to_bytes_type(move views: plasma.columnar.ViewArray, ty: plasma.columnar.DataType) -> plasma.columnar.Array fails { GroupError } {
+    try {
+        match ty {
+            .Utf8 | .Binary => .Offsets32(views.to_offsets<i32>(ty.clone())?),
+            .LargeUtf8 | .LargeBinary => .Offsets64(views.to_offsets<i64>(ty.clone())?),
+            _ => .Views(views),
+        }
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail GroupError { message },
+    }
+}
+
+priv fn from_bits(bits: Vec<Option<u64>>, ty: plasma.columnar.DataType) -> plasma.columnar.Array fails { GroupError } {
+    match ty {
+        .Boolean => {
+            let b = plasma.columnar.BooleanBuilder.with_capacity(bits.len())
+            for x in bits {
+                if x is .Some(v) { b.push(v != 0) } else { b.push_null() }
+            }
+            .Boolean(b.finish())
+        },
+        .Int8 => .I8(rebuild<i8>(bits, ty, { v => v.to_i8() })?),
+        .Int16 => .I16(rebuild<i16>(bits, ty, { v => v.to_i16() })?),
+        .Int32 | .Date32 | .Time32 { .. } => .I32(rebuild<i32>(bits, ty, { v => v.to_i32() })?),
+        .Int64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => .I64(rebuild<i64>(bits, ty, { v => v.to_i64() })?),
+        .UInt8 => .U8(rebuild<u8>(bits, ty, { v => v.to_u8() })?),
+        .UInt16 => .U16(rebuild<u16>(bits, ty, { v => v.to_u16() })?),
+        .UInt32 => .U32(rebuild<u32>(bits, ty, { v => v.to_u32() })?),
+        .UInt64 => .U64(rebuild<u64>(bits, ty, { v => v })?),
+        .Float32 => .F32(rebuild<f32>(bits, ty, { v => std.f64.from_bits(v).to_f32() })?),
+        .Float64 => .F64(rebuild<f64>(bits, ty, { v => std.f64.from_bits(v) })?),
+        _ => fail GroupError { message: "cannot group by ${type_label(ty)} keys yet; cast them to another type first" },
+    }
+}
+
+priv fn rebuild<T: plasma.columnar.Native + Copy>(bits: Vec<Option<u64>>, ty: plasma.columnar.DataType, convert: u64 -> T) -> plasma.columnar.PrimitiveArray<T> fails { GroupError } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<T>(bits.len())
+    for x in bits {
+        if x is .Some(v) { b.push(convert(v)) } else { b.push_null() }
+    }
+    b.finish(ty.clone()) catch {
+        plasma.columnar.InvalidArray { message } => fail GroupError { message },
+    }
+}
+
+priv fn is_bytes(t: plasma.columnar.DataType) -> bool {
+    match t {
+        .Utf8 | .LargeUtf8 | .Utf8View | .Binary | .LargeBinary | .BinaryView => true,
+        _ => false,
+    }
+}
+
+priv fn groupable(t: plasma.columnar.DataType) -> bool {
+    match t {
+        .Decimal128 { .. } => false,
+        _ => true,
+    }
+}
