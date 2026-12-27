@@ -1,0 +1,145 @@
+namespace plasma.kernels
+
+priv const MAX_ROWS: u64 = 0xffffffff
+
+pub fn decode_dictionary(d: plasma.columnar.DictionaryArray) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let n = d.len()
+    let rows = Vec.with_capacity<u32>(n)
+    let valid = plasma.columnar.BitmapBuilder.with_capacity(n)
+    for i in 0..n {
+        if d.key(i) is .Some(index) {
+            rows.push(index.to_u32())
+            valid.push(true)
+        } else {
+            rows.push(0)
+            valid.push(false)
+        }
+    }
+    if d.values().len() > MAX_ROWS {
+        fail plasma.columnar.InvalidArray { message: "the dictionary has ${d.values().len()} values, more than one batch can hold; split it first" }
+    }
+    let mask = valid.finish()
+    take_nullable(d.values(), rows.view_of(), mask.view())?
+}
+
+pub fn encode_dictionary(a: plasma.columnar.Array, key_type: plasma.columnar.DataType) -> plasma.columnar.DictionaryArray fails { plasma.columnar.InvalidArray } {
+    if !key_type.is_integer() {
+        fail plasma.columnar.InvalidArray { message: "dictionary keys must be integers, got ${type_label(key_type)}" }
+    }
+    let n = a.len()
+    if n > MAX_ROWS {
+        fail plasma.columnar.InvalidArray { message: "the column has $n rows, more than one batch can hold; split it first" }
+    }
+    let present = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        if a.is_valid(i) {
+            present.push(i.to_u32())
+        }
+    }
+    let plain = take(a, present.view_of())?
+    let ids = Vec.new<u64>()
+    let table = new_value_table(a.data_type())?
+    insert_values(mut table, move plain, mut ids)?
+    let values = only_column(table)?
+    let keys = Vec.with_capacity<Option<u64>>(n)
+    let next: u64 = 0
+    for i in 0..n {
+        if a.is_valid(i) {
+            keys.push(.Some(ids[next]))
+            next = next + 1
+        } else {
+            keys.push(.None)
+        }
+    }
+    plasma.columnar.DictionaryArray.new(build_keys(key_type, keys, values.len())?, move values)?
+}
+
+pub fn unify_dictionaries(dicts: [plasma.columnar.DictionaryArray]) -> Vec<plasma.columnar.DictionaryArray> fails { plasma.columnar.InvalidArray } {
+    let out = Vec.with_capacity<plasma.columnar.DictionaryArray>(dicts.len())
+    if dicts.len() == 0 {
+        return out
+    }
+    let value_type = dicts[0].values().data_type()
+    let table = new_value_table(value_type.clone())?
+    let remaps = Vec.with_capacity<Vec<u64>>(dicts.len())
+    for d in dicts {
+        if d.values().data_type() != value_type {
+            fail plasma.columnar.InvalidArray { message: "cannot unify dictionaries of ${type_label(value_type)} and ${type_label(d.values().data_type())}; cast them to one type first" }
+        }
+        let ids = Vec.new<u64>()
+        insert_values(mut table, slice(d.values(), 0, d.values().len())?, mut ids)?
+        remaps.push(move ids)
+    }
+    let values = only_column(table)?
+    for i in 0..dicts.len() {
+        let d = dicts[i]
+        let keys = Vec.with_capacity<Option<u64>>(d.len())
+        for r in 0..d.len() {
+            keys.push(if d.key(r) is .Some(k) { .Some(remaps[i][k]) } else { .None })
+        }
+        out.push(plasma.columnar.DictionaryArray.new(build_keys(d.keys().data_type(), keys, values.len())?, slice(values, 0, values.len())?)?)
+    }
+    out
+}
+
+priv fn new_value_table(move value_type: plasma.columnar.DataType) -> GroupTable fails { plasma.columnar.InvalidArray } {
+    let types = Vec.new<plasma.columnar.DataType>()
+    types.push(move value_type)
+    GroupTable.new(move types) catch {
+        GroupError { message } => fail plasma.columnar.InvalidArray { message },
+    }
+}
+
+priv fn insert_values(mut table: GroupTable, move values: plasma.columnar.Array, mut ids: Vec<u64>) fails { plasma.columnar.InvalidArray } {
+    let columns = Vec.new<plasma.columnar.Array>()
+    columns.push(move values)
+    table.insert(columns.view_of(), mut ids) catch {
+        GroupError { message } => fail plasma.columnar.InvalidArray { message },
+    }
+}
+
+priv fn only_column(table: GroupTable) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let columns = table.keys() catch {
+        GroupError { message } => fail plasma.columnar.InvalidArray { message },
+    }
+    slice(columns[0], 0, columns[0].len())?
+}
+
+priv fn build_keys(key_type: plasma.columnar.DataType, keys: Vec<Option<u64>>, count: u64) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let limit = key_limit(key_type)
+    if count > 0 && count - 1 > limit {
+        fail plasma.columnar.InvalidArray { message: "the column has $count distinct values, too many for ${type_label(key_type)} keys; use a wider key type" }
+    }
+    match key_type {
+        .Int8 => .I8(key_column<i8>(keys, key_type, { v => v.to_i8() })?),
+        .Int16 => .I16(key_column<i16>(keys, key_type, { v => v.to_i16() })?),
+        .Int32 => .I32(key_column<i32>(keys, key_type, { v => v.to_i32() })?),
+        .Int64 => .I64(key_column<i64>(keys, key_type, { v => v.to_i64() })?),
+        .UInt8 => .U8(key_column<u8>(keys, key_type, { v => v.to_u8() })?),
+        .UInt16 => .U16(key_column<u16>(keys, key_type, { v => v.to_u16() })?),
+        .UInt32 => .U32(key_column<u32>(keys, key_type, { v => v.to_u32() })?),
+        .UInt64 => .U64(key_column<u64>(keys, key_type, { v => v })?),
+        _ => fail plasma.columnar.InvalidArray { message: "dictionary keys must be integers, got ${type_label(key_type)}" },
+    }
+}
+
+priv fn key_limit(key_type: plasma.columnar.DataType) -> u64 {
+    match key_type {
+        .Int8 => 0x7f,
+        .Int16 => 0x7fff,
+        .Int32 => 0x7fffffff,
+        .Int64 => 0x7fffffffffffffff,
+        .UInt8 => 0xff,
+        .UInt16 => 0xffff,
+        .UInt32 => 0xffffffff,
+        _ => 0xffffffffffffffff,
+    }
+}
+
+priv fn key_column<T: plasma.columnar.Native + Copy>(keys: Vec<Option<u64>>, ty: plasma.columnar.DataType, convert: u64 -> T) -> plasma.columnar.PrimitiveArray<T> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<T>(keys.len())
+    for k in keys {
+        if k is .Some(v) { b.push(convert(v)) } else { b.push_null() }
+    }
+    b.finish(ty.clone())?
+}

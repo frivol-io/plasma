@@ -63,6 +63,19 @@ map keys are not null. Values under a null list or struct are not checked.
 `take`, `filter` and `slice` in `plasma.kernels` handle nested arrays by taking the matching child
 rows, so a slice of a list array copies only the values its lists use.
 
+## Dictionary arrays
+
+`DictionaryArray` holds a `Dictionary(key, value)` column as two arrays: `keys`, one integer per
+row of any signed or unsigned width, and `values`, each distinct value once. Row `i` is
+`values[keys[i]]`, and a null key is a null row. `new` checks that the keys are integers and that
+every non-null key is non-negative and inside `values`; the key under a null row is not checked.
+
+`encode_dictionary(array, key_type)` in `plasma.kernels` finds the distinct non-null values with a
+`GroupTable`, in first-seen order, and fails when the key type is too narrow for their count.
+`decode_dictionary` gathers `values` by key with `take_nullable`, so null keys never index into the
+values. Batches encoded apart have different values for the same key, so
+`unify_dictionaries` builds one set of values for all of them and remaps each batch's keys into it.
+
 ## Schemas and record batches
 
 `Array` wraps any array, one variant per physical layout (`I32` also holds `Date32` and `Time32`;

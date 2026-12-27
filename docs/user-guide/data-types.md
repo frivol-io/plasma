@@ -20,8 +20,15 @@ lists the SQL type each one maps to.
 | `FixedSizeList(n)` | a list of exactly `n` values per row |
 | `Struct` | named fields per row, each with its own type |
 | `Map` | key-value pairs per row; keys are never null |
+| `Dictionary(key, value)` | values of one type stored once, with an integer key per row |
 
 Nested types (`List`, `LargeList`, `FixedSizeList`, `Struct` and `Map`) can nest to any depth, for
 example a list of structs that hold maps. Plasma can build, slice, filter and reorder them, but
 SQL, casts, sorting, grouping, CSV, Parquet and the C API don't accept them yet. Using one there
 gives an error that names the nested type.
+
+A `Dictionary` column stores each distinct value once and gives every row an integer key into
+those values. It saves memory when a column repeats a few values many times. Plasma can encode a
+column as a dictionary, decode it back, and give dictionaries from different batches one shared
+set of values. Casts decode a dictionary first. SQL, sorting, grouping, CSV, Parquet and the C API
+don't accept dictionaries yet; decode them first.
