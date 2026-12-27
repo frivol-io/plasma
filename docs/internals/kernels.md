@@ -37,9 +37,9 @@ and every other combination with a null is null. `is_null` and `is_not_null` nev
 
 ## Strings
 
-`length`, `lower`, `upper`, `position`, `substring`, `trim_chars` and `concat` work on `Utf8`,
+`length`, `lower`, `upper`, `position`, `substring`, `trim_chars`, `concat` and `like` work on `Utf8`,
 `LargeUtf8` and `Utf8View` columns; both arguments may have different layouts. `position_scalar`,
-`substring_scalar` and `trim_chars_scalar` take a constant. The rules are in the
+`substring_scalar`, `trim_chars_scalar` and `like_scalar` take a constant. The rules are in the
 [SQL reference](../sql/string-functions.md).
 
 - A string result has the type of the first argument, so a plan does not get a cast it did not ask for.
@@ -52,6 +52,15 @@ and every other combination with a null is null. `is_null` and `is_not_null` nev
   is `concat()`.
 - Counting and skipping characters looks at 8 bytes at a time. `lower` and `upper` change runs of ASCII
   8 bytes at a time and decode only the other characters.
+
+`LikePattern.new` splits a pattern into literals and the wildcards between them. Patterns such as `abc`,
+`abc%`, `%abc` and `%abc%` become one comparison or search. For the others, each part between two `%` is
+searched once, from left to right, and taken at its first match: a later match could only leave less text
+for the rest. So `%a%a%a%b` reads the text once. A part with `_` between literals, such as `%a_a_b%`, can
+take time proportional to the length of the text times the length of that part.
+
+`like` takes a column of patterns and splits a pattern again only when it differs from the one in the
+previous row.
 
 ## Filter and take
 

@@ -1,0 +1,245 @@
+namespace plasma.kernels
+
+pub struct LikeOptions {
+    /// The escape character. Empty means that no character is an escape.
+    pub escape: str = "\\",
+    pub ignore_case: bool = false,
+}
+
+/// A pattern taken apart into literals and the wildcards between them, so that rows are matched
+/// without reading the pattern again.
+pub struct LikePattern {
+    priv escape: str,
+    priv ignore_case: bool,
+    priv literals: Vec<u8>,
+    priv pieces: Vec<Piece>,
+    priv shape: Shape,
+    /// The pattern ends in an escape character. That is an error for the rows that get that far.
+    priv dangling: bool,
+}
+
+/// Wildcards and the literal that follows them.
+@derive(Copy)
+priv struct Piece {
+    /// The number of `_`.
+    gap: u64 = 0,
+    /// Whether there is a `%`.
+    open: bool = false,
+    /// The number of `_` before the first `%`.
+    lead: u64 = 0,
+    from: u64,
+    to: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Shape { Exact, Prefix, Suffix, Contains, General }
+
+pub fn LikePattern.new(pattern: [u8], options: LikeOptions) -> LikePattern fails { StringError } {
+    check_constant(pattern)?
+    if options.escape.char_count() > 1 {
+        fail StringError { message: "invalid LIKE escape `${options.escape}`; it must be empty or one character" }
+    }
+    let p = LikePattern { escape: options.escape.clone(), ignore_case: options.ignore_case, literals: [], pieces: [], shape: .Exact, dangling: false }
+    p.compile(pattern)
+    p
+}
+
+/// Replaces the pattern and keeps the options.
+priv fn LikePattern.compile(mut p: LikePattern, pattern: [u8]) {
+    p.literals.clear()
+    p.pieces.clear()
+    p.dangling = false
+    let escape = std.bytes.of_str(p.escape)
+    let piece = Piece { from: 0, to: 0 }
+    let at: u64 = 0
+    while at < pattern.len() {
+        let escaped = escape.len() > 0 && pattern[at..].starts_with(escape)
+        if escaped {
+            at += escape.len()
+            if at == pattern.len() {
+                p.dangling = true
+                break
+            }
+        }
+        let b = pattern[at]
+        if !escaped && (b == '%' || b == '_') {
+            if p.literals.len() > piece.from {
+                piece.to = p.literals.len()
+                p.pieces.push(piece)
+                piece = Piece { from: piece.to, to: piece.to }
+            }
+            if b == '_' {
+                piece.gap += 1
+            } else if !piece.open {
+                piece.open = true
+                piece.lead = piece.gap
+            }
+            at += 1
+            continue
+        }
+        let end = at + std.text.scalar_len(b)
+        if p.ignore_case { push_case(mut p.literals, pattern[at..end], true) } else { p.literals.push_bytes(pattern[at..end]) }
+        at = end
+    }
+    piece.to = p.literals.len()
+    p.pieces.push(piece)
+    p.shape = p.find_shape()
+}
+
+priv fn LikePattern.find_shape(p: LikePattern) -> Shape {
+    for x in p.pieces {
+        if x.gap > 0 { return .General }
+    }
+    let n = p.pieces.len()
+    let first = p.pieces[0]
+    let last = p.pieces[n - 1]
+    let to_end = n == 2 && last.to == last.from
+    if p.dangling { return .General }
+    match (first.open, n == 1, to_end) {
+        (false, true, _) => .Exact,
+        (true, true, _) => .Suffix,
+        (false, _, true) => .Prefix,
+        (true, _, true) => .Contains,
+        _ => .General,
+    }
+}
+
+priv fn LikePattern.literal(p: LikePattern, i: u64) -> [u8] {
+    p.literals.view_of()[p.pieces[i].from..p.pieces[i].to]
+}
+
+/// The offset after piece `i` if its literal follows its `_` wildcards at `at`.
+priv fn LikePattern.step(p: LikePattern, i: u64, text: [u8], at: u64) -> Option<u64> {
+    let from = skip_chars(text, at, p.pieces[i].gap)?
+    let literal = p.literal(i)
+    if text[from..].starts_with(literal) { .Some(from + literal.len()) } else { .None }
+}
+
+/// The offset after pieces `i..end` at their first place from `from` on. The first place is enough: if
+/// the rest of the pattern matches after a later one, it also matches after this one.
+priv fn LikePattern.find(p: LikePattern, i: u64, end: u64, text: [u8], from: u64) -> Option<u64> {
+    let literal = p.literal(i)
+    let start = from
+    loop {
+        let hit = std.bytes.find(text, start, text.len(), literal)
+        if hit == text.len() { return .None }
+        let at: Option<u64> = .Some(hit + literal.len())
+        for k in i + 1..end {
+            let Some(x) = at else { break }
+            at = p.step(k, text, x)
+        }
+        if at.is_some() { return at }
+        start = hit + 1
+    }
+}
+
+/// Whether pieces `i..` end at the end of `text` and start at `from` or later.
+priv fn LikePattern.ends(p: LikePattern, i: u64, text: [u8], from: u64) -> bool {
+    let at = text.len()
+    let k = p.pieces.len() - 1
+    if p.pieces[k].open && p.pieces[k].from == p.pieces[k].to { return true }
+    loop {
+        let literal = p.literal(k)
+        if at < from + literal.len() || !text[from..at].ends_with(literal) { return false }
+        at -= literal.len()
+        if k == i { return true }
+        at = skip_chars_back(text, at, p.pieces[k].gap) ?? return false
+        k -= 1
+    }
+}
+
+priv fn LikePattern.matches_general(p: LikePattern, text: [u8]) -> bool fails { StringError } {
+    let n = p.pieces.len()
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < n && !p.pieces[i].open {
+        at = p.step(i, text, at) ?? return false
+        i += 1
+    }
+    while i < n {
+        let from = skip_chars(text, at, p.pieces[i].gap) ?? return false
+        let end = i + 1
+        while end < n && !p.pieces[end].open {
+            end += 1
+        }
+        if end == n && !p.dangling { return p.ends(i, text, from) }
+        if p.pieces[i].from == p.pieces[i].to {
+            // PostgreSQL stops at a `%` when the text has ended, before it sees the escape character.
+            let past = skip_chars(text, at, p.pieces[i].lead) ?? return false
+            if past == text.len() { return false }
+            fail dangling_escape()
+        }
+        at = p.find(i, end, text, from) ?? return false
+        i = end
+    }
+    if p.dangling && at < text.len() { fail dangling_escape() }
+    !p.dangling && at == text.len()
+}
+
+priv fn dangling_escape() -> StringError {
+    StringError { message: "LIKE pattern must not end with the escape character; repeat it to match the character itself" }
+}
+
+priv fn LikePattern.matches(p: LikePattern, text: [u8]) -> bool fails { StringError } {
+    match p.shape {
+        .Exact => text.eq(p.literals),
+        .Prefix => text.starts_with(p.literals),
+        .Suffix => text.ends_with(p.literals),
+        .Contains => p.literals.len() == 0 || std.bytes.find(text, 0, text.len(), p.literals) < text.len(),
+        .General => p.matches_general(text)?,
+    }
+}
+
+/// `a LIKE pattern`, or `ILIKE` when the pattern ignores case.
+pub fn like_scalar(a: plasma.columnar.Array, pattern: LikePattern) -> plasma.columnar.BooleanArray fails { StringError } {
+    check_text(a)?
+    let out = plasma.columnar.BooleanBuilder.with_capacity(a.len())
+    let folded: Vec<u8> = []
+    each_text(a) { _, row =>
+        if row is .Some(text) {
+            out.push(matches_row(pattern, text, mut folded)?)
+        } else {
+            out.push_null()
+        }
+    }?
+    out.finish()
+}
+
+/// `a LIKE patterns` with the pattern of the same row.
+pub fn like(a: plasma.columnar.Array, patterns: plasma.columnar.Array, options: LikeOptions) -> plasma.columnar.BooleanArray fails { StringError } requires a.len() == patterns.len() {
+    check_text(patterns)?
+    match patterns {
+        .Offsets32(x) => like_each(a, options) { i => x.get(i) }?,
+        .Offsets64(x) => like_each(a, options) { i => x.get(i) }?,
+        .Views(x) => like_each(a, options) { i => x.get(i) }?,
+        _ => fail not_text(patterns.data_type()),
+    }
+}
+
+priv fn like_each(a: plasma.columnar.Array, options: LikeOptions, patterns: u64 -> Option<[u8]>) -> plasma.columnar.BooleanArray fails { StringError } {
+    check_text(a)?
+    let out = plasma.columnar.BooleanBuilder.with_capacity(a.len())
+    let folded: Vec<u8> = []
+    let last: Vec<u8> = []
+    let pattern = LikePattern.new(last, options)?
+    each_text(a) { i, row =>
+        if row is .Some(text) && patterns(i) is .Some(wanted) {
+            if !wanted.eq(last) {
+                last.clear()
+                last.push_bytes(wanted)
+                pattern.compile(wanted)
+            }
+            out.push(matches_row(pattern, text, mut folded)?)
+        } else {
+            out.push_null()
+        }
+    }?
+    out.finish()
+}
+
+priv fn matches_row(p: LikePattern, text: [u8], mut folded: Vec<u8>) -> bool fails { StringError } {
+    if !p.ignore_case { return p.matches(text)? }
+    folded.clear()
+    push_case(mut folded, text, true)
+    p.matches(folded)?
+}
