@@ -87,8 +87,9 @@ Pipeline 3, after 2
 
 `run(job, settings, rows)` splits `rows` into morsels of `settings.morsel_rows` rows (65,536 by
 default). It starts `settings.workers` workers on `std.tasks`. `0`, the default, means one worker
-per core; the count never exceeds the number of morsels. Each worker takes the next morsel from a
-shared atomic cursor, so fast workers simply take more morsels and no worker idles while work is
+per core; the count never exceeds the number of morsels. `PLASMA_MAX_THREADS` caps it,
+explicit worker counts included, and an invalid value makes `run` fail with `SettingsError`.
+Each worker takes the next morsel from a shared atomic cursor, so fast workers simply take more morsels and no worker idles while work is
 left.
 
 A job implements `MorselWork<S>`. `start` builds one state per worker, and `step` processes one
