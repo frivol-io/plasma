@@ -1,0 +1,141 @@
+namespace plasma.kernels
+
+priv fn sort_i64(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .I64(b.finish(.Int64)?)
+}
+
+priv fn sort_f64(values: [f64]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(values.len())
+    for v in values {
+        b.push(v)
+    }
+    .F64(b.finish(.Float64)?)
+}
+
+priv fn sort_str(values: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(values.len())
+    for v in values {
+        if v is .Some(s) { b.push(std.bytes.of_str(s).view_of())? } else { b.push_null() }
+    }
+    .Offsets32(b.finish(.Utf8)?)
+}
+
+priv fn sorted_rows(keys: [plasma.columnar.Array], orders: [SortKey]) -> Vec<u64> {
+    sort_indices(keys, orders) catch { SortError { .. } => [] }
+}
+
+test "integers sort ascending with nulls last by default" {
+    let a = sort_i64([.Some(3), .None, .Some(-1), .Some(3), .Some(0)]) catch { plasma.columnar.InvalidArray { .. } => return }
+    assert sorted_rows([a.clone()], [SortKey.asc()]) == [2, 4, 0, 3, 1]
+    assert sorted_rows([a.clone()], [SortKey.desc()]) == [1, 0, 3, 4, 2]
+    assert sorted_rows([a.clone()], [SortKey { nulls_first: true }]) == [1, 2, 4, 0, 3]
+    assert sorted_rows([a.clone()], [SortKey { descending: true, nulls_first: false }]) == [0, 3, 4, 2, 1]
+}
+
+test "floats put NaN above infinity and treat negative zero as zero" {
+    let a = sort_f64([std.f64.NAN, 1.5, std.f64.NEG_INFINITY, -0.0, std.f64.INFINITY, 0.0, -2.0]) catch { plasma.columnar.InvalidArray { .. } => return }
+    assert sorted_rows([a.clone()], [SortKey.asc()]) == [2, 6, 3, 5, 1, 4, 0]
+}
+
+test "strings sort by bytes and prefixes come first" {
+    let a = sort_str([.Some("b"), .Some("ab"), .Some("a"), .None, .Some(""), .Some("B")]) catch { plasma.columnar.InvalidArray { .. } => return }
+    assert sorted_rows([a.clone()], [SortKey.asc()]) == [4, 5, 2, 1, 0, 3]
+    assert sorted_rows([a.clone()], [SortKey.desc()]) == [3, 0, 1, 2, 5, 4]
+}
+
+test "multiple keys with mixed directions keep ties stable" {
+    let r = try {
+        let dept = sort_str([.Some("eng"), .Some("ops"), .Some("eng"), .Some("eng"), .Some("ops")])?
+        let pay = sort_i64([.Some(100), .Some(90), .Some(120), .Some(100), .None])?
+        let out = sort_indices([dept, pay], [SortKey.asc(), SortKey.desc()])?
+        assert out == [2, 0, 3, 4, 1]
+        true
+    } catch {
+        SortError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "booleans and nulls keep later columns aligned" {
+    let r = try {
+        let flags = plasma.columnar.BooleanBuilder.with_capacity(4)
+        flags.push(true)
+        flags.push_null()
+        flags.push(false)
+        flags.push_null()
+        let ids = sort_i64([.Some(1), .Some(9), .Some(5), .Some(2)])?
+        let out = sort_indices([.Boolean(flags.finish()), ids], [SortKey.asc(), SortKey.asc()])?
+        assert out == [2, 0, 3, 1]
+        true
+    } catch {
+        SortError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "top_n matches a full sort followed by limit" {
+    let r = try {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(1000)
+        for i in 0..1000u64 {
+            if i % 97 == 0 { b.push_null() } else { b.push((i * 7919 % 211).to_i64()) }
+        }
+        let a: plasma.columnar.Array = .I64(b.finish(.Int64)?)
+        for key in [SortKey.asc(), SortKey.desc()] {
+            let full = sort_indices([a.clone()], [key])?
+            for limit in [0u64, 1, 10, 999, 1000, 5000] {
+                let top = top_n([a.clone()], [key], limit)?
+                let want = if limit < full.len() { limit } else { full.len() }
+                assert top.len() == want
+                for i in 0..want {
+                    assert top[i] == full[i]
+                }
+            }
+        }
+        true
+    } catch {
+        SortError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "empty input and mismatched keys" {
+    let empty = sort_i64([]) catch { plasma.columnar.InvalidArray { .. } => return }
+    assert sorted_rows([empty.clone()], [SortKey.asc()]).len() == 0
+    let msg = try { let _ = sort_indices([empty.clone()], [])?; "<no error>" } catch { SortError { message } => message }
+    assert msg == "got 1 sort columns but 0 sort orders"
+}
+
+pub fn bench_sort_i64(mut b: std.perf.Bencher) -> u64 {
+    let x = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(4096)
+    for i in 0..4096u64 {
+        x.push((i * 7919 % 4093).to_i64())
+    }
+    let keys = [plasma.columnar.Array.I64(x.finish(.Int64) catch { plasma.columnar.InvalidArray { .. } => return 0 })]
+    let acc: u64 = 0
+    while b.step() {
+        let out = sort_indices(keys, [SortKey.asc()]) catch { SortError { .. } => return 0 }
+        acc = acc.wrapping_add(out[17])
+    }
+    acc
+}
+
+pub fn bench_top_10_i64(mut b: std.perf.Bencher) -> u64 {
+    let x = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(4096)
+    for i in 0..4096u64 {
+        x.push((i * 7919 % 4093).to_i64())
+    }
+    let keys = [plasma.columnar.Array.I64(x.finish(.Int64) catch { plasma.columnar.InvalidArray { .. } => return 0 })]
+    let acc: u64 = 0
+    while b.step() {
+        let out = top_n(keys, [SortKey.asc()], 10) catch { SortError { .. } => return 0 }
+        acc = acc.wrapping_add(out[3])
+    }
+    acc
+}

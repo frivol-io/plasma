@@ -1,0 +1,292 @@
+namespace plasma.kernels
+
+@derive(Copy, Eq, Show)
+pub struct SortKey {
+    descending: bool = false,
+    nulls_first: bool = false,
+}
+
+pub struct SortError {
+    message: str,
+}
+
+pub fn SortKey.asc() -> SortKey {
+    SortKey { descending: false, nulls_first: false }
+}
+
+pub fn SortKey.desc() -> SortKey {
+    SortKey { descending: true, nulls_first: true }
+}
+
+pub fn sort_indices(keys: [plasma.columnar.Array], orders: [SortKey]) -> Vec<u64> fails { SortError } {
+    let n = check_keys(keys, orders)?
+    let offsets = Vec.new<u64>()
+    let bytes = Vec.new<u8>()
+    encode_sort_keys(keys, orders, n, mut offsets, mut bytes)
+    let prefixes = key_prefixes(bytes, offsets, n)
+    let rows = Vec.with_capacity<u64>(n)
+    for r in 0..n {
+        rows.push(r)
+    }
+    std.slice.sort_by(mut rows) { a, b =>
+        if prefixes[a] != prefixes[b] {
+            if prefixes[a] < prefixes[b] { .Less } else { .Greater }
+        } else {
+            row_cmp(bytes, offsets, a, b)
+        }
+    }
+    rows
+}
+
+priv fn key_prefixes(bytes: Vec<u8>, offsets: Vec<u64>, n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for r in 0..n {
+        let start = offsets[r]
+        let end = offsets[r + 1]
+        let v = 0u64
+        for k in 0..8u64 {
+            v = (v << 8) | (if start + k < end { bytes[start + k].to_u64() } else { 0 })
+        }
+        out.push(v)
+    }
+    out
+}
+
+pub fn top_n(keys: [plasma.columnar.Array], orders: [SortKey], limit: u64) -> Vec<u64> fails { SortError } {
+    let n = check_keys(keys, orders)?
+    if limit >= n {
+        return sort_indices(keys, orders)?
+    }
+    let offsets = Vec.new<u64>()
+    let bytes = Vec.new<u8>()
+    encode_sort_keys(keys, orders, n, mut offsets, mut bytes)
+    let heap = Vec.with_capacity<u64>(limit)
+    for r in 0..n {
+        if heap.len() < limit {
+            heap.push(r)
+            sift_up(mut heap, heap.len() - 1, bytes, offsets)
+        } else if limit > 0 && row_cmp(bytes, offsets, r, heap[0]) == .Less {
+            heap[0] = r
+            sift_down(mut heap, 0, bytes, offsets)
+        }
+    }
+    std.slice.sort_by(mut heap) { a, b => row_cmp(bytes, offsets, a, b) }
+    heap
+}
+
+priv fn check_keys(keys: [plasma.columnar.Array], orders: [SortKey]) -> u64 fails { SortError } {
+    if keys.len() != orders.len() {
+        fail SortError { message: "got ${keys.len()} sort columns but ${orders.len()} sort orders" }
+    }
+    let n = if keys.len() == 0 { 0 } else { keys[0].len() }
+    for c in 0..keys.len() {
+        if keys[c].len() != n {
+            fail SortError { message: "sort column ${c} has ${keys[c].len()} rows, expected ${n}" }
+        }
+        if keys[c] is .I128(_) {
+            fail SortError { message: "cannot sort by Decimal128 yet; cast it to Float64 first" }
+        }
+    }
+    n
+}
+
+priv fn row_cmp(bytes: Vec<u8>, offsets: Vec<u64>, a: u64, b: u64) -> std.Ordering {
+    let o = std.bytes.cmp(bytes[offsets[a]..offsets[a + 1]], bytes[offsets[b]..offsets[b + 1]])
+    if o == .Equal {
+        return if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    o
+}
+
+priv fn sift_up(mut heap: Vec<u64>, at: u64, bytes: Vec<u8>, offsets: Vec<u64>) {
+    let i = at
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if row_cmp(bytes, offsets, heap[i], heap[parent]) != .Greater {
+            break
+        }
+        let t = heap[i]
+        heap[i] = heap[parent]
+        heap[parent] = t
+        i = parent
+    }
+}
+
+priv fn sift_down(mut heap: Vec<u64>, at: u64, bytes: Vec<u8>, offsets: Vec<u64>) {
+    let i = at
+    let n = heap.len()
+    loop {
+        let largest = i
+        let l = 2 * i + 1
+        let r = l + 1
+        if l < n && row_cmp(bytes, offsets, heap[l], heap[largest]) == .Greater {
+            largest = l
+        }
+        if r < n && row_cmp(bytes, offsets, heap[r], heap[largest]) == .Greater {
+            largest = r
+        }
+        if largest == i {
+            break
+        }
+        let t = heap[i]
+        heap[i] = heap[largest]
+        heap[largest] = t
+        i = largest
+    }
+}
+
+priv fn encode_sort_keys(keys: [plasma.columnar.Array], orders: [SortKey], n: u64, mut offsets: Vec<u64>, mut out: Vec<u8>) {
+    offsets.clear()
+    for _ in 0..n + 1 {
+        offsets.push(0)
+    }
+    for k in keys {
+        add_sort_widths(k, mut offsets)
+    }
+    let total = 0u64
+    for r in 0..n + 1 {
+        let w = offsets[r]
+        offsets[r] = total
+        total = total + w
+    }
+    out.clear()
+    std.Vec.resize_u8(mut out, total, 0)
+    let at = Vec.with_capacity<u64>(n)
+    for r in 0..n {
+        at.push(offsets[r])
+    }
+    for c in 0..keys.len() {
+        write_sort_column(keys[c], orders[c], mut at, mut out)
+    }
+}
+
+priv fn add_sort_widths(a: plasma.columnar.Array, mut widths: Vec<u64>) {
+    match a {
+        .Boolean(_) => {
+            for r in 0..a.len() {
+                widths[r] = widths[r] + 2
+            }
+        },
+        .Offsets32(x) => add_text_widths(x.len(), mut widths) { i => x.get(i) },
+        .Offsets64(x) => add_text_widths(x.len(), mut widths) { i => x.get(i) },
+        .Views(x) => add_text_widths(x.len(), mut widths) { i => x.get(i) },
+        _ => {
+            for r in 0..a.len() {
+                widths[r] = widths[r] + 9
+            }
+        },
+    }
+}
+
+priv fn add_text_widths(n: u64, mut widths: Vec<u64>, value: u64 -> Option<[u8]>) {
+    for r in 0..n {
+        let extra = 0u64
+        if value(r) is .Some(b) {
+            extra = b.len() + 2
+            for x in b {
+                if x == 0 {
+                    extra = extra + 1
+                }
+            }
+        }
+        widths[r] = widths[r] + 1 + extra
+    }
+}
+
+priv fn write_sort_column(a: plasma.columnar.Array, key: SortKey, mut at: Vec<u64>, mut out: Vec<u8>) {
+    match a {
+        .Boolean(x) => {
+            let v = x.view()
+            for r in 0..v.len() {
+                if v.get(r) is .Some(b) {
+                    let p = start_value(mut out, mut at, r, key)
+                    out[p] = flip(if b { 1 } else { 0 }, key)
+                    at[r] = p + 1
+                } else {
+                    put_null_marker(mut out, mut at, r, key)
+                    put_padding(mut out, mut at, r, 1)
+                }
+            }
+        },
+        .I8(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .I16(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .I32(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .I64(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .U8(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .U16(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .U32(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .U64(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .F32(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .F64(x) => write_sort_fixed(x.view(), key, mut at, mut out),
+        .I128(_) => {},
+        .Offsets32(x) => write_sort_text(x.len(), key, mut at, mut out) { i => x.get(i) },
+        .Offsets64(x) => write_sort_text(x.len(), key, mut at, mut out) { i => x.get(i) },
+        .Views(x) => write_sort_text(x.len(), key, mut at, mut out) { i => x.get(i) },
+    }
+}
+
+priv fn write_sort_fixed<T: CastNative + plasma.columnar.Native + Copy>(v: plasma.columnar.PrimitiveView<T>, key: SortKey, mut at: Vec<u64>, mut out: Vec<u8>) {
+    for r in 0..v.len() {
+        if !v.is_valid(r) {
+            put_null_marker(mut out, mut at, r, key)
+            put_padding(mut out, mut at, r, 8)
+            continue
+        }
+        let bits = match CastNative.widen<T>(v.values[r]) {
+            .Signed(x) => x.to_u64() ^ (1u64 << 63),
+            .Unsigned(x) => x,
+            .Float(x) => ordered_float_bits(x),
+        }
+        let p = start_value(mut out, mut at, r, key)
+        for k in 0..8u64 {
+            out[p + k] = flip(((bits >> (56 - 8 * k)) & 255).to_u8(), key)
+        }
+        at[r] = p + 8
+    }
+}
+
+priv fn write_sort_text(n: u64, key: SortKey, mut at: Vec<u64>, mut out: Vec<u8>, value: u64 -> Option<[u8]>) {
+    for r in 0..n {
+        if value(r) is .Some(b) {
+            let p = start_value(mut out, mut at, r, key)
+            for x in b {
+                out[p] = flip(x, key)
+                p = p + 1
+                if x == 0 {
+                    out[p] = flip(255, key)
+                    p = p + 1
+                }
+            }
+            out[p] = flip(0, key)
+            out[p + 1] = flip(0, key)
+            at[r] = p + 2
+        } else {
+            put_null_marker(mut out, mut at, r, key)
+        }
+    }
+}
+
+priv fn start_value(mut out: Vec<u8>, mut at: Vec<u64>, r: u64, key: SortKey) -> u64 {
+    let p = at[r]
+    out[p] = 1
+    p + 1
+}
+
+priv fn put_null_marker(mut out: Vec<u8>, mut at: Vec<u64>, r: u64, key: SortKey) {
+    let p = at[r]
+    out[p] = if key.nulls_first { 0 } else { 2 }
+    at[r] = p + 1
+}
+
+priv fn put_padding(mut out: Vec<u8>, mut at: Vec<u64>, r: u64, n: u64) {
+    at[r] = at[r] + n
+}
+
+priv fn flip(b: u8, key: SortKey) -> u8 {
+    if key.descending { 255 - b } else { b }
+}
+
+priv fn ordered_float_bits(x: f64) -> u64 {
+    let bits = if std.f64.is_nan(x) { 0x7ff8000000000000 } else if x == 0.0 { 0 } else { std.f64.to_bits(x) }
+    if bits >> 63 == 1 { ~bits } else { bits | (1u64 << 63) }
+}
