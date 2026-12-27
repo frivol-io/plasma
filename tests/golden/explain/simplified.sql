@@ -1,0 +1,1 @@
+EXPLAIN SELECT id FROM t WHERE (1 = 1 AND x > 2 + 3) OR FALSE;

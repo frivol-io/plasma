@@ -1,0 +1,1 @@
+EXPLAIN SELECT id, name FROM t UNION SELECT id, city FROM u;

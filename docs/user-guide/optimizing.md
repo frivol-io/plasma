@@ -6,7 +6,7 @@ row groups yet either.
 :::
 
 Plasma rewrites a query before it runs. The result stays the same, but fewer rows and columns are read. You do
-not have to turn anything on.
+not have to turn anything on. The [plan of a query](inspecting-queries.md) shows what changed.
 
 ## Filters run early
 

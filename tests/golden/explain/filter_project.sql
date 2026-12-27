@@ -1,0 +1,1 @@
+EXPLAIN SELECT id, x * 2 AS twice FROM t WHERE x > 10 AND name IS NOT NULL;

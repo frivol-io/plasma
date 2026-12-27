@@ -1,7 +1,7 @@
 # SQL reference
 
 :::{note}
-Status: Plasma parses the [SELECT statements](select.md) and [joins](joins.md) described here, but cannot run
+Status: Plasma parses the [SELECT statements](select.md), [joins](joins.md) and [EXPLAIN](explain.md) described here, but cannot run
 SQL yet. See [the design notes](../internals/design.md#sql-dialect).
 :::
 
@@ -14,6 +14,7 @@ the differences from PostgreSQL, each with tested examples.
 
 cast
 data-types
+explain
 functions
 joins
 lexical-structure

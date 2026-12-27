@@ -11,6 +11,7 @@ data-types
 optimizing
 threads
 errors
+inspecting-queries
 ```
 
 Planned chapters:
@@ -20,5 +21,5 @@ Planned chapters:
 - Joins, aggregations and sorting
 - SQL from Python: `pm.sql(...)` and registering DataFrames as tables
 - Larger-than-memory data: streaming and `memory_limit`
-- Inspecting queries with `explain(analyze=True)`
+- Measuring queries with `explain(analyze=True)`
 - Interoperability with Arrow and pandas
