@@ -1,0 +1,489 @@
+namespace plasma.sql
+
+priv const OR: u8 = 1
+
+priv const AND: u8 = 2
+
+priv const NOT: u8 = 3
+
+priv const IS: u8 = 4
+
+priv const COMPARE: u8 = 5
+
+priv const RANGE: u8 = 6
+
+priv const OTHER: u8 = 8
+
+priv const ADD: u8 = 9
+
+priv const MULTIPLY: u8 = 10
+
+priv const POWER: u8 = 11
+
+priv const COLLATE: u8 = 12
+
+priv const SIGN: u8 = 13
+
+priv const CAST: u8 = 14
+
+priv const SUBSCRIPT: u8 = 15
+
+@derive(Copy, Eq)
+priv enum ExprPlace {
+    Anywhere,
+    SelectItem,
+    BetweenLow,
+}
+
+priv fn parse_expr(mut p: Parser, above: u8, place: ExprPlace) -> ExprId fails { SyntaxError } {
+    if p.depth == MAX_NESTING {
+        fail SyntaxError { message: "expression is nested more than $MAX_NESTING levels deep; simplify it", span: here(p) }
+    }
+    p.depth += 1
+    let start = here(p).start
+    let left = parse_operand(mut p, place)?
+    let chained: u8 = 0
+    while true {
+        let level = infix_level(p)
+        if level <= above || ends_expr(p, place) { break }
+        if level == chained { fail chained_operator(p) }
+        left = parse_infix(mut p, start, left, level, place)?
+        chained = open_nonassociative_level(p.exprs[left.index].kind)
+    }
+    p.depth -= 1
+    left
+}
+
+priv fn ends_expr(p: Parser, place: ExprPlace) -> bool {
+    match place {
+        .Anywhere => false,
+        .SelectItem => kind(p) is .Keyword(_) && takes_bare_label(kind(p)) && ends_select_item(kind_after(p, 1)),
+        .BetweenLow => kind(p) == .Keyword(.And),
+    }
+}
+
+priv fn operand_place(place: ExprPlace) -> ExprPlace {
+    if place == .BetweenLow { .BetweenLow } else { .Anywhere }
+}
+
+priv fn infix_level(p: Parser) -> u8 {
+    match kind(p) {
+        .Keyword(k) => match k {
+            .Or => OR,
+            .And => AND,
+            .Is | .Isnull | .Notnull => IS,
+            .Between | .In | .Like | .Ilike | .Similar | .Overlaps => RANGE,
+            .Not if kind_after(p, 1) is .Keyword(.Between | .In | .Like | .Ilike | .Similar) => RANGE,
+            .Operator if kind_after(p, 1) == .LeftParen => OTHER,
+            .At if kind_after(p, 1) is .Keyword(.Time | .Local) => COLLATE,
+            .Collate => COLLATE,
+            _ => 0,
+        },
+        .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq => COMPARE,
+        .Operator => OTHER,
+        .Plus | .Minus => ADD,
+        .Star | .Slash | .Percent => MULTIPLY,
+        .Caret => POWER,
+        .Cast => CAST,
+        .LeftBracket | .Dot => SUBSCRIPT,
+        _ => 0,
+    }
+}
+
+priv fn open_nonassociative_level(kind: ExprKind) -> u8 {
+    match kind {
+        .IsDistinctFrom { .. } => IS,
+        .Binary { op, .. } => if binary_level(op) == COMPARE { COMPARE } else { 0 },
+        .Between { .. } | .Like { .. } => RANGE,
+        _ => 0,
+    }
+}
+
+priv fn binary_level(op: BinaryOp) -> u8 {
+    match op {
+        .Or => OR,
+        .And => AND,
+        .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq => COMPARE,
+        .Other(_) => OTHER,
+        .Add | .Subtract => ADD,
+        .Multiply | .Divide | .Modulo => MULTIPLY,
+        .Power => POWER,
+    }
+}
+
+priv fn unary_level(op: UnaryOp) -> u8 {
+    match op {
+        .Not => NOT,
+        .Other(_) => OTHER,
+        .Plus | .Minus => SIGN,
+    }
+}
+
+priv fn chained_operator(p: Parser) -> SyntaxError {
+    let found = found_text(p)
+    let hint = if infix_level(p) == COMPARE { "join comparisons with AND, as in a < b AND b < c, or add parentheses" } else { "add parentheses to show which part comes first" }
+    SyntaxError { message: "$found cannot directly follow an operator of the same kind; $hint", span: here(p) }
+}
+
+priv fn parse_infix(mut p: Parser, start: u64, left: ExprId, level: u8, place: ExprPlace) -> ExprId fails { SyntaxError } {
+    if place == .BetweenLow && !allowed_in_between_low(p) {
+        let found = found_text(p)
+        fail SyntaxError { message: "$found cannot be used directly in the lower bound of BETWEEN; put the bound in parentheses", span: here(p) }
+    }
+    match level {
+        IS => parse_is(mut p, start, left, operand_place(place))?,
+        RANGE => parse_range(mut p, start, left)?,
+        CAST => {
+            advance(mut p)
+            let ty = parse_type(mut p)?
+            push_expr(mut p, start, .Cast { operand: left, ty })
+        }
+        COLLATE => fail unsupported(p, "COLLATE and AT TIME ZONE are not supported yet; remove the clause"),
+        SUBSCRIPT => fail unsupported(p, "array subscripts and field selection are not supported yet"),
+        _ => {
+            let op = take_binary_op(mut p)?
+            let right = parse_expr(mut p, level, operand_place(place))?
+            push_expr(mut p, start, .Binary { op, left, right })
+        }
+    }
+}
+
+priv fn allowed_in_between_low(p: Parser) -> bool {
+    match kind(p) {
+        .Keyword(.Is) => {
+            let ahead: u64 = if kind_after(p, 1) == .Keyword(.Not) { 2 } else { 1 }
+            kind_after(p, ahead) == .Keyword(.Distinct)
+        }
+        .Keyword(.Operator) => true,
+        .Keyword(_) => false,
+        _ => true,
+    }
+}
+
+priv fn take_binary_op(mut p: Parser) -> BinaryOp fails { SyntaxError } {
+    let op: BinaryOp = match kind(p) {
+        .Keyword(.Or) => .Or,
+        .Keyword(.And) => .And,
+        .Eq => .Eq,
+        .NotEq => .NotEq,
+        .Lt => .Lt,
+        .LtEq => .LtEq,
+        .Gt => .Gt,
+        .GtEq => .GtEq,
+        .Plus => .Add,
+        .Minus => .Subtract,
+        .Star => .Multiply,
+        .Slash => .Divide,
+        .Percent => .Modulo,
+        .Caret => .Power,
+        .Operator => .Other(p.tokens.text(p.at).to_owned()),
+        _ => fail unsupported(p, "the OPERATOR(schema.name) syntax is not supported; write the operator by itself"),
+    }
+    advance(mut p)
+    if kind(p) is .Keyword(.Any | .All | .Some) && kind_after(p, 1) == .LeftParen {
+        fail unsupported(p, "ANY, ALL and SOME are not supported yet; use IN with a list, or AND and OR")
+    }
+    op
+}
+
+priv fn parse_is(mut p: Parser, start: u64, left: ExprId, place: ExprPlace) -> ExprId fails { SyntaxError } {
+    if eat_keyword(mut p, .Isnull) {
+        return push_expr(mut p, start, .Is { operand: left, value: .Null, negated: false })
+    }
+    if eat_keyword(mut p, .Notnull) {
+        return push_expr(mut p, start, .Is { operand: left, value: .Null, negated: true })
+    }
+    advance(mut p)
+    let negated = eat_keyword(mut p, .Not)
+    if eat_keyword(mut p, .Distinct) {
+        expect(mut p, .Keyword(.From), "FROM after IS DISTINCT")?
+        let right = parse_expr(mut p, IS, place)?
+        return push_expr(mut p, start, .IsDistinctFrom { left, right, negated })
+    }
+    let value: TruthTest = match kind(p) {
+        .Keyword(.Null) => .Null,
+        .Keyword(.True) => .True,
+        .Keyword(.False) => .False,
+        .Keyword(.Unknown) => .Unknown,
+        .Keyword(.Document | .Json | .Normalized | .Nfc | .Nfd | .Nfkc | .Nfkd) => {
+            fail unsupported(p, "IS DOCUMENT, IS JSON and IS NORMALIZED are not supported yet")
+        }
+        _ => fail unexpected(p, "NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM after IS"),
+    }
+    advance(mut p)
+    push_expr(mut p, start, .Is { operand: left, value, negated })
+}
+
+priv fn parse_range(mut p: Parser, start: u64, left: ExprId) -> ExprId fails { SyntaxError } {
+    let negated = eat_keyword(mut p, .Not)
+    match kind(p) {
+        .Keyword(.Between) => parse_between(mut p, start, left, negated)?,
+        .Keyword(.In) => parse_in(mut p, start, left, negated)?,
+        .Keyword(.Like) => parse_like(mut p, start, left, false, negated)?,
+        .Keyword(.Ilike) => parse_like(mut p, start, left, true, negated)?,
+        .Keyword(.Similar) => fail unsupported(p, "SIMILAR TO is not supported yet; use LIKE"),
+        _ => fail unsupported(p, "OVERLAPS is not supported yet; compare the start and end points"),
+    }
+}
+
+priv fn parse_between(mut p: Parser, start: u64, operand: ExprId, negated: bool) -> ExprId fails { SyntaxError } {
+    advance(mut p)
+    let symmetric = eat_keyword(mut p, .Symmetric)
+    if !symmetric { let _ = eat_keyword(mut p, .Asymmetric) }
+    let low = parse_expr(mut p, 0, .BetweenLow)?
+    expect(mut p, .Keyword(.And), "AND and the upper bound of BETWEEN")?
+    let high = parse_expr(mut p, RANGE, .Anywhere)?
+    push_expr(mut p, start, .Between { operand, low, high, symmetric, negated })
+}
+
+priv fn parse_in(mut p: Parser, start: u64, operand: ExprId, negated: bool) -> ExprId fails { SyntaxError } {
+    advance(mut p)
+    refuse_subquery(p)?
+    expect(mut p, .LeftParen, "`(` and a list of values after IN")?
+    let items = parse_expr_list(mut p, "`,` or `)` in the IN list")?
+    push_expr(mut p, start, .InList { operand, items, negated })
+}
+
+priv fn parse_like(mut p: Parser, start: u64, operand: ExprId, ignore_case: bool, negated: bool) -> ExprId fails { SyntaxError } {
+    advance(mut p)
+    if kind(p) is .Keyword(.Any | .All | .Some) && kind_after(p, 1) == .LeftParen {
+        fail unsupported(p, "ANY, ALL and SOME are not supported yet; join LIKE conditions with AND or OR")
+    }
+    let pattern = parse_expr(mut p, RANGE, .Anywhere)?
+    let escape: Option<ExprId> = .None
+    if eat_keyword(mut p, .Escape) {
+        escape = .Some(parse_expr(mut p, RANGE, .Anywhere)?)
+    }
+    push_expr(mut p, start, .Like { operand, pattern, escape, ignore_case, negated })
+}
+
+priv fn parse_expr_list(mut p: Parser, what: str) -> Vec<ExprId> fails { SyntaxError } {
+    let exprs: Vec<ExprId> = [parse_expr(mut p, 0, .Anywhere)?]
+    while eat(mut p, .Comma) {
+        exprs.push(parse_expr(mut p, 0, .Anywhere)?)
+    }
+    expect(mut p, .RightParen, what)?
+    exprs
+}
+
+priv fn refuse_subquery(p: Parser) fails { SyntaxError } {
+    if kind(p) != .LeftParen { return }
+    let subquery = match kind_after(p, 1) {
+        .Keyword(.Select | .With | .Table) => true,
+        .Keyword(.Values) => kind_after(p, 2) == .LeftParen,
+        _ => false,
+    }
+    if subquery {
+        fail unsupported(p, "subqueries are not supported yet; run the inner query separately")
+    }
+}
+
+priv fn parse_operand(mut p: Parser, place: ExprPlace) -> ExprId fails { SyntaxError } {
+    let start = here(p).start
+    match kind(p) {
+        .Integer { radix } => {
+            let digits = p.tokens.text(p.at).to_owned()
+            take_literal(mut p, .Integer { digits, radix })
+        }
+        .Decimal => {
+            let digits = p.tokens.text(p.at).to_owned()
+            take_literal(mut p, .Decimal(digits))
+        }
+        .String => {
+            let text = p.tokens.text(p.at).to_owned()
+            take_literal(mut p, .String(text))
+        }
+        .BitString | .HexString => {
+            let radix: u8 = if kind(p) == .BitString { 2 } else { 16 }
+            let digits = p.tokens.text(p.at).to_owned()
+            take_literal(mut p, .BitString { digits, radix })
+        }
+        .Parameter { number } => take_literal(mut p, .Parameter(number)),
+        .LeftParen => {
+            refuse_subquery(p)?
+            advance(mut p)
+            let inner = parse_expr(mut p, 0, .Anywhere)?
+            if kind(p) == .Comma {
+                fail unsupported(p, "row values such as (a, b) are not supported yet; compare the columns one by one")
+            }
+            expect(mut p, .RightParen, "an operator or `)`")?
+            inner
+        }
+        .Plus => parse_unary(mut p, .Plus, place)?,
+        .Minus => parse_unary(mut p, .Minus, place)?,
+        .Operator => {
+            let op = p.tokens.text(p.at).to_owned()
+            parse_unary(mut p, .Other(op), place)?
+        }
+        .Identifier | .QuotedIdentifier => parse_named(mut p, start)?,
+        .Keyword(k) => parse_keyword_operand(mut p, k, start, place)?,
+        _ => fail unexpected(p, "an expression"),
+    }
+}
+
+priv fn take_literal(mut p: Parser, move kind: ExprKind) -> ExprId {
+    let start = here(p).start
+    advance(mut p)
+    push_expr(mut p, start, move kind)
+}
+
+priv fn parse_unary(mut p: Parser, move op: UnaryOp, place: ExprPlace) -> ExprId fails { SyntaxError } {
+    let start = here(p).start
+    advance(mut p)
+    let operand = parse_expr(mut p, unary_level(op), operand_place(place))?
+    push_expr(mut p, start, .Unary { op, operand })
+}
+
+priv fn parse_keyword_operand(mut p: Parser, k: Keyword, start: u64, place: ExprPlace) -> ExprId fails { SyntaxError } {
+    if starts_typed_literal(p) {
+        return parse_typed_literal(mut p)?
+    }
+    let called = kind_after(p, 1) == .LeftParen
+    match k {
+        .Null => take_literal(mut p, .Null),
+        .True => take_literal(mut p, .Boolean(true)),
+        .False => take_literal(mut p, .Boolean(false)),
+        .Not if place == .BetweenLow => fail unsupported(p, "NOT cannot be used directly in the lower bound of BETWEEN; put the bound in parentheses"),
+        .Not => parse_unary(mut p, .Not, place)?,
+        .Case => parse_case(mut p)?,
+        .Cast => parse_cast(mut p)?,
+        .Exists if called => fail unsupported(p, "EXISTS is not supported yet; run the inner query separately"),
+        .Array => fail unsupported(p, "ARRAY is not supported yet"),
+        .Row if called => fail unsupported(p, "row values are not supported yet; compare the columns one by one"),
+        .Operator if called => fail unsupported(p, "the OPERATOR(schema.name) syntax is not supported; write the operator by itself"),
+        .CurrentCatalog | .CurrentDate | .CurrentRole | .CurrentTime | .CurrentTimestamp | .CurrentUser |
+            .Localtime | .Localtimestamp | .SessionUser | .SystemUser | .User => {
+            let found = found_text(p)
+            fail SyntaxError { message: "$found is not supported yet; pass the value as a parameter such as $$1", span: here(p) }
+        }
+        _ if kind_after(p, 1) == .String && k.category() is .ColumnName => {
+            let found = found_text(p)
+            fail SyntaxError { message: "$found is not a type, so a string cannot follow it; put an operator or comma between them", span: here(p) }
+        }
+        _ if takes_name(kind(p)) || ((called || kind_after(p, 1) == .String) && k.category() is .TypeOrFunctionName) => {
+            if called && k.category() is .ColumnName && !callable(k) {
+                let found = found_text(p)
+                fail SyntaxError { message: "$found(...) is not supported yet; to call your own function of that name, put the name in double quotes", span: here(p) }
+            }
+            parse_named(mut p, start)?
+        }
+        _ => {
+            let e = unexpected(p, "an expression")
+            e.message.push(", which is a reserved word; put it in double quotes to use it as a name")
+            fail e
+        }
+    }
+}
+
+priv fn callable(k: Keyword) -> bool {
+    k is .Coalesce | .Greatest | .Least | .Nullif | .Substring | .Overlay | .Trim
+}
+
+priv fn parse_named(mut p: Parser, start: u64) -> ExprId fails { SyntaxError } {
+    let first = take_name(mut p)
+    let name = parse_dotted(mut p, move first)?
+    match kind(p) {
+        .LeftParen => parse_call(mut p, start, move name)?,
+        .String => {
+            let ty = TypeName { base: .Named(name), modifiers: [], span: since(p, start) }
+            let text = p.tokens.text(p.at).to_owned()
+            advance(mut p)
+            push_expr(mut p, start, .TypedLiteral { ty, text })
+        }
+        _ => push_expr(mut p, start, .Column(name)),
+    }
+}
+
+priv fn parse_call(mut p: Parser, start: u64, move name: Vec<Name>) -> ExprId fails { SyntaxError } {
+    advance(mut p)
+    let args = parse_call_args(mut p)?
+    if kind(p) == .Keyword(.Within) {
+        fail unsupported(p, "WITHIN GROUP is not supported yet")
+    }
+    let filter: Option<ExprId> = .None
+    if eat_keyword(mut p, .Filter) {
+        expect(mut p, .LeftParen, "`(WHERE condition)` after FILTER")?
+        expect(mut p, .Keyword(.Where), "WHERE after FILTER (")?
+        filter = .Some(parse_expr(mut p, 0, .Anywhere)?)
+        expect(mut p, .RightParen, "an operator or `)` at the end of FILTER")?
+    }
+    if kind(p) is .Keyword(.Over | .Ignore | .Respect) {
+        fail unsupported(p, "window functions are not supported yet; remove the OVER clause")
+    }
+    push_expr(mut p, start, .Call { name, args, filter })
+}
+
+priv fn parse_call_args(mut p: Parser) -> CallArgs fails { SyntaxError } {
+    if eat(mut p, .RightParen) {
+        return .List { distinct: false, exprs: [] }
+    }
+    if kind(p) == .Star && kind_after(p, 1) == .RightParen {
+        advance(mut p)
+        advance(mut p)
+        return .Star
+    }
+    let distinct = eat_keyword(mut p, .Distinct)
+    if !distinct { let _ = eat_keyword(mut p, .All) }
+    let exprs: Vec<ExprId> = [parse_call_arg(mut p)?]
+    while eat(mut p, .Comma) {
+        exprs.push(parse_call_arg(mut p)?)
+    }
+    match kind(p) {
+        .Keyword(.Order) => fail unsupported(p, "ORDER BY inside a function call is not supported yet; remove it"),
+        .Keyword(.From | .For | .Placing) => fail unsupported(p, "keywords between function arguments are not supported yet; separate the arguments with commas"),
+        _ => {}
+    }
+    expect(mut p, .RightParen, "an operator, `,` or `)` in the function arguments")?
+    .List { distinct, exprs }
+}
+
+priv fn parse_call_arg(mut p: Parser) -> ExprId fails { SyntaxError } {
+    if kind(p) is .Keyword(.Leading | .Trailing | .Both) {
+        fail unsupported(p, "TRIM with LEADING, TRAILING or BOTH is not supported yet; use ltrim, rtrim or trim")
+    }
+    if kind(p) == .Keyword(.Variadic) {
+        fail unsupported(p, "VARIADIC is not supported yet; list the arguments")
+    }
+    if takes_label(kind(p)) && kind_after(p, 1) is .Arrow | .Assign {
+        fail unsupported(p, "named arguments are not supported yet; pass the arguments in order")
+    }
+    parse_expr(mut p, 0, .Anywhere)?
+}
+
+priv fn parse_cast(mut p: Parser) -> ExprId fails { SyntaxError } {
+    let start = here(p).start
+    advance(mut p)
+    expect(mut p, .LeftParen, "`(` after CAST")?
+    let operand = parse_expr(mut p, 0, .Anywhere)?
+    expect(mut p, .Keyword(.As), "an operator, or AS and a type, in CAST")?
+    let ty = parse_type(mut p)?
+    expect(mut p, .RightParen, "`)` at the end of CAST")?
+    push_expr(mut p, start, .Cast { operand, ty })
+}
+
+priv fn parse_case(mut p: Parser) -> ExprId fails { SyntaxError } {
+    let start = here(p).start
+    advance(mut p)
+    let operand: Option<ExprId> = .None
+    if kind(p) != .Keyword(.When) {
+        operand = .Some(parse_expr(mut p, 0, .Anywhere)?)
+    }
+    if kind(p) != .Keyword(.When) {
+        fail unexpected(p, "WHEN in CASE")
+    }
+    let branches: Vec<CaseBranch> = []
+    while kind(p) == .Keyword(.When) {
+        let branch = here(p).start
+        advance(mut p)
+        let when = parse_expr(mut p, 0, .Anywhere)?
+        expect(mut p, .Keyword(.Then), "an operator or THEN after the WHEN condition")?
+        let then = parse_expr(mut p, 0, .Anywhere)?
+        branches.push(CaseBranch { when, then, span: since(p, branch) })
+    }
+    let otherwise: Option<ExprId> = .None
+    if eat_keyword(mut p, .Else) {
+        otherwise = .Some(parse_expr(mut p, 0, .Anywhere)?)
+    }
+    expect(mut p, .Keyword(.End), if otherwise.is_some() { "an operator or END in CASE" } else { "an operator, WHEN, ELSE or END in CASE" })?
+    push_expr(mut p, start, .Case { operand, branches, otherwise })
+}

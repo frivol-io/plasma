@@ -1,0 +1,107 @@
+# SELECT
+
+:::{note}
+Status: Plasma parses the statements described here but cannot run them yet.
+:::
+
+```text
+SELECT [ALL | DISTINCT] item [, ...]
+[FROM table [[AS] alias [(column_alias [, ...])]]]
+[WHERE condition]
+[GROUP BY expression [, ...]]
+[HAVING condition]
+[ORDER BY expression [ASC | DESC] [NULLS {FIRST | LAST}] [, ...]]
+[LIMIT {count | ALL}]
+[OFFSET start [ROW | ROWS]]
+```
+
+Clauses must come in this order, except that `OFFSET` may come before `LIMIT`. Each can appear once.
+`FETCH {FIRST | NEXT} [count] {ROW | ROWS} ONLY` is the standard spelling of `LIMIT count`; without a
+count it means one row.
+
+```sql
+SELECT l_returnflag, sum(l_quantity) AS quantity
+FROM tpch.lineitem AS l
+WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY
+GROUP BY l_returnflag
+HAVING count(*) > 10
+ORDER BY quantity DESC NULLS LAST
+LIMIT 5;
+```
+
+Plasma takes one statement at a time. Semicolons before and after it are ignored; a second statement
+or an empty text is an error.
+
+## Select list
+
+An item is an expression, `*`, or `*` with a table name, such as `l.*`. Name an expression with
+`AS label`. Any keyword can be a label after `AS`. `AS` can be left out, except before some keywords
+such as `YEAR`; the error message says when it is needed.
+
+## Operator precedence
+
+From tightest to loosest, as in
+[PostgreSQL](https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-PRECEDENCE):
+
+| Operators | Grouping |
+|---|---|
+| `.` | left |
+| `::` | left |
+| `+` `-` before a value | right |
+| `^` | left |
+| `*` `/` `%` | left |
+| `+` `-` | left |
+| any other operator, such as `\|\|` | left |
+| `BETWEEN` `IN` `LIKE` `ILIKE` | none |
+| `<` `>` `=` `<=` `>=` `<>` | none |
+| `IS` `ISNULL` `NOTNULL` | none |
+| `NOT` | right |
+| `AND` | left |
+| `OR` | left |
+
+- `-2 ^ 2` is `(-2) ^ 2`, and `2 ^ 3 ^ 2` is `(2 ^ 3) ^ 2`.
+- `a < b < c` is an error. Write `a < b AND b < c`.
+- `NOT a = b` is `NOT (a = b)`.
+
+## Expressions
+
+| Form | Notes |
+|---|---|
+| `t.price`, `"Unit price"` | Column names; see [identifiers](lexical-structure.md#identifiers) |
+| `42`, `1.5`, `'text'`, `TRUE`, `NULL` | [Constants](lexical-structure.md#string-constants) |
+| `DATE '2024-01-31'`, `INTERVAL '90' DAY` | A type name and a string make a constant of that type |
+| `$1` | Parameter |
+| `x IS [NOT] NULL`, `TRUE`, `FALSE`, `UNKNOWN` | `x ISNULL` and `x NOTNULL` mean the same as the `NULL` forms |
+| `x IS [NOT] DISTINCT FROM y` | Comparison that treats nulls as equal |
+| `x [NOT] BETWEEN [SYMMETRIC] low AND high` | `SYMMETRIC` swaps the bounds if they are the wrong way round |
+| `x [NOT] IN (a, b)` | |
+| `x [NOT] LIKE pattern [ESCAPE c]` | `ILIKE` ignores case |
+| `CASE WHEN condition THEN a ELSE b END` | |
+| `CASE x WHEN value THEN a ELSE b END` | |
+| `CAST(x AS type)`, `x::type` | |
+| `f(a, b)`, `count(*)`, `count(DISTINCT a)` | |
+| `sum(a) FILTER (WHERE condition)` | |
+
+Put parentheses around a lower bound of `BETWEEN` that uses `AND`, `OR`, `NOT`, `IN`, `LIKE` or
+`IS NULL`.
+
+Expressions can nest 250 levels deep. Each pair of parentheses, function call or right-hand operand is a
+level. A chain such as `a + b + c + ...` or `a OR b OR ...` does not count, so it can be any length.
+
+## Not supported yet
+
+These give an error that names the feature: joins, including a comma in `FROM`; subqueries, `EXISTS`,
+`ANY` and `ALL`; `WITH`; `UNION`, `INTERSECT` and `EXCEPT`; window functions; `GROUPING SETS`, `ROLLUP`
+and `CUBE`; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
+`SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
+`CURRENT_DATE` and similar words; and functions with their own syntax, such as
+`EXTRACT(year FROM d)` and `SUBSTRING(s FROM 1 FOR 2)`.
+
+## Differences from PostgreSQL
+
+- The select list cannot be empty.
+- `t.*` must be a whole item in the select list, without a label. PostgreSQL also accepts it inside
+  an expression, such as `count(t.*)`.
+- The size or precision of a type must be a whole number, not an expression.
+- The type of a constant such as `DATE '2024-01-31'` can have a size only if it is a built-in type, as
+  in `NUMERIC(10, 2) '1.5'`.
