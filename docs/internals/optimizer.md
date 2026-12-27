@@ -88,7 +88,7 @@ For a join it depends on the kind. "Left" means parts that read only the left in
 | Join | From a filter above it | From its own condition |
 |---|---|---|
 | inner | left, right, and the rest into the join's condition | left, right |
-| left | left | right |
+| left, single | left | right |
 | right | right | left |
 | full | nothing | nothing |
 | semi | left | left, right |
@@ -174,6 +174,7 @@ compare plans anyway must choose what an unknown means.
 | `Join` on several columns | the same for each, but no more combinations than the smaller table has rows if each side comes from one table. A key of two columns needs this |
 | `Join` of kind `Semi` | the different values on the right, divided by those on the left. With more than one condition only a limit |
 | `Join` of kind `Anti` | only a limit |
+| `Join` of kind `Single` | the rows of the left input |
 | `Aggregate` | the product of the different values of its groups, at most its input. Unknown for a group that is an expression |
 
 A column keeps its number of different values when another column is filtered, because the rows that are left
