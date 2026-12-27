@@ -1,10 +1,9 @@
 # Parquet
 
 :::{note}
-Status: `pkg/formats/parquet` reads flat columns into record batches and writes them. It has no
+Status: `pkg/formats/parquet` reads columns into record batches and writes them. It has no
 Python or SQL API yet, reads a file that is already in memory, and runs on one thread. Not there yet:
-skipping data with statistics ([#98](https://github.com/frivol-io/plasma/issues/98)) and nested
-columns ([#100](https://github.com/frivol-io/plasma/issues/100)).
+skipping data with statistics ([#98](https://github.com/frivol-io/plasma/issues/98)).
 :::
 
 ## Reading a file
@@ -33,8 +32,10 @@ row. Several readers can share one `FileMetadata`.
 | `max_memory` | 1 GiB | Most bytes of decompressed pages, dictionaries and output to hold at once |
 | `wide_timestamp_unit` | see [below](#timestamps-in-96-bits) | Unit for timestamps stored in 96 bits |
 
-Selecting a nested or repeated column is an error that names it. The flat columns of the same file
-can still be read, so list them in `columns`.
+Nested columns read as Arrow `List` and `Struct` arrays: groups become structs, `LIST`-annotated
+groups become lists (the standard 3-level encoding and two-level repeated fields), and definition
+and repetition levels rebuild nulls, empty lists and nesting. Other encodings of lists, maps and
+other exotic group annotations are rejected with an error that names the column.
 
 ## Types
 

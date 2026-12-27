@@ -2,6 +2,9 @@
 
 `encodings_v1.parquet`, `encodings_v2.parquet` and `dictionary_*.parquet` are written by
 `uv run generate.py` with pyarrow. The tests compute the expected values with the same formulas.
+`nested_v10.parquet`, `nested_v20.parquet` and `nested_dict.parquet` (lists, structs and nested
+lists, in data page v1, v2 and dictionary-encoded) are written by `uv run generate_nested.py`, and
+the test in `file_tests.blood` checks them against DuckDB's reading of the same files.
 
 `written_by_plasma.parquet` is written by Plasma. A test in `writer_tests.blood` compares it with what
 the writer gives now, and `uv run check_written.py` checks it with pyarrow and DuckDB. When the writer

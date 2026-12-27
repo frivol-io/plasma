@@ -1,0 +1,155 @@
+namespace plasma.formats.parquet
+
+/// State while assembling a nested column: one entry stream per leaf chunk.
+priv struct Assembly {
+    leaves: Vec<LeafRead>,
+    memory: Memory,
+}
+
+/// Reads `rows` top-level values of a nested column. `specs` are its leaf chunks in file order,
+/// `cursors` the open chunk cursors with this column's first at `base`. Returns the array and the
+/// cursors, whose leaf streams are fully consumed.
+pub fn read_nested(file: [u8], data_type: plasma.columnar.DataType, optional: bool, specs: Vec<NestedLeaf>, move cursors: Vec<Cursor>, base: u64, rows: u64, mut indices: Vec<u32>, memory: Memory) -> (plasma.columnar.Array, Vec<Cursor>) fails { Error } {
+    let mem = memory
+    let readers: Vec<LeafRead> = Vec.with_capacity<LeafRead>(specs.len())
+    for k in 0..specs.len() {
+        let lr = read_leaf(file, mut cursors[base + k], mut indices, mut mem)?
+        readers.push(move lr)
+    }
+    let base_def = if optional { 1u32 } else { 0u32 }
+    let (def, rep) = match data_type {
+        .List { .. } => (base_def + 1, 1u32),
+        _ => (base_def, 0u32),
+    }
+    let a = Assembly { leaves: readers, memory: move mem }
+    let li = 0u64
+    let (array, a, li) = read_node(move a, data_type, 0, def, rep, mut li)?
+    if li != specs.len() {
+        fail malformed("the nested column uses $li of ${specs.len()} leaf chunks")
+    }
+    for lr in a.leaves {
+        if lr.at != lr.defs.len() {
+            fail malformed("a leaf chunk of the nested column has ${lr.defs.len()} entries but ${lr.at} were read")
+        }
+    }
+    if plasma.columnar.Array.len(array) != rows {
+        fail malformed("the nested column produced ${plasma.columnar.Array.len(array)} rows but the row group has $rows")
+    }
+    (array, cursors)
+}
+
+/// The level bounds of a child field: a list adds its repeated group, other nodes just carry the
+/// field's optionality.
+priv fn child_levels(field: plasma.columnar.Field, def: u32, rep: u32) -> (u32, u32) {
+    let d = if field.nullable { def + 1 } else { def }
+    match field.data_type {
+        .List { .. } => (d + 1, rep + 1),
+        _ => (d, rep),
+    }
+}
+
+/// Reads all remaining entries of this node's leaves, emitting slots only for entries whose
+/// definition level is at least `floor` (entries below the enclosing repeated group are markers).
+/// `def`/`rep` are the node's own level bounds. Returns the array, the state and the next leaf.
+priv fn read_node(move a: Assembly, dt: plasma.columnar.DataType, floor: u32, def: u32, rep: u32, mut li: u64) -> (plasma.columnar.Array, Assembly, u64) fails { Error } {
+    match dt {
+        .List { field } => {
+            if rep == 0 {
+                fail malformed("a list field has repetition level 0")
+            }
+            let g_def = def - 1
+            let r_def = def
+            let first = li
+            let total = a.leaves[first].defs.len()
+            let offsets: Vec<i32> = [0]
+            let validity = plasma.columnar.BitmapBuilder.with_capacity(total)
+            let has_nulls = false
+            let pos = a.leaves[first].at
+            while pos < total {
+                let d0 = a.leaves[first].defs[pos]
+                if d0 < floor {
+                    pos += 1
+                    continue
+                }
+                let n = 1u64
+                while pos + n < total && a.leaves[first].reps[pos + n] >= rep { n += 1 }
+                let emitted: u64 = 0
+                for k in 0..n {
+                    if a.leaves[first].reps[pos + k] <= rep && a.leaves[first].defs[pos + k] >= r_def { emitted += 1 }
+                }
+                let ok = d0 >= g_def
+                validity.push(ok)
+                has_nulls = has_nulls || !ok
+                let last = offsets[offsets.len() - 1]
+                let next = std.i64.checked_add(last.to_i64(), emitted.to_i64()) catch { std.Overflow { .. } =>
+                    fail malformed("the list offsets overflow")
+                }
+                if next > std.i32.MAX.to_i64() {
+                    fail malformed("the list offsets overflow 32 bits")
+                }
+                offsets.push(next.to_i32())
+                pos += n
+            }
+            let (ed, er) = child_levels(field.view(), def, rep)
+            let (vals, a2, li2) = read_node(move a, field.view().data_type, r_def, ed, er, mut li)?
+            a = a2
+            li = li2
+            let bits: Option<plasma.columnar.Bitmap> = if has_nulls { .Some(validity.finish()) } else { .None }
+            let arr = plasma.columnar.ListArray.new(dt.clone(), plasma.columnar.Buffer.from_vec(move offsets), move vals, bits) catch { plasma.columnar.InvalidArray { message } =>
+                fail malformed("the list column is invalid: $message")
+            }
+            (.List { array: arr }, a, li)
+        },
+        .Struct { fields } => {
+            let first = li
+            let at = a.leaves[first].at
+            let total = a.leaves[first].defs.len()
+            let validity = plasma.columnar.BitmapBuilder.with_capacity(total - at)
+            let has_nulls = false
+            let emitted: u64 = 0
+            for k in at..total {
+                let d = a.leaves[first].defs[k]
+                if d >= floor {
+                    let ok = d >= def
+                    validity.push(ok)
+                    has_nulls = has_nulls || !ok
+                    emitted += 1
+                }
+            }
+            let children: Vec<plasma.columnar.Array> = []
+            for f in fields {
+                let (cd, cr) = child_levels(f, def, rep)
+                let (child, a2, li2) = read_node(move a, f.data_type, floor, cd, cr, mut li)?
+                a = a2
+                li = li2
+                children.push(child)
+            }
+            let bits: Option<plasma.columnar.Bitmap> = if has_nulls { .Some(validity.finish()) } else { .None }
+            let arr = plasma.columnar.StructArray.new(dt.clone(), emitted, move children, bits) catch { plasma.columnar.InvalidArray { message } =>
+                fail malformed("the struct column is invalid: $message")
+            }
+            (.Struct { array: arr }, a, li)
+        },
+        _ => {
+            let at = a.leaves[li].at
+            let total = a.leaves[li].defs.len()
+            let valid = Bits {}
+            let emitted: u64 = 0
+            for k in at..total {
+                let d = a.leaves[li].defs[k]
+                if d >= floor {
+                    push_run(mut valid, d == def, 1)
+                    emitted += 1
+                }
+            }
+            a.leaves[li].at = total
+            let leaf = a.leaves[li].leaf
+            let values = a.leaves[li].values.clone()
+            a.leaves[li].values = Values {}
+            let nulls = count_set_from(valid, 0) < emitted
+            let leaf = Leaf { physical: leaf.physical, width: leaf.width, logical: leaf.logical, optional: leaf.optional || nulls }
+            let array = to_array(leaf, dt, emitted, valid, mut a.memory, mut values)?
+            (array, a, li + 1)
+        },
+    }
+}
