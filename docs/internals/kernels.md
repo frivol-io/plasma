@@ -6,8 +6,7 @@
 
 `arith(op, a, b, type)` applies `+`, `-`, `*`, `/` or `%` to two arrays of the same length;
 `arith_scalar` and `scalar_arith` take a constant on the right or the left. They work on every
-integer and float type through the `Numeric` trait. Decimal128 is tracked in
-[#180](https://github.com/frivol-io/plasma/issues/180).
+integer and float type through the `Numeric` trait. Decimals have their own functions, below.
 
 They follow SQL rules:
 
@@ -17,6 +16,13 @@ They follow SQL rules:
   ``Int64 out of range in `+` ``. Float operations raise when a finite input gives an infinite result.
 - Division or remainder by zero raises `division by zero`.
 - `%` keeps the sign of the dividend (`-7 % 3` is `-1`).
+
+`decimal_arith`, `decimal_arith_scalar` and `scalar_decimal_arith` do the same for Decimal128. They
+take the `DecimalType` of each operand and get the result type from `plasma.types.decimal_result`,
+the function the planner uses, so the two cannot disagree ([rules](../sql/data-types.md#decimal)).
+The operands may have different scales. Results are exact; only `/` rounds, half away from zero, to
+the declared scale. Intermediate values use up to 256 bits, and a result with more digits than its
+type holds is an error. Operands that fit in 64 bits take a shorter path.
 
 ## Comparison and logic
 

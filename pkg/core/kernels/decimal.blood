@@ -1,0 +1,381 @@
+namespace plasma.kernels
+
+priv const POW10: [u64; 20] = [
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+    10000000000,
+    100000000000,
+    1000000000000,
+    10000000000000,
+    100000000000000,
+    1000000000000000,
+    10000000000000000,
+    100000000000000000,
+    1000000000000000000,
+    10000000000000000000,
+]
+
+@derive(Copy)
+priv struct DecimalOperand {
+    values: [plasma.columnar.Int128],
+    step: u64,
+}
+
+// `left` and `right` are the powers of ten that bring the operands to the scale the operator needs.
+@derive(Copy)
+priv struct DecimalPlan {
+    left: u64,
+    right: u64,
+    bound: std.u64.Wide,
+}
+
+@derive(Copy)
+priv struct Division {
+    quotient: [u64; 4],
+    remainder: std.u64.Wide,
+}
+
+pub fn decimal_arith(op: ArithOp, a: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, a_type: plasma.types.DecimalType, b: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, b_type: plasma.types.DecimalType) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { ArithmeticError } requires a.len() == b.len() {
+    decimal_rows(op, .{ values: a.values, step: 1 }, a_type, .{ values: b.values, step: 1 }, b_type, a.len(), combine_validity(a.validity, b.validity))?
+}
+
+pub fn decimal_arith_scalar(op: ArithOp, a: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, a_type: plasma.types.DecimalType, b: plasma.columnar.Int128, b_type: plasma.types.DecimalType) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { ArithmeticError } {
+    let constant: [plasma.columnar.Int128; 1] = [b]
+    decimal_rows(op, .{ values: a.values, step: 1 }, a_type, .{ values: constant, step: 0 }, b_type, a.len(), combine_validity(a.validity, .None))?
+}
+
+pub fn scalar_decimal_arith(op: ArithOp, a: plasma.columnar.Int128, a_type: plasma.types.DecimalType, b: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, b_type: plasma.types.DecimalType) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { ArithmeticError } {
+    let constant: [plasma.columnar.Int128; 1] = [a]
+    decimal_rows(op, .{ values: constant, step: 0 }, a_type, .{ values: b.values, step: 1 }, b_type, b.len(), combine_validity(b.validity, .None))?
+}
+
+priv fn decimal_rows(op: ArithOp, a: DecimalOperand, a_type: plasma.types.DecimalType, b: DecimalOperand, b_type: plasma.types.DecimalType, len: u64, move validity: Option<plasma.columnar.Bitmap>) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { ArithmeticError } {
+    let result = plasma.types.decimal_result(typed_op(op), a_type, b_type) catch { plasma.types.TypeError { message } => fail ArithmeticError { message } }
+    let plan = decimal_plan(op, a_type, b_type, result)
+    let values = match op {
+        .Add => each_decimal(op, a, b, len, validity, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_add(plan, x, y) }?,
+        .Sub => each_decimal(op, a, b, len, validity, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_sub(plan, x, y) }?,
+        .Mul => each_decimal(op, a, b, len, validity, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_mul(plan, x, y) }?,
+        .Div => each_decimal(op, a, b, len, validity, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_div(plan, x, y) }?,
+        .Rem => each_decimal(op, a, b, len, validity, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_rem(plan, x, y) }?,
+    }
+    finish(move values, move validity, .Decimal128 { precision: result.precision().to_u8(), scale: result.scale().to_i8() })?
+}
+
+@inline(always)
+priv fn each_decimal(op: ArithOp, a: DecimalOperand, b: DecimalOperand, len: u64, validity: Option<plasma.columnar.Bitmap>, result: plasma.types.DecimalType, compute: (plasma.columnar.Int128, plasma.columnar.Int128) -> Option<plasma.columnar.Int128>) -> Vec<plasma.columnar.Int128> fails { ArithmeticError } {
+    let out = Vec.filled<plasma.columnar.Int128>(len, plasma.columnar.Int128 { lo: 0, hi: 0 })
+    let valid: Option<plasma.columnar.BitmapView> = if validity is .Some(bits) { .Some(bits.view()) } else { .None }
+    for i in 0..len {
+        if valid is .Some(bits) {
+            if !bits.get(i) {
+                continue
+            }
+        }
+        let y = b.values[i * b.step]
+        let .Some(r) = compute(a.values[i * a.step], y) else { fail decimal_failure(op, y, result) }
+        // Writing whole structs makes the CPU wait for the two halves of `r` to reach the cache.
+        out[i].lo = r.lo
+        out[i].hi = r.hi
+    }
+    out
+}
+
+@cold
+priv fn decimal_failure(op: ArithOp, divisor: plasma.columnar.Int128, result: plasma.types.DecimalType) -> ArithmeticError {
+    if (op == .Div || op == .Rem) && divisor.lo == 0 && divisor.hi == 0 {
+        return ArithmeticError { message: "division by zero" }
+    }
+    ArithmeticError { message: "decimal(${result.precision()}, ${result.scale()}) out of range in `${op.symbol()}`; cast an operand to a smaller scale, or to double precision for an approximate result" }
+}
+
+priv fn typed_op(op: ArithOp) -> plasma.types.ArithmeticOp {
+    match op {
+        .Add => .Add,
+        .Sub => .Sub,
+        .Mul => .Mul,
+        .Div => .Div,
+        .Rem => .Rem,
+    }
+}
+
+priv fn decimal_plan(op: ArithOp, a: plasma.types.DecimalType, b: plasma.types.DecimalType, result: plasma.types.DecimalType) -> DecimalPlan {
+    let bound = pow10_wide(result.precision())
+    match op {
+        .Add | .Sub | .Rem => DecimalPlan { left: result.scale() - a.scale(), right: result.scale() - b.scale(), bound },
+        .Mul => DecimalPlan { left: 0, right: 0, bound },
+        .Div => DecimalPlan { left: result.scale() + b.scale() - a.scale(), right: 0, bound },
+    }
+}
+
+priv fn pow10_wide(n: u64) -> std.u64.Wide requires n <= 38 {
+    let first = std.num.min(n, 19)
+    std.u64.mul_wide(POW10[first], POW10[n - first])
+}
+
+@inline(always)
+priv fn decimal_add(p: DecimalPlan, a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    if p.left == 0 && p.right == 0 {
+        return within(p, add_exact(a, b)?)
+    }
+    if fits_i64(a) && fits_i64(b) && p.left <= 18 && p.right <= 18 {
+        return within(p, add_exact(multiply_i64(a.lo.to_i64(), POW10[p.left].to_i64()), multiply_i64(b.lo.to_i64(), POW10[p.right].to_i64()))?)
+    }
+    decimal_add_wide(p, a, b)
+}
+
+@inline(always)
+priv fn add_exact(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    let (lo, carry) = std.u64.carrying_add(a.lo, b.lo, false)
+    let hi = a.hi.wrapping_add(b.hi).wrapping_add(if carry { 1 } else { 0 })
+    if ((a.hi ^ hi) & (b.hi ^ hi)) < 0 { .None } else { .Some(plasma.columnar.Int128 { lo, hi }) }
+}
+
+@inline(never)
+priv fn decimal_add_wide(p: DecimalPlan, a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    let x = scaled_wide(magnitude(a), p.left)?
+    let y = scaled_wide(magnitude(b), p.right)?
+    if (a.hi < 0) == (b.hi < 0) {
+        let (lo, carry) = std.u64.carrying_add(x.lo, y.lo, false)
+        let (hi, overflow) = std.u64.carrying_add(x.hi, y.hi, carry)
+        return if overflow { .None } else { signed(p, .{ hi, lo }, a.hi < 0) }
+    }
+    if less(x, y) { signed(p, minus(y, x), b.hi < 0) } else { signed(p, minus(x, y), a.hi < 0) }
+}
+
+@inline(always)
+priv fn decimal_sub(p: DecimalPlan, a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    // The lowest Int128 has no negation. It is outside every decimal type.
+    if b.hi == std.i64.MIN && b.lo == 0 { .None } else { decimal_add(p, a, negated(b)) }
+}
+
+@inline(always)
+priv fn decimal_mul(p: DecimalPlan, a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    if fits_i64(a) && fits_i64(b) {
+        return within(p, multiply_i64(a.lo.to_i64(), b.lo.to_i64()))
+    }
+    decimal_mul_wide(p, a, b)
+}
+
+@inline(never)
+priv fn decimal_mul_wide(p: DecimalPlan, a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    let x = magnitude(a)
+    let y = magnitude(b)
+    if x.hi != 0 && y.hi != 0 {
+        return .None
+    }
+    let low = std.u64.mul_wide(x.lo, y.lo)
+    let cross = if x.hi != 0 { std.u64.mul_wide(x.hi, y.lo) } else { std.u64.mul_wide(x.lo, y.hi) }
+    let (hi, overflow) = std.u64.carrying_add(low.hi, cross.lo, false)
+    if cross.hi != 0 || overflow { .None } else { signed(p, .{ hi, lo: low.lo }, (a.hi < 0) != (b.hi < 0)) }
+}
+
+@inline(always)
+priv fn decimal_div(p: DecimalPlan, a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    let x = magnitude(a)
+    let y = magnitude(b)
+    let negative = (a.hi < 0) != (b.hi < 0)
+    if y.hi != 0 || x.hi != 0 || p.left > 19 {
+        return decimal_div_wide(p, x, y, negative)
+    }
+    if y.lo == 0 {
+        return .None
+    }
+    let (quotient, rest) = divide_by_u64(std.u64.mul_wide(x.lo, POW10[p.left]), y.lo)
+    rounded(p, quotient, rest >= y.lo - rest, negative)
+}
+
+@inline(never)
+priv fn decimal_div_wide(p: DecimalPlan, x: std.u64.Wide, y: std.u64.Wide, negative: bool) -> Option<plasma.columnar.Int128> {
+    if y.hi == 0 && y.lo == 0 {
+        return .None
+    }
+    // A numerator of 2^256 or more gives a quotient above 10^38 for every 128-bit divisor.
+    let d = divide(scaled_256(x, p.left)?, y)
+    if d.quotient[3] != 0 || d.quotient[2] != 0 {
+        return .None
+    }
+    rounded(p, .{ hi: d.quotient[1], lo: d.quotient[0] }, !less(d.remainder, minus(y, d.remainder)), negative)
+}
+
+// At most one operand is scaled up, so a divisor that outgrows its width is larger than the dividend.
+@inline(always)
+priv fn decimal_rem(p: DecimalPlan, a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    let x = magnitude(a)
+    let y = magnitude(b)
+    if y.hi != 0 || x.hi != 0 || p.left > 19 || p.right > 19 {
+        return decimal_rem_wide(p, a, x, y)
+    }
+    if y.lo == 0 {
+        return .None
+    }
+    let divisor = std.u64.mul_wide(y.lo, POW10[p.right])
+    if divisor.hi != 0 {
+        return within(p, a)
+    }
+    let (_, rest) = divide_by_u64(std.u64.mul_wide(x.lo, POW10[p.left]), divisor.lo)
+    signed(p, .{ hi: 0, lo: rest }, a.hi < 0)
+}
+
+@inline(never)
+priv fn decimal_rem_wide(p: DecimalPlan, a: plasma.columnar.Int128, x: std.u64.Wide, y: std.u64.Wide) -> Option<plasma.columnar.Int128> {
+    if y.hi == 0 && y.lo == 0 {
+        return .None
+    }
+    let divisor = scaled_wide(y, p.right) ?? return within(p, a)
+    signed(p, divide(scaled_256(x, p.left)?, divisor).remainder, a.hi < 0)
+}
+
+@inline(always)
+priv fn fits_i64(x: plasma.columnar.Int128) -> bool {
+    x.hi == x.lo.to_i64() >> 63
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn multiply_i64(a: i64, b: i64) -> plasma.columnar.Int128 {
+    let w = std.u64.mul_wide(a.to_u64(), b.to_u64())
+    plasma.columnar.Int128 { lo: w.lo, hi: w.hi.to_i64() - ((a >> 63) & b) - ((b >> 63) & a) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn negated(x: plasma.columnar.Int128) -> plasma.columnar.Int128 {
+    plasma.columnar.Int128 { lo: 0 - x.lo, hi: 0 - x.hi - if x.lo != 0 { 1 } else { 0 } }
+}
+
+@inline(always)
+priv fn magnitude(x: plasma.columnar.Int128) -> std.u64.Wide {
+    let m = if x.hi < 0 { negated(x) } else { x }
+    .{ hi: m.hi.to_u64(), lo: m.lo }
+}
+
+@inline(always)
+priv fn signed(p: DecimalPlan, m: std.u64.Wide, negative: bool) -> Option<plasma.columnar.Int128> {
+    if !less(m, p.bound) {
+        return .None
+    }
+    let x = plasma.columnar.Int128 { lo: m.lo, hi: m.hi.to_i64() }
+    .Some(if negative { negated(x) } else { x })
+}
+
+@inline(always)
+priv fn within(p: DecimalPlan, x: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    if less(magnitude(x), p.bound) { .Some(x) } else { .None }
+}
+
+@inline(always)
+priv fn rounded(p: DecimalPlan, quotient: std.u64.Wide, up: bool, negative: bool) -> Option<plasma.columnar.Int128> {
+    if !up {
+        return signed(p, quotient, negative)
+    }
+    let (lo, carry) = std.u64.carrying_add(quotient.lo, 1, false)
+    let (hi, overflow) = std.u64.carrying_add(quotient.hi, 0, carry)
+    if overflow { .None } else { signed(p, .{ hi, lo }, negative) }
+}
+
+@inline(always)
+priv fn less(a: std.u64.Wide, b: std.u64.Wide) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn minus(a: std.u64.Wide, b: std.u64.Wide) -> std.u64.Wide {
+    .{ hi: a.hi - b.hi - if a.lo < b.lo { 1 } else { 0 }, lo: a.lo - b.lo }
+}
+
+priv fn scaled_wide(x: std.u64.Wide, digits: u64) -> Option<std.u64.Wide> {
+    let limbs = scaled_256(x, digits)?
+    if limbs[3] != 0 || limbs[2] != 0 { .None } else { .Some(.{ hi: limbs[1], lo: limbs[0] }) }
+}
+
+priv fn scaled_256(x: std.u64.Wide, digits: u64) -> Option<[u64; 4]> {
+    let limbs: [u64; 4] = [x.lo, x.hi, 0, 0]
+    let left = digits
+    while left > 0 {
+        let step = std.num.min(left, 19)
+        let carry: u64 = 0
+        for i in 0..4u64 {
+            let w = std.u64.mul_wide(limbs[i], POW10[step])
+            let (lo, over) = std.u64.carrying_add(w.lo, carry, false)
+            limbs[i] = lo
+            carry = w.hi + if over { 1 } else { 0 }
+        }
+        if carry != 0 {
+            return .None
+        }
+        left = left - step
+    }
+    .Some(limbs)
+}
+
+@inline(always)
+priv fn divide_by_u64(n: std.u64.Wide, d: u64) -> (std.u64.Wide, u64) requires d > 0 {
+    let hi: u64 = 0
+    let rest = n.hi
+    if n.hi >= d {
+        hi = n.hi / d
+        rest = n.hi % d
+    }
+    let (lo, remainder) = narrow_div(rest, n.lo, d)
+    (.{ hi, lo }, remainder)
+}
+
+@inline(always)
+priv fn narrow_div(hi: u64, lo: u64, d: u64) -> (u64, u64) requires hi < d {
+    std.u64.div_rem_wide(.{ hi, lo }, d) catch {
+        std.DivByZero { .. } => (0u64, 0u64),
+        std.Overflow { .. } => (0u64, 0u64),
+    }
+}
+
+// Schoolbook long division in base 2^64 (Knuth, volume 2, algorithm 4.3.1 D).
+@overflow(wrap)
+priv fn divide(n: [u64; 4], d: std.u64.Wide) -> Division requires d.hi != 0 || d.lo != 0 {
+    let quotient: [u64; 4] = [0; 4]
+    if d.hi == 0 {
+        let rest: u64 = 0
+        for k in 0..4u64 {
+            let (q, r) = narrow_div(rest, n[3 - k], d.lo)
+            quotient[3 - k] = q
+            rest = r
+        }
+        return Division { quotient, remainder: .{ hi: 0, lo: rest } }
+    }
+    let shift = d.hi.leading_zeros()
+    let back = 63 - shift
+    let v1 = (d.hi << shift) | ((d.lo >> 1) >> back)
+    let v0 = d.lo << shift
+    let rest = std.u64.Wide { hi: (n[3] >> 1) >> back, lo: (n[3] << shift) | ((n[2] >> 1) >> back) }
+    for k in 0..3u64 {
+        let j = 2 - k
+        let next = (n[j] << shift) | if j == 0 { 0 } else { (n[j - 1] >> 1) >> back }
+        let q = std.u64.MAX
+        let r = rest.lo + v1
+        let settled = r < v1
+        if rest.hi < v1 {
+            let (estimate, left) = narrow_div(rest.hi, rest.lo, v1)
+            q = estimate
+            r = left
+            settled = false
+        }
+        while !settled && less(.{ hi: r, lo: next }, std.u64.mul_wide(q, v0)) {
+            q = q - 1
+            r = r + v1
+            settled = r < v1
+        }
+        rest = minus(.{ hi: r, lo: next }, std.u64.mul_wide(q, v0))
+        quotient[j] = q
+    }
+    let lo = (rest.lo >> shift) | ((rest.hi << 1) << back)
+    Division { quotient, remainder: .{ hi: rest.hi >> shift, lo } }
+}
