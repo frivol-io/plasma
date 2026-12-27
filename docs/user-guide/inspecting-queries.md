@@ -30,9 +30,11 @@ It has three parts:
 
 Expressions are written as SQL. A name after `AS` is the name of the column in the lines above.
 
-If a plan cannot be made, its part has the reason instead. Today every join needs an
-equality between its two sides, in `ON` or in `WHERE`, and tables are joined in the order you write them. So
-`FROM a, b, c WHERE a.id = c.id AND b.id = c.id` ends with an error, because nothing links `a` and `b`. Write
+If a plan cannot be made, its part has the reason instead.
+
+A `Nested loop` compares every row of one side with every row of the other. That is slow for large tables. Joins
+without an equality between their two sides, in `ON` or in `WHERE`, need one. Tables are joined in the order you
+write them, so `FROM a, b, c WHERE a.id = c.id AND b.id = c.id` has one too, because nothing links `a` and `b`. Write
 `FROM a, c, b` instead.
 
 Long plans are shortened: anything nested more than 100 levels deep prints as `...`, and a line stops

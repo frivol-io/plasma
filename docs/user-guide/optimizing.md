@@ -27,7 +27,8 @@ Both tables are filtered before the join, so the join has fewer rows to match.
   result.
 
 Plasma joins tables in the order you write them. When you list tables with commas, put each table after one it
-has an equality with.
+has an equality with. A join without an equality, such as a `CROSS JOIN` or `ON a.x < b.x`, works but compares
+every row of one table with every row of the other, which is slow for large tables.
 
 ## Only the columns you use are read
 

@@ -1,0 +1,147 @@
+namespace plasma.exec.operators
+
+test "every join kind without a key returns the model's rows on one and many workers" {
+    let tables = model_tables() catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for kind in KINDS {
+            for on in conditions_without_a_key()? {
+                for left in ["a", "none"] {
+                    for right in ["b", "none"] {
+                        agrees_with_model(plasma.plan.Plan.join(both(left)?, both(right)?, kind, on.clone())?, tables)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "nested loops run below and above every other node" {
+    let tables = model_tables() catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for kind in KINDS {
+            let all = conditions_without_a_key()?
+            for at in [0u64, 1, 6] {
+                let on = all[at].clone()
+                let j = plasma.plan.Plan.join(both("a")?, both("b")?, kind, on.clone())?
+                let k = j.schema().column(0)?
+                let above = plasma.plan.Plan.join(plasma.plan.Plan.project(j.clone(), [k.clone(), k.clone()])?, both("b")?, kind, on.clone())?
+                agrees_with_model(above, tables)?
+                for second in KINDS {
+                    let narrow = plasma.plan.Plan.project(small_values(j.clone())?, [k.clone(), k.clone()])?
+                    agrees_with_model(plasma.plan.Plan.join(narrow.clone(), both("b")?, second, on.clone())?, tables)?
+                    agrees_with_model(plasma.plan.Plan.join(narrow.clone(), both("b")?, second, .Some(same_key()?))?, tables)?
+                    agrees_with_model(plasma.plan.Plan.join(both("a")?, move narrow, second, on.clone())?, tables)?
+                }
+                let twice = plasma.plan.Plan.union([small_values(j.clone())?, j.clone()])?
+                agrees_with_model(plasma.plan.Plan.distinct(move twice)?, tables)?
+                agrees_with_model(plasma.plan.Plan.aggregate(j.clone(), [k.clone()], [count_rows()?])?, tables)?
+                agrees_with_model(plasma.plan.Plan.aggregate(move j, [], [count_rows()?])?, tables)?
+            }
+        }
+    }
+}
+
+priv fn exact_rows(p: plasma.plan.Plan, tables: Tables, workers: u64, morsel_rows: u64) -> str needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let physical = plan_pipelines(p.clone())?
+    std.text.join(texts(batch_rows(execute(physical, tables, plasma.exec.scheduler.Settings { workers, morsel_rows })?)), "\n")
+}
+
+test "limits and sorts above a nested loop return the same rows on any number of workers" {
+    let tables = model_tables() catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for kind in KINDS {
+            for on in conditions_without_a_key()? {
+                let j = plasma.plan.Plan.join(both("a")?, both("b")?, kind, on.clone())?
+                let all = texts(logical_rows(j))
+                for count in [0u64, 1, 4, 100] {
+                    for offset in [0u64, 3] {
+                        let first = plasma.plan.Plan.limit(j.clone(), .Some(count), offset)?
+                        let top = plasma.plan.Plan.limit(by(j.clone(), 1, true)?, .Some(count), offset)?
+                        let one = exact_rows(first, tables, 1, 2)?
+                        let sorted = exact_rows(top, tables, 1, 2)?
+                        assert one == std.text.join(texts(limited(batch_rows(execute(plan_pipelines(j.clone())?, tables, plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 2 })?), .Some(count), offset)), "\n")
+                        assert texts(logical_rows(first)).len() == (if one == "" { 0 } else { one.split("\n").len() })
+                        assert exact_rows(first, tables, 4, 2)? == one
+                        assert exact_rows(top, tables, 4, 2)? == sorted
+                        assert exact_rows(top, tables, 4, 1)? == exact_rows(top, tables, 1, 1)?
+                    }
+                }
+                assert all.len() == batch_rows(execute(plan_pipelines(move j)?, tables, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 1 })?).len()
+            }
+        }
+    }
+}
+
+priv fn big_tables() -> Tables fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let t = driver_tables()?
+    t.add("again", driver_table()?)
+    t
+}
+
+test "a large cross join streams into an aggregate, a sort and a limit" {
+    let tables = big_tables() catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let left = small_scan("t")?
+        let j = plasma.plan.Plan.join(left.clone(), driver_scan("again")?, .Inner, .None)?
+        let counted = plasma.plan.Plan.aggregate(j.clone(), [], [count_rows()?])?
+        assert run_plan(counted, tables, 4, 5000) == "3000000"
+        let top = plasma.plan.Plan.limit(by(j.clone(), 1, true)?, .Some(2), 0)?
+        assert run_plan(top, tables, 4, 5000) == run_plan(top, tables, 1, 5000)
+        let endless = plasma.plan.Plan.join(plasma.plan.Plan.join(j.clone(), driver_scan("t")?, .Inner, .None)?, driver_scan("again")?, .Inner, .None)?
+        assert run_plan(plasma.plan.Plan.limit(move endless, .Some(3), 1)?, tables, 4, 100).split(";").len() == 3
+    }
+}
+
+priv fn small_scan(name: str) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan(name)?
+    let k = col(t, 0)?
+    plasma.plan.Plan.filter(move t, bin(.Comparison(.Lt), move k, big(300)?)?)?
+}
+
+test "a loop compares at most the asked number of pairs at a time" {
+    let tables = driver_tables() catch { _ => return assert false }
+    let plan = plan_pipelines(plasma.plan.Plan.join(driver_scan("t")?, driver_scan("t")?, .Left, .None)?)?
+    let .NestedLoop(spec) = plan.pipelines[1].operators[0] else { return assert false }
+    let built = keep_rows(source_units(plan.pipelines[0], tables, [], [], 100)?, plan.pipelines[0].output())?
+    let units = source_units(plan.pipelines[1], tables, [], [], 100)?
+    let work = start_pairs(spec, built, copy_batch(units[0])?)?
+    let marks: Vec<bool> = []
+    let total: u64 = 0
+    while next_pairs(spec, built, mut work, 777, mut marks)? is .Some(pairs) {
+        assert pairs.rows() <= 777
+        total += pairs.rows()
+    }
+    assert total == 100 * DRIVER_ROWS
+}
+
+test "a constant condition or an empty side costs no comparisons" {
+    let tables = big_tables() catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let never = bin(.Comparison(.Eq), big(1)?, big(2)?)?
+        let raises = bin(.Comparison(.Eq), bin(.Arithmetic(.Div), big(1)?, col(driver_scan("t")?, 0)?)?, big(2)?)?
+        for kind in KINDS {
+            let none = plasma.plan.Plan.join(driver_scan("t")?, driver_scan("again")?, kind, .Some(never.clone()))?
+            let want = match kind {
+                .Inner | .Semi => 0,
+                .Full => 2 * DRIVER_ROWS,
+                _ => DRIVER_ROWS,
+            }
+            assert run_plan(plasma.plan.Plan.aggregate(move none, [], [count_rows()?])?, tables, 4, 1000) == "$want"
+        }
+        let empty = plasma.plan.Plan.join(driver_scan("t")?, driver_scan("empty")?, .Anti, .Some(move raises))?
+        assert run_plan(plasma.plan.Plan.aggregate(move empty, [], [count_rows()?])?, tables, 4, 1000) == "$DRIVER_ROWS"
+    }
+}
+
+test "an error in the condition ends the join" {
+    let tables = big_tables() catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let j = plasma.plan.Plan.join(driver_scan("t")?, driver_scan("again")?, .Inner, .None)?
+        let gap = bin(.Arithmetic(.Sub), col(j, 0)?, col(j, 3)?)?
+        let on = bin(.Comparison(.Eq), bin(.Arithmetic(.Div), big(1)?, move gap)?, big(5)?)?
+        for kind in KINDS {
+            let p = plasma.plan.Plan.join(driver_scan("t")?, driver_scan("again")?, kind, .Some(on.clone()))?
+            assert run_plan(p, tables, 4, 1000).contains("zero")
+        }
+    }
+}
