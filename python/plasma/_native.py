@@ -15,15 +15,32 @@ class EngineError(RuntimeError):
 
     ``code`` is the value of ``blood_last_trap_code()``; the message names the trap and where it
     happened.
+
+    >>> from plasma._native import EngineError
+    >>> e = EngineError("boom", 42)
+    >>> e.code
+    42
     """
 
     def __init__(self, message: str, code: int) -> None:
+        """Create the error with the trap ``message`` and ``code``.
+
+        >>> from plasma._native import EngineError
+        >>> str(EngineError("boom", 1))
+        'boom'
+        """
         super().__init__(message)
         self.code = code
 
 
 @functools.cache
 def library() -> ctypes.CDLL:
+    """Load and return the bundled ``libplasma`` CDLL, checking the ABI version.
+
+    >>> from plasma import _native
+    >>> _native.library() is _native.library()
+    True
+    """
     if not LIBRARY.exists():
         raise ImportError(
             f"{LIBRARY} is missing; reinstall blood-plasma (from a checkout: "
