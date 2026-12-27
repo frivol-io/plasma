@@ -21,7 +21,10 @@ Install the pinned Blood toolchain once (the pin is `toolchain:` in `workspace.b
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 sh install.sh --version "$(sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood)"
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
 ```
+
+`blood pkg fetch` downloads the packages pinned in `package.lock`. Run it again when that file changes.
 
 All checks and tests are hooks in `.pre-commit-config.yaml`, run by
 [prek](https://github.com/j178/prek). CI runs the same hooks, so add a new check there, not in a
