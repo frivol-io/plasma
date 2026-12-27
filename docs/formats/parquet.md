@@ -66,7 +66,7 @@ nanoseconds and as the unit of the column. A value that does not fit is an error
 | | Supported | Not supported |
 |---|---|---|
 | Encodings | PLAIN, RLE, BIT_PACKED (levels), PLAIN_DICTIONARY, RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT, ALP | |
-| Compression | none, Snappy, gzip, Zstandard, LZ4_RAW, LZ4 | Brotli, LZO |
+| Compression | none, Snappy, gzip, Zstandard, LZ4_RAW, LZ4, Brotli | LZO |
 | Pages | versions 1 and 2 | encrypted columns and footers |
 
 LZ4 is the deprecated codec that writers disagreed on. Plasma reads all three forms: Hadoop's

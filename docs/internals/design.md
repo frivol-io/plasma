@@ -22,7 +22,7 @@ only in dedicated pull requests, and compiler bugs are reported upstream with a 
 copying. Plasma owns this layer and its Parquet reader and writer because Blood's first-party
 `arrow` and `parquet` packages lack parts of the specification and cannot take outside changes.
 Operators may use internal encodings (dictionary, constant, run-end), but everything crossing the
-C API is Arrow C Data Interface. Blood's codecs (zstd, gzip, deflate, snappy, lz4) are reused.
+C API is Arrow C Data Interface. Blood's codecs (zstd, gzip, deflate, snappy, lz4, brotli) are reused.
 
 Plasma also owns its CSV reader (`pkg/formats/csv`) rather than building on Blood's first-party
 `csv` package. Blood's `csv` is a byte-level scanner: it finds row and field boundaries and hands
