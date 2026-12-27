@@ -47,6 +47,22 @@ index and an offset into one of the data buffers. The builder starts a new data 
 UTF-8 types validate every value when the array is built. `to_view` and `to_offsets` convert
 between the two layouts.
 
+## Nested arrays
+
+`ListArray<O>` holds `List` (`i32` offsets), `LargeList` (`i64`) and `Map` (`i32`). List `i` is
+`values[offsets[i]..offsets[i + 1]]`, where `values` is one child `Array` of the item type, so lists
+nest by making the child another list. A `Map` is a list of non-null-keyed `Struct` entries with a
+key and a value field. `FixedSizeListArray` has no offsets: list `i` is `values[i * n..(i + 1) * n]`.
+`StructArray` has one child `Array` per field, each as long as the struct, plus its own validity.
+
+`DataType.list`, `large_list`, `fixed_size_list` and `map` build the types with Arrow's default
+field names (`item`, `entries`, `key`, `value`). `new` checks that the children's types match the
+fields, that offsets start inside the values and never decrease, that child lengths fit, and that
+map keys are not null. Values under a null list or struct are not checked.
+
+`take`, `filter` and `slice` in `plasma.kernels` handle nested arrays by taking the matching child
+rows, so a slice of a list array copies only the values its lists use.
+
 ## Schemas and record batches
 
 `Array` wraps any array, one variant per physical layout (`I32` also holds `Date32` and `Time32`;

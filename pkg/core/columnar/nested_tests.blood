@@ -1,0 +1,218 @@
+namespace plasma.columnar
+
+priv fn longs(values: [Option<i64>]) -> Array fails { InvalidArray } {
+    let b = PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .I64(b.finish(.Int64)?)
+}
+
+priv fn offsets32(values: [i32]) -> Buffer<i32> {
+    let v = Vec.with_capacity<i32>(values.len())
+    for x in values {
+        v.push(x)
+    }
+    Buffer.from_vec(move v)
+}
+
+priv fn bits(values: [bool]) -> Bitmap {
+    let b = BitmapBuilder.with_capacity(values.len())
+    for v in values {
+        b.push(v)
+    }
+    b.finish()
+}
+
+priv fn int_lists() -> ListArray<i32> fails { InvalidArray } {
+    let values = longs([.Some(1), .Some(2), .None, .Some(4)])?
+    ListArray.new(DataType.list(.Int64), offsets32([0, 2, 2, 2, 4]), move values, .Some(bits([true, true, false, true])))?
+}
+
+test "a list array exposes lengths, nulls and value ranges" {
+    let lists = int_lists() catch { InvalidArray { .. } => { assert false; return } }
+    assert lists.len() == 4
+    assert lists.null_count() == 1
+    assert lists.value_range(0) == (0, 2)
+    assert lists.value_range(1) == (2, 2)
+    assert !lists.is_valid(2)
+    assert lists.values().len() == 4
+    assert lists.values().null_count() == 1
+    let a: Array = .List(move lists)
+    assert a.data_type() == DataType.list(.Int64)
+    assert a.len() == 4
+    assert !a.is_valid(2)
+    assert a.is_valid(1)
+}
+
+test "an empty list array has one offset" {
+    let lists = try {
+        ListArray.new(DataType.large_list(.Int64), Buffer.from_vec(Vec.filled<i64>(1, 0)), longs([])?, .None)?
+    } catch { InvalidArray { .. } => { assert false; return } }
+    assert lists.len() == 0
+    assert lists.null_count() == 0
+}
+
+test "lists nest to any depth" {
+    let depth: u64 = 0
+    let built = try {
+        let inner: Array = .List(int_lists()?)
+        let current = move inner
+        for _ in 0..20 {
+            let t = DataType.list(current.data_type())
+            let n = current.len().to_i32()
+            current = .List(ListArray.new(move t, offsets32([0, n]), move current, .None)?)
+            depth += 1
+        }
+        current
+    } catch { InvalidArray { .. } => { assert false; return } }
+    assert depth == 20
+    assert built.len() == 1
+    let t = built.data_type()
+    let levels: u64 = 0
+    let walk = t
+    while walk is .List { field } {
+        walk = field.view().data_type.clone()
+        levels += 1
+    }
+    assert levels == 21
+    assert walk == .Int64
+}
+
+test "list validation names the problem" {
+    let decreasing = try {
+        ListArray.new(DataType.list(.Int64), offsets32([0, 3, 1]), longs([.Some(1), .Some(2), .Some(3)])?, .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert decreasing == "offsets decrease at list 1"
+    let past_end = try {
+        ListArray.new(DataType.list(.Int64), offsets32([0, 4]), longs([.Some(1)])?, .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert past_end == "offsets point past the 1 list values"
+    let wrong_item = try {
+        ListArray.new(DataType.list(.Int32), offsets32([0, 1]), longs([.Some(1)])?, .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert std.text.contains(wrong_item, "list values are DataType.Int64")
+    let wrong_width = try {
+        ListArray.new(DataType.large_list(.Int64), offsets32([0, 1]), longs([.Some(1)])?, .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert std.text.contains(wrong_width, "uses 8-byte offsets, not 4-byte")
+    let no_offsets = try {
+        ListArray.new(DataType.list(.Int64), offsets32([]), longs([])?, .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert no_offsets == "offsets need at least one entry"
+    let short_validity = try {
+        ListArray.new(DataType.list(.Int64), offsets32([0, 1]), longs([.Some(1)])?, .Some(bits([true, true])))?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert short_validity == "validity has 2 bits for 1 values"
+}
+
+test "a struct array checks its children" {
+    let fields: Vec<Field> = [Field { name: "a", data_type: .Int64 }, Field { name: "b", data_type: DataType.list(.Int64) }]
+    let t: DataType = .Struct { fields }
+    let s = try {
+        let children: Vec<Array> = [longs([.Some(1), .None, .Some(3), .Some(4)])?, .List(int_lists()?)]
+        StructArray.new(t.clone(), 4, move children, .Some(bits([true, false, true, true])))?
+    } catch { InvalidArray { .. } => { assert false; return } }
+    assert s.len() == 4
+    assert s.null_count() == 1
+    assert s.child_count() == 2
+    assert s.child(1).data_type() == DataType.list(.Int64)
+    assert !s.is_valid(1)
+    let short = try {
+        let children: Vec<Array> = [longs([.Some(1)])?, .List(int_lists()?)]
+        StructArray.new(t.clone(), 4, move children, .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert short == "field 'a' has 1 values for 4 rows"
+    let missing = try {
+        let children: Vec<Array> = [longs([.Some(1)])?]
+        StructArray.new(t.clone(), 1, move children, .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert std.text.contains(missing, "has 2 fields, got 1 children")
+}
+
+test "a struct with no fields keeps its length" {
+    let s = StructArray.new(.Struct { fields: Vec.new<Field>() }, 3, Vec.new<Array>(), .None) catch { InvalidArray { .. } => { assert false; return } }
+    assert s.len() == 3
+    assert s.child_count() == 0
+}
+
+test "a fixed-size list needs size times length values" {
+    let t = DataType.fixed_size_list(.Int64, 2)
+    let lists = try {
+        FixedSizeListArray.new(t.clone(), 2, longs([.Some(1), .Some(2), .None, .Some(4)])?, .Some(bits([true, false])))?
+    } catch { InvalidArray { .. } => { assert false; return } }
+    assert lists.len() == 2
+    assert lists.size() == 2
+    assert lists.null_count() == 1
+    let wrong = try {
+        FixedSizeListArray.new(t.clone(), 3, longs([.Some(1)])?, .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert wrong == "3 lists of 2 need 6 values, got 1"
+    let empty = FixedSizeListArray.new(DataType.fixed_size_list(.Int64, 0), 5, longs([]) catch { InvalidArray { .. } => { assert false; return } }, .None) catch { InvalidArray { .. } => { assert false; return } }
+    assert empty.len() == 5
+}
+
+priv fn entries(keys: [Option<i64>], values: [Option<i64>]) -> Array fails { InvalidArray } {
+    let entry_type = match DataType.map(.Int64, .Int64) {
+        .Map { field, .. } => field.view().data_type.clone(),
+        _ => DataType.Int64,
+    }
+    let children: Vec<Array> = [longs(keys)?, longs(values)?]
+    .Struct(StructArray.new(move entry_type, keys.len(), move children, .None)?)
+}
+
+test "a map array is a list of key-value entries" {
+    let m = try {
+        ListArray.new(DataType.map(.Int64, .Int64), offsets32([0, 2, 3]), entries([.Some(1), .Some(2), .Some(3)], [.Some(10), .None, .Some(30)])?, .None)?
+    } catch { InvalidArray { .. } => { assert false; return } }
+    assert m.len() == 2
+    assert m.value_range(1) == (2, 3)
+    let null_key = try {
+        ListArray.new(DataType.map(.Int64, .Int64), offsets32([0, 1]), entries([.None], [.Some(1)])?, .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert null_key == "map keys must not be null"
+}
+
+test "a map with a nullable key field is rejected" {
+    let fields: Vec<Field> = [Field { name: "key", data_type: .Int64 }, Field { name: "value", data_type: .Int64 }]
+    let t: DataType = .Map { field: Box.new(Field { name: "entries", data_type: .Struct { fields }, nullable: false }), keys_sorted: false }
+    let message = try {
+        let children: Vec<Array> = [longs([])?, longs([])?]
+        let entry_fields: Vec<Field> = [Field { name: "key", data_type: .Int64 }, Field { name: "value", data_type: .Int64 }]
+        let e = StructArray.new(.Struct { fields: entry_fields }, 0, move children, .None)?
+        ListArray.new(move t, offsets32([0]), .Struct(move e), .None)?
+        ""
+    } catch { InvalidArray { message } => message }
+    assert message == "map key field 'key' must not be nullable"
+}
+
+test "nested type helpers describe Arrow's defaults" {
+    assert DataType.list(.Utf8).is_nested()
+    assert !DataType.Utf8.is_nested()
+    assert DataType.list(.Int64).byte_width() == .None
+    match DataType.list(.Utf8) {
+        .List { field } => {
+            assert field.view().name == "item"
+            assert field.view().nullable
+        }
+        _ => assert false,
+    }
+    match DataType.map(.Utf8, .Int64) {
+        .Map { field, keys_sorted } => {
+            assert !keys_sorted
+            assert field.view().name == "entries"
+            assert !field.view().nullable
+        }
+        _ => assert false,
+    }
+}
