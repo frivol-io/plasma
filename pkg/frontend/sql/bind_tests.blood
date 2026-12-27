@@ -1,0 +1,222 @@
+namespace plasma.sql
+
+priv fn sample_table(name: str, columns: [(str, plasma.types.SqlType)]) -> plasma.plan.Table {
+    plasma.plan.Table { name: ["public", name.clone()], source: name.clone(), columns: [plasma.plan.TableColumn { name: c.0.clone(), data_type: c.1.clone(), nullable: false } for c in columns] }
+}
+
+priv fn sample_catalog() -> plasma.plan.MemoryCatalog fails { plasma.plan.NameError, plasma.types.TypeError } {
+    let c = plasma.plan.MemoryCatalog.new()
+    let money = plasma.types.SqlType.decimal(15, 2)?
+    c.add(sample_table("orders", [("o_orderkey", .BigInt), ("o_custkey", .BigInt), ("o_totalprice", money.clone()), ("o_orderdate", .Date)]))?
+    c.add(sample_table("customer", [("c_custkey", .BigInt), ("c_name", .Text), ("vip", .Boolean)]))?
+    c.add(sample_table("lineitem", [("l_orderkey", .BigInt), ("l_quantity", money.clone()), ("l_extendedprice", money.clone()), ("l_discount", money.clone()), ("l_tax", money), ("l_shipdate", .Date), ("l_shipmode", .Text)]))?
+    c.add(sample_table("a", [("id", .Integer), ("x", .Integer)]))?
+    c.add(sample_table("b", [("id", .Integer), ("y", .Text)]))?
+    c.add(sample_table("c", [("id", .Integer), ("z", .Integer)]))?
+    c
+}
+
+priv fn bound_items(source: str, catalog: plasma.plan.MemoryCatalog) -> Vec<plasma.plan.BoundExpr> fails { BindError, SyntaxError } {
+    let ast = parse(source)?
+    let from = bind_from(ast, catalog)?
+    let q = ast.query
+    let out: Vec<plasma.plan.BoundExpr> = []
+    for item in q.select.items {
+        match item.kind {
+            .Wildcard { qualifier } => {
+                for c in move bind_wildcard(qualifier, from.scope, item.span)? { out.push(c.expr.clone()) }
+            },
+            .Expr { expr, .. } => out.push(bind_expr(ast, expr, from.scope, .Select)?),
+        }
+    }
+    if q.select.filter is .Some(e) { out.push(bind_condition(ast, e, from.scope, .Where)?) }
+    for e in q.select.group_by { out.push(bind_expr(ast, e, from.scope, .GroupBy)?) }
+    if q.select.having is .Some(e) { out.push(bind_condition(ast, e, from.scope, .Having)?) }
+    out
+}
+
+priv fn bound_text(source: str) -> str fails { SyntaxError, plasma.plan.NameError, plasma.types.TypeError } {
+    bound_in(source, sample_catalog()?)?
+}
+
+priv fn bound_in(source: str, catalog: plasma.plan.MemoryCatalog) -> str fails { SyntaxError } {
+    let items = bound_items(source, catalog) catch {
+        BindError { message, span } => return "`${source[span.start..span.end]}`: $message",
+        SyntaxError { message, span } => fail SyntaxError { message, span },
+    }
+    std.text.join([e.to_sql() for e in items], "; ")
+}
+
+priv fn bound_types(source: str) -> str fails { BindError, SyntaxError, plasma.plan.NameError, plasma.types.TypeError } {
+    std.text.join(["${e.data_type().name()}${if e.nullable() { "" } else { " not null" }}" for e in bound_items(source, sample_catalog()?)?], "; ")
+}
+
+test "misspelled names point at the word and suggest a close one" {
+    assert bound_text("SELECT o_totalprise FROM orders")? == "`o_totalprise`: column o_totalprise does not exist; did you mean o_totalprice?"
+    assert bound_text("SELECT o.o_totalprise FROM orders AS o")? == "`o_totalprise`: column o.o_totalprise does not exist; did you mean o.o_totalprice?"
+    assert bound_text("SELECT 1 FROM order_ WHERE x = 1")? == "`order_`: table order_ does not exist; did you mean orders?"
+    assert bound_text("SELECT order_.o_orderkey FROM orders")? == "`order_`: table order_ is not in the FROM clause; did you mean orders?"
+    assert bound_text("SELECT summ(o_totalprice) FROM orders")? == "`summ`: function summ does not exist; did you mean sum?"
+    assert bound_text("SELECT totalprice FROM orders")? == "`totalprice`: column totalprice does not exist; did you mean o_totalprice?"
+}
+
+test "the user guide shows the messages that queries give" {
+    let c = plasma.plan.MemoryCatalog.new()
+    c.add(sample_table("orders", [("id", .Integer), ("customer_id", .Integer), ("price", plasma.types.SqlType.decimal(10, 2)?), ("placed_on", .Date)]))?
+    c.add(sample_table("customers", [("id", .Integer), ("name", .Text)]))?
+    c.add(sample_table("regions", [("id", .Integer)]))?
+    for (source, want) in [
+        ("SELECT prise FROM orders", "`prise`: column prise does not exist; did you mean price?"),
+        ("SELECT o.prise FROM orders AS o", "`prise`: column o.prise does not exist; did you mean o.price?"),
+        ("SELECT price FROM ordres", "`ordres`: table ordres does not exist; did you mean orders?"),
+        ("SELECT summ(price) FROM orders", "`summ`: function summ does not exist; did you mean sum?"),
+        ("SELECT amount FROM orders", "`amount`: column amount does not exist; the columns here are id, customer_id, price, placed_on"),
+        ("SELECT id FROM orders JOIN customers ON customer_id = customers.id", "`id`: column id is ambiguous; it can be orders.id or customers.id"),
+        ("SELECT id FROM orders JOIN customers USING (id)", "orders.id"),
+        ("SELECT 1 FROM orders, orders", "`orders`: table name orders is used twice in FROM; give each use its own alias, for example orders AS orders2"),
+        ("SELECT * FROM orders, customers JOIN regions ON orders.id = regions.id", "`orders`: this ON condition cannot use table orders, because it only sees the tables that its JOIN joins; move the condition to WHERE, or write CROSS JOIN instead of a comma before the JOIN"),
+        ("SELECT 1 FROM orders CROSS JOIN customers JOIN regions ON orders.id = regions.id", "1"),
+        ("SELECT 1 FROM orders WHERE price", "`price`: WHERE needs a boolean, not decimal(10, 2); write a comparison, for example x <> 0"),
+        ("SELECT id = name FROM customers", "`id = name`: integer and text have no common type; add an explicit cast, for example CAST(<text value> AS integer)"),
+        ("SELECT sum(name) FROM customers", "`sum(name)`: sum takes one number, not text; change the arguments, or convert them with CAST(... AS type)"),
+        ("SELECT customer_id FROM orders GROUP BY customer_id HAVING sum(price) > 1000", "orders.customer_id; orders.customer_id; sum(orders.price) > CAST(1000 AS decimal(38, 2))"),
+        ("SELECT 1 FROM orders WHERE placed_on = 'yesterday'", "1; orders.placed_on = CAST('yesterday' AS date)"),
+    ] {
+        assert bound_in(source, c)? == want
+    }
+}
+
+test "ambiguous columns point at the word and list the candidates" {
+    assert bound_text("SELECT id FROM a, b")? == "`id`: column id is ambiguous; it can be a.id or b.id"
+    assert bound_text("SELECT x + z AS s FROM a JOIN c ON id = 1")? == "`id`: column id is ambiguous; it can be a.id or c.id"
+}
+
+test "FROM follows PostgreSQL's scoping" {
+    assert bound_text("SELECT * FROM a JOIN b USING (id)")? == "a.id; a.x; b.y"
+    assert bound_text("SELECT * FROM a, b")? == "a.id; a.x; b.id; b.y"
+    assert bound_text("SELECT b.*, id FROM a NATURAL RIGHT JOIN b")? == "b.id; b.y; b.id"
+    assert bound_text("SELECT id FROM a FULL JOIN b USING (id)")? == "coalesce(a.id, b.id)"
+    assert bound_text("SELECT u.id FROM a JOIN b USING (id) AS u")? == "a.id"
+    assert bound_text("SELECT u.y FROM a JOIN b USING (id) AS u")? == "`y`: column u.y does not exist; did you mean y?"
+    assert bound_text("SELECT j.k, y FROM (a JOIN b USING (id)) AS j (k)")? == "a.id; b.y"
+    assert bound_text("SELECT a.id FROM (a JOIN b USING (id)) AS j")? == "`a`: table a is not in the FROM clause, which has j"
+    assert bound_text("SELECT a.id FROM a AS t")? == "`a`: table a is called t here; use that alias instead"
+    assert bound_text("SELECT public.a.x FROM public.a")? == "a.x"
+}
+
+test "errors in FROM point at the table, alias or column" {
+    assert bound_text("SELECT 1 FROM a, b, a")?.starts_with("`a`: table name a is used twice in FROM")
+    assert bound_text("SELECT 1 FROM a JOIN b AS a ON true")?.starts_with("`b AS a`: table name a is used twice in FROM")
+    assert bound_text("SELECT 1 FROM a AS t (p, q, r)")? == "`r`: t has 2 columns, but 3 names were given for them; remove the extra names"
+    assert bound_text("SELECT 1 FROM a JOIN b USING (id, x)")? == "`x`: right side of the join: column x does not exist; the columns here are id, y"
+    assert bound_text("SELECT 1 FROM a JOIN customer ON a.x")? == "`a.x`: ON needs a boolean, not integer; write a comparison, for example x <> 0"
+}
+
+test "an ON condition sees only the tables it joins" {
+    let message = bound_text("SELECT 1 FROM a, b JOIN c ON a.id = c.id")?
+    assert message.starts_with("`a`: this ON condition cannot use table a, because it only sees the tables that its JOIN joins")
+    assert bound_text("SELECT 1 FROM a CROSS JOIN b JOIN c ON a.id = c.id")? == "1"
+    assert bound_text("SELECT 1 FROM a, b JOIN c ON q.id = c.id")?.starts_with("`q`: table q is not in the FROM clause")
+}
+
+test "join conditions count the columns of their own inputs" {
+    let from = bind_from(parse("SELECT 1 FROM c, a LEFT JOIN b ON a.id = b.id")?, sample_catalog()?)?
+    assert from.tables.len() == 4
+    let .Join { kind, condition: .Some(on) } = from.tables[3] else { fail SyntaxError { message: "no join", span: Span { start: 0, end: 0 } } }
+    assert kind == .Left && on.to_sql() == "a.id = b.id"
+    let positions: Vec<u64> = []
+    for arg in on.args() {
+        if arg.op() is .Column(c) { positions.push(c.index) }
+    }
+    assert positions == [0, 2]
+    assert from.scope.fields().len() == 6 && from.scope.fields()[5].nullable && !from.scope.fields()[3].nullable
+}
+
+test "special calls that the parser accepts and PostgreSQL refuses are refused" {
+    assert bound_text("SELECT coalesce()")? == "`coalesce()`: coalesce takes one or more values with a common type, not nothing; add an argument"
+    for call in ["coalesce(*)", "greatest(DISTINCT 1)", "least(1) FILTER (WHERE true)", "coalesce(DISTINCT 1, 2)", "substring(DISTINCT 'a', 1)", "trim(DISTINCT 'a')"] {
+        assert bound_text("SELECT $call")?.starts_with("`$call`: ") && bound_text("SELECT $call")?.contains("is not an aggregate function, so it cannot use")
+    }
+    assert bound_text("SELECT nullif(1, 2)")? == "`nullif`: function nullif does not exist; it may not be supported yet"
+}
+
+test "aggregates are refused where rows are not grouped yet" {
+    assert bound_text("SELECT 1 FROM a WHERE sum(x) > 1")? == "`sum(x)`: aggregate functions such as sum are not allowed in WHERE; filter on an aggregate with HAVING"
+    assert bound_text("SELECT 1 FROM a JOIN b ON count(*) > 1")?.contains("not allowed in ON")
+    assert bound_text("SELECT 1 FROM a GROUP BY max(x)")?.contains("not allowed in GROUP BY")
+    assert bound_text("SELECT 1 FROM a HAVING max(x) > 1")? == "1; max(a.x) > 1"
+    assert bound_text("SELECT sum(max(x)) FROM a")?.starts_with("`sum(max(x))`: aggregate calls cannot be nested")
+    assert bound_text("SELECT count() FROM a")? == "`count()`: count needs an argument; write count(*) to count rows"
+}
+
+test "type errors cover the expression that is wrong" {
+    assert bound_text("SELECT 1, id + (y = 'a') FROM b")?.starts_with("`id + (y = 'a')`: operator does not exist: integer + boolean")
+    assert bound_text("SELECT 1 FROM a WHERE x")? == "`x`: WHERE needs a boolean, not integer; write a comparison, for example x <> 0"
+    assert bound_text("SELECT x IS NOT TRUE FROM a")? == "`x IS NOT TRUE`: IS TRUE needs a boolean, not integer; write a comparison, for example x <> 0"
+    assert bound_text("SELECT x IS UNKNOWN FROM a")?.contains("IS UNKNOWN needs a boolean")
+    assert bound_text("SELECT +'1'")?.starts_with("`+'1'`: operator does not exist: + unknown")
+}
+
+test "truth tests never return null" {
+    assert bound_text("SELECT vip IS TRUE, vip IS NOT FALSE, vip IS UNKNOWN, NULL IS NOT UNKNOWN FROM customer")? == "customer.vip IS NOT DISTINCT FROM TRUE; customer.vip IS DISTINCT FROM FALSE; customer.vip IS NULL; CAST(NULL AS boolean) IS NOT NULL"
+    assert bound_types("SELECT vip IS TRUE, NULL IS FALSE, NULL IS UNKNOWN FROM customer")? == "boolean not null; boolean not null; boolean not null"
+}
+
+test "features that cannot be planned yet are named" {
+    for (source, text) in [
+        ("x'ff'", "bit strings"), ("$$1", "parameter $$1"), ("1 ^ 2", "operator ^"), ("'a' || 'b'", "operator ||"), ("1 == 2", "write = to compare"),
+        ("'a' ILIKE 'b'", "ILIKE"), ("1 BETWEEN SYMMETRIC 3 AND 2", "BETWEEN SYMMETRIC"), ("pg_catalog.count(1)", "functions have no schema"),
+        ("INTERVAL '1' MONTH", "months and years"), ("INTERVAL '1 day'", "needs its unit"), ("INTERVAL '1' DAY TO HOUR", "not supported yet"),
+        ("INTERVAL '1.5' DAY", "whole number"), ("INTERVAL '200000000' DAY", "too long"),
+    ] {
+        assert bound_text("SELECT $source")?.contains(text)
+    }
+}
+
+test "numbers of every base take the smallest type" {
+    assert bound_types("SELECT 1, 3000000000, 0x7fffffff, 0b11, 0o17, 9223372036854775808, 1.50, 1e3")? == "integer not null; bigint not null; integer not null; integer not null; integer not null; decimal(19, 0) not null; decimal(3, 2) not null; decimal(4, 0) not null"
+    assert bound_text("SELECT 0xFFFFFFFFFFFFFFFF, 0b101, 0o17, 0x0, 1_000")? == "18446744073709551615; 5; 15; 0; 1000"
+    assert bound_text("SELECT 0x${std.text.repeat("f", 100000)}")?.contains("more than 38 digits")
+    assert bound_text("SELECT 0b${std.text.repeat("0", 1000)}1")? == "1"
+}
+
+test "type names are resolved" {
+    for (written, want) in [
+        ("int4", "integer"), ("int2", "smallint"), ("bigint", "bigint"), ("float", "double precision"), ("float(24)", "real"), ("float(25)", "double precision"), ("bool", "boolean"),
+        ("decimal(10, 2)", "decimal(10, 2)"), ("numeric(5)", "decimal(5, 0)"), ("text", "text"), ("varchar", "text"), ("utinyint", "utinyint"),
+        ("timestamp", "timestamp(6)"), ("timestamp(3)", "timestamp(3)"), ("timestamptz", "timestamp(6) with time zone"), ("timestamp(0) with time zone", "timestamp(0) with time zone"), ("time", "time(6)"),
+        ("interval", "interval day to second(6)"), ("interval day to second(3)", "interval day to second(3)"),
+    ] {
+        assert bound_types("SELECT CAST('1' AS $written)")? == "$want not null"
+    }
+    for (written, text) in [
+        ("intger", "type intger does not exist"), ("pg_catalog.int4", "type pg_catalog.int4 does not exist"), ("decimal", "needs a precision"), ("decimal(39, 0)", "precision 39"), ("decimal(3, 4)", "scale 4"), ("decimal(3, -1)", "scale from 0"),
+        ("varchar(10)", "varchar with a length"), ("char(3)", "char is not supported"), ("timestamp(2)", "use 0, 3, 6 or 9"), ("float(54)", "float(54)"), ("float(0)", "float(0)"), ("text(3)", "takes no size"), ("bit(3)", "bit strings"), ("time with time zone", "time with time zone"), ("interval year", "interval type"),
+    ] {
+        let message = bound_text("SELECT CAST('1' AS $written)")?
+        assert message.starts_with("`$written`: ") && message.contains(text)
+    }
+    assert bound_text("SELECT CAST(true AS date)")?.starts_with("`CAST(true AS date)`: cannot cast boolean to date")
+}
+
+test "TPC-H expressions get their types" {
+    let q1 = "SELECT sum(l_quantity), sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)), avg(l_quantity), avg(l_discount), count(*) FROM lineitem WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY"
+    assert bound_types(q1)? == "decimal(38, 2) not null; decimal(38, 6) not null; decimal(38, 6) not null; decimal(38, 6) not null; bigint not null; boolean not null"
+    let q12 = "SELECT l_shipmode, sum(CASE WHEN l_shipmode = 'MAIL' OR l_shipmode LIKE '1-%' THEN 1 ELSE 0 END) FROM orders, lineitem WHERE o_orderkey = l_orderkey AND l_shipmode IN ('MAIL', 'SHIP') GROUP BY l_shipmode"
+    assert bound_types(q12)? == "text not null; bigint not null; boolean not null; text not null"
+    let q14 = "SELECT 100.00 * sum(CASE WHEN l_shipmode LIKE 'PROMO%' THEN l_extendedprice * (1 - l_discount) ELSE 0 END) / sum(l_extendedprice * (1 - l_discount)) FROM lineitem"
+    assert bound_types(q14)? == "decimal(38, 6) not null"
+}
+
+test "long chains and deep nesting bind without recursion" {
+    let sum = std.text.repeat("x + ", 50000)
+    assert bound_items("SELECT ${sum}x FROM a", sample_catalog()?)?.len() == 1
+    let nested = "${std.text.repeat("(", 240)}x${std.text.repeat(")", 240)}"
+    assert bound_text("SELECT $nested FROM a")? == "a.x"
+    let joins = "a"
+    for i in 0u64..3000 { joins.push(" JOIN b AS b$i ON b$i.id = a.id") }
+    assert bound_text("SELECT b2999.y FROM $joins")? == "b2999.y"
+    let natural = "a"
+    for i in 0u64..1000 { natural.push(" NATURAL JOIN c AS c$i") }
+    assert bound_text("SELECT * FROM $natural")? == "a.id; c0.z; a.x"
+}
