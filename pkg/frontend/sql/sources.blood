@@ -1,0 +1,172 @@
+namespace plasma.sql
+
+// Every join holds a description of all its columns, so a long chain of joins of wide tables would
+// otherwise use memory quadratic in its length.
+priv const MAX_JOINED_COLUMNS: u64 = 2000000
+
+// What lowering carries from one part of a statement to the next.
+priv struct Lowering {
+    // Matches `Ast.tables`. Only a named table has one.
+    tables: Vec<Option<plasma.plan.Table>>,
+}
+
+// A table, join or whole FROM clause. `scope` has the names it offers, for the columns of `plan`.
+priv struct Source {
+    scope: plasma.plan.Scope,
+    plan: plasma.plan.Plan,
+}
+
+priv fn start_lowering<C: plasma.plan.Catalog>(ast: Ast, catalog: C) -> Lowering fails { BindError } {
+    let tables = Vec.with_capacity<Option<plasma.plan.Table>>(ast.tables.len())
+    for t in ast.tables {
+        let found: Option<plasma.plan.Table> = .None
+        if t.kind is .Named(name) { found = .Some(with_span(try plasma.plan.require_table(catalog, texts(name)), whole(name))?) }
+        tables.push(move found)
+    }
+    Lowering { tables }
+}
+
+priv fn from_clause(ast: Ast, from: [TableId], span: Span, mut state: Lowering) -> Source fails { BindError } {
+    if from.is_empty() {
+        let row: Vec<Vec<plasma.plan.BoundExpr>> = [[]]
+        return Source { scope: plasma.plan.Scope.empty(), plan: with_type_span(try plasma.plan.Plan.values(move row), span)? }
+    }
+    // The sides of a join come before it in the list of tables, so they are ready when it is reached.
+    let ids = tables_below(ast, from)
+    let first = ids[0].index
+    let ready = Vec.with_capacity<Option<Source>>(ids[ids.len() - 1].index - first + 1)
+    for _ in first..ids[ids.len() - 1].index + 1 { ready.push(.None) }
+    let total: u64 = 0
+    for id in ids {
+        let t = ast.table(id)
+        let source = match t.kind {
+            .Named(name) => named_source(ast, id, name, t.alias, state)?,
+            .Subquery(query) => derived_source(ast, query, t, mut state)?,
+            .Join { op, left, right } => {
+                let l = std.mem.take(mut ready[left.index - first]) ?? fail used_twice(t)
+                let r = std.mem.take(mut ready[right.index - first]) ?? fail used_twice(t)
+                let joined = joined_source(ast, t, op, right, move l, move r, mut total)?
+                if t.alias is .Some(alias) { joined.scope = renamed(move joined.scope, alias)? }
+                joined
+            },
+        }
+        ready[id.index - first] = .Some(move source)
+    }
+    let all = std.mem.take(mut ready[from[0].index - first]) ?? fail used_twice(ast.table(from[0]))
+    for id in from[1..from.len()] {
+        let t = ast.table(id)
+        let Source { scope, plan } = std.mem.take(mut ready[id.index - first]) ?? fail used_twice(t)
+        let Source { scope: scope_before, plan: plan_before } = move all
+        let both = with_span(try plasma.plan.Scope.cross(move scope_before, move scope), t.span)?
+        all = Source { scope: move both, plan: joined_plan(move plan_before, move plan, .Inner, .None, mut total, t.span)? }
+    }
+    all
+}
+
+priv fn tables_below(ast: Ast, from: [TableId]) -> Vec<TableId> {
+    let out: Vec<TableId> = []
+    let pending = from.to_vec()
+    while !pending.is_empty() {
+        let id = pending.pop() catch { NotFound => break }
+        out.push(id)
+        if ast.table(id).kind is .Join { left, right, .. } {
+            pending.push(left)
+            pending.push(right)
+        }
+    }
+    out.sort_by({ (a: TableId, b: TableId) -> Ordering => a.index.cmp(b.index) })
+    out
+}
+
+priv fn used_twice(t: TableRef) -> BindError {
+    BindError { message: "a table of the parsed query is used twice; parse the query again", span: t.span }
+}
+
+priv fn named_source(ast: Ast, id: TableId, name: [Name], alias: Option<TableAlias>, state: Lowering) -> Source fails { BindError } {
+    let .Some(table) = state.tables[id.index] else { fail used_twice(ast.table(id)) }
+    let scope = match alias {
+        .None => with_span(try plasma.plan.Scope.table(table, .None, []), whole(name))?,
+        .Some(a) => aliased(table, a)?,
+    }
+    let columns = [i for i in 0..table.columns.len()]
+    let fields = scope.fields().to_vec()
+    Source { scope: move scope, plan: with_type_span(try plasma.plan.Plan.scan(table.source, move fields, move columns), ast.table(id).span)? }
+}
+
+// The subquery cannot use the columns of the tables next to it, which is what LATERAL is for.
+priv fn derived_source(ast: Ast, query: QueryId, t: TableRef, mut state: Lowering) -> Source fails { BindError } {
+    let .Some(alias) = t.alias else { fail BindError { message: "a subquery in FROM needs a name; add one, for example AS t", span: t.span } }
+    let plan = lower_query(ast, ast.subquery(query), mut state)?
+    let columns = [plasma.plan.TableColumn { name: f.name.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable } for f in plan.schema().fields]
+    let scope = aliased(plasma.plan.Table { name: [alias.name.text.clone()], source: "", columns }, alias)?
+    Source { scope: move scope, plan: with_type_span(try plasma.plan.Plan.rename(move plan, alias.name.text, texts(alias.columns)), t.span)? }
+}
+
+priv fn aliased(table: plasma.plan.Table, alias: TableAlias) -> plasma.plan.Scope fails { BindError } {
+    plasma.plan.Scope.table(table, .Some(alias.name.text.clone()), texts(alias.columns)) catch {
+        plasma.plan.NameError { message, part } => fail BindError { message, span: alias_part(alias, part) },
+    }
+}
+
+priv fn renamed(move scope: plasma.plan.Scope, alias: TableAlias) -> plasma.plan.Scope fails { BindError } {
+    plasma.plan.Scope.alias(move scope, alias.name.text, texts(alias.columns)) catch {
+        plasma.plan.NameError { message, part } => fail BindError { message, span: alias_part(alias, part) },
+    }
+}
+
+priv fn alias_part(alias: TableAlias, part: plasma.plan.NamePart) -> Span {
+    if part is .Listed(i) && i < alias.columns.len() { alias.columns[i].span } else { alias.name.span }
+}
+
+priv fn joined_source(ast: Ast, t: TableRef, op: JoinOp, right_id: TableId, move left: Source, move right: Source, mut total: u64) -> Source fails { BindError } {
+    let kind = join_kind(op)
+    let Source { scope: left_scope, plan: left_plan } = move left
+    let Source { scope: right_scope, plan: right_plan } = move right
+    let (scope, condition) = bind_join(ast, op, move left_scope, move right_scope, kind, ast.table(right_id).span)?
+    Source { scope: move scope, plan: joined_plan(move left_plan, move right_plan, kind, move condition, mut total, t.span)? }
+}
+
+priv fn joined_plan(move left: plasma.plan.Plan, move right: plasma.plan.Plan, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, mut total: u64, span: Span) -> plasma.plan.Plan fails { BindError } {
+    total += left.schema().len() + right.schema().len()
+    if total > MAX_JOINED_COLUMNS {
+        fail BindError { message: "the joins of this query have more than $MAX_JOINED_COLUMNS columns together, counting each column in every join it goes through; join fewer or narrower tables", span }
+    }
+    with_type_span(try plasma.plan.Plan.join(move left, move right, kind, move condition), span)?
+}
+
+priv fn join_kind(op: JoinOp) -> plasma.plan.JoinKind {
+    let kind = match op {
+        .Cross => return .Inner,
+        .Natural(kind) => kind,
+        .On { kind, .. } | .Using { kind, .. } => kind,
+    }
+    match kind {
+        .Inner => .Inner,
+        .Left => .Left,
+        .Right => .Right,
+        .Full => .Full,
+    }
+}
+
+priv fn bind_join(ast: Ast, op: JoinOp, move left: plasma.plan.Scope, move right: plasma.plan.Scope, kind: plasma.plan.JoinKind, right_span: Span) -> (plasma.plan.Scope, Option<plasma.plan.BoundExpr>) fails { BindError } {
+    let columns: Vec<Name> = []
+    let alias: Option<str> = .None
+    match op {
+        .Cross => return (with_span(try plasma.plan.Scope.cross(move left, move right), right_span)?, .None),
+        .On { condition, .. } => {
+            let (scope, on) = plasma.plan.Scope.join(move left, move right, kind) { both => bind_condition(ast, condition, both, .On)? } catch {
+                plasma.plan.NameError { message, .. } => fail BindError { message, span: right_span },
+                BindError { message, span } => fail BindError { message, span },
+            }
+            return (move scope, .Some(move on))
+        },
+        .Natural(_) => columns = [Name { text: c.clone(), span: right_span } for c in plasma.plan.Scope.natural_columns(left, right)],
+        .Using { columns: listed, alias: name, .. } => {
+            columns = listed.clone()
+            if name is .Some(n) { alias = .Some(n.text.clone()) }
+        },
+    }
+    plasma.plan.Scope.join_using(move left, move right, kind, texts(columns), alias) catch {
+        plasma.plan.NameError { message, part } => fail BindError { message, span: if part is .Listed(i) { columns[i].span } else { right_span } },
+    }
+}

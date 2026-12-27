@@ -20,4 +20,5 @@ joins
 lexical-structure
 select
 string-functions
+subqueries
 ```
