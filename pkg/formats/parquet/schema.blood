@@ -1,0 +1,227 @@
+namespace plasma.formats.parquet
+
+@derive(Copy, Eq, Show)
+pub enum PhysicalType { Boolean, Int32, Int64, Int96, Float, Double, ByteArray, FixedLenByteArray }
+
+/// The meaning of a column on top of its physical type. An annotation that the format does not
+/// allow on the physical type, or that Plasma does not know, is left out.
+@derive(Copy, Eq, Show)
+pub enum LogicalType {
+    String,
+    Enum,
+    Json,
+    Bson,
+    Uuid,
+    Null,
+    Float16,
+    Date,
+    Integer { bits: u8, signed: bool },
+    Decimal { precision: i32, scale: i32 },
+    Time { unit: plasma.columnar.TimeUnit },
+    Timestamp { unit: plasma.columnar.TimeUnit, utc: bool },
+    UnknownTimeUnit,
+}
+
+@derive(Copy)
+priv enum Annotation {
+    Absent,
+    Unknown,
+    Known { logical: LogicalType },
+}
+
+priv fn type_name(t: PhysicalType) -> str {
+    match t {
+        .Boolean => "BOOLEAN",
+        .Int32 => "INT32",
+        .Int64 => "INT64",
+        .Int96 => "INT96",
+        .Float => "FLOAT",
+        .Double => "DOUBLE",
+        .ByteArray => "BYTE_ARRAY",
+        .FixedLenByteArray => "FIXED_LEN_BYTE_ARRAY",
+    }
+}
+
+priv fn physical_type(code: i32) -> Option<PhysicalType> {
+    match code {
+        0 => .Some(.Boolean),
+        1 => .Some(.Int32),
+        2 => .Some(.Int64),
+        3 => .Some(.Int96),
+        4 => .Some(.Float),
+        5 => .Some(.Double),
+        6 => .Some(.ByteArray),
+        7 => .Some(.FixedLenByteArray),
+        _ => .None,
+    }
+}
+
+priv fn read_annotation(mut r: thrift.Reader) -> Annotation fails { thrift.Error } {
+    let field = r.begin_union()?
+    let known: Option<LogicalType> = match field.id {
+        1 => .Some(.String),
+        4 => .Some(.Enum),
+        5 => .Some(read_decimal(mut r)?),
+        6 => .Some(.Date),
+        7 => .Some(read_time(mut r, false)?),
+        8 => .Some(read_time(mut r, true)?),
+        10 => read_integer(mut r)?,
+        11 => .Some(.Null),
+        12 => .Some(.Json),
+        13 => .Some(.Bson),
+        14 => .Some(.Uuid),
+        15 => .Some(.Float16),
+        _ => .None,
+    }
+    r.end_union()?
+    if known is .Some(logical) { .Known { logical } } else { .Unknown }
+}
+
+priv fn read_decimal(mut r: thrift.Reader) -> LogicalType fails { thrift.Error } {
+    let scale: i32 = 0
+    let precision: i32 = 0
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => scale = r.read_i32()?,
+            2 => precision = r.read_i32()?,
+            _ => {},
+        }
+    }
+    .Decimal { precision, scale }
+}
+
+priv fn read_time(mut r: thrift.Reader, date: bool) -> LogicalType fails { thrift.Error } {
+    let utc = false
+    let unit: Option<plasma.columnar.TimeUnit> = .None
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => utc = r.read_bool()?,
+            2 => {
+                let id = r.begin_union()?.id
+                r.end_union()?
+                unit = match id {
+                    1 => .Some(.Millisecond),
+                    2 => .Some(.Microsecond),
+                    3 => .Some(.Nanosecond),
+                    _ => .None,
+                }
+            },
+            _ => {},
+        }
+    }
+    let .Some(known) = unit else { return .UnknownTimeUnit }
+    if date { .Timestamp { unit: known, utc } } else { .Time { unit: known } }
+}
+
+priv fn read_integer(mut r: thrift.Reader) -> Option<LogicalType> fails { thrift.Error } {
+    let bits: i8 = 0
+    let signed = false
+    r.begin_struct()?
+    while r.next_field()? is .Some(field) {
+        match field.id {
+            1 => bits = r.read_i8()?,
+            2 => signed = r.read_bool()?,
+            _ => {},
+        }
+    }
+    match bits {
+        8 | 16 | 32 | 64 => .Some(.Integer { bits: bits.to_u8(), signed }),
+        _ => .None,
+    }
+}
+
+priv fn converted_type(e: SchemaElement) -> Option<LogicalType> {
+    let code = e.converted ?? return .None
+    match code {
+        0 => .Some(.String),
+        4 => .Some(.Enum),
+        5 => .Some(.Decimal { precision: e.precision ?? 0, scale: e.scale }),
+        6 => .Some(.Date),
+        7 => .Some(.Time { unit: .Millisecond }),
+        8 => .Some(.Time { unit: .Microsecond }),
+        9 => .Some(.Timestamp { unit: .Millisecond, utc: true }),
+        10 => .Some(.Timestamp { unit: .Microsecond, utc: true }),
+        11 => .Some(.Integer { bits: 8, signed: false }),
+        12 => .Some(.Integer { bits: 16, signed: false }),
+        13 => .Some(.Integer { bits: 32, signed: false }),
+        14 => .Some(.Integer { bits: 64, signed: false }),
+        15 => .Some(.Integer { bits: 8, signed: true }),
+        16 => .Some(.Integer { bits: 16, signed: true }),
+        17 => .Some(.Integer { bits: 32, signed: true }),
+        18 => .Some(.Integer { bits: 64, signed: true }),
+        19 => .Some(.Json),
+        20 => .Some(.Bson),
+        _ => .None,
+    }
+}
+
+priv fn logical_type(e: SchemaElement, physical: PhysicalType, width: u64) -> Option<LogicalType> fails { Error } {
+    let given: Option<LogicalType> = match e.annotation {
+        .Known(logical) => .Some(logical),
+        .Absent | .Unknown => converted_type(e),
+    }
+    let logical = given ?? return .None
+    if !allowed(logical, physical, width) { return .None }
+    if logical is .Decimal { precision, scale } {
+        if precision < 1 || scale < 0 || scale > precision {
+            fail malformed("the column `${e.name}` is a decimal with precision $precision and scale $scale; precision must be at least 1 and scale between 0 and the precision")
+        }
+    }
+    .Some(logical)
+}
+
+priv fn allowed(logical: LogicalType, physical: PhysicalType, width: u64) -> bool {
+    match logical {
+        .String | .Enum | .Json | .Bson => physical is .ByteArray,
+        .Uuid => physical is .FixedLenByteArray && width == 16,
+        .Float16 => physical is .FixedLenByteArray && width == 2,
+        .Null | .UnknownTimeUnit => true,
+        .Date => physical is .Int32,
+        .Integer { bits, .. } => if bits == 64 { physical is .Int64 } else { physical is .Int32 },
+        .Decimal { .. } => physical is .Int32 | .Int64 | .ByteArray | .FixedLenByteArray,
+        .Time { unit } => if unit is .Millisecond { physical is .Int32 } else { physical is .Int64 },
+        .Timestamp { .. } => physical is .Int64 || physical is .FixedLenByteArray && width == 12,
+    }
+}
+
+priv const MAX_DECIMAL128_PRECISION: i32 = 38
+
+/// The Arrow type that `leaf` is read as. `unit` overrides the unit of 96-bit timestamps.
+priv fn arrow_type(name: str, leaf: Leaf, unit: Option<plasma.columnar.TimeUnit>) -> plasma.columnar.DataType fails { Error } {
+    let plain: plasma.columnar.DataType = match leaf.physical {
+        .Boolean => .Boolean,
+        .Int32 => .Int32,
+        .Int64 => .Int64,
+        .Int96 => .Timestamp { unit: unit ?? .Nanosecond, timezone: .None },
+        .Float => .Float32,
+        .Double => .Float64,
+        .ByteArray | .FixedLenByteArray => .Binary,
+    }
+    let logical = leaf.logical ?? return plain
+    match logical {
+        .String | .Enum | .Json => .Utf8,
+        .Bson | .Uuid | .Null => plain,
+        .Float16 => .Float32,
+        .Date => .Date32,
+        .Integer { bits, signed } => match bits {
+            8 => if signed { .Int8 } else { .UInt8 },
+            16 => if signed { .Int16 } else { .UInt16 },
+            32 => if signed { .Int32 } else { .UInt32 },
+            _ => if signed { .Int64 } else { .UInt64 },
+        },
+        .Decimal { precision, scale } => {
+            if precision > MAX_DECIMAL128_PRECISION {
+                fail unsupported("the column `$name` is a decimal with precision $precision; Plasma supports up to $MAX_DECIMAL128_PRECISION digits, so select the other columns")
+            }
+            .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }
+        },
+        .Time { unit: u } => if u is .Millisecond { .Time32 { unit: u } } else { .Time64 { unit: u } },
+        .Timestamp { unit: u, utc } => {
+            let timezone: Option<str> = if utc { .Some("UTC") } else { .None }
+            .Timestamp { unit: if leaf.physical is .Int64 { u } else { unit ?? u }, timezone: move timezone }
+        },
+        .UnknownTimeUnit => fail unsupported("the column `$name` has a time unit that Plasma does not know; select the other columns"),
+    }
+}
