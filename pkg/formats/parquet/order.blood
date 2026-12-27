@@ -1,0 +1,237 @@
+namespace plasma.formats.parquet
+
+/// How the values of a column compare. This is the order the format defines for its type.
+@derive(Copy)
+priv enum Order {
+    Signed,
+    Unsigned,
+    Float,
+    Double,
+    /// Unsigned bytes, first to last.
+    Bytes,
+    /// Big-endian two's complement integers of one length.
+    SignedBytes,
+}
+
+/// What the statistics of a column chunk need. Fixed-size values are kept as 64-bit words.
+priv struct Bounds {
+    nulls: u64 = 0,
+    nans: u64 = 0,
+    seen: bool = false,
+    low: u64 = 0,
+    high: u64 = 0,
+    low_bytes: Vec<u8> = [],
+    high_bytes: Vec<u8> = [],
+}
+
+priv struct ColumnStatistics {
+    nulls: u64,
+    nans: Option<u64>,
+    range: Option<Range>,
+}
+
+priv struct Range {
+    low: Vec<u8>,
+    high: Vec<u8>,
+    low_exact: bool,
+    high_exact: bool,
+}
+
+priv fn observe_words(mut b: Bounds, order: Order, words: [u64]) {
+    if words.len() == 0 { return }
+    match order {
+        .Signed => {
+            let low = if b.seen { b.low.to_i64() } else { std.i64.MAX }
+            let high = if b.seen { b.high.to_i64() } else { std.i64.MIN }
+            for w in words {
+                low = std.num.min(low, w.to_i64())
+                high = std.num.max(high, w.to_i64())
+            }
+            b.low = low.to_u64()
+            b.high = high.to_u64()
+            b.seen = true
+        },
+        .Unsigned => {
+            let low = if b.seen { b.low } else { std.u64.MAX }
+            let high = if b.seen { b.high } else { 0 }
+            for w in words {
+                low = std.num.min(low, w)
+                high = std.num.max(high, w)
+            }
+            b.low = low
+            b.high = high
+            b.seen = true
+        },
+        .Float => {
+            for w in words {
+                observe_float(mut b, std.f32.from_bits(w.to_u32()).to_f64())
+            }
+        },
+        .Double => {
+            for w in words {
+                observe_float(mut b, std.f64.from_bits(w))
+            }
+        },
+        .Bytes | .SignedBytes => {},
+    }
+}
+
+@inline
+priv fn observe_float(mut b: Bounds, x: f64) {
+    if x != x {
+        b.nans += 1
+        return
+    }
+    if !b.seen {
+        b.low = x.to_bits()
+        b.high = b.low
+        b.seen = true
+        return
+    }
+    if x < std.f64.from_bits(b.low) { b.low = x.to_bits() }
+    if x > std.f64.from_bits(b.high) { b.high = x.to_bits() }
+}
+
+priv fn observe_bytes(mut b: Bounds, order: Order, value: [u8]) {
+    if !b.seen {
+        b.low_bytes.clear()
+        b.low_bytes.push_bytes(value)
+        b.high_bytes.clear()
+        b.high_bytes.push_bytes(value)
+        b.seen = true
+        return
+    }
+    if comes_before(order, value, b.low_bytes) {
+        b.low_bytes.clear()
+        b.low_bytes.push_bytes(value)
+    } else if comes_before(order, b.high_bytes, value) {
+        b.high_bytes.clear()
+        b.high_bytes.push_bytes(value)
+    }
+}
+
+priv fn comes_before(order: Order, a: [u8], b: [u8]) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    if order is .SignedBytes && n > 0 && a[0] != b[0] { return a[0] ^ 128 < b[0] ^ 128 }
+    let i: u64 = 0
+    while i + 8 <= n {
+        let x = std.bytes.load_u64_be(a, i)
+        let y = std.bytes.load_u64_be(b, i)
+        if x != y { return x < y }
+        i += 8
+    }
+    while i < n {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+/// Turns the bounds into statistics, with strings longer than `max_bytes` shortened.
+priv fn summarize(b: Bounds, leaf: Leaf, order: Order, max_bytes: u64) -> ColumnStatistics {
+    let nans: Option<u64> = if order is .Float | .Double { .Some(b.nans) } else { .None }
+    let range: Option<Range> = if !b.seen {
+        .None
+    } else {
+        match order {
+            .Signed | .Unsigned => .Some(exact(plain_word(leaf, b.low), plain_word(leaf, b.high))),
+            .Float | .Double => .Some(float_range(leaf, std.f64.from_bits(b.low), std.f64.from_bits(b.high))),
+            .SignedBytes => .Some(exact(b.low_bytes.clone(), b.high_bytes.clone())),
+            .Bytes => string_range(b.low_bytes, b.high_bytes, leaf.logical == .Some(.String), max_bytes),
+        }
+    }
+    ColumnStatistics { nulls: b.nulls, nans, range }
+}
+
+priv fn exact(move low: Vec<u8>, move high: Vec<u8>) -> Range {
+    Range { low, high, low_exact: true, high_exact: true }
+}
+
+priv fn plain_word(leaf: Leaf, word: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match leaf.physical {
+        .Boolean => out.push(word.to_u8()),
+        .Int32 | .Float => out.push_u32_le(word.to_u32()),
+        _ => out.push_u64_le(word),
+    }
+    out
+}
+
+/// -0.0 and +0.0 are equal, so a zero bound is written as the one that covers both. The column may
+/// not hold that zero, so the bound is not marked as exact.
+priv fn float_range(leaf: Leaf, low: f64, high: f64) -> Range {
+    let from = if low == 0.0 { -0.0 } else { low }
+    let to = if high == 0.0 { 0.0 } else { high }
+    Range { low: plain_float(leaf, from), high: plain_float(leaf, to), low_exact: low != 0.0, high_exact: high != 0.0 }
+}
+
+priv fn plain_float(leaf: Leaf, x: f64) -> Vec<u8> {
+    plain_word(leaf, if leaf.physical is .Float { x.to_f32().to_bits().to_u64() } else { x.to_bits() })
+}
+
+priv fn string_range(low: [u8], high: [u8], text: bool, max_bytes: u64) -> Option<Range> {
+    let below = shorten(low, text, max_bytes).to_vec()
+    let above = shorten(high, text, max_bytes).to_vec()
+    let low_exact = below.len() == low.len()
+    let high_exact = above.len() == high.len()
+    if !high_exact {
+        let raised = if text { raise_text(mut above) } else { raise_bytes(mut above) }
+        if !raised { return .None }
+    }
+    .Some(Range { low: below, high: above, low_exact, high_exact })
+}
+
+priv fn shorten(value: [u8], text: bool, max_bytes: u64) -> [u8] {
+    if value.len() <= max_bytes { return value }
+    let end = max_bytes
+    while text && end > 0 && is_continuation(value[end]) {
+        end -= 1
+    }
+    value[..end]
+}
+
+@inline
+priv fn is_continuation(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
+}
+
+/// Changes a prefix into something above every string that starts with it, if there is such a thing.
+priv fn raise_bytes(mut v: Vec<u8>) -> bool {
+    while v.len() > 0 {
+        let last = v.len() - 1
+        if v[last] < 255 {
+            v[last] += 1
+            return true
+        }
+        v.truncate(last)
+    }
+    false
+}
+
+/// Like `raise_bytes`, and the result is still UTF-8. UTF-8 sorts in the order of its code points.
+priv fn raise_text(mut v: Vec<u8>) -> bool {
+    while v.len() > 0 {
+        let start = v.len() - 1
+        while start > 0 && is_continuation(v[start]) {
+            start -= 1
+        }
+        let code = code_point(v.view_of()[start..])
+        v.truncate(start)
+        if code < 0x10ffff {
+            let next: u32 = if code == 0xd7ff { 0xe000 } else { code + 1 }
+            let _ = v.push_scalar(next)
+            return true
+        }
+    }
+    false
+}
+
+priv fn code_point(bytes: [u8]) -> u32 {
+    let first = bytes[0].to_u32()
+    if first < 128 { return first }
+    let code = first & (0x7fu32 >> bytes.len().to_u32())
+    for i in 1..bytes.len() {
+        code = code << 6 | (bytes[i] & 63).to_u32()
+    }
+    code
+}

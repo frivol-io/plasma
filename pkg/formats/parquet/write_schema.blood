@@ -1,0 +1,236 @@
+namespace plasma.formats.parquet
+
+/// What to do to the integers of a type whose unit Parquet does not have.
+@derive(Copy)
+priv enum Adjust {
+    None,
+    SecondsToMillis,
+    MillisToDays,
+}
+
+/// How a column is stored.
+@derive(Copy)
+priv struct Layout {
+    leaf: Leaf,
+    order: Order,
+    adjust: Adjust = .None,
+}
+
+priv const MAX_INT32_DECIMAL: u64 = 9
+priv const MAX_INT64_DECIMAL: u64 = 18
+
+priv fn layout_of(field: plasma.columnar.Field) -> Layout fails { Error } {
+    let optional = field.nullable
+    match field.data_type {
+        .Boolean => plain_layout(.Boolean, optional, .Unsigned),
+        .Int8 => integer(8, true, optional),
+        .Int16 => integer(16, true, optional),
+        .Int32 => plain_layout(.Int32, optional, .Signed),
+        .Int64 => plain_layout(.Int64, optional, .Signed),
+        .UInt8 => integer(8, false, optional),
+        .UInt16 => integer(16, false, optional),
+        .UInt32 => integer(32, false, optional),
+        .UInt64 => integer(64, false, optional),
+        .Float32 => plain_layout(.Float, optional, .Float),
+        .Float64 => plain_layout(.Double, optional, .Double),
+        .Date32 => signed(.Int32, .Date, optional, .None),
+        .Date64 => signed(.Int32, .Date, optional, .MillisToDays),
+        .Time32 { unit } => match unit {
+            .Second => signed(.Int32, .Time { unit: .Millisecond }, optional, .SecondsToMillis),
+            .Millisecond => signed(.Int32, .Time { unit }, optional, .None),
+            .Microsecond | .Nanosecond => fail cannot_write(field, "a 32-bit time holds seconds or milliseconds"),
+        },
+        .Time64 { unit } => match unit {
+            .Microsecond | .Nanosecond => signed(.Int64, .Time { unit }, optional, .None),
+            .Second | .Millisecond => fail cannot_write(field, "a 64-bit time holds microseconds or nanoseconds"),
+        },
+        .Timestamp { unit, timezone } => {
+            let utc = timezone.is_some()
+            match unit {
+                .Second => signed(.Int64, .Timestamp { unit: .Millisecond, utc }, optional, .SecondsToMillis),
+                _ => signed(.Int64, .Timestamp { unit, utc }, optional, .None),
+            }
+        },
+        .Duration { .. } => fail cannot_write(field, "Parquet has no type for durations; cast the column to Int64"),
+        .Decimal128 { precision, scale } => {
+            let digits = precision.to_u64()
+            if digits < 1 || digits > MAX_DECIMAL128_PRECISION.to_u64() || scale < 0 || scale.to_u64() > digits {
+                fail cannot_write(field, "Parquet needs a precision from 1 to 38 and a scale from 0 to the precision")
+            }
+            let logical: LogicalType = .Decimal { precision: precision.to_i32(), scale: scale.to_i32() }
+            if digits <= MAX_INT32_DECIMAL { return signed(.Int32, logical, optional, .None) }
+            if digits <= MAX_INT64_DECIMAL { return signed(.Int64, logical, optional, .None) }
+            Layout { leaf: Leaf { physical: .FixedLenByteArray, width: decimal_width(digits), logical: .Some(logical), optional }, order: .SignedBytes }
+        },
+        .Utf8 | .LargeUtf8 | .Utf8View => Layout { leaf: Leaf { physical: .ByteArray, width: 0, logical: .Some(.String), optional }, order: .Bytes },
+        .Binary | .LargeBinary | .BinaryView => plain_layout(.ByteArray, optional, .Bytes),
+    }
+}
+
+priv fn cannot_write(field: plasma.columnar.Field, reason: str) -> Error {
+    unsupported("the column `${field.name}` of type ${field.data_type} cannot be written: $reason")
+}
+
+priv fn plain_layout(physical: PhysicalType, optional: bool, order: Order) -> Layout {
+    Layout { leaf: Leaf { physical, width: 0, logical: .None, optional }, order }
+}
+
+priv fn signed(physical: PhysicalType, logical: LogicalType, optional: bool, adjust: Adjust) -> Layout {
+    Layout { leaf: Leaf { physical, width: 0, logical: .Some(logical), optional }, order: .Signed, adjust }
+}
+
+priv fn integer(bits: u8, signed: bool, optional: bool) -> Layout {
+    let physical: PhysicalType = if bits == 64 { .Int64 } else { .Int32 }
+    let order: Order = if signed { .Signed } else { .Unsigned }
+    Layout { leaf: Leaf { physical, width: 0, logical: .Some(.Integer { bits, signed }), optional }, order }
+}
+
+/// 10 to the power `digits` as the high and low half of 128 bits.
+priv fn power_of_ten(digits: u64) -> (u64, u64) requires digits <= 38 {
+    let hi: u64 = 0
+    let lo: u64 = 1
+    for _ in 0..digits {
+        let low = (lo & 0xffffffff) * 10
+        let high = (lo >> 32) * 10 + (low >> 32)
+        hi = hi * 10 + (high >> 32)
+        lo = high << 32 | low & 0xffffffff
+    }
+    (hi, lo)
+}
+
+/// The fewest bytes that hold every decimal of `digits` digits and its sign.
+priv fn decimal_width(digits: u64) -> u64 requires digits <= 38 {
+    let (hi, lo) = power_of_ten(digits)
+    let bits = if hi > 0 { 128 - hi.leading_zeros() } else { 64 - lo.leading_zeros() }
+    bits / 8 + 1
+}
+
+priv const FIELD_ID: str = "PARQUET:field_id"
+
+priv fn field_id(field: plasma.columnar.Field) -> Option<i32> fails { Error } {
+    for (key, value) in field.metadata {
+        if key != FIELD_ID { continue }
+        let id = std.num.parse_i64(value) catch { std.Malformed { .. } | std.Overflow { .. } => std.i64.MAX }
+        if id < std.i32.MIN.to_i64() || id > std.i32.MAX.to_i64() {
+            fail invalid_request("the column `${field.name}` has the field ID `$value`; it must be a 32-bit integer")
+        }
+        return .Some(id.to_i32())
+    }
+    .None
+}
+
+priv fn physical_code(t: PhysicalType) -> i32 {
+    match t {
+        .Boolean => 0,
+        .Int32 => 1,
+        .Int64 => 2,
+        .Int96 => 3,
+        .Float => 4,
+        .Double => 5,
+        .ByteArray => 6,
+        .FixedLenByteArray => 7,
+    }
+}
+
+priv fn write_column_schema(mut w: thrift.Writer, field: plasma.columnar.Field, id: Option<i32>, leaf: Leaf) fails { thrift.Error } {
+    w.begin_struct()?
+    w.field(1)?
+    w.write_i32(physical_code(leaf.physical))?
+    if leaf.physical is .FixedLenByteArray {
+        w.field(2)?
+        w.write_i32(leaf.width.to_i32())?
+    }
+    w.field(3)?
+    w.write_i32(if leaf.optional { OPTIONAL } else { REQUIRED })?
+    w.field(4)?
+    w.write_string(field.name)?
+    if leaf.logical is .Some(logical) {
+        if converted_code(logical) is .Some(code) {
+            w.field(6)?
+            w.write_i32(code)?
+        }
+        if logical is .Decimal { precision, scale } {
+            w.field(7)?
+            w.write_i32(scale)?
+            w.field(8)?
+            w.write_i32(precision)?
+        }
+    }
+    if id is .Some(x) {
+        w.field(9)?
+        w.write_i32(x)?
+    }
+    if leaf.logical is .Some(logical) {
+        w.field(10)?
+        write_logical_type(mut w, logical)?
+    }
+    w.end_struct()?
+}
+
+/// The older annotation for readers that do not know the logical type. It cannot say that a time is
+/// not in UTC, so local times do not get one.
+priv fn converted_code(logical: LogicalType) -> Option<i32> {
+    match logical {
+        .String => .Some(0),
+        .Decimal { .. } => .Some(5),
+        .Date => .Some(6),
+        .Timestamp { unit, utc } => match unit {
+            .Millisecond if utc => .Some(9),
+            .Microsecond if utc => .Some(10),
+            _ => .None,
+        },
+        .Integer { bits, signed } => {
+            let step: i32 = match bits { 8 => 0, 16 => 1, 32 => 2, _ => 3 }
+            .Some(if signed { 15 + step } else { 11 + step })
+        },
+        _ => .None,
+    }
+}
+
+/// Writes the types that `layout_of` uses.
+priv fn write_logical_type(mut w: thrift.Writer, logical: LogicalType) fails { thrift.Error } {
+    let code: i16 = match logical {
+        .String => 1,
+        .Decimal { .. } => 5,
+        .Date => 6,
+        .Time { .. } => 7,
+        .Timestamp { .. } => 8,
+        .Integer { .. } => 10,
+        _ => 0,
+    }
+    w.begin_struct()?
+    if code > 0 {
+        w.field(code)?
+        w.begin_struct()?
+        match logical {
+            .Decimal { precision, scale } => {
+                w.field(1)?
+                w.write_i32(scale)?
+                w.field(2)?
+                w.write_i32(precision)?
+            },
+            .Time { unit } => write_time(mut w, false, unit)?,
+            .Timestamp { unit, utc } => write_time(mut w, utc, unit)?,
+            .Integer { bits, signed } => {
+                w.field(1)?
+                w.write_i8(bits.to_i8())?
+                w.field(2)?
+                w.write_bool(signed)?
+            },
+            _ => {},
+        }
+        w.end_struct()?
+    }
+    w.end_struct()?
+}
+
+priv fn write_time(mut w: thrift.Writer, utc: bool, unit: plasma.columnar.TimeUnit) fails { thrift.Error } {
+    w.field(1)?
+    w.write_bool(utc)?
+    w.field(2)?
+    w.begin_struct()?
+    w.field(match unit { .Second | .Millisecond => 1, .Microsecond => 2, .Nanosecond => 3 })?
+    w.begin_struct()?
+    w.end_struct()?
+    w.end_struct()?
+}
