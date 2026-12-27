@@ -1,0 +1,50 @@
+# Functions
+
+:::{note}
+Status: Plasma checks calls to these functions and works out their types, but cannot run SQL yet.
+:::
+
+Arguments are converted if an [implicit cast](data-types.md#casts) exists. A function that is not listed
+here gives an error.
+
+## Aggregate functions
+
+| Function | Input | Result | Null if |
+|---|---|---|---|
+| `count(*)` | | `bigint` | never |
+| `count(x)` | any type | `bigint` | never |
+| `sum(x)` | signed integers | `bigint` | every input is null |
+| | unsigned integers | `ubigint` | |
+| | `real`, `double precision` | `double precision` | |
+| | `decimal(p, s)` | `decimal(38, s)` | |
+| `avg(x)` | integers, `real`, `double precision` | `double precision` | every input is null |
+| | `decimal(p, s)` | the type of `sum(x) / count(x)`: `decimal(38, max(s, 6))` | |
+| `min(x)`, `max(x)` | any type but `boolean` | the type of `x` | every input is null |
+
+They skip nulls. Over no rows, `count` is 0 and the others are null. `DISTINCT` uses each value once, and
+`FILTER (WHERE condition)` uses only the rows that meet the condition.
+
+Aggregates cannot be nested, and can only be used in `SELECT`, `HAVING` and `ORDER BY`.
+
+## Other functions
+
+| Function | Result | Null if |
+|---|---|---|
+| `coalesce(x, ...)` | the first value that is not null | every input is null |
+| `greatest(x, ...)`, `least(x, ...)` | the largest or smallest value; nulls are skipped | every input is null |
+| `length(text)` | the number of characters, as `integer` | the input is null |
+| `lower(text)`, `upper(text)` | the text in lower or upper case | the input is null |
+| `substring(text, start [, length])` | the characters from position `start`, counting from 1 | any input is null |
+| `trim(text)` | the text without spaces at both ends | the input is null |
+
+`coalesce`, `greatest` and `least` return the [common type](data-types.md#common-type) of their
+arguments. `start` and `length` are `integer`.
+
+## Differences from PostgreSQL
+
+- `sum(bigint)` is `bigint`, and a sum that does not fit is an error. PostgreSQL returns `numeric`.
+- `avg` of integers is `double precision`. PostgreSQL returns `numeric`.
+- `sum(real)` is `double precision`. PostgreSQL returns `real`.
+- `sum` and `avg` do not take intervals or times yet.
+- `min` and `max` also take `bytea`, which PostgreSQL 16 refuses.
+- `length` does not take `bytea`, and `substring` does not take regular expressions.
