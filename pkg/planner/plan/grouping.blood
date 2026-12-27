@@ -1,0 +1,202 @@
+namespace plasma.plan
+
+/// Distinct expressions, each with a position.
+pub struct ExprSet {
+    priv exprs: Vec<BoundExpr>,
+    priv by_hash: std.BTreeMap<u64, Vec<u64>>,
+}
+
+pub fn ExprSet.new() -> ExprSet {
+    ExprSet { exprs: [], by_hash: std.BTreeMap.new() }
+}
+
+pub fn ExprSet.len(s: ExprSet) -> u64 {
+    s.exprs.len()
+}
+
+pub fn ExprSet.find(s: ExprSet, e: BoundExpr) -> Option<u64> {
+    find_hashed(s, e, hash_nodes(preorder(e))[0].0)
+}
+
+/// The position of `e`, which is added if it is new.
+pub fn ExprSet.add(mut s: ExprSet, e: BoundExpr) -> u64 {
+    add_hashed(mut s, e, hash_nodes(preorder(e))[0].0)
+}
+
+priv fn find_hashed(s: ExprSet, e: BoundExpr, hash: u64) -> Option<u64> {
+    let .Some(ids) = s.by_hash.get_view(hash) else { return .None }
+    for i in ids {
+        if s.exprs[i] == e { return .Some(i) }
+    }
+    .None
+}
+
+priv fn add_hashed(mut s: ExprSet, e: BoundExpr, hash: u64) -> u64 {
+    if find_hashed(s, e, hash) is .Some(i) { return i }
+    let ids = s.by_hash.get_cloned(hash) ?? []
+    let id = s.exprs.len()
+    ids.push(id)
+    s.by_hash.insert(hash, move ids)
+    s.exprs.push(e.clone())
+    id
+}
+
+/// Splits expressions into an `Aggregate` node and what to compute above it. Add the groups, then
+/// `collect` every expression that is evaluated for each group, and finish with `Grouping.plan` and
+/// `GroupedExpr.above`. An aggregate that is used twice is computed once.
+pub struct Grouping {
+    priv groups: ExprSet,
+    priv aggregates: ExprSet,
+}
+
+/// A column that has no single value in a group. `occurrence` counts the references to it before this one
+/// in the expression.
+pub struct UngroupedColumn {
+    pub column: BoundColumn,
+    pub occurrence: u64,
+}
+
+@derive(Copy)
+priv enum GroupedPart {
+    Group(u64),
+    Aggregate(u64),
+}
+
+@derive(Copy)
+priv struct GroupedNode {
+    visit: u64,
+    part: GroupedPart,
+}
+
+/// An expression whose groups and aggregates are found but not replaced yet.
+pub struct GroupedExpr {
+    priv expr: BoundExpr,
+    priv parts: Vec<GroupedNode>,
+}
+
+pub fn Grouping.new() -> Grouping {
+    Grouping { groups: ExprSet.new(), aggregates: ExprSet.new() }
+}
+
+pub fn Grouping.group_by(mut g: Grouping, e: BoundExpr) {
+    let _ = g.groups.add(e)
+}
+
+/// Finds the groups and aggregates in `e`. The largest part that is a group counts, so with
+/// `GROUP BY a + 1` the expression `(a + 1) * 2` is fine although `a` is not a group.
+pub fn Grouping.collect(mut g: Grouping, move e: BoundExpr) -> GroupedExpr fails { UngroupedColumn } {
+    let parts: Vec<GroupedNode> = []
+    {
+        let nodes = preorder(e)
+        let hashes = hash_nodes(nodes)
+        let i: u64 = 0
+        while i < nodes.len() {
+            let (node, depth) = nodes[i]
+            let found: Option<GroupedPart> = .None
+            if find_hashed(g.groups, node, hashes[i].0) is .Some(id) {
+                found = .Some(.Group(id))
+            } else if node.op is .Aggregate { .. } {
+                found = .Some(.Aggregate(add_hashed(mut g.aggregates, node, hashes[i].0)))
+            } else if node.op is .Column(c) {
+                fail UngroupedColumn { column: c.clone(), occurrence: references(nodes[0..i], c.index) }
+            }
+            let size = hashes[i].1
+            if found is .Some(part) {
+                parts.push(GroupedNode { visit: i + size - 1 - depth, part })
+                i += size
+            } else {
+                i += 1
+            }
+        }
+    }
+    GroupedExpr { expr: e, parts }
+}
+
+/// The input that all collected expressions are computed from: a row per group with the groups, then the
+/// aggregates.
+pub fn Grouping.plan(g: Grouping, move input: Plan) -> Plan fails { plasma.types.TypeError } {
+    let aggregates = g.aggregates.exprs.clone()
+    if aggregates.is_empty() && g.groups.exprs.is_empty() {
+        aggregates.push(BoundExpr.aggregate(BoundFunction { name: "count", returns: .BigInt, nulls: .Never }, [], false, .None)?)
+    }
+    Plan.aggregate(move input, g.groups.exprs.clone(), move aggregates)?
+}
+
+/// The expression over the columns of `Grouping.plan`.
+pub fn GroupedExpr.above(move e: GroupedExpr, g: Grouping, grouped: Schema) -> BoundExpr fails { plasma.types.TypeError } {
+    let GroupedExpr { expr, parts } = move e
+    let visit: u64 = 0
+    let next: u64 = 0
+    rewrite(move expr) { move node =>
+        let at = visit
+        visit += 1
+        if next < parts.len() && parts[next].visit == at {
+            let index = match parts[next].part {
+                .Group(i) => i,
+                .Aggregate(i) => g.groups.exprs.len() + i,
+            }
+            next += 1
+            grouped.column(index)?
+        } else {
+            move node
+        }
+    }?
+}
+
+priv fn references(nodes: [(view BoundExpr, u64)], index: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..nodes.len() {
+        if nodes[i].0.op is .Column(c) && c.index == index { count += 1 }
+    }
+    count
+}
+
+// Every node with its depth, parents before their arguments.
+priv fn preorder(root: BoundExpr) -> Vec<(view BoundExpr, u64)> {
+    let out: Vec<(view BoundExpr, u64)> = []
+    let stack: Vec<(view BoundExpr, u64)> = [(root, 0)]
+    while !stack.is_empty() {
+        let (e, depth) = stack.pop() catch { NotFound => break }
+        out.push((e, depth))
+        for i in 0..e.args.len() { stack.push((e.args[e.args.len() - 1 - i], depth + 1)) }
+    }
+    out
+}
+
+// A hash of the tree below each node, and how many nodes it has.
+priv fn hash_nodes(nodes: [(view BoundExpr, u64)]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.filled(nodes.len(), (0, 0))
+    for back in 0..nodes.len() {
+        let i = nodes.len() - 1 - back
+        let e = nodes[i].0
+        let hash = hash_op(e.op)
+        let size: u64 = 1
+        for _ in e.args {
+            let (h, n) = out[i + size]
+            hash = std.hash.wymix(hash ^ 0x9e3779b97f4a7c15, h ^ 0xe7037ed1a0b428db)
+            size += n
+        }
+        out[i] = (hash, size)
+    }
+    out
+}
+
+priv fn hash_op(op: Op<BoundColumn, BoundFunction>) -> u64 {
+    let text = match op {
+        .Column(c) => "column ${c.index}",
+        .Literal(l) => "literal ${l.to_sql()} ${l.data_type.name()}",
+        .Not => "not",
+        .Negate => "negate",
+        .Binary(b) => binary_text(b),
+        .IsNull { negated } => "is null $negated",
+        .Between { negated } => "between $negated",
+        .InList { negated } => "in $negated",
+        .Like { negated, has_escape } => "like $negated $has_escape",
+        .Cast { target, or_null } => "cast ${target.name()} $or_null",
+        .Case { has_operand, has_else } => "case $has_operand $has_else",
+        .Function(f) => "function ${f.name}",
+        .Aggregate { function, distinct, has_filter } => "aggregate ${function.name} $distinct $has_filter",
+        .Alias(name) => "alias $name",
+    }
+    std.hash.wyhash(text, 0)
+}
