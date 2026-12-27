@@ -2,7 +2,8 @@
 
 :::{note}
 Status: Plasma cannot run SQL yet. The type rules on this page are implemented and tested in
-`pkg/core/types`; casts between types and decimal arithmetic are not.
+`pkg/core/types`, and decimal arithmetic in `pkg/core/kernels`. The [CAST page](cast.md) lists which
+casts exist.
 :::
 
 The rules follow the SQL standard, and PostgreSQL where the standard leaves the choice open.
@@ -157,7 +158,8 @@ next to `+`, a `timestamp` or `time` makes it an `interval`; next to an `interva
 
 - PostgreSQL has no `tinyint` or unsigned integers. The rules for them above are Plasma's own.
 - `decimal` holds at most 38 digits, and every result has a fixed precision and scale. PostgreSQL
-  picks the scale of a quotient from its values, so it can show more or fewer digits.
+  picks the scale of a quotient from its values, so it can show more or fewer digits. Plasma's
+  quotient is the exact value rounded half away from zero to the declared scale.
 - `%` also works on `real` and `double precision`.
 - Every integer type casts to and from `boolean` explicitly; in PostgreSQL only `integer` does.
 - Intervals hold days to seconds. Years and months are not supported.

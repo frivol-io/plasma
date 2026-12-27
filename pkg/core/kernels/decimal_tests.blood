@@ -1,0 +1,444 @@
+namespace plasma.kernels
+
+priv struct Signed10 {
+    negative: bool,
+    digits: Vec<u8>,
+}
+
+priv fn to_int128(digits: [u8], negative: bool) -> plasma.columnar.Int128 {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for d in digits {
+        let w = std.u64.mul_wide(lo, 10)
+        let (sum, carry) = std.u64.carrying_add(w.lo, d.to_u64(), false)
+        lo = sum
+        hi = hi * 10 + w.hi + if carry { 1 } else { 0 }
+    }
+    if !negative {
+        return plasma.columnar.Int128 { lo, hi: hi.to_i64() }
+    }
+    plasma.columnar.Int128 { lo: lo.wrapping_neg(), hi: if lo == 0 { -hi.to_i64() } else { -hi.to_i64() - 1 } }
+}
+
+priv fn to_signed10(x: plasma.columnar.Int128) -> Signed10 {
+    let hi = if x.hi < 0 { if x.lo == 0 { x.hi.to_u64().wrapping_neg() } else { (-(x.hi + 1)).to_u64() } } else { x.hi.to_u64() }
+    let lo = if x.hi < 0 { x.lo.wrapping_neg() } else { x.lo }
+    let reversed = Vec.new<u8>()
+    while hi != 0 || lo != 0 {
+        let (q, r) = std.u64.div_rem_wide(.{ hi: hi % 10, lo }, 10) catch { std.DivByZero { .. } | std.Overflow { .. } => (0u64, 0u64) }
+        hi = hi / 10
+        lo = q
+        reversed.push(r.to_u8())
+    }
+    let digits = Vec.new<u8>()
+    for i in 0..reversed.len() {
+        digits.push(reversed[reversed.len() - 1 - i])
+    }
+    Signed10 { negative: x.hi < 0, digits }
+}
+
+priv fn trimmed(digits: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    while from < digits.len() && digits[from] == 0 {
+        from = from + 1
+    }
+    digits[from..].to_vec()
+}
+
+priv fn with_zeros(digits: [u8], count: u64) -> Vec<u8> {
+    let out = digits.to_vec()
+    for _ in 0..count {
+        out.push(0)
+    }
+    trimmed(out)
+}
+
+priv fn smaller(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len()
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    false
+}
+
+priv fn add10(a: [u8], b: [u8]) -> Vec<u8> {
+    let n = std.num.max(a.len(), b.len()) + 1
+    let out = Vec.filled<u8>(n, 0)
+    let carry: u8 = 0
+    for i in 0..n {
+        let sum = carry + (if i < a.len() { a[a.len() - 1 - i] } else { 0 }) + if i < b.len() { b[b.len() - 1 - i] } else { 0 }
+        out[n - 1 - i] = sum % 10
+        carry = sum / 10
+    }
+    trimmed(out)
+}
+
+priv fn subtract10(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    let borrow: u8 = 0
+    for i in 0..a.len() {
+        let take = borrow + if i < b.len() { b[b.len() - 1 - i] } else { 0 }
+        let at = a.len() - 1 - i
+        borrow = if out[at] < take { 1 } else { 0 }
+        out[at] = out[at] + 10 * borrow - take
+    }
+    trimmed(out)
+}
+
+priv fn multiply10(a: [u8], b: [u8]) -> Vec<u8> {
+    let sum = Vec.new<u8>()
+    for d in b {
+        sum = with_zeros(sum, 1)
+        for _ in 0..d {
+            sum = add10(sum, a)
+        }
+    }
+    sum
+}
+
+priv fn divide10(a: [u8], b: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let quotient = Vec.new<u8>()
+    let rest = Vec.new<u8>()
+    for d in a {
+        rest.push(d)
+        rest = trimmed(rest)
+        let q: u8 = 0
+        while !smaller(rest, b) {
+            rest = subtract10(rest, b)
+            q = q + 1
+        }
+        quotient.push(q)
+    }
+    (trimmed(quotient), rest)
+}
+
+priv fn reference(op: ArithOp, a: Signed10, a_type: plasma.types.DecimalType, b: Signed10, b_type: plasma.types.DecimalType, result: plasma.types.DecimalType) -> Option<plasma.columnar.Int128> {
+    let scale = result.scale()
+    let digits = Vec.new<u8>()
+    let negative = a.negative != b.negative
+    match op {
+        .Add | .Sub => {
+            let x = with_zeros(a.digits, scale - a_type.scale())
+            let y = with_zeros(b.digits, scale - b_type.scale())
+            let y_negative = b.negative != (op == .Sub)
+            if a.negative == y_negative {
+                digits = add10(x, y)
+                negative = a.negative
+            } else if smaller(x, y) {
+                digits = subtract10(y, x)
+                negative = y_negative
+            } else {
+                digits = subtract10(x, y)
+                negative = a.negative
+            }
+        },
+        .Mul => {
+            digits = multiply10(a.digits, b.digits)
+        },
+        .Div => {
+            if b.digits.len() == 0 {
+                return .None
+            }
+            let (quotient, rest) = divide10(with_zeros(a.digits, scale + b_type.scale() - a_type.scale()), b.digits)
+            let one: [u8; 1] = [1]
+            digits = if smaller(add10(rest, rest), b.digits) { quotient } else { add10(quotient, one) }
+        },
+        .Rem => {
+            if b.digits.len() == 0 {
+                return .None
+            }
+            let (_, rest) = divide10(with_zeros(a.digits, scale - a_type.scale()), with_zeros(b.digits, scale - b_type.scale()))
+            digits = rest
+            negative = a.negative
+        },
+    }
+    if digits.len() > result.precision() { .None } else { .Some(to_int128(digits, negative && digits.len() > 0)) }
+}
+
+priv fn column(values: [Option<plasma.columnar.Int128>]) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    b.finish(.Decimal128 { precision: 38, scale: 0 })?
+}
+
+priv fn parse(text: str) -> plasma.columnar.Int128 {
+    let digits = Vec.new<u8>()
+    let bytes: [u8] = text
+    for c in bytes {
+        if c >= '0' && c <= '9' {
+            digits.push(c - '0')
+        }
+    }
+    to_int128(digits, text.starts_with("-"))
+}
+
+priv fn show(x: plasma.columnar.Int128, scale: u64) -> str {
+    let Signed10 { negative, digits } = to_signed10(x)
+    let out = if negative { "-" } else { "" }
+    let width = std.num.max(digits.len(), scale + 1)
+    for i in 0..width {
+        if i == width - scale {
+            out.push(".")
+        }
+        std.text.push_u64(mut out, if i + digits.len() < width { 0 } else { digits[i + digits.len() - width].to_u64() })
+    }
+    out
+}
+
+priv fn fraction_digits(text: str) -> u64 {
+    text.len() - 1 - (text.find(".") ?? (text.len() - 1))
+}
+
+priv fn calc(a: str, a_precision: u64, op: ArithOp, b: str, b_precision: u64) -> str {
+    try {
+        let a_type = plasma.types.DecimalType.new(a_precision, fraction_digits(a))?
+        let b_type = plasma.types.DecimalType.new(b_precision, fraction_digits(b))?
+        let x = column([.Some(parse(a))])?
+        let y = column([.Some(parse(b))])?
+        let r = decimal_arith(op, x.view(), a_type, y.view(), b_type)?
+        let scale: u64 = if r.data_type() is .Decimal128 { scale, .. } { scale.to_u64() } else { 99 }
+        show(r.values()[0], scale)
+    } catch {
+        ArithmeticError { message } => message,
+        plasma.types.TypeError { message } => message,
+        plasma.columnar.InvalidArray { message } => message,
+    }
+}
+
+priv const NINES: str = "99999999999999999999999999999999999999"
+
+test "sums match PostgreSQL" {
+    assert calc("99999999999999999999999999999999999998", 38, .Add, "1", 1) == NINES
+    assert calc("0.1", 1, .Add, "99999999999999999999", 20) == "99999999999999999999.1"
+    assert calc("0.05", 2, .Sub, "123456789012345678901234567890123456.5", 37) == "-123456789012345678901234567890123456.45"
+    assert calc("10000000000000000000000000000000000000", 38, .Sub, "0.1", 1) == "9999999999999999999999999999999999999.9"
+    assert calc("18446744073709551615", 20, .Add, "1", 1) == "18446744073709551616"
+    assert calc("-0.50", 3, .Add, "0.5", 2) == "0.00"
+}
+
+test "products match PostgreSQL" {
+    assert calc("12345678901234567.01", 19, .Mul, "-9876543210987654.321", 19) == "-121932631137021786532388354441990.55021"
+    assert calc("9999999999999999999", 19, .Mul, "9999999999999999999", 19) == "99999999999999999980000000000000000001"
+    assert calc("0.05", 2, .Mul, "-0.5", 1) == "-0.025"
+    assert calc("21168.23", 15, .Mul, "0.96", 15) == "20321.5008"
+    assert calc("20321.5008", 31, .Mul, "1.02", 15) == "20727.930816"
+}
+
+test "quotients round half away from zero at the declared scale" {
+    assert calc("-7", 1, .Div, "2.50", 3) == "-2.8000000000000000"
+    assert calc("1", 1, .Div, "3", 1) == "0.3333333333333333"
+    assert calc("-2", 1, .Div, "3", 1) == "-0.6666666666666667"
+    assert calc("1", 38, .Div, "2000000", 38) == "0.000001"
+    assert calc("-1", 38, .Div, "2000000", 38) == "-0.000001"
+    assert calc("1", 38, .Div, "2000001", 38) == "0.000000"
+    assert calc("12345678901234567890123456789012", 38, .Div, "7", 1) == "1763668414462081127160493827001.714286"
+    assert calc("1", 38, .Div, NINES, 38) == "0.000000"
+}
+
+test "a quotient that fits only after rounding is kept" {
+    assert calc("0.99999999999999999999999999999999999998", 38, .Div, "0.99999999999999999999999999999999999999", 38) == "0.99999999999999999999999999999999999999"
+    assert calc("0.99999999999999999999999999999999999999", 38, .Div, "0.99999999999999999999999999999999999999", 38).starts_with("decimal(38, 38) out of range in `/`")
+}
+
+test "remainders keep the sign of the dividend" {
+    assert calc("7.5", 2, .Rem, "2", 1) == "1.5"
+    assert calc("-7.5", 2, .Rem, "2", 1) == "-1.5"
+    assert calc("7.5", 2, .Rem, "-2", 1) == "1.5"
+    assert calc("-6", 1, .Rem, "2", 1) == "0"
+    assert calc(NINES, 38, .Rem, "0.00000000000000000000000000000000000007", 38) == "0.00000000000000000000000000000000000002"
+    assert calc("0.5", 1, .Rem, NINES, 38) == "0.5"
+    assert calc("12345678901234567890123456789012345678", 38, .Rem, "98765432109876543210.9", 21) == "1417206790178126928.0"
+}
+
+test "results beyond 38 digits are errors" {
+    assert calc(NINES, 38, .Add, "1", 1).starts_with("decimal(38, 0) out of range in `+`; cast an operand")
+    assert calc("-99999999999999999999999999999999999999", 38, .Sub, "1", 1).contains("out of range in `-`")
+    assert calc(NINES, 38, .Add, NINES, 38).contains("out of range")
+    assert calc(NINES, 38, .Mul, NINES, 38).contains("out of range in `*`")
+    assert calc("18446744073709551616", 38, .Mul, "18446744073709551616", 38).contains("out of range")
+    assert calc(NINES, 38, .Sub, "0.00000000000000000000000000000000000001", 38).contains("out of range")
+    assert calc(NINES, 38, .Div, "0.00000000000000000000000000000000000001", 38).contains("out of range in `/`")
+    assert calc("0.12345678901234567890", 38, .Mul, "0.1234567890123456789", 38).contains("holds at most 38")
+}
+
+test "decimal division and remainder by zero raise" {
+    for zero in ["0", "0.00"] {
+        assert calc("1", 1, .Div, zero, 38) == "division by zero"
+        assert calc("0.0", 38, .Rem, zero, 38) == "division by zero"
+        assert calc(NINES, 38, .Div, zero, 3) == "division by zero"
+        assert calc(NINES, 38, .Rem, zero, 3) == "division by zero"
+    }
+}
+
+test "rows that are null are never computed" {
+    let t = plasma.types.DecimalType.new(38, 0)?
+    let max = parse(NINES)
+    let a = column([.Some(max), .None, .Some(parse("7"))])?
+    let b = column([.None, .Some(max), .Some(parse("2"))])?
+    let sum = decimal_arith(.Add, a.view(), t, b.view(), t)?
+    assert sum.null_count() == 2
+    assert sum.view().get(2) == .Some(parse("9"))
+    let zero = column([.None, .Some(parse("0")), .Some(parse("2"))])?
+    let quotient = decimal_arith(.Div, a.view(), t, zero.view(), t)?
+    assert quotient.view().get(2) == .Some(parse("3500000"))
+    let nulls = column([.None])?
+    assert decimal_arith_scalar(.Div, nulls.view(), t, parse("0"), t)?.null_count() == 1
+    assert scalar_decimal_arith(.Rem, max, t, nulls.view(), t)?.null_count() == 1
+}
+
+test "only the rows in the views are computed" {
+    let t = plasma.types.DecimalType.new(38, 0)?
+    let a = column([.Some(parse(NINES)), .Some(parse("6"))])?
+    let b = column([.Some(parse("0")), .Some(parse("3"))])?
+    let r = decimal_arith(.Rem, a.slice(1, 1), t, b.slice(1, 1), t)?
+    assert r.len() == 1
+    assert r.view().get(0) == .Some(parse("0"))
+}
+
+test "scalars work on either side and empty input is fine" {
+    let t = plasma.types.DecimalType.new(5, 2)?
+    let a = column([.Some(parse("150")), .None])?
+    assert decimal_arith_scalar(.Sub, a.view(), t, parse("50"), t)?.view().get(0) == .Some(parse("100"))
+    assert scalar_decimal_arith(.Sub, parse("50"), t, a.view(), t)?.view().get(0) == .Some(parse("-100"))
+    let empty = column([])?
+    let r = decimal_arith(.Div, empty.view(), t, empty.view(), t)?
+    assert r.len() == 0
+    assert r.data_type() == .Decimal128 { precision: 21, scale: 16 }
+}
+
+test "values outside every decimal type raise instead of wrapping" {
+    let t = plasma.types.DecimalType.new(38, 0)?
+    let lowest = column([.Some(plasma.columnar.Int128 { lo: 0, hi: std.i64.MIN })])?
+    let one = column([.Some(parse("1"))])?
+    for op in [ArithOp.Add, .Sub, .Mul, .Div] {
+        let raised = try {
+            decimal_arith(op, lowest.view(), t, lowest.view(), t)?
+            op == .Div
+        } catch {
+            ArithmeticError { .. } => true
+        }
+        assert raised
+        let wrapped = try {
+            decimal_arith(op, one.view(), t, lowest.view(), t)?
+            op != .Div
+        } catch {
+            ArithmeticError { .. } => false
+        }
+        assert !wrapped
+    }
+}
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15
+    std.hash.wymix(state, 0xa0761d6478bd642f)
+}
+
+priv fn random_value(mut state: u64, precision: u64) -> Signed10 {
+    let kind = next(mut state) % 6
+    let len = if kind == 0 { precision } else { next(mut state) % (precision + 1) }
+    let digits = Vec.new<u8>()
+    for i in 0..len {
+        digits.push(match kind {
+            0 => 9,
+            1 => if i == 0 { 1 } else { 0 },
+            2 => if i == 0 { 5 } else { 0 },
+            _ => (next(mut state) % 10).to_u8(),
+        })
+    }
+    let digits = trimmed(digits)
+    let negative = digits.len() > 0 && next(mut state) % 2 == 0
+    Signed10 { negative, digits }
+}
+
+test "every operator agrees with schoolbook arithmetic on decimal digits" (seed: u64) {
+    let state = seed
+    for _ in 0..400 {
+        let p1 = if next(mut state) % 3 == 0 { 38 } else { 1 + next(mut state) % 38 }
+        let p2 = if next(mut state) % 3 == 0 { 38 } else { 1 + next(mut state) % 38 }
+        let a_type = plasma.types.DecimalType.new(p1, next(mut state) % (p1 + 1))?
+        let b_type = plasma.types.DecimalType.new(p2, next(mut state) % (p2 + 1))?
+        let a = random_value(mut state, p1)
+        let b = random_value(mut state, p2)
+        let x = column([.Some(to_int128(a.digits, a.negative))])?
+        let y = column([.Some(to_int128(b.digits, b.negative))])?
+        for op in [ArithOp.Add, .Sub, .Mul, .Div, .Rem] {
+            if op == .Mul && a_type.scale() + b_type.scale() > 38 {
+                continue
+            }
+            let want = reference(op, a, a_type, b, b_type, plasma.types.decimal_result(typed_op(op), a_type, b_type)?)
+            let got: Option<plasma.columnar.Int128> = try {
+                decimal_arith(op, x.view(), a_type, y.view(), b_type)?.view().get(0)
+            } catch {
+                ArithmeticError { .. } => .None
+            }
+            assert got == want
+        }
+    }
+}
+
+test "decimal arithmetic does not allocate per row" {
+    let t = plasma.types.DecimalType.new(15, 2)?
+    let a = money(2048)?
+    for op in [ArithOp.Add, .Sub, .Mul, .Div, .Rem] {
+        let before = std.perf.heap_allocs()
+        let r = decimal_arith(op, a.view(), t, a.view(), t)?
+        let used = std.perf.heap_allocs() - before
+        assert r.len() == 2048
+        assert used < 16
+    }
+}
+
+priv fn money(rows: u64) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(rows)
+    for i in 0..rows {
+        b.push(plasma.columnar.Int128.from_i64((90001 + i * 7919 % 10405049).to_i64()))
+    }
+    b.finish(.Decimal128 { precision: 15, scale: 2 })?
+}
+
+priv fn bench_decimal(mut b: std.perf.Bencher, op: ArithOp, precision: u64) -> u64 {
+    let t = plasma.types.DecimalType.new(precision, 2) catch { plasma.types.TypeError { .. } => return 0 }
+    let small = money(4096) catch { plasma.columnar.InvalidArray { .. } => return 0 }
+    let wide = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(4096)
+    for v in small.values() {
+        wide.push(plasma.columnar.Int128 { lo: v.lo, hi: 1 })
+    }
+    let a = if precision == 38 { wide.finish(.Decimal128 { precision: 38, scale: 2 }) catch { plasma.columnar.InvalidArray { .. } => return 0 } } else { small.clone() }
+    let acc: u64 = 0
+    while b.step() {
+        let r = decimal_arith(op, a.view(), t, small.view(), t) catch { ArithmeticError { .. } => return 0 }
+        acc = acc.wrapping_add(r.len())
+    }
+    acc
+}
+
+pub fn bench_add_decimal(mut b: std.perf.Bencher) -> u64 {
+    bench_decimal(mut b, .Add, 15)
+}
+
+pub fn bench_mul_decimal(mut b: std.perf.Bencher) -> u64 {
+    bench_decimal(mut b, .Mul, 15)
+}
+
+pub fn bench_div_decimal(mut b: std.perf.Bencher) -> u64 {
+    bench_decimal(mut b, .Div, 15)
+}
+
+pub fn bench_rem_decimal(mut b: std.perf.Bencher) -> u64 {
+    bench_decimal(mut b, .Rem, 15)
+}
+
+pub fn bench_mul_decimal_wide(mut b: std.perf.Bencher) -> u64 {
+    bench_decimal(mut b, .Mul, 38)
+}
+
+pub fn bench_div_decimal_wide(mut b: std.perf.Bencher) -> u64 {
+    bench_decimal(mut b, .Div, 38)
+}
