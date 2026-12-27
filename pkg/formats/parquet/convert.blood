@@ -1,0 +1,178 @@
+namespace plasma.formats.parquet
+
+priv fn bad_array(e: plasma.columnar.InvalidArray) -> Error {
+    malformed(e.message.clone())
+}
+
+/// Moves decoded values out of `v` into an array of `rows` rows of type `data_type`.
+priv fn to_array(leaf: Leaf, data_type: plasma.columnar.DataType, rows: u64, valid: Bits, mut memory: Memory, mut v: Values) -> plasma.columnar.Array fails { Error } {
+    let nulls = leaf.optional && count_set_from(valid, 0) < rows
+    let c = Conversion { data_type, rows, valid, nulls }
+    match leaf.physical {
+        .Boolean => .Boolean(booleans(c, v.bits)?),
+        .Int32 => {
+            let x = std.mem.take(mut v.i32s)
+            match data_type {
+                .Int8 => .I8(primitive(c, [i.to_i8() for i in x])?),
+                .Int16 => .I16(primitive(c, [i.to_i16() for i in x])?),
+                .UInt8 => .U8(primitive(c, [i.to_u8() for i in x])?),
+                .UInt16 => .U16(primitive(c, [i.to_u16() for i in x])?),
+                .UInt32 => .U32(primitive(c, [i.to_u32() for i in x])?),
+                .Decimal128 { .. } => .I128(primitive(c, [plasma.columnar.Int128.from_i64(i.to_i64()) for i in x])?),
+                _ => .I32(primitive(c, move x)?),
+            }
+        },
+        .Int64 => {
+            let x = std.mem.take(mut v.i64s)
+            match data_type {
+                .UInt64 => .U64(primitive(c, [i.to_u64() for i in x])?),
+                .Decimal128 { .. } => .I128(primitive(c, [plasma.columnar.Int128.from_i64(i) for i in x])?),
+                _ => .I64(primitive(c, move x)?),
+            }
+        },
+        .Float => .F32(primitive(c, std.mem.take(mut v.f32s))?),
+        .Double => .F64(primitive(c, std.mem.take(mut v.f64s))?),
+        .Int96 => .I64(primitive(c, int96_timestamps(v.bytes, unit_of(data_type))?)?),
+        .ByteArray => {
+            if data_type is .Decimal128 { .. } { return .I128(primitive(c, string_decimals(v)?)?) }
+            .Offsets32(strings(c, mut v)?)
+        },
+        .FixedLenByteArray => match data_type {
+            .Float32 => .F32(primitive(c, half_floats(v.bytes))?),
+            .Decimal128 { .. } => .I128(primitive(c, fixed_decimals(v.bytes, leaf.width)?)?),
+            .Timestamp { .. } => .I64(primitive(c, wide_timestamps(leaf, v.bytes, unit_of(data_type))?)?),
+            _ => {
+                let n = v.bytes.len() / leaf.width
+                if v.bytes.len() > std.i32.MAX.to_u64() { fail too_much_text() }
+                grow(mut memory, 4 * n)?
+                for i in 0..n {
+                    v.ends.push(((i + 1) * leaf.width).to_i32())
+                }
+                .Offsets32(strings(c, mut v)?)
+            },
+        },
+    }
+}
+
+@derive(Copy)
+priv struct Conversion {
+    data_type: view plasma.columnar.DataType,
+    rows: u64,
+    valid: view Bits,
+    nulls: bool,
+}
+
+priv fn validity(c: Conversion) -> Option<plasma.columnar.Bitmap> {
+    if c.nulls { .Some(to_bitmap(c.valid)) } else { .None }
+}
+
+priv fn primitive<T: plasma.columnar.Native + Copy>(c: Conversion, move values: Vec<T>) -> plasma.columnar.PrimitiveArray<T> fails { Error } {
+    if c.nulls { spread(mut values, c.valid, c.rows) }
+    plasma.columnar.PrimitiveArray.new(c.data_type.to_owned(), plasma.columnar.Buffer.from_vec(move values), validity(c)) catch { e => fail bad_array(e) }
+}
+
+/// Moves each value to the row it belongs to and puts zero in the rows that are null.
+priv fn spread<T: plasma.columnar.Native + Copy>(mut values: Vec<T>, valid: Bits, rows: u64) {
+    let next = values.len()
+    values.reserve(rows - next)
+    for _ in next..rows {
+        values.push(plasma.columnar.Native.zero<T>())
+    }
+    let slots = values.view_of_mut()
+    let bits = valid.bytes.view_of()
+    let row = rows
+    while row > next {
+        row -= 1
+        if (bits[row / 8] >> (row % 8).to_u8()) & 1 == 1 {
+            next -= 1
+            slots[row] = plasma.columnar.Native.duplicate<T>(slots[next])
+        } else {
+            slots[row] = plasma.columnar.Native.zero<T>()
+        }
+    }
+}
+
+priv fn booleans(c: Conversion, values: Bits) -> plasma.columnar.BooleanArray fails { Error } {
+    if !c.nulls {
+        return plasma.columnar.BooleanArray.new(to_bitmap(values), .None) catch { e => fail bad_array(e) }
+    }
+    let out = plasma.columnar.BitmapBuilder.with_capacity(c.rows)
+    let next: u64 = 0
+    for row in 0..c.rows {
+        let present = load_bits(c.valid.bytes, row, 1)
+        out.push(present == 1 && load_bits(values.bytes, next, 1) == 1)
+        next += present
+    }
+    plasma.columnar.BooleanArray.new(out.finish(), validity(c)) catch { e => fail bad_array(e) }
+}
+
+priv fn strings(c: Conversion, mut v: Values) -> plasma.columnar.VarBinaryArray<i32> fails { Error } {
+    let ends = std.mem.take(mut v.ends)
+    let offsets = Vec.with_capacity<i32>(c.rows + 1)
+    offsets.push(0)
+    if c.nulls {
+        let next: u64 = 0
+        let end: i32 = 0
+        for row in 0..c.rows {
+            if load_bits(c.valid.bytes, row, 1) == 1 {
+                end = ends[next]
+                next += 1
+            }
+            offsets.push(end)
+        }
+    } else {
+        offsets.append_copy(ends)
+    }
+    let data = std.mem.take(mut v.bytes)
+    plasma.columnar.VarBinaryArray.new(c.data_type.to_owned(), plasma.columnar.Buffer.from_vec(move offsets), plasma.columnar.Buffer.from_vec(move data), validity(c)) catch { e => fail bad_array(e) }
+}
+
+priv fn half_floats(bytes: Vec<u8>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(bytes.len() / 2)
+    for i in 0..bytes.len() / 2 {
+        out.push(half_float(std.bytes.load_u16_le(bytes, 2 * i)))
+    }
+    out
+}
+
+/// Keeps every bit of a NaN, which a hardware conversion does not.
+priv fn half_float(bits: u16) -> f32 {
+    if bits & 0x7c00 != 0x7c00 { return std.f16.from_bits(bits).to_f32() }
+    let wide = bits.to_u32()
+    std.f32.from_bits((wide & 0x8000) << 16 | 0x7f800000 | (wide & 0x3ff) << 13)
+}
+
+priv fn string_decimals(v: Values) -> Vec<plasma.columnar.Int128> fails { Error } {
+    let out = Vec.with_capacity<plasma.columnar.Int128>(v.ends.len())
+    for i in 0..v.ends.len() {
+        let (from, to) = string_span(v, i)
+        out.push(decimal(v.bytes.view_of()[from..to])?)
+    }
+    out
+}
+
+priv fn fixed_decimals(bytes: Vec<u8>, width: u64) -> Vec<plasma.columnar.Int128> fails { Error } {
+    let out = Vec.with_capacity<plasma.columnar.Int128>(bytes.len() / width)
+    for i in 0..bytes.len() / width {
+        out.push(decimal(bytes.view_of()[i * width..(i + 1) * width])?)
+    }
+    out
+}
+
+/// Reads a big-endian two's complement integer.
+priv fn decimal(bytes: [u8]) -> plasma.columnar.Int128 fails { Error } {
+    if bytes.len() == 0 { fail malformed("a decimal value has no bytes") }
+    let fill: u8 = if bytes[0] >= 128 { 255 } else { 0 }
+    let extra: u64 = if bytes.len() > 16 { bytes.len() - 16 } else { 0 }
+    for i in 0..extra {
+        if bytes[i] != fill { fail unsupported("a decimal value does not fit in 128 bits") }
+    }
+    if extra > 0 && (bytes[extra] >= 128) != (fill == 255) { fail unsupported("a decimal value does not fit in 128 bits") }
+    let lo: u64 = if fill == 255 { std.u64.MAX } else { 0 }
+    let hi = lo
+    for i in extra..bytes.len() {
+        hi = (hi << 8) | (lo >> 56)
+        lo = (lo << 8) | bytes[i].to_u64()
+    }
+    plasma.columnar.Int128 { lo, hi: hi.to_i64() }
+}

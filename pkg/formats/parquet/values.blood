@@ -1,0 +1,161 @@
+namespace plasma.formats.parquet
+
+/// Decoded values of one column without the nulls. Which fields are in use depends on the physical
+/// type: `bytes` holds fixed-length values back to back, and `ends` marks where strings end in it.
+priv struct Values {
+    bits: Bits = Bits {},
+    i32s: Vec<i32> = [],
+    i64s: Vec<i64> = [],
+    f32s: Vec<f32> = [],
+    f64s: Vec<f64> = [],
+    bytes: Vec<u8> = [],
+    ends: Vec<i32> = [],
+}
+
+/// Bytes per value in PLAIN data, or 0 when values have no fixed size in bytes.
+priv fn plain_width(leaf: Leaf) -> u64 {
+    match leaf.physical {
+        .Boolean | .ByteArray => 0,
+        .Int32 | .Float => 4,
+        .Int64 | .Double => 8,
+        .Int96 => 12,
+        .FixedLenByteArray => leaf.width,
+    }
+}
+
+/// Appends `n` PLAIN values and moves `at` past them. `at` counts bits for booleans, else bytes.
+priv fn append_plain(leaf: Leaf, src: [u8], mut at: u64, n: u64, mut memory: Memory, mut out: Values) fails { Error } {
+    if leaf.physical is .Boolean {
+        if n > 8 * src.len() - at { fail page_cut(n) }
+        push_bits(mut out.bits, src, at, n)
+        at += n
+        return
+    }
+    if leaf.physical is .ByteArray {
+        append_strings(src, mut at, n, mut memory, mut out)?
+        return
+    }
+    let width = plain_width(leaf)
+    if n > (src.len() - at) / width { fail page_cut(n) }
+    let data = src[at..at + n * width]
+    match leaf.physical {
+        .Int32 => {
+            out.i32s.reserve(n)
+            for i in 0..n {
+                out.i32s.push(std.bytes.load_i32_le(data, 4 * i))
+            }
+        },
+        .Int64 => {
+            out.i64s.reserve(n)
+            for i in 0..n {
+                out.i64s.push(std.bytes.load_i64_le(data, 8 * i))
+            }
+        },
+        .Float => {
+            out.f32s.reserve(n)
+            for i in 0..n {
+                out.f32s.push(std.f32.from_bits(std.bytes.load_u32_le(data, 4 * i)))
+            }
+        },
+        .Double => {
+            out.f64s.reserve(n)
+            for i in 0..n {
+                out.f64s.push(std.f64.from_bits(std.bytes.load_u64_le(data, 8 * i)))
+            }
+        },
+        .Boolean | .Int96 | .ByteArray | .FixedLenByteArray => {
+            grow(mut memory, data.len())?
+            out.bytes.push_bytes(data)
+        },
+    }
+    at += n * width
+}
+
+priv fn page_cut(n: u64) -> Error {
+    malformed("the page ends before its next $n values")
+}
+
+priv fn append_strings(src: [u8], mut at: u64, n: u64, mut memory: Memory, mut out: Values) fails { Error } {
+    if n > (src.len() - at) / 4 { fail page_cut(n) }
+    for _ in 0..n {
+        if src.len() - at < 4 { fail page_cut(1) }
+        let len = std.bytes.load_u32_le(src, at).to_u64()
+        at += 4
+        if len > src.len() - at {
+            fail malformed("a string claims $len bytes but ${src.len() - at} are left in the page")
+        }
+        push_string(src[at..at + len], mut memory, mut out)?
+        at += len
+    }
+}
+
+@inline
+priv fn push_string(text: [u8], mut memory: Memory, mut out: Values) fails { Error } {
+    grow(mut memory, text.len())?
+    if out.bytes.len() + text.len() > std.i32.MAX.to_u64() { fail too_much_text() }
+    out.bytes.push_bytes(text)
+    out.ends.push(out.bytes.len().to_i32())
+}
+
+priv fn too_much_text() -> Error {
+    Error { kind: .LimitExceeded, message: "a batch holds more than 2 GiB of data in this column; lower batch_rows" }
+}
+
+/// Appends the dictionary value that each index points at.
+priv fn append_looked_up(leaf: Leaf, dictionary: Values, len: u64, indices: Vec<u32>, mut memory: Memory, mut out: Values) fails { Error } {
+    let highest: u32 = 0
+    for i in indices {
+        highest = std.num.max(highest, i)
+    }
+    if indices.len() > 0 && highest.to_u64() >= len {
+        fail malformed("dictionary index $highest is out of range; the dictionary has $len values")
+    }
+    match leaf.physical {
+        .Boolean => {
+            for i in indices {
+                push_word(mut out.bits, load_bits(dictionary.bits.bytes, i.to_u64(), 1), 1)
+            }
+        },
+        .Int32 => look_up(dictionary.i32s, indices, mut out.i32s),
+        .Int64 => look_up(dictionary.i64s, indices, mut out.i64s),
+        .Float => look_up(dictionary.f32s, indices, mut out.f32s),
+        .Double => look_up(dictionary.f64s, indices, mut out.f64s),
+        .ByteArray => {
+            let total: u64 = 0
+            for i in indices {
+                let (from, to) = string_span(dictionary, i.to_u64())
+                total += to - from
+            }
+            grow(mut memory, total)?
+            if out.bytes.len() + total > std.i32.MAX.to_u64() { fail too_much_text() }
+            out.bytes.reserve_u8(total)
+            for i in indices {
+                let (from, to) = string_span(dictionary, i.to_u64())
+                out.bytes.push_bytes(dictionary.bytes.view_of()[from..to])
+                out.ends.push(out.bytes.len().to_i32())
+            }
+        },
+        .Int96 | .FixedLenByteArray => {
+            let width = plain_width(leaf)
+            grow(mut memory, width * indices.len())?
+            for i in indices {
+                let from = i.to_u64() * width
+                out.bytes.push_bytes(dictionary.bytes.view_of()[from..from + width])
+            }
+        },
+    }
+}
+
+@inline
+priv fn string_span(v: Values, i: u64) -> (u64, u64) {
+    let from: u64 = if i == 0 { 0 } else { v.ends[i - 1].to_u64() }
+    (from, v.ends[i].to_u64())
+}
+
+priv fn look_up<T: Copy>(dictionary: Vec<T>, indices: Vec<u32>, mut out: Vec<T>) {
+    out.reserve(indices.len())
+    let values = dictionary.view_of()
+    for i in indices {
+        out.push(values[i.to_u64()].clone())
+    }
+}

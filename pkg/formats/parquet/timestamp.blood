@@ -1,0 +1,90 @@
+namespace plasma.formats.parquet
+
+priv const UNIX_EPOCH_JULIAN_DAY: i64 = 2_440_588
+priv const SECONDS_PER_DAY: i64 = 86_400
+
+priv fn unit_of(data_type: plasma.columnar.DataType) -> plasma.columnar.TimeUnit {
+    if data_type is .Timestamp { unit, .. } { unit } else { .Nanosecond }
+}
+
+priv fn units_per_second(unit: plasma.columnar.TimeUnit) -> i64 {
+    match unit {
+        .Second => 1,
+        .Millisecond => 1_000,
+        .Microsecond => 1_000_000,
+        .Nanosecond => 1_000_000_000,
+    }
+}
+
+priv fn out_of_range(unit: plasma.columnar.TimeUnit) -> Error {
+    let rest: str = match unit {
+        .Nanosecond => "nanoseconds; set wide_timestamp_unit to .Microsecond",
+        .Microsecond => "microseconds; set wide_timestamp_unit to .Millisecond",
+        .Millisecond => "milliseconds; select the other columns",
+        .Second => "seconds; select the other columns",
+    }
+    unsupported("a 96-bit timestamp does not fit in 64 bits as $rest")
+}
+
+/// Converts INT96 values: 8 bytes of nanoseconds in the day, then 4 bytes of Julian day.
+priv fn int96_timestamps(bytes: Vec<u8>, unit: plasma.columnar.TimeUnit) -> Vec<i64> fails { Error } {
+    let per_second = units_per_second(unit)
+    let coarser = 1_000_000_000 / per_second
+    let out = Vec.with_capacity<i64>(bytes.len() / 12)
+    for i in 0..bytes.len() / 12 {
+        let nanos = std.bytes.load_i64_le(bytes, 12 * i)
+        let day = std.bytes.load_i32_le(bytes, 12 * i + 8).to_i64() - UNIX_EPOCH_JULIAN_DAY
+        out.push(add_days(day, SECONDS_PER_DAY * per_second, floor_div(nanos, coarser)) catch { std.Overflow { .. } => fail out_of_range(unit) })
+    }
+    out
+}
+
+priv fn add_days(day: i64, per_day: i64, rest: i64) -> i64 fails { std.Overflow } {
+    let whole = std.i64.checked_mul(day, per_day) catch {
+        std.Overflow { .. } => {
+            if day >= 0 || rest <= 0 { fail std.Overflow {} }
+            return std.i64.checked_add(std.i64.checked_mul(day + 1, per_day)?, rest - per_day)?
+        },
+    }
+    std.i64.checked_add(whole, rest)?
+}
+
+priv fn floor_div(x: i64, by: i64) -> i64 {
+    if x >= 0 { x / by } else { -((-(x + 1)) / by) - 1 }
+}
+
+/// Converts 96-bit little-endian integers that count the column's own unit.
+priv fn wide_timestamps(leaf: Leaf, bytes: Vec<u8>, unit: plasma.columnar.TimeUnit) -> Vec<i64> fails { Error } {
+    let from: plasma.columnar.TimeUnit = if leaf.logical is .Some(.Timestamp { unit: own, .. }) { own } else { unit }
+    let have = units_per_second(from)
+    let want = units_per_second(unit)
+    let out = Vec.with_capacity<i64>(bytes.len() / 12)
+    for i in 0..bytes.len() / 12 {
+        let lo = std.bytes.load_u64_le(bytes, 12 * i)
+        let hi = std.bytes.load_u32_le(bytes, 12 * i + 8)
+        if have >= want {
+            out.push(divide_96(lo, hi, (have / want).to_u64()) ?? fail out_of_range(unit))
+        } else {
+            let whole = divide_96(lo, hi, 1) ?? fail out_of_range(unit)
+            out.push(std.i64.checked_mul(whole, want / have) catch { std.Overflow { .. } => fail out_of_range(unit) })
+        }
+    }
+    out
+}
+
+/// Divides a 96-bit integer by `by`, rounding down, or returns `.None` if the result needs more
+/// than 64 bits.
+priv fn divide_96(lo: u64, hi: u32, by: u64) -> Option<i64> requires by > 0 && by <= 1_000_000_000 {
+    let negative = hi >= 0x80000000
+    let flip: u64 = if negative { 0xffffffff } else { 0 }
+    let limbs: [u64; 3] = [hi.to_u64() ^ flip, (lo >> 32) ^ flip, (lo & 0xffffffff) ^ flip]
+    let rest: u64 = 0
+    for k in 0..3u64 {
+        let part = (rest << 32) | limbs[k]
+        limbs[k] = part / by
+        rest = part % by
+    }
+    if limbs[0] != 0 || limbs[1] >= 0x80000000 { return .None }
+    let size = ((limbs[1] << 32) | limbs[2]).to_i64()
+    .Some(if negative { -size - 1 } else { size })
+}
