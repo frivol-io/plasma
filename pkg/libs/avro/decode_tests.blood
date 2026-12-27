@@ -1,0 +1,152 @@
+namespace avro
+
+test "longs decode the examples in the specification" {
+    let got = read(r#""long""#, 8, b"\x00\x01\x02\x03\x04\x7f\x80\x01\x81\x01")
+    assert got == "0; -1; 1; -2; 2; -64; 64; -65"
+}
+
+test "integers decode at the ends of their range" {
+    assert read(r#""long""#, 2, b"\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01") == "9223372036854775807; -9223372036854775808"
+    assert read(r#""int""#, 2, b"\xfe\xff\xff\xff\x0f\xff\xff\xff\xff\x0f") == "2147483647; -2147483648"
+}
+
+test "integers that do not fit are refused" {
+    assert read(r#""int""#, 1, b"\x80\x80\x80\x80\x10").contains("int value 2147483648 does not fit in 32 bits")
+    assert read(r#""long""#, 1, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02").contains("does not fit in 64 bits")
+    assert read(r#""long""#, 1, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01").contains("does not fit in 64 bits")
+    assert read(r#""long""#, 1, b"\x80").contains("ends inside a variable-length integer")
+}
+
+test "records, arrays and unions decode the examples in the specification" {
+    let record = r#"{"type":"record","name":"test","fields":[{"name":"a","type":"long"},{"name":"b","type":"string"}]}"#
+    assert read(record, 1, b"\x36\x06foo") == "(27 'foo')"
+    assert read(r#"{"type":"array","items":"long"}"#, 1, b"\x04\x06\x36\x00") == "[3 27]"
+    assert read(r#"["null","string"]"#, 2, b"\x00\x02\x02a") == "null; 'a'"
+}
+
+test "other types decode" {
+    assert read(r#""null""#, 2, b"") == "null; null"
+    assert read(r#""boolean""#, 2, b"\x00\x01") == "false; true"
+    assert read(r#""float""#, 1, b"\x00\x00\xc0\x3f") == "1.5"
+    assert read(r#""double""#, 1, b"\x00\x00\x00\x00\x00\x00\x02\xc0") == "-2.25"
+    assert read(r#""bytes""#, 2, b"\x00\x04\x00\xff") == "x; x00ff"
+    assert read(r#"{"type":"fixed","name":"F","size":2}"#, 1, b"\xab\xcd") == "xabcd"
+    assert read(r#"{"type":"enum","name":"E","symbols":["A","B"]}"#, 2, b"\x02\x00") == "B; A"
+    assert read(r#"{"type":"map","values":"int"}"#, 2, b"\x02\x02k\x02\x00\x00") == "{k:1}; {}"
+}
+
+test "collections written in several blocks join up" {
+    let longs = r#"{"type":"array","items":"long"}"#
+    assert read(longs, 1, b"\x03\x04\x06\x36\x02\x08\x00") == "[3 27 4]"
+    assert read(longs, 1, b"\x03\x06\x06\x36\x02\x00").contains("do not fill the byte size")
+    assert read(longs, 1, b"\x03\x28\x06\x36\x00").contains("declares 20 bytes but 3 are left")
+}
+
+test "nested collections keep their items apart" {
+    let nested = r#"{"type":"array","items":{"type":"array","items":"int"}}"#
+    assert read(nested, 1, b"\x06\x04\x02\x04\x00\x00\x02\x06\x00\x00") == "[[1 2] [] [3]]"
+}
+
+test "recursive types decode down to the depth limit" {
+    let list = r#"{"type":"record","name":"Node","fields":[{"name":"v","type":"int"},{"name":"next","type":["null","Node"]}]}"#
+    assert read(list, 1, b"\x02\x02\x04\x02\x06\x00") == "(1 (2 (3 null)))"
+    let deep: Vec<u8> = []
+    for _ in 0..127u64 {
+        deep.push_bytes(b"\x02\x02")
+    }
+    deep.push_bytes(b"\x02\x00")
+    let file = file_of(list, 1, deep)
+    assert read_with(file, .None, Limits {}).contains("max_value_depth (64)")
+    assert read_with(file, .None, Limits { max_value_depth: 10_000 }).contains("(1 null))))")
+    deep.clear()
+    for _ in 0..100_000u64 {
+        deep.push_bytes(b"\x02\x02")
+    }
+    assert read_with(file_of(list, 1, deep), .None, Limits { max_value_depth: std.u64.MAX }).contains("max_value_depth (256)")
+}
+
+test "values that take no bytes cannot be repeated without end" {
+    let nulls = r#"{"type":"array","items":"null"}"#
+    assert read(nulls, 1, b"\x06\x00") == "[null null null]"
+    let many: Vec<u8> = []
+    put_long(mut many, std.i64.MAX)
+    put_long(mut many, 0)
+    assert read(nulls, 1, many).contains("max_values (4194304)")
+    assert read(r#""null""#, std.i64.MAX, b"").contains("max_values")
+    let wide = r#"["int",{"type":"record","name":"A","fields":[{"name":"n","type":"null"}]},{"type":"record","name":"B","fields":[{"name":"x","type":{"type":"array","items":"A"}}]}]"#
+    many.clear()
+    put_long(mut many, 2)
+    put_long(mut many, std.i64.MAX)
+    assert read(wide, 1, many).contains("max_values")
+    let skipped = read_as(r#"{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"array","items":"null"}}]}"#, 1, many[1..], r#"{"type":"record","name":"R","fields":[]}"#)
+    assert skipped.contains("max_values")
+}
+
+test "every value counts against the limit" {
+    let four = Limits { max_values: 4 }
+    let longs = r#"{"type":"array","items":"int"}"#
+    assert read_with(file_of(longs, 1, b"\x06\x02\x02\x02\x00"), .None, four) == "[1 1 1]"
+    assert read_with(file_of(longs, 1, b"\x08\x02\x02\x02\x02\x00"), .None, four).contains("max_values (4)")
+    assert read_with(file_of(longs, 2, b"\x04\x02\x02\x00\x02\x02\x00"), .None, four).contains("max_values (4)")
+    let map = r#"{"type":"map","values":"int"}"#
+    assert read_with(file_of(map, 1, b"\x02\x02a\x02\x00"), .None, four) == "{a:1}"
+    assert read_with(file_of(map, 1, b"\x04\x02a\x02\x02b\x02\x00"), .None, four).contains("max_values (4)")
+    let record = r#"{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}"#
+    assert read_with(file_of(record, 2, b"\x02\x02"), .None, four) == "(1); (1)"
+    assert read_with(file_of(record, 3, b"\x02\x02\x02"), .None, four).contains("max_values (4)")
+}
+
+test "the limit starts again with every block" {
+    let file = header(r#""int""#, "null")
+    put_block(mut file, 2, b"\x02\x04")
+    put_block(mut file, 2, b"\x06\x08")
+    assert read_with(file, .None, Limits { max_values: 2 }) == "1; 2; 3; 4"
+}
+
+test "a small compressed block cannot expand into gigabytes of values" {
+    let ones: Vec<u8> = []
+    put_long(mut ones, 5_000_000)
+    ones.append_move(Vec.filled<u8>(5_000_000, 1))
+    ones.push(0)
+    let packed = std.compress.deflate.deflate(ones)
+    assert packed.len() < 50_000
+    let file = header(r#"{"type":"array","items":"boolean"}"#, "deflate")
+    put_block(mut file, 1, packed)
+    let before = std.perf.heap_bytes()
+    assert read_with(file, .None, Limits {}).contains("LimitExceeded")
+    assert std.perf.heap_bytes() - before < 20_000_000
+}
+
+test "damaged values are refused with their place" {
+    let error = read(r#"["null","string"]"#, 3, b"\x00\x02\x02a\x04")
+    assert error.contains("Malformed: block 0 at byte ")
+    assert error.contains("row 2, byte 5 of the uncompressed data: union branch 2 does not exist; the writer's schema has 2")
+    assert read(r#""boolean""#, 1, b"\x02").contains("boolean byte 2 is neither 0 nor 1")
+    assert read(r#""string""#, 1, b"\x02\xff").contains("not valid UTF-8")
+    assert read(r#""string""#, 1, b"\x0aab").contains("needs 5 bytes but 2 are left")
+    assert read(r#""bytes""#, 1, b"\x01").contains("length -1 is negative")
+    assert read(r#""double""#, 1, b"\x00\x00").contains("needs 8 bytes but 2 are left")
+    assert read(r#"{"type":"enum","name":"E","symbols":["A"]}"#, 1, b"\x01").contains("enum symbol -1 does not exist")
+    assert read(r#"{"type":"array","items":"int"}"#, 1, b"\x04\x02").contains("ends inside")
+    let lowest: Vec<u8> = []
+    put_long(mut lowest, std.i64.MIN)
+    assert read(r#"{"type":"array","items":"int"}"#, 1, lowest).contains("is out of range")
+}
+
+test "accessors answer only for their own kind" {
+    let file = file_of(r#"{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":"int"}},{"name":"e","type":{"type":"enum","name":"E","symbols":["A","B"]}},{"name":"n","type":"null"}]}"#, 1, b"\x04\x02k\x02\x02k\x04\x00\x02")
+    let r = Reader.open(file, Limits {})?
+    assert r.next_block()?
+    let row = r.row(0)
+    assert row.len() == 3
+    assert row.as_i64() == .None
+    assert row.node() == .Some(0)
+    assert render(row) == "({k:1 k:2} B null)"
+    let .Some(last) = row.at(0).get(b"k") else { fail malformed("unexpected shape") }
+    assert last.as_i64() == .Some(2)
+    assert row.at(0).get(b"missing").is_none()
+    assert row.at(1).enum_index() == .Some(1)
+    assert row.at(1).as_bytes().is_none()
+    assert row.at(2).is_null()
+    assert row.at(2).len() == 0
+}

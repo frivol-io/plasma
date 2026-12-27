@@ -1,0 +1,196 @@
+namespace avro
+
+priv struct Metadata {
+    key: str,
+    at: u64,
+    len: u64,
+}
+
+/// Reads an object container file one block at a time. Values borrow from the reader and stay
+/// valid until the next call to `next_block`.
+pub struct Reader {
+    priv source: Source,
+    priv metadata: Vec<Metadata>,
+    priv writer: Schema,
+    priv reader: Option<Schema>,
+    priv at: u64,
+    priv block: u64,
+    priv bytes: Vec<u8>,
+    priv output: Output,
+    priv first_row: u64,
+    priv rows: u64,
+}
+
+priv struct Source {
+    file: [u8],
+    sync: [u8],
+    codec: Codec,
+    limits: Limits,
+    program: Program,
+}
+
+priv const SYNC_LEN: u64 = 16
+
+/// Opens a file and reads values with the schema they were written with.
+pub fn Reader.open(file: [u8], limits: Limits) -> Reader fails { Error } {
+    open(file, .None, limits)?
+}
+
+/// Opens a file and resolves its values to `reader`.
+pub fn Reader.open_as(file: [u8], move reader: Schema, limits: Limits) -> Reader fails { Error } {
+    open(file, .Some(move reader), limits)?
+}
+
+priv fn open(file: [u8], move reader: Option<Schema>, given: Limits) -> Reader fails { Error } {
+    let limits = cap(given)
+    if file.len() < 4 || !file[..4].eq(b"Obj\x01") {
+        fail malformed("this is not an Avro object container file: it does not start with 'Obj' and version byte 1")
+    }
+    let at: u64 = 4
+    let metadata = read_metadata(file, mut at, limits) catch {
+        Error { kind, message } => fail Error { kind, message: "file header at byte $at: $message" }
+    }
+    if file.len() - at < SYNC_LEN {
+        fail malformed("the file ends inside its header, at byte ${file.len()}")
+    }
+    let codec = codec_of(find_metadata(file, metadata, "avro.codec"))?
+    let json = find_metadata(file, metadata, "avro.schema") ?? fail malformed("the file header has no 'avro.schema' entry")
+    let writer = parse_schema(json, limits, true)?
+    let program = compile(writer, reader, limits)?
+    let output = Output { at: 0, values: 0, slots: program.slots.clone(), stack: [] }
+    Reader {
+        at: at + SYNC_LEN,
+        metadata: move metadata,
+        writer: move writer,
+        reader: move reader,
+        bytes: program.bytes.clone(),
+        output: move output,
+        source: Source { file, sync: file[at..at + SYNC_LEN], codec, limits, program: move program },
+        block: 0,
+        first_row: 0,
+        rows: 0,
+    }
+}
+
+pub fn Reader.writer_schema(r: Reader) -> view Schema {
+    r.writer
+}
+
+/// Schema of the values: the reader's if one was given, else the writer's.
+pub fn Reader.schema(r: Reader) -> view Schema {
+    match r.reader {
+        .Some(given) => given,
+        .None => r.writer,
+    }
+}
+
+pub fn Reader.metadata(r: Reader, key: str) -> Option<[u8]> {
+    find_metadata(r.source.file, r.metadata, key)
+}
+
+/// Rows in the current block.
+pub fn Reader.len(r: Reader) -> u64 {
+    r.rows
+}
+
+pub fn Reader.row(r: Reader, i: u64) -> Value requires i < r.len() {
+    Value { bytes: r.bytes, slots: r.output.slots, slot: r.output.slots[r.first_row + i] }
+}
+
+/// Decodes the next block, or returns false at the end of the file. A block may hold no rows. After
+/// a failure the reader holds no rows and every later call fails too.
+pub fn Reader.next_block(mut r: Reader) -> bool fails { Error } {
+    let base = r.source.program.bytes.len()
+    r.rows = 0
+    r.bytes.truncate(base)
+    r.output.slots.truncate(r.source.program.slots.len())
+    r.output.stack.clear()
+    r.output.values = 0
+    r.output.at = base
+    if r.at == r.source.file.len() { return false }
+    let at = r.at
+    let row: Option<u64> = .None
+    let rows = read_block(r.source, mut at, mut r.bytes, mut r.output, mut row) catch {
+        Error { kind, message } => {
+            let place = if row is .Some(i) { ", row $i, byte ${r.output.at - base} of the uncompressed data" } else { "" }
+            fail Error { kind, message: "block ${r.block} at byte ${r.at} of the file$place: $message" }
+        }
+    }
+    let (first, _) = unstack(mut r.output, 0)
+    r.first_row = first.to_u64()
+    r.rows = rows
+    r.at = at
+    r.block += 1
+    true
+}
+
+priv fn read_block(s: Source, mut at: u64, mut bytes: Vec<u8>, mut o: Output, mut row: Option<u64>) -> u64 fails { Error } {
+    let count = read_long(s.file, mut at)?
+    if count < 0 { fail malformed("row count $count is negative") }
+    let size = read_long(s.file, mut at)?
+    if size < 0 || size.to_u64() > s.file.len() - at {
+        fail malformed("the block declares $size bytes of data but ${s.file.len() - at} are left in the file")
+    }
+    let end = at + size.to_u64()
+    if s.file.len() - end < SYNC_LEN {
+        fail malformed("the file ends before the block's sync marker")
+    }
+    if !s.file[end..end + SYNC_LEN].eq(s.sync) {
+        fail malformed("the sync marker after the block does not match the file header; the file is damaged")
+    }
+    decompress(s.codec, s.file[at..end], s.limits.max_block_bytes, mut bytes)?
+    let c = Context {
+        plans: s.program.plans,
+        bytes,
+        max_depth: s.limits.max_value_depth,
+        max_values: s.limits.max_values,
+    }
+    charge(c, mut o, count.to_u64())?
+    for i in 0..count.to_u64() {
+        row = .Some(i)
+        let slot = decode(c, mut o, 0, 0)?
+        o.stack.push(slot)
+    }
+    row = .None
+    if o.at != bytes.len() {
+        fail malformed("${bytes.len() - o.at} bytes are left after the block's $count rows")
+    }
+    at = end + SYNC_LEN
+    count.to_u64()
+}
+
+priv fn read_metadata(file: [u8], mut at: u64, limits: Limits) -> Vec<Metadata> fails { Error } {
+    let out: Vec<Metadata> = []
+    let last: Option<BlockEnd> = .None
+    while next_items(file, mut at, mut last)? is .Some(count) {
+        for _ in 0..count {
+            if out.len() == limits.max_metadata_entries {
+                fail over_limit("the header has more than max_metadata_entries (${limits.max_metadata_entries}) entries")
+            }
+            let key = read_blob(file, mut at)?
+            let value = read_blob(file, mut at)?
+            out.push(Metadata {
+                key: std.text.from_utf8_slice(file[key.0..key.1]) catch { std.Malformed { .. } => fail malformed("a metadata key is not valid UTF-8") },
+                at: value.0,
+                len: value.1 - value.0,
+            })
+        }
+    }
+    out
+}
+
+priv fn read_blob(file: [u8], mut at: u64) -> (u64, u64) fails { Error } {
+    let len = read_long(file, mut at)?
+    if len < 0 { fail malformed("length $len is negative") }
+    let from = at
+    advance(file, mut at, len.to_u64())?
+    (from, at)
+}
+
+priv fn find_metadata(file: [u8], metadata: Vec<Metadata>, key: str) -> Option<[u8]> {
+    for i in 0..metadata.len() {
+        let m = metadata[i]
+        if m.key == key { return .Some(file[m.at..m.at + m.len]) }
+    }
+    .None
+}

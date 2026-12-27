@@ -1,0 +1,202 @@
+namespace avro
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pkg/libs/avro/testdata/$name.avro")?
+}
+
+test "every codec reads a file written by fastavro" {
+    provide { std.sys.Host } {
+        let want = rows_of(fixture("null")?, .None, LIMITS)?
+        assert want.starts_with("(0 null []); (1 'row 1' ['tag']); (2 'row 2' ['tag' 'tag']); (3 null ['tag' 'tag' 'tag']); (4 'row 4' [])")
+        assert want.ends_with("(98 'row 98' ['tag' 'tag']); (99 null ['tag' 'tag' 'tag'])")
+        assert rows_of(fixture("deflate")?, .None, LIMITS)? == want
+        assert rows_of(fixture("snappy")?, .None, LIMITS)? == want
+        assert rows_of(fixture("zstandard")?, .None, LIMITS)? == want
+    }
+}
+
+test "an Iceberg manifest written by pyiceberg" {
+    provide { std.sys.Host } {
+        let file = fixture("manifest")?
+        let r = Reader.open(file, LIMITS)?
+        assert bytes_are(r.metadata("format-version"), b"2")
+        assert bytes_are(r.metadata("content"), b"data")
+        assert r.metadata("missing").is_none()
+        let root = r.schema().root()
+        let .Record { fields } = root.type else { fail malformed("unexpected shape") }
+        assert fields[4].name == "data_file"
+        assert attribute_is(fields[4].attribute("field-id"), "2")
+        let data_file = r.schema().node(fields[4].node)
+        let partition = data_file.field_index("partition") ?? 0
+        let sizes = data_file.field_index("column_sizes") ?? 0
+        let bounds = data_file.field_index("lower_bounds") ?? 0
+        let got = ""
+        while r.next_block()? {
+            for i in 0..r.len() {
+                let row = r.row(i)
+                let data = row.at(4)
+                got.push("${render(row.at(0))} ${render(row.at(2))} ${render(data.at(partition))} ${render(data.at(sizes))} ${render(data.at(bounds))}\n")
+            }
+        }
+        assert got == """
+            1 null ('eu' 19724) [(1 104) (2 70) (3 104)] [(1 x0100000000000000) (2 x6575) (3 x0080f82deb0d0600)]
+            1 null ('us' 19725) [(1 104) (2 70) (3 104)] [(1 x0200000000000000) (2 x7573) (3 x00e0cf4bff0d0600)]
+            1 null (null null) [(1 52) (2 52) (3 52)] []
+
+            """
+    }
+}
+
+test "an Iceberg manifest list written by pyiceberg, read with fewer fields" {
+    provide { std.sys.Host } {
+        let file = fixture("manifest-list")?
+        let reader = r#"{"type":"record","name":"manifest_file","fields":[
+            {"name":"sequence_number","type":"long","default":0},
+            {"name":"added_rows_count","type":["null","long"],"default":null},
+            {"name":"first_row_id","type":["null","long"],"default":null},
+            {"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[
+                {"name":"contains_null","type":"boolean"},{"name":"upper_bound","type":["null","bytes"],"default":null}]}}],"default":null}]}"#
+        assert rows_of(file, .Some(reader), LIMITS)? == "(2 1 null [(false x6575) (false x0c4d0000)]); (1 3 null [(true x7573) (true x0d4d0000)])"
+        let r = Reader.open(file, LIMITS)?
+        assert bytes_are(r.metadata("snapshot-id"), b"7487649310149536506")
+        assert r.next_block()?
+        assert r.row(0).at(0).as_str() == .Some("file:///tmp/warehouse/demo/events/metadata/c9fb18c5-8f29-4ec6-9419-b2fd5036952e-m0.avro")
+    }
+}
+
+test "truncating a file anywhere is an error, never a trap" {
+    provide { std.sys.Host } {
+        for name in ["null", "deflate", "snappy", "zstandard"] {
+            let file = fixture(name)?
+            let clean: u64 = 0
+            for n in 0..file.len() {
+                let part = try rows_of(file.view_of()[..n], .None, LIMITS)
+                if part.is_ok() { clean += 1 }
+            }
+            let r = Reader.open(file, LIMITS)?
+            let blocks: u64 = 0
+            while r.next_block()? {
+                blocks += 1
+            }
+            assert clean == blocks
+        }
+    }
+}
+
+test "flipping any byte never traps" {
+    provide { std.sys.Host } {
+        for name in ["null", "deflate", "snappy", "zstandard", "manifest-list"] {
+            let file = fixture(name)?
+            for i in 0..file.len() {
+                let old = file[i]
+                file[i] = old ^ 0xff
+                let _ = read_with(file, .None, LIMITS)
+                file[i] = old
+            }
+            assert rows_of(file, .None, LIMITS)?.len() > 0
+        }
+    }
+}
+
+test "files without rows" {
+    assert read_with(header(r#""int""#, "null"), .None, LIMITS) == ""
+    assert read(r#""int""#, 0, b"") == ""
+}
+
+test "a missing codec means null and an unknown one is named" {
+    let out: Vec<u8> = []
+    out.push_bytes(b"Obj\x01")
+    put_long(mut out, 1)
+    put_blob(mut out, "avro.schema")
+    put_blob(mut out, r#""int""#)
+    put_long(mut out, 0)
+    out.push_bytes(SYNC)
+    put_block(mut out, 1, b"\x02")
+    assert read_with(out, .None, LIMITS) == "1"
+    assert read_with(header(r#""int""#, "bzip2"), .None, LIMITS).contains("Unsupported: codec 'bzip2' is not supported")
+}
+
+test "damaged headers are refused" {
+    assert read_with(b"", .None, LIMITS).contains("not an Avro object container file")
+    assert read_with(b"PAR1", .None, LIMITS).contains("not an Avro object container file")
+    assert read_with(b"Obj\x01\x00", .None, LIMITS).contains("ends inside its header")
+    assert read_with(b"Obj\x01\x000123456789abcdef", .None, LIMITS).contains("no 'avro.schema'")
+    assert read_with(b"Obj\x01\x02\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01", .None, LIMITS).contains("file header at byte 15")
+    let two = header(r#""int""#, "null")
+    assert read_with(two, .None, Limits { max_metadata_entries: 1 }).contains("max_metadata_entries (1)")
+}
+
+test "damaged blocks are refused" {
+    let file = file_of(r#""int""#, 1, b"\x02")
+    file[file.len() - 1] = 0
+    assert read_with(file, .None, LIMITS).contains("sync marker after the block does not match")
+    assert read(r#""int""#, -1, b"").contains("row count -1 is negative")
+    assert read(r#""int""#, 1, b"\x02\x02").contains("1 bytes are left after the block's 1 rows")
+    assert read(r#""int""#, 2, b"\x02").contains("row 1")
+    let long = header(r#""int""#, "null")
+    long.push_bytes(b"\x02\x7e")
+    assert read_with(long, .None, LIMITS).contains("declares 63 bytes of data but 0 are left in the file")
+}
+
+test "a failed block leaves no rows behind" {
+    let file = header(r#""boolean""#, "null")
+    put_block(mut file, 1, b"\x01")
+    put_block(mut file, 2, b"\x01\x05")
+    let r = Reader.open(file, LIMITS)?
+    assert r.next_block()?
+    assert r.len() == 1
+    let failed = try r.next_block()
+    assert failed.is_err()
+    assert r.len() == 0
+    let again = try r.next_block()
+    assert again.is_err()
+}
+
+priv fn packed(codec: str, data: [u8], limits: Limits) -> str {
+    let file = header(r#""string""#, codec)
+    put_block(mut file, 1, data)
+    read_with(file, .None, limits)
+}
+
+test "uncompressed size is bounded for every codec" {
+    let small = Limits { max_block_bytes: 5 }
+    let exact = Limits { max_block_bytes: 6 }
+    let deflated = b"\xe3\xca\x48\xcd\xc9\xc9\x07\x00"
+    assert packed("deflate", deflated, exact) == "'hello'"
+    assert packed("deflate", deflated, small).contains("LimitExceeded")
+    let snapped = b"\x06\x14\x0ahello\xe0\x6b\xd3\x5e"
+    assert packed("snappy", snapped, exact) == "'hello'"
+    assert packed("snappy", snapped, small).contains("LimitExceeded")
+    let zipped = std.compress.zstd.compress(b"\x0ahello")
+    assert packed("zstandard", zipped, exact) == "'hello'"
+    assert packed("zstandard", zipped, small).contains("LimitExceeded")
+    assert packed("null", b"\x0ahello", small).contains("LimitExceeded")
+}
+
+test "damaged compressed data is refused" {
+    assert packed("snappy", b"\x06\x14\x0ahello\x00\x00\x00\x00", LIMITS).contains("snappy checksum mismatch")
+    assert packed("snappy", b"\x00\x00", LIMITS).contains("too short")
+    assert packed("snappy", b"\xff\x00\x00\x00\x00", LIMITS).contains("snappy data is damaged")
+    assert packed("deflate", b"\xff\xff", LIMITS).contains("deflate data is damaged")
+    assert packed("zstandard", b"\x01\x02", LIMITS).contains("zstandard data is damaged")
+}
+
+test "bytes after the deflate stream are ignored" {
+    assert packed("deflate", b"\xe3\xca\x48\xcd\xc9\xc9\x07\x00\x01\x02\x03", LIMITS) == "'hello'"
+}
+
+test "decoding rows does not allocate per row" {
+    let data: Vec<u8> = []
+    for _ in 0..5_000u64 {
+        data.push_bytes(b"\x04\x02k\x02\x02j\x04\x00")
+    }
+    let schema = r#"{"type":"map","values":"int"}"#
+    let file = header(schema, "null")
+    put_block(mut file, 5_000, data)
+    put_block(mut file, 5_000, data)
+    let r = Reader.open(file, LIMITS)?
+    assert r.next_block()?
+    let before = std.perf.heap_allocs()
+    assert r.next_block()?
+    assert std.perf.heap_allocs() == before
+}

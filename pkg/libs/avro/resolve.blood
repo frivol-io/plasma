@@ -1,0 +1,478 @@
+namespace avro
+
+@derive(Copy)
+priv struct Symbol {
+    index: u32,
+    at: u32,
+    len: u32,
+}
+
+@derive(Copy)
+priv struct Step {
+    plan: u64,
+    target: Option<u64>,
+}
+
+@derive(Copy)
+priv struct Preset {
+    target: u64,
+    slot: Slot,
+}
+
+priv enum Plan {
+    Null
+    Boolean
+    Int
+    Long
+    Float
+    Double
+    Bytes
+    String
+    IntToLong
+    IntToFloat
+    IntToDouble
+    LongToFloat
+    LongToDouble
+    FloatToDouble
+    Fixed { node: u32, size: u64 }
+    Enum { node: u32, symbols: Vec<Option<Symbol>> }
+    Array { items: u64 }
+    Map { values: u64 }
+    Union { branches: Vec<u64> }
+    Record { node: u32, width: u64, steps: Vec<Step>, presets: Vec<Preset> }
+    Mismatch { message: str }
+}
+
+priv struct Program {
+    plans: Vec<Plan>,
+    bytes: Vec<u8>,
+    slots: Vec<Slot>,
+}
+
+@derive(Copy)
+priv struct Job {
+    writer: u64,
+    reader: Option<u64>,
+}
+
+priv struct Compiler {
+    jobs: Vec<Job>,
+    known: std.BTreeMap<(u64, u64), u64>,
+    bytes: Vec<u8>,
+    slots: Vec<Slot>,
+    enums: std.BTreeMap<u64, u64>,
+    targets: Vec<EnumTarget>,
+    values: u64,
+    limits: Limits,
+}
+
+priv struct EnumTarget {
+    positions: std.BTreeMap<str, u64>,
+    symbols: Vec<Symbol>,
+}
+
+priv const NO_READER: u64 = std.u64.MAX
+
+priv fn compile(writer: Schema, reader: Option<Schema>, limits: Limits) -> Program fails { Error } {
+    let c = Compiler {
+        jobs: [],
+        known: std.BTreeMap.new<(u64, u64), u64>(),
+        bytes: [],
+        slots: [],
+        enums: std.BTreeMap.new<u64, u64>(),
+        targets: [],
+        values: 0,
+        limits,
+    }
+    let plans: Vec<Plan> = []
+    if reader is .Some(r) {
+        let _ = plan_for(mut c, 0, .Some(0))
+        while plans.len() < c.jobs.len() {
+            let job = c.jobs[plans.len()]
+            plans.push(build(mut c, writer, r, job.writer, job.reader)?)
+        }
+        check_reachable(writer, c.jobs, plans)?
+    } else {
+        let _ = plan_for(mut c, 0, .None)
+        while plans.len() < c.jobs.len() {
+            let job = c.jobs[plans.len()]
+            plans.push(build_same(mut c, writer, job.writer)?)
+        }
+    }
+    Program { plans, bytes: c.bytes, slots: c.slots }
+}
+
+priv fn plan_for(mut c: Compiler, writer: u64, reader: Option<u64>) -> u64 {
+    let key = (writer, reader ?? NO_READER)
+    if c.known.get_cloned(key) is .Some(id) { return id }
+    let id = c.jobs.len()
+    c.jobs.push(Job { writer, reader })
+    c.known.insert(key, id)
+    id
+}
+
+priv fn build_same(mut c: Compiler, writer: Schema, w: u64) -> Plan fails { Error } {
+    match writer.nodes[w].type {
+        .Null => .Null,
+        .Boolean => .Boolean,
+        .Int => .Int,
+        .Long => .Long,
+        .Float => .Float,
+        .Double => .Double,
+        .Bytes => .Bytes,
+        .String => .String,
+        .Fixed(size) => .Fixed { node: w.to_u32(), size },
+        .Enum { symbols, .. } => {
+            let found = Vec.with_capacity<Option<Symbol>>(symbols.len())
+            for i in 0..symbols.len() {
+                found.push(.Some(add_symbol(mut c, symbols[i], i)?))
+            }
+            .Enum { node: w.to_u32(), symbols: move found }
+        },
+        .Array(items) => .Array(plan_for(mut c, items, .None)),
+        .Map(values) => .Map(plan_for(mut c, values, .None)),
+        .Union(branches) => .Union([plan_for(mut c, b, .None) for b in branches]),
+        .Record { fields } => {
+            let steps = Vec.with_capacity<Step>(fields.len())
+            for i in 0..fields.len() {
+                steps.push(Step { plan: plan_for(mut c, fields[i].node, .None), target: .Some(i) })
+            }
+            .Record { node: w.to_u32(), width: fields.len(), steps: move steps, presets: [] }
+        },
+    }
+}
+
+priv fn build(mut c: Compiler, writer: Schema, reader: Schema, w: u64, target: Option<u64>) -> Plan fails { Error } {
+    let .Some(r) = target else { return build_same(mut c, writer, w)? }
+    let from = writer.nodes[w]
+    if from.type is .Union(branches) {
+        return .Union([plan_for(mut c, b, .Some(r)) for b in branches])
+    }
+    let into = reader.nodes[r]
+    if into.type is .Union(branches) {
+        let .Some(branch) = pick_branch(from, reader, branches) else {
+            return .Mismatch("no branch of the reader's union accepts the writer's ${describe(from)}")
+        }
+        return build(mut c, writer, reader, w, .Some(branch))?
+    }
+    if !matches(from, into) {
+        return .Mismatch("the writer's ${describe(from)} cannot be read as ${describe(into)}")
+    }
+    match from.type {
+        .Int => match into.type {
+            .Long => .IntToLong,
+            .Float => .IntToFloat,
+            .Double => .IntToDouble,
+            _ => .Int,
+        },
+        .Long => match into.type {
+            .Float => .LongToFloat,
+            .Double => .LongToDouble,
+            _ => .Long,
+        },
+        .Float => if into.type is .Double { .FloatToDouble } else { .Float },
+        .Double => .Double,
+        .Bytes => if into.type is .String { .String } else { .Bytes },
+        .String => if into.type is .Bytes { .Bytes } else { .String },
+        .Fixed(size) => .Fixed { node: r.to_u32(), size },
+        .Enum { symbols, .. } => build_enum(mut c, symbols, reader, r)?,
+        .Array(items) => if into.type is .Array(target_items) {
+            .Array(plan_for(mut c, items, .Some(target_items)))
+        } else {
+            .Null
+        },
+        .Map(values) => if into.type is .Map(target_values) {
+            .Map(plan_for(mut c, values, .Some(target_values)))
+        } else {
+            .Null
+        },
+        .Record { fields } => build_record(mut c, reader, fields, r)?,
+        .Boolean => .Boolean,
+        .Null => .Null,
+        .Union { .. } => .Null,
+    }
+}
+
+priv fn build_enum(mut c: Compiler, symbols: Vec<str>, reader: Schema, r: u64) -> Plan fails { Error } {
+    let t = enum_target(mut c, reader, r)?
+    let default: Option<u64> = if reader.nodes[r].type is .Enum { default, .. } { default } else { .None }
+    let found = Vec.with_capacity<Option<Symbol>>(symbols.len())
+    for s in symbols {
+        let position = c.targets[t].positions.get_cloned(s)
+        if position is .None { position = default }
+        found.push(if position is .Some(i) { .Some(c.targets[t].symbols[i]) } else { .None })
+    }
+    .Enum { node: r.to_u32(), symbols: move found }
+}
+
+priv fn enum_target(mut c: Compiler, reader: Schema, r: u64) -> u64 fails { Error } {
+    if c.enums.get_cloned(r) is .Some(t) { return t }
+    let target = EnumTarget { positions: std.BTreeMap.new<str, u64>(), symbols: [] }
+    if reader.nodes[r].type is .Enum { symbols, .. } {
+        for i in 0..symbols.len() {
+            target.positions.insert(symbols[i].clone(), i)
+            target.symbols.push(add_symbol(mut c, symbols[i], i)?)
+        }
+    }
+    c.targets.push(move target)
+    c.enums.insert(r, c.targets.len() - 1)
+    c.targets.len() - 1
+}
+
+priv fn build_record(mut c: Compiler, reader: Schema, written: Vec<Field>, r: u64) -> Plan fails { Error } {
+    let .Record { fields } = reader.nodes[r].type else { return .Null }
+    charge_defaults(mut c, fields.len())?
+    let positions = std.BTreeMap.new<str, u64>()
+    let steps = Vec.with_capacity<Step>(written.len())
+    for i in 0..written.len() {
+        positions.insert(written[i].name.clone(), i)
+        steps.push(Step { plan: 0, target: .None })
+    }
+    let sources = Vec.filled<Option<u64>>(fields.len(), .None)
+    for i in 0..fields.len() {
+        if positions.get_cloned(fields[i].name) is .Some(at) {
+            sources[i] = .Some(at)
+            steps[at].target = .Some(i)
+        }
+    }
+    let presets: Vec<Preset> = []
+    for i in 0..fields.len() {
+        if sources[i] is .None {
+            for a in fields[i].aliases {
+                if sources[i] is .None && positions.get_cloned(a) is .Some(at) {
+                    if steps[at].target is .None {
+                        sources[i] = .Some(at)
+                        steps[at].target = .Some(i)
+                    }
+                }
+            }
+        }
+        if sources[i] is .None {
+            let name = reader.nodes[r].name
+            let .Some(json) = fields[i].default else {
+                return .Mismatch("the writer has no field '${fields[i].name}' for record '$name' and the reader's schema gives it no default")
+            }
+            let slot = default_slot(mut c, reader, fields[i].node, json, 0) catch {
+                Error { kind, message } => fail Error { kind, message: "default of field '${fields[i].name}' of record '$name': $message" }
+            }
+            presets.push(Preset { target: i, slot })
+        }
+    }
+    for i in 0..written.len() {
+        let target: Option<u64> = if steps[i].target is .Some(t) { .Some(fields[t].node) } else { .None }
+        steps[i].plan = plan_for(mut c, written[i].node, target)
+    }
+    .Record { node: r.to_u32(), width: fields.len(), steps: move steps, presets: move presets }
+}
+
+priv fn pick_branch(from: Node, reader: Schema, branches: Vec<u64>) -> Option<u64> {
+    for b in branches {
+        if matches(from, reader.nodes[b]) { return .Some(b) }
+    }
+    .None
+}
+
+priv fn same_decimal(from: Node, into: Node) -> bool {
+    if from.logical is .Some(a) && into.logical is .Some(b) {
+        if a is .Decimal { .. } && b is .Decimal { .. } { return a == b }
+    }
+    true
+}
+
+priv fn matches(from: Node, into: Node) -> bool {
+    match from.type {
+        .Int => into.type is .Int | .Long | .Float | .Double,
+        .Long => into.type is .Long | .Float | .Double,
+        .Float => into.type is .Float | .Double,
+        .Double => into.type is .Double,
+        .Bytes => into.type is .Bytes | .String && same_decimal(from, into),
+        .String => into.type is .String | .Bytes,
+        .Null => into.type is .Null,
+        .Boolean => into.type is .Boolean,
+        .Array { .. } => into.type is .Array { .. },
+        .Map { .. } => into.type is .Map { .. },
+        .Union { .. } => into.type is .Union { .. },
+        .Record { .. } => into.type is .Record { .. } && names_match(from, into),
+        .Enum { .. } => into.type is .Enum { .. } && names_match(from, into),
+        .Fixed(size) => if into.type is .Fixed(n) { n == size && names_match(from, into) && same_decimal(from, into) } else { false },
+    }
+}
+
+priv fn names_match(from: Node, into: Node) -> bool {
+    short_name(from.name) == short_name(into.name) || into.aliases.contains(from.name)
+}
+
+priv fn add_symbol(mut c: Compiler, symbol: str, index: u64) -> Symbol fails { Error } {
+    reserve_bytes(c, symbol.len())?
+    let at = c.bytes.len()
+    c.bytes.push_bytes(symbol)
+    Symbol { index: index.to_u32(), at: at.to_u32(), len: symbol.len().to_u32() }
+}
+
+priv fn charge_defaults(mut c: Compiler, n: u64) fails { Error } {
+    if n > c.limits.max_values - c.values {
+        fail over_limit("resolving the schemas takes more than max_values (${c.limits.max_values}) fields and default values")
+    }
+    c.values += n
+}
+
+priv fn reserve_bytes(c: Compiler, n: u64) fails { Error } {
+    if n > c.limits.max_schema_bytes - c.bytes.len() {
+        fail over_limit("the enum symbols and default values take more than max_schema_bytes (${c.limits.max_schema_bytes}) once expanded")
+    }
+}
+
+priv fn default_slot(mut c: Compiler, schema: Schema, id: u64, json: std.json.Value, depth: u64) -> Slot fails { Error } {
+    if depth > c.limits.max_value_depth {
+        fail over_limit("the value nests deeper than max_value_depth (${c.limits.max_value_depth})")
+    }
+    charge_defaults(mut c, 1)?
+    let node = schema.nodes[id]
+    match node.type {
+        .Null => if json.is_null() { .Null } else { fail bad_default(json, node) },
+        .Boolean => .Boolean(json.as_bool() ?? fail bad_default(json, node)),
+        .Int => {
+            let x = json.as_i64() ?? fail bad_default(json, node)
+            if x.to_i32().to_i64() != x { fail bad_default(json, node) }
+            .Int(x.to_i32())
+        },
+        .Long => .Long(json.as_i64() ?? fail bad_default(json, node)),
+        .Float => .Float((json.as_f64() ?? fail bad_default(json, node)).to_f32()),
+        .Double => .Double(json.as_f64() ?? fail bad_default(json, node)),
+        .String => {
+            let text = json.as_str() ?? fail bad_default(json, node)
+            let s = add_symbol(mut c, text, 0)?
+            .String { at: s.at, len: s.len }
+        },
+        .Bytes => {
+            let at = c.bytes.len()
+            if !push_code_points(json, mut c)? { fail bad_default(json, node) }
+            .Bytes { at: at.to_u32(), len: (c.bytes.len() - at).to_u32() }
+        },
+        .Fixed(size) => {
+            let at = c.bytes.len()
+            if !push_code_points(json, mut c)? || c.bytes.len() - at != size { fail bad_default(json, node) }
+            .Fixed { node: id.to_u32(), at: at.to_u32(), len: size.to_u32() }
+        },
+        .Enum { .. } => {
+            let text = json.as_str() ?? fail bad_default(json, node)
+            let t = enum_target(mut c, schema, id)?
+            let index = c.targets[t].positions.get_cloned(text) ?? fail bad_default(json, node)
+            let s = c.targets[t].symbols[index]
+            .Enum { node: id.to_u32(), index: s.index, at: s.at, len: s.len }
+        },
+        .Array(items) => {
+            let std.json.Value.List(values) = json else { fail bad_default(json, node) }
+            let out: Vec<Slot> = []
+            for i in 0..values.len() {
+                out.push(default_slot(mut c, schema, items, values.get(i), depth + 1)?)
+            }
+            let (at, _) = store(mut c.slots, out)
+            .Array { at, len: values.len().to_u32() }
+        },
+        .Map(values_node) => {
+            let std.json.Value.Object { keys, values } = json else { fail bad_default(json, node) }
+            let out: Vec<Slot> = []
+            for i in 0..keys.len() {
+                let key = add_symbol(mut c, keys.get(i), i)?
+                out.push(.String { at: key.at, len: key.len })
+                out.push(default_slot(mut c, schema, values_node, values.get(i), depth + 1)?)
+            }
+            let (at, _) = store(mut c.slots, out)
+            .Map { at, len: keys.len().to_u32() }
+        },
+        .Record { fields } => {
+            if !json.is_object() { fail bad_default(json, node) }
+            let out: Vec<Slot> = []
+            for f in fields {
+                if json.get_view(f.name) is .Some(v) {
+                    out.push(default_slot(mut c, schema, f.node, v, depth + 1)?)
+                } else if f.default is .Some(v) {
+                    out.push(default_slot(mut c, schema, f.node, v, depth + 1)?)
+                } else {
+                    fail incompatible("the object has no field '${f.name}' for ${describe(node)}")
+                }
+            }
+            let (at, len) = store(mut c.slots, out)
+            .Record { node: id.to_u32(), at, len }
+        },
+        .Union(branches) => {
+            for b in branches {
+                let slots = c.slots.len()
+                let attempt = try default_slot(mut c, schema, b, json, depth + 1)
+                match attempt {
+                    .Ok(slot) => return slot,
+                    .Err(e) => if e.kind == .LimitExceeded { fail Error { kind: e.kind, message: e.message.clone() } },
+                }
+                c.slots.truncate(slots)
+            }
+            fail bad_default(json, node)
+        },
+    }
+}
+
+priv fn bad_default(json: std.json.Value, node: Node) -> Error {
+    incompatible("${preview(json)} is not a valid ${describe(node)}")
+}
+
+priv fn preview(json: std.json.Value) -> str {
+    match json {
+        .List { .. } => "an array",
+        .Object { .. } => "an object",
+        .Str(text) => if text.len() > 40 { "a string of ${text.len()} bytes" } else { json.encode() },
+        _ => json.encode(),
+    }
+}
+
+priv fn store(mut slots: Vec<Slot>, more: Vec<Slot>) -> (u32, u32) {
+    let at = slots.len()
+    slots.append_copy(more)
+    (at.to_u32(), more.len().to_u32())
+}
+
+priv fn push_code_points(json: std.json.Value, mut c: Compiler) -> bool fails { Error } {
+    let .Some(text) = json.as_str() else { return false }
+    reserve_bytes(c, text.len())?
+    for x in text.chars() {
+        if x > 255 { return false }
+        c.bytes.push(x.to_u8())
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Visit {
+    plan: u64,
+    record: Option<u64>,
+    field: u64,
+}
+
+priv fn check_reachable(writer: Schema, jobs: Vec<Job>, plans: Vec<Plan>) fails { Error } {
+    let seen = Vec.filled<bool>(plans.len(), false)
+    let queue: Vec<Visit> = [Visit { plan: 0, record: .None, field: 0 }]
+    let next: u64 = 0
+    while next < queue.len() {
+        let v = queue[next]
+        next += 1
+        if seen[v.plan] { continue }
+        seen[v.plan] = true
+        match plans[v.plan] {
+            .Mismatch(message) => {
+                let place = if v.record is .Some(id) {
+                    let node = writer.nodes[id]
+                    let field = if node.type is .Record { fields } { fields[v.field].name.clone() } else { "" }
+                    "field '$field' of record '${node.name}': "
+                } else {
+                    ""
+                }
+                fail incompatible("$place$message; read the file with a schema that can stand in for the one it was written with")
+            },
+            .Array(items) => queue.push(Visit { plan: items, ..v }),
+            .Map(values) => queue.push(Visit { plan: values, ..v }),
+            .Record { steps, .. } => for i in 0..steps.len() {
+                queue.push(Visit { plan: steps[i].plan, record: .Some(jobs[v.plan].writer), field: i })
+            },
+            _ => {},
+        }
+    }
+}
