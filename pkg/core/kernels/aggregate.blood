@@ -22,17 +22,21 @@ priv enum Kind {
     Float,
     Bool,
     Bytes,
+    Decimal,
 }
 
 pub struct Accumulator {
     priv func: AggFunc,
     priv input: plasma.columnar.DataType,
+    priv output: plasma.columnar.DataType,
     priv kind: Kind,
     priv counts: Vec<i64>,
     priv ints: Vec<i64>,
     priv uints: Vec<u64>,
     priv floats: Vec<f64>,
     priv texts: Vec<Vec<u8>>,
+    priv decimals: Vec<plasma.columnar.Int128>,
+    priv sums: Vec<DecimalSum>,
     priv distinct: Option<GroupTable>,
     priv pair_ids: Vec<u64>,
 }
@@ -51,7 +55,7 @@ pub fn AggFunc.name(f: AggFunc) -> str {
 
 pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> Accumulator fails { AggregateError } {
     let kind = kind_of(input) ?? fail AggregateError { message: "${func.name()} does not accept ${type_label(input)} yet" }
-    let numeric = kind == .Signed || kind == .Unsigned || kind == .Float
+    let numeric = kind == .Signed || kind == .Unsigned || kind == .Float || kind == .Decimal
     let plain_number = numeric && !is_temporal(input)
     let ok = match func {
         .CountStar | .Count | .CountDistinct => true,
@@ -67,8 +71,10 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
     } else {
         .None
     }
+    let output = output_of(func, kind, input)?
     Accumulator {
         func,
+        output,
         input,
         kind,
         counts: Vec.new<i64>(),
@@ -76,21 +82,28 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
         uints: Vec.new<u64>(),
         floats: Vec.new<f64>(),
         texts: Vec.new<Vec<u8>>(),
+        decimals: Vec.new<plasma.columnar.Int128>(),
+        sums: Vec.new<DecimalSum>(),
         distinct,
         pair_ids: Vec.new<u64>(),
     }
 }
 
 pub fn Accumulator.output_type(acc: Accumulator) -> plasma.columnar.DataType {
-    match acc.func {
+    acc.output.clone()
+}
+
+priv fn output_of(func: AggFunc, kind: Kind, input: plasma.columnar.DataType) -> plasma.columnar.DataType fails { AggregateError } {
+    if kind == .Decimal && (func == .Sum || func == .Avg) { return decimal_output(func, input)? }
+    match func {
         .CountStar | .Count | .CountDistinct => .Int64,
         .Avg => .Float64,
-        .Sum => match acc.kind {
+        .Sum => match kind {
             .Unsigned => .UInt64,
             .Float => .Float64,
             _ => .Int64,
         },
-        .Min | .Max => acc.input.clone(),
+        .Min | .Max => input.clone(),
     }
 }
 
@@ -131,7 +144,7 @@ pub fn Accumulator.update(mut acc: Accumulator, groups: [u64], group_count: u64,
         .U64(x) => update_numbers(mut acc, groups, x.view())?,
         .F32(x) => update_numbers(mut acc, groups, x.view())?,
         .F64(x) => update_numbers(mut acc, groups, x.view())?,
-        .I128(_) => fail AggregateError { message: "${acc.func.name()} does not accept Decimal128 yet" },
+        .I128(x) => update_decimals(mut acc, groups, x.view()),
         .Offsets32(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
         .Offsets64(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
         .Views(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
@@ -149,6 +162,14 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
                 b.push(acc.counts[g])
             }
             .I64(primitive_out(move b, .Int64)?)
+        },
+        .Sum | .Avg if acc.kind == .Decimal => .I128(finish_sums(acc.func, acc.sums, acc.counts, n, acc.input, acc.output)?),
+        .Min | .Max if acc.kind == .Decimal => {
+            let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
+            for g in 0..n {
+                if acc.counts[g] == 0 { b.push_null() } else { b.push(acc.decimals[g]) }
+            }
+            .I128(primitive_out(move b, acc.input.clone())?)
         },
         .Avg => {
             let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
@@ -222,7 +243,9 @@ pub fn Accumulator.merge(mut acc: Accumulator, other: Accumulator, ids: [u64], g
         }
         let first = acc.counts[g] == 0
         acc.counts[g] = acc.counts[g] + other.counts[i]
-        if func == .Sum {
+        if acc.kind == .Decimal {
+            merge_decimal(mut acc, other, i, g, first)
+        } else if func == .Sum {
             match acc.kind {
                 .Signed => acc.ints[g] = std.i64.checked_add(acc.ints[g], other.ints[i]) catch { std.Overflow { .. } => fail sum_overflow() },
                 .Unsigned => acc.uints[g] = std.u64.checked_add(acc.uints[g], other.uints[i]) catch { std.Overflow { .. } => fail sum_overflow() },
@@ -252,7 +275,7 @@ pub fn Accumulator.merge(mut acc: Accumulator, other: Accumulator, ids: [u64], g
                         acc.texts[g].push_bytes(other.texts[i].view_of())
                     }
                 },
-                .Bool => {},
+                .Bool | .Decimal => {},
             }
         }
     }
@@ -425,6 +448,9 @@ priv fn ensure_groups(mut acc: Accumulator, n: u64) {
         acc.floats.push(0.0)
         if acc.kind == .Bytes {
             acc.texts.push(Vec.new<u8>())
+        } else if acc.kind == .Decimal {
+            acc.decimals.push(plasma.columnar.Int128 { lo: 0, hi: 0 })
+            acc.sums.push(DecimalSum { lo: 0, mid: 0, hi: 0 })
         }
     }
 }
@@ -457,7 +483,8 @@ priv fn kind_of(t: plasma.columnar.DataType) -> Option<Kind> {
         .UInt8 | .UInt16 | .UInt32 | .UInt64 => .Some(.Unsigned),
         .Float32 | .Float64 => .Some(.Float),
         .Utf8 | .LargeUtf8 | .Utf8View | .Binary | .LargeBinary | .BinaryView => .Some(.Bytes),
-        .Decimal128 { .. } | .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Map { .. } | .Dictionary { .. } => .None,
+        .Decimal128 { .. } => .Some(.Decimal),
+        .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Map { .. } | .Dictionary { .. } => .None,
     }
 }
 

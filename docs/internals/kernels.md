@@ -161,8 +161,8 @@ because it reads no column.
 | Function | Input | Result |
 |---|---|---|
 | `COUNT(*)`, `COUNT`, `COUNT(DISTINCT)` | any type | `Int64`; `0` for a group with no rows |
-| `SUM` | numbers | `Int64` for signed integers, `UInt64` for unsigned, `Float64` for floats |
-| `AVG` | numbers | `Float64` |
+| `SUM` | numbers | `Int64` for signed integers, `UInt64` for unsigned, `Float64` for floats, `Decimal128(38, s)` for decimals |
+| `AVG` | numbers | `Float64`; `Decimal128(38, max(s, 6))` for decimals of scale `s` |
 | `MIN`, `MAX` | numbers, dates, times, strings, binary | the input type |
 
 These follow PostgreSQL: nulls are skipped, and `SUM`, `AVG`, `MIN` and `MAX` of a group with no
@@ -170,6 +170,11 @@ non-null values are null. Integer `SUM` overflow raises an error. `NaN` is the l
 Strings compare byte by byte. Two choices differ from PostgreSQL, which uses exact `numeric`
 results: integer `AVG` is a `Float64`, and `SUM` of `Int64` raises on overflow.
 `COUNT(DISTINCT)` keeps a `GroupTable` of (group, value) pairs.
+
+Decimal sums are kept in 192 bits, which cannot overflow. Only the final sum has to fit 38 digits: a sum
+that leaves the range and comes back is correct, and one that ends outside it is an error. `AVG` divides
+the exact sum by the count and rounds once, half away from zero, so it can succeed where `SUM` of the same
+rows is an error. A merge adds the 192-bit sums, so the number of workers changes neither.
 
 `merge(other, ids, group_count)` folds another worker's accumulator into this one, using the ids
 from `GroupTable.merge` or `merge_partition`, and skips groups that are `NOT_IN_PARTITION`. Counts
