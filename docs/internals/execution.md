@@ -136,8 +136,15 @@ when there was no input. The `Aggregated` source of the next pipeline reads thos
 `HAVING` is a filter there. `count`, `count(DISTINCT ...)`, `sum`, `avg`, `min` and `max` run;
 `FILTER` and other `DISTINCT` aggregates fail with a message for now.
 
-Sort and hash table sinks, and the sources that read them, are not wired up yet (#69, #70). Plans
-that need them fail with a message that names the ticket.
+A **Sort** sink sorts each unit into a `SortedRun` on the worker that ran it; with `first` (top-N)
+each unit keeps only its top rows with `top_n_run`. After the run, `merge_runs` merges the runs in
+unit order, `concat_batches` puts the units' rows side by side, and `take_batch` gathers them in
+sorted order into batches of `morsel_rows` rows. Equal keys keep their input order with any number
+of workers. The `Sorted` source passes those batches on in order, so a `LIMIT` above it takes the
+first rows. Sorting holds all rows in memory; spilling comes with the memory manager (M3).
+
+Hash table sinks and the sources that read them are not wired up yet (#69). Plans that need them
+fail with a message that names the ticket.
 
 ### Pipeline breakers
 

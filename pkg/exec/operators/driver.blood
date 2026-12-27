@@ -28,10 +28,17 @@ priv struct Piece {
     batch: plasma.columnar.RecordBatch,
 }
 
+priv enum SinkPlan {
+    Collect,
+    Aggregate(AggPlan),
+    Sort(SortPlan),
+}
+
 priv struct PhaseState {
     pieces: Vec<Piece>,
     error: Option<str>,
     agg: Option<WorkerAgg>,
+    sorted: Vec<SortedPiece>,
 }
 
 priv struct PhaseJob {
@@ -39,13 +46,13 @@ priv struct PhaseJob {
     operators: Vec<Operator>,
     needed: u64,
     emitted: std.sync.Atomic<u64>,
-    aggregate: Option<AggPlan>,
+    sink: SinkPlan,
 }
 
 impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
     fn start(job: PhaseJob, worker: u64) -> PhaseState {
-        let state = PhaseState { pieces: Vec.new<Piece>(), error: .None, agg: .None }
-        if job.aggregate is .Some(plan) {
+        let state = PhaseState { pieces: Vec.new<Piece>(), error: .None, agg: .None, sorted: Vec.new<SortedPiece>() }
+        if job.sink is .Aggregate(plan) {
             let w = new_worker_agg(plan) catch {
                 Error { message } => {
                     state.error = .Some(message)
@@ -67,7 +74,17 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
         if state.error is .Some(_) {
             return .Stop
         }
-        if job.aggregate is .Some(plan) {
+        if job.sink is .Sort(plan) {
+            let run = sort_unit(plan, out) catch {
+                Error { message } => {
+                    state.error = .Some(message)
+                    return .Stop
+                },
+            }
+            state.sorted.push(SortedPiece { index: m.index, batch: out, run })
+            return .Continue
+        }
+        if job.sink is .Aggregate(plan) {
             if std.mem.take(mut state.agg) is .Some(w) {
                 aggregate_into(mut w, plan, out) catch {
                     Error { message } => {
@@ -96,14 +113,14 @@ pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.schedul
     let result = Vec.new<plasma.columnar.RecordBatch>()
     for i in 0..plan.pipelines.len() {
         let p = plan.pipelines[i]
-        let aggregate: Option<AggPlan> = match p.sink {
-            .Result | .Union { .. } => .None,
-            .Aggregate { groups, aggregates } => .Some(agg_plan(groups, aggregates)?),
-            .Sort { .. } => fail Error { message: "ORDER BY can't run yet (#70)" },
+        let sink: SinkPlan = match p.sink {
+            .Result | .Union { .. } => .Collect,
+            .Aggregate { groups, aggregates } => .Aggregate(agg_plan(groups, aggregates)?),
+            .Sort { keys, first } => .Sort(sort_plan(keys, first)),
             .HashTable { .. } => fail Error { message: "joins can't run yet (#69)" },
         }
         let units = source_units(p, tables, outputs, settings.morsel_rows)?
-        let batches = run_pipeline(p.operators, move units, settings, move aggregate)?
+        let batches = run_pipeline(p.operators, move units, settings, move sink)?
         if p.sink is .Result {
             result = copy_batches(batches)?
         }
@@ -112,30 +129,31 @@ pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.schedul
     result
 }
 
-priv fn run_pipeline(operators: [Operator], move units: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, move aggregate: Option<AggPlan>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+priv fn run_pipeline(operators: [Operator], move units: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     let start: u64 = 0
     let batches = move units
     for i in 0..operators.len() {
         if operators[i] is .Limit { count, offset } {
             let phase = clone_operators(operators[start..i])
             let needed = if count is .Some(c) { offset + c } else { std.u64.MAX }
-            batches = limit_rows(run_phase(move phase, move batches, needed, settings, .None)?, count, offset)?
+            batches = limit_rows(run_phase(move phase, move batches, needed, settings, .Collect)?, count, offset)?
             start = i + 1
         }
     }
-    run_phase(clone_operators(operators[start..operators.len()]), move batches, std.u64.MAX, settings, move aggregate)?
+    run_phase(clone_operators(operators[start..operators.len()]), move batches, std.u64.MAX, settings, move sink)?
 }
 
-priv fn run_phase(move operators: Vec<Operator>, move units: Vec<plasma.columnar.RecordBatch>, needed: u64, settings: plasma.exec.scheduler.Settings, move aggregate: Option<AggPlan>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+priv fn run_phase(move operators: Vec<Operator>, move units: Vec<plasma.columnar.RecordBatch>, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     if units.len() == 0 {
-        if aggregate is .Some(plan) {
+        if sink is .Aggregate(plan) {
             return merge_workers(Vec.new<WorkerAgg>(), plan, settings)?
         }
         return units
     }
     let count = units.len()
-    let plan_copy: Option<AggPlan> = if aggregate is .Some(plan) { .Some(clone_plan(plan)) } else { .None }
-    let job = PhaseJob { units, operators, needed, emitted: std.sync.Atomic.new(0u64), aggregate }
+    let plan_copy: Option<AggPlan> = if sink is .Aggregate(plan) { .Some(clone_plan(plan)) } else { .None }
+    let sort_copy: Option<SortPlan> = if sink is .Sort(plan) { .Some(clone_sort_plan(plan)) } else { .None }
+    let job = PhaseJob { units, operators, needed, emitted: std.sync.Atomic.new(0u64), sink }
     let unit_settings = plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }
     let states = plasma.exec.scheduler.run(job, unit_settings, count) catch {
         plasma.exec.scheduler.SettingsError { message } => fail Error { message },
@@ -155,6 +173,30 @@ priv fn run_phase(move operators: Vec<Operator>, move units: Vec<plasma.columnar
             }
         }
         return merge_workers(move workers, plan, settings)?
+    }
+    if sort_copy is .Some(plan) {
+        let sorted_slots = Vec.with_capacity<Option<SortedPiece>>(count)
+        for _ in 0..count {
+            sorted_slots.push(.None)
+        }
+        for s in 0..states.len() {
+            if states[s].error is .Some(message) {
+                fail Error { message: message.clone() }
+            }
+            let pieces = std.mem.take(mut states[s].sorted)
+            while pieces.len() > 0 {
+                let piece = pieces.pop() catch { std.NotFound { .. } => break }
+                let index = piece.index
+                sorted_slots[index] = .Some(move piece)
+            }
+        }
+        let ordered = Vec.with_capacity<SortedPiece>(count)
+        for i in 0..count {
+            if std.mem.take(mut sorted_slots[i]) is .Some(piece) {
+                ordered.push(piece)
+            }
+        }
+        return merge_sorted(move ordered, plan, settings.morsel_rows)?
     }
     for s in 0..states.len() {
         if states[s].error is .Some(message) {
@@ -268,7 +310,7 @@ priv fn source_units(p: Pipeline, tables: Tables, outputs: [Vec<plasma.columnar.
             units
         },
         .Aggregated { of } => copy_batches(outputs[of])?,
-        .Sorted { .. } => fail Error { message: "ORDER BY can't run yet (#70)" },
+        .Sorted { of } => copy_batches(outputs[of])?,
         .Unmatched { .. } => fail Error { message: "joins can't run yet (#69)" },
     }
 }

@@ -79,7 +79,7 @@ drops the row, as in `WHERE`. It ANDs the mask with its validity, then walks 64 
 skipping empty words and taking set bits with `trailing_zeros`. Operators can pass a selection vector along and copy rows only when a
 later step needs contiguous data. `take` copies the chosen rows of any `Array` (rows may repeat or
 come in any order), `filter` is `take` of a mask's selection, `slice` is `take` of a range, and
-`take_batch` / `filter_batch` do the same for every column of a `RecordBatch`. Nested arrays take the
+`take_batch` / `filter_batch` do the same for every column of a `RecordBatch`. `concat_batches` appends batches with the same columns into one. Nested arrays take the
 child rows their lists or structs use, recursively.
 
 `take_nullable(array, rows, valid)` is `take` where row `i` of the result is null when `valid` is

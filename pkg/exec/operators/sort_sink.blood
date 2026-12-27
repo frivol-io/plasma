@@ -1,0 +1,91 @@
+namespace plasma.exec.operators
+
+priv struct SortPlan {
+    keys: Vec<plasma.plan.BoundExpr>,
+    orders: Vec<plasma.kernels.SortKey>,
+    first: Option<u64>,
+}
+
+priv struct SortedPiece {
+    index: u64,
+    batch: plasma.columnar.RecordBatch,
+    run: plasma.kernels.SortedRun,
+}
+
+priv fn sort_plan(keys: [plasma.plan.SortKey], first: Option<u64>) -> SortPlan {
+    let exprs = Vec.with_capacity<plasma.plan.BoundExpr>(keys.len())
+    let orders = Vec.with_capacity<plasma.kernels.SortKey>(keys.len())
+    for k in keys {
+        exprs.push(k.expr.clone())
+        orders.push(plasma.kernels.SortKey { descending: k.descending, nulls_first: k.nulls_first })
+    }
+    SortPlan { keys: exprs, orders, first }
+}
+
+priv fn clone_sort_plan(plan: SortPlan) -> SortPlan {
+    let keys = Vec.with_capacity<plasma.plan.BoundExpr>(plan.keys.len())
+    for k in plan.keys {
+        keys.push(k.clone())
+    }
+    let orders = Vec.with_capacity<plasma.kernels.SortKey>(plan.orders.len())
+    for o in plan.orders {
+        orders.push(o)
+    }
+    SortPlan { keys, orders, first: plan.first }
+}
+
+priv fn sort_unit(plan: SortPlan, batch: plasma.columnar.RecordBatch) -> plasma.kernels.SortedRun fails { Error } {
+    let keys = Vec.with_capacity<plasma.columnar.Array>(plan.keys.len())
+    for k in plan.keys {
+        keys.push(evaluate(k, batch)?)
+    }
+    try {
+        if plan.first is .Some(f) {
+            plasma.kernels.top_n_run(keys.view_of(), plan.orders.view_of(), f)?
+        } else {
+            plasma.kernels.sort_run(keys.view_of(), plan.orders.view_of())?
+        }
+    } catch { plasma.kernels.SortError { message } => fail Error { message } }
+}
+
+priv fn merge_sorted(move pieces: Vec<SortedPiece>, plan: SortPlan, morsel_rows: u64) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    if pieces.len() == 0 {
+        return out
+    }
+    let runs = Vec.with_capacity<plasma.kernels.SortedRun>(pieces.len())
+    let batches = Vec.with_capacity<plasma.columnar.RecordBatch>(pieces.len())
+    let starts = Vec.with_capacity<u64>(pieces.len())
+    let total: u64 = 0
+    for piece in move pieces {
+        let SortedPiece { batch, run, .. } = move piece
+        starts.push(total)
+        total = total + batch.rows()
+        runs.push(move run)
+        batches.push(move batch)
+    }
+    if total > 0xffffffff {
+        fail Error { message: "ORDER BY over $total rows needs an external sort, which isn't supported yet" }
+    }
+    let order = plasma.kernels.merge_runs(runs.view_of(), plan.first ?? std.u64.MAX) catch {
+        plasma.kernels.SortError { message } => fail Error { message },
+    }
+    let all = plasma.kernels.concat_batches(batches.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+    let at: u64 = 0
+    while at < order.len() {
+        let len = if order.len() - at < morsel_rows { order.len() - at } else { morsel_rows }
+        let rows = Vec.with_capacity<u32>(len)
+        for i in at..at + len {
+            rows.push((starts[order[i].run] + order[i].row).to_u32())
+        }
+        out.push(plasma.kernels.take_batch(all, rows.view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        })
+        at = at + len
+    }
+    out
+}
