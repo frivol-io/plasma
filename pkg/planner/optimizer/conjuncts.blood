@@ -1,0 +1,167 @@
+namespace plasma.optimizer
+
+// Larger expressions are not copied into the conditions that use them, so repeated use cannot make a
+// condition grow without limit.
+priv const MAX_SUBSTITUTED: u64 = 200
+
+// Which inputs of a join an expression reads.
+@derive(Copy, Eq)
+priv enum Reads {
+    Nothing,
+    Left,
+    Right,
+    Both,
+}
+
+// Where a part of a condition goes. A node with one input uses `Left` for it.
+@derive(Copy, Eq)
+priv enum Place {
+    Stay,
+    Left,
+    Right,
+    On,
+}
+
+priv struct Placed {
+    stay: Vec<plasma.plan.BoundExpr>,
+    left: Vec<plasma.plan.BoundExpr>,
+    right: Vec<plasma.plan.BoundExpr>,
+    on: Vec<plasma.plan.BoundExpr>,
+}
+
+// Visits the parts joined by AND, from left to right.
+priv fn each_conjunct(e: plasma.plan.BoundExpr, visit: plasma.plan.BoundExpr -> ()) {
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Binary(.And) { return .Continue }
+        visit(n)
+        .SkipArgs
+    }
+}
+
+priv fn places(condition: plasma.plan.BoundExpr, choose: plasma.plan.BoundExpr -> Place) -> Vec<Place> {
+    let out: Vec<Place> = []
+    each_conjunct(condition) { c => out.push(choose(c)) }
+    out
+}
+
+priv fn moves_any(places: [Place]) -> bool {
+    for p in places {
+        if p != .Stay { return true }
+    }
+    false
+}
+
+priv fn may_fail_in_part(condition: plasma.plan.BoundExpr) -> bool {
+    places(condition, { c => if may_fail(c) { Place.Stay } else { Place.Left } }).contains(Place.Stay)
+}
+
+priv fn conjuncts(move e: plasma.plan.BoundExpr) -> Vec<plasma.plan.BoundExpr> {
+    let out: Vec<plasma.plan.BoundExpr> = []
+    let stack: Vec<plasma.plan.BoundExpr> = [move e]
+    while !stack.is_empty() {
+        let next = stack.pop() catch { NotFound => break }
+        if next.op() is .Binary(.And) {
+            let args = next.into_args()
+            args.reverse()
+            stack.append_move(move args)
+        } else {
+            out.push(move next)
+        }
+    }
+    out
+}
+
+priv fn place_parts(move condition: plasma.plan.BoundExpr, places: [Place]) -> Placed {
+    let out = Placed { stay: [], left: [], right: [], on: [] }
+    let at: u64 = 0
+    let parts = conjuncts(move condition)
+    for c in move parts {
+        match places[at] {
+            .Stay => out.stay.push(move c),
+            .Left => out.left.push(move c),
+            .Right => out.right.push(move c),
+            .On => out.on.push(move c),
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn all_of(move parts: Vec<plasma.plan.BoundExpr>) -> Option<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let out: Option<plasma.plan.BoundExpr> = .None
+    for c in move parts {
+        out = match std.mem.take(mut out) {
+            .Some(before) => .Some(plasma.plan.BoundExpr.binary(.And, move before, move c)?),
+            .None => .Some(move c),
+        }
+    }
+    out
+}
+
+priv fn filtered(move p: plasma.plan.Plan, move parts: Vec<plasma.plan.BoundExpr>) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    if move all_of(move parts)? is .Some(condition) { plasma.plan.Plan.filter(move p, move condition)? } else { p }
+}
+
+priv fn reads(e: plasma.plan.BoundExpr, left_width: u64) -> Reads {
+    let (left, right) = (false, false)
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Column(c) {
+            if c.index < left_width { left = true } else { right = true }
+        }
+        if left && right { .Stop } else { .Continue }
+    }
+    match (left, right) {
+        (true, true) => .Both,
+        (true, false) => .Left,
+        (false, true) => .Right,
+        (false, false) => .Nothing,
+    }
+}
+
+// Replaces column `i` with `with(i)`, which must have the same type.
+priv fn substituted(move e: plasma.plan.BoundExpr, with: u64 -> plasma.plan.BoundExpr fails E) -> plasma.plan.BoundExpr fails { plasma.types.TypeError, E } {
+    plasma.plan.rewrite(move e) { move n => if n.op() is .Column(c) { with(c.index)? } else { move n } }?
+}
+
+// Columns `from`, `from + 1` and so on of the node above are the columns of `input`.
+priv fn on_input(move parts: Vec<plasma.plan.BoundExpr>, input: plasma.plan.Plan, from: u64) -> Vec<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let out = Vec.with_capacity<plasma.plan.BoundExpr>(parts.len())
+    for c in move parts {
+        out.push(substituted(move c) { i => input.schema().column(i - from)? }?)
+    }
+    out
+}
+
+priv fn on_items(move parts: Vec<plasma.plan.BoundExpr>, items: [plasma.plan.NamedExpr]) -> Vec<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let out = Vec.with_capacity<plasma.plan.BoundExpr>(parts.len())
+    for c in move parts {
+        out.push(substituted(move c) { i => items[i].expr.clone() }?)
+    }
+    out
+}
+
+priv fn stays_small(e: plasma.plan.BoundExpr, items: [plasma.plan.NamedExpr]) -> bool {
+    let size: u64 = 0
+    let copies = false
+    plasma.plan.walk(e) { n =>
+        size += 1
+        if n.op() is .Column(c) {
+            let item = items[c.index].expr
+            if !item.args().is_empty() {
+                copies = true
+                size += size_up_to(item, MAX_SUBSTITUTED)
+            }
+        }
+        if copies && size > MAX_SUBSTITUTED { .Stop } else { .Continue }
+    }
+    !copies || size <= MAX_SUBSTITUTED
+}
+
+priv fn size_up_to(e: plasma.plan.BoundExpr, most: u64) -> u64 {
+    let size: u64 = 0
+    plasma.plan.walk(e) { _ =>
+        size += 1
+        if size >= most { .Stop } else { .Continue }
+    }
+    size
+}
