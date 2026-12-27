@@ -31,6 +31,9 @@ The operands may have different scales. Results are exact; only `/` rounds, half
 the declared scale. Intermediate values use up to 256 bits, and a result with more digits than its
 type holds is an error. Operands that fit in 64 bits take a shorter path.
 
+`decimal_negate` and `decimal_abs` are unary minus and `abs` for decimals. The result has the type of the
+operand, and both signs hold the same digits, so a valid decimal never overflows.
+
 ## Comparison and logic
 
 `compare` and `compare_scalar` evaluate `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS DISTINCT FROM` and
