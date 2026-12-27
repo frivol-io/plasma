@@ -2,7 +2,7 @@ namespace plasma.kernels
 
 /// Repeats values around the edges of 64 and 128 bits, with nulls and equal low or high halves.
 priv fn wide_decimals(n: u64) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
-    let edges = [NINES, "-$NINES", "18446744073709551616", "18446744073709551615", "-18446744073709551616", "-1", "0", "1", "36893488147419103232"]
+    let edges = ["999999999999999999999999999999", "-999999999999999999999999999999", "18446744073709551616", "18446744073709551615", "-18446744073709551616", "-1", "0", "1", "36893488147419103232"]
     let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
     for i in 0..n {
         let k = i * 7 % 41
@@ -81,4 +81,79 @@ test "dictionaries of decimals keep their values" {
     hash_column(plain, mut by_plain)
     hash_column(.Dictionary(encode_dictionary(plain, .UInt8)?), mut by_dictionary)
     assert by_plain == by_dictionary
+}
+
+priv const DECIMAL_FUNCS: [AggFunc; 7] = [.CountStar, .Count, .Sum, .Avg, .Min, .Max, .CountDistinct]
+
+priv fn group_lines(t: GroupTable, mut acc: Accumulator, mut lines: Vec<str>) fails { plasma.columnar.InvalidArray, GroupError, AggregateError } {
+    let groups = t.keys()?
+    let out = acc.finish(t.len())?
+    for g in 0..t.len() {
+        let cell = if out is .I128(_) { decimal_cells(slice(out, g, 1)?) } else { par_cell(out, g) }
+        lines.push("${par_cell(groups[0], g)} $cell")
+    }
+}
+
+/// One accumulator per range between two cuts, merged one partition at a time.
+priv fn worker_results(func: AggFunc, cuts: [u64], partitions: u64) -> Vec<str> fails { plasma.columnar.InvalidArray, GroupError, AggregateError } requires partitions > 0 && partitions <= 0xffffffff && cuts.len() > 1 {
+    let all = wide_decimals(500)?
+    let keys = par_column(500, { i => if i % 23 == 0 { .None } else { .Some((i % 13).to_i64()) } })?
+    let tables: Vec<GroupTable> = []
+    let accs: Vec<Accumulator> = []
+    for w in 0..cuts.len() - 1 {
+        let (from, n) = (cuts[w], cuts[w + 1] - cuts[w])
+        let t = GroupTable.new([.Int64])?
+        let ids = ids_of(mut t, [slice(keys, from, n)?])?
+        let acc = Accumulator.new(func, all.data_type())?
+        if func == .CountStar { acc.update_rows(ids, t.len()) } else { acc.update(ids, t.len(), slice(all, from, n)?)? }
+        tables.push(move t)
+        accs.push(move acc)
+    }
+    let lines: Vec<str> = []
+    for p in 0..partitions {
+        let t = GroupTable.new([.Int64])?
+        let acc = Accumulator.new(func, all.data_type())?
+        let ids: Vec<u64> = []
+        for w in 0..tables.len() {
+            t.merge_partition(tables[w], p, partitions, mut ids)?
+            acc.merge(accs[w], ids, t.len())?
+        }
+        group_lines(t, mut acc, mut lines)?
+    }
+    std.slice.sort(mut lines)
+    lines
+}
+
+test "decimal aggregates of many workers equal one accumulator" {
+    let all = wide_decimals(500)?
+    let keys = par_column(500, { i => if i % 23 == 0 { .None } else { .Some((i % 13).to_i64()) } })?
+    for func in DECIMAL_FUNCS {
+        let t = GroupTable.new([.Int64])?
+        let ids = ids_of(mut t, [slice(keys, 0, 500)?])?
+        let acc = Accumulator.new(func, all.data_type())?
+        if func == .CountStar { acc.update_rows(ids, t.len()) } else { acc.update(ids, t.len(), all)? }
+        let want: Vec<str> = []
+        group_lines(t, mut acc, mut want)?
+        std.slice.sort(mut want)
+        assert want.len() == 14
+        assert worker_results(func, [0, 500], 1)? == want
+        assert worker_results(func, [0, 1, 1, 170, 333, 500], 1)? == want
+        assert worker_results(func, [0, 120, 121, 260, 500], 4)? == want
+    }
+}
+
+test "worker sums may leave the range before the merge" {
+    let zeros: [u64; 3] = [0, 0, 0]
+    for func in [AggFunc.Sum, .Avg] {
+        let high = Accumulator.new(func, .Decimal128 { precision: 38, scale: 0 })?
+        let low = Accumulator.new(func, .Decimal128 { precision: 38, scale: 0 })?
+        high.update(zeros, 1, decimals(38, 0, [NINES, NINES, NINES])?)?
+        low.update(zeros, 1, decimals(38, 0, ["-$NINES", "-$NINES", "-99999999999999999999999999999999999993"])?)?
+        let total = Accumulator.new(func, .Decimal128 { precision: 38, scale: 0 })?
+        total.merge(high, zeros[..1], 1)?
+        let alone = try { total.finish(1)?; "<no error>" } catch { AggregateError { message } => message }
+        assert alone.contains("out of range")
+        total.merge(low, zeros[..1], 1)?
+        assert decimal_cells(total.finish(1)?) == if func == .Sum { "6" } else { "1.000000" }
+    }
 }
