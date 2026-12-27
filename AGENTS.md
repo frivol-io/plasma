@@ -30,7 +30,7 @@ Every task also has a [`just`](https://github.com/casey/just) recipe: run `just`
 |---|---|
 | Everything fast CI runs | `just ci` |
 | Inner loop (fast, checks what the tests reach) | `blood test` |
-| Test one package | `blood test pkg/columnar` |
+| Test one package | `blood test pkg/core/columnar` |
 | Finish gate before every commit | `blood check && blood lint && blood test` |
 | Benchmarks | `blood bench` (compare: `blood bench --save base` then `--compare base`) |
 | Build the C library | `blood build plasma.capi --emit cdylib --emit-header build/plasma.h -o build/libplasma.dylib` (`.so` on Linux) |
@@ -42,23 +42,21 @@ Every task also has a [`just`](https://github.com/casey/just) recipe: run `just`
 
 | Path | What lives there |
 |---|---|
-| `pkg/columnar` | Arrow-compatible arrays, bitmaps, string views, nested types, C Data Interface |
-| `pkg/kernels` | Vectorized compute kernels |
-| `pkg/memory` | Memory manager, budgets, spill files |
-| `pkg/types`, `pkg/plan` | Type system; logical plan, expressions, binder |
-| `pkg/sql` | SQL lexer, parser, lowering to the logical plan |
-| `pkg/optimizer` | Logical optimizer |
-| `pkg/exec` | Physical plan, morsel scheduler, operators, metrics, EXPLAIN ANALYZE |
-| `pkg/formats/{csv,json,parquet}` | File formats |
-| `pkg/thrift`, `pkg/objstore`, `pkg/delta`, `pkg/iceberg` | Generic Blood libraries. **Must not depend on any `plasma.*` package**; they will move to `frivol-io/blood-*` repos |
-| `pkg/capi` | Stable C API (`libplasma`, `plasma.h`) |
+| `pkg/core/` | `columnar` (Arrow-compatible arrays, C Data Interface), `types`, `kernels` (vectorized compute), `memory` (budgets, spill files) |
+| `pkg/frontend/` | `sql` (lexer, parser, lowering) and `dataframe` (expression API core) |
+| `pkg/planner/` | `plan` (logical plan, expressions, binder) and `optimizer` |
+| `pkg/exec/` | `operators` (physical planner, pipelines, operators), `scheduler` (morsel-driven workers), `explain` (metrics, EXPLAIN ANALYZE) |
+| `pkg/formats/` | `csv`, `json`, `parquet`, `delta`, `iceberg` |
+| `pkg/bindings/` | `capi`: the stable C API (`libplasma`, `plasma.h`) |
+| `pkg/libs/` | Generic Blood libraries: `thrift`, `avro`, `objstore`. **Must not depend on any `plasma.*` package**; each moves to a `frivol-io/blood-*` repo once its API settles |
 | `python/` | The `blood-plasma` Python package, its C extension and tests |
 | `tests/sqllogictest`, `tests/golden`, `tests/data` | Integration tests and fixtures |
 | `bench/` | Benchmarks against other engines |
 | `docs/` | Sphinx documentation; `docs/internals/design.md` explains the design choices |
 | `skills/plasma/` | Agent Skill for *users* of Plasma |
 
-Design choices and their reasons are in `docs/internals/design.md`. Read the relevant section
+Package layout and dependency rules are in `docs/internals/layout.md`; design choices and their
+reasons are in `docs/internals/design.md`. Read the relevant section
 before changing a design, and update it in the same pull request when you do.
 
 ## Definition of Done
@@ -101,7 +99,7 @@ Bug fixes start with a failing test that reproduces the bug.
   (hashing, checksums), never to silence a real overflow; SQL arithmetic must raise errors.
 - Keep the in-memory layout Arrow-compatible (see the design page). Anything crossing the C API uses the Arrow
   C Data Interface.
-- Generic packages (`thrift`, `objstore`, `delta`, `iceberg`) stay free of `plasma.*` dependencies.
+- Packages under `pkg/libs/` stay free of `plasma.*` dependencies.
 - Object storage uses Blood's unaudited TLS. Keep the "not for production" warnings in place until
   Blood's TLS is audited or replaced (see the design page).
 - Do not add dependencies outside Blood's first-party packages without maintainer agreement in an issue first.

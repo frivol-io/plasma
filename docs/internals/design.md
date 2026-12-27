@@ -17,7 +17,7 @@ only in dedicated pull requests, and compiler bugs are reported upstream with a 
 (design-columnar)=
 ## Arrow-compatible columnar core
 
-`pkg/columnar` follows the Arrow memory layout byte for byte, including string views, nested types,
+`pkg/core/columnar` follows the Arrow memory layout byte for byte, including string views, nested types,
 `Map` and `Decimal256`, so data moves to and from pyarrow, pandas and other Arrow-based tools without
 copying. Plasma owns this layer and its Parquet reader and writer because Blood's first-party
 `arrow` and `parquet` packages lack parts of the specification and cannot take outside changes.
@@ -27,7 +27,8 @@ C API is Arrow C Data Interface. Blood's codecs (zstd, gzip, deflate, snappy, lz
 (design-plan)=
 ## One plan, lazy first
 
-SQL (`pkg/sql`) and the DataFrame API both build the same logical plan (`pkg/plan`), which goes
+SQL (`pkg/frontend/sql`) and the DataFrame API (`pkg/frontend/dataframe`) both build the same
+logical plan (`pkg/planner/plan`), which goes
 through one optimizer and one executor, so every feature is built once. Queries are lazy:
 operations build a plan, and `collect()` or a sink runs it. Eager use is `lazy().collect()`.
 
@@ -52,7 +53,7 @@ streaming and out-of-core.
 ## Streaming and spilling
 
 Pipelines hold only the morsels in flight, so scans, filters and projections stream data larger
-than memory. A global memory manager (`pkg/memory`) enforces a budget (`memory_limit`, default 80%
+than memory. A global memory manager (`pkg/core/memory`) enforces a budget (`memory_limit`, default 80%
 of RAM). Hash join, hash aggregate, sort and window reserve memory from it and spill partitions to
 local disk as Arrow IPC files when the budget runs out. Every one of these operators has tests that
 force spilling with a tiny budget.
@@ -60,7 +61,7 @@ force spilling with a tiny budget.
 (design-python)=
 ## Python through a stable C API
 
-`pkg/capi` exports a C API (`libplasma` plus a generated `plasma.h`). A small C extension written
+`pkg/bindings/capi` exports a C API (`libplasma` plus a generated `plasma.h`). A small C extension written
 against CPython's Limited API (abi3, Python 3.11+) wraps it: one wheel per platform covers every
 supported Python version. Data crosses as Arrow C Data Interface, the GIL is released while the
 engine runs, and Blood traps become Python exceptions. The same C API will serve ADBC, R, Node and
@@ -80,7 +81,7 @@ behaviour open, Plasma follows PostgreSQL. Conformance is measured with sqllogic
 ## Remote storage and TLS
 
 S3, GCS, Azure and HTTPS use Blood's TLS and crypto behind `Tls` and `Crypto` services in
-`pkg/objstore`. Blood's maintainers say these are unaudited and not for production, so remote
+`pkg/libs/objstore`. Blood's maintainers say these are unaudited and not for production, so remote
 storage carries that warning in the README, `SECURITY.md` and these docs, and Plasma prints it once
 when it opens its first remote connection. The warning goes away when Blood's TLS passes an audit
 or a vetted backend (for example aws-lc through FFI) replaces it.
@@ -88,9 +89,11 @@ or a vetted backend (for example aws-lc through FFI) replaces it.
 (design-libraries)=
 ## Generic Blood libraries
 
-`pkg/thrift`, `pkg/objstore`, `pkg/delta` and `pkg/iceberg` are useful to any Blood program. They
-must not depend on any `plasma.*` package, and each moves to its own `frivol-io/blood-*`
-repository once its API settles.
+`pkg/libs/` holds libraries useful to any Blood program: `thrift` (Parquet metadata), `avro`
+(Iceberg manifests) and `objstore` (remote storage). They must not depend on any `plasma.*`
+package, and each moves to its own `frivol-io/blood-*` repository once its API settles.
+Table formats (Delta Lake, Iceberg) live in `pkg/formats/` with the file formats, because they
+build on Plasma's Parquet and JSON readers.
 
 (design-explain)=
 ## Plan inspection
