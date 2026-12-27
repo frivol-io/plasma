@@ -10,6 +10,7 @@ design
 columnar
 kernels
 execution
+expressions
 ```
 
 ## Query lifecycle

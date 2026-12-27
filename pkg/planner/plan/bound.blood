@@ -1,0 +1,344 @@
+namespace plasma.plan
+
+/// `index` is the column's position in the input; `name` is only for display.
+pub struct BoundColumn {
+    pub index: u64,
+    pub name: ColumnName,
+    pub data_type: plasma.types.SqlType,
+    pub nullable: bool,
+}
+
+impl Eq for BoundColumn {
+    fn eq(a: BoundColumn, b: BoundColumn) -> bool {
+        a.index == b.index && a.data_type == b.data_type && a.nullable == b.nullable
+    }
+}
+
+/// When a function returns null.
+@derive(Copy, Eq, Show)
+pub enum NullRule {
+    Never,
+    AnyArgument,
+    EveryArgument,
+    Possible,
+}
+
+@derive(Eq)
+pub struct BoundFunction {
+    pub name: str,
+    pub returns: plasma.types.SqlType,
+    pub nulls: NullRule,
+}
+
+/// An expression whose columns are resolved and whose types are checked. Implicit casts are explicit
+/// `Cast` nodes, so operands always have the types their operator computes with.
+pub struct BoundExpr {
+    priv op: Op<BoundColumn, BoundFunction>,
+    priv args: Vec<BoundExpr>,
+    priv data_type: plasma.types.SqlType,
+    priv nullable: bool,
+}
+
+pub fn BoundExpr.op(e: BoundExpr) -> view Op<BoundColumn, BoundFunction> {
+    e.op
+}
+
+pub fn BoundExpr.args(e: BoundExpr) -> [BoundExpr] {
+    e.args
+}
+
+pub fn BoundExpr.data_type(e: BoundExpr) -> view plasma.types.SqlType {
+    e.data_type
+}
+
+/// False only when the expression can never return null.
+pub fn BoundExpr.nullable(e: BoundExpr) -> bool {
+    e.nullable
+}
+
+pub fn BoundExpr.into_args(move e: BoundExpr) -> Vec<BoundExpr> {
+    let BoundExpr { args, .. } = move e
+    args
+}
+
+pub fn BoundExpr.column(move column: BoundColumn) -> BoundExpr {
+    let data_type = column.data_type.clone()
+    node(.Column(move column), [], move data_type)
+}
+
+pub fn BoundExpr.literal(move value: Literal) -> BoundExpr {
+    let data_type = value.data_type.clone()
+    node(.Literal(move value), [], move data_type)
+}
+
+pub fn BoundExpr.not(move input: BoundExpr) -> BoundExpr fails { plasma.types.TypeError } {
+    node(.Not, [condition(move input, "NOT")?], .Boolean)
+}
+
+pub fn BoundExpr.negate(move input: BoundExpr) -> BoundExpr fails { plasma.types.TypeError } {
+    let data_type = plasma.types.negation_type(input.data_type)?
+    node(.Negate, [implicit(move input, data_type)?], data_type.clone())
+}
+
+pub fn BoundExpr.binary(op: BinaryOp, move left: BoundExpr, move right: BoundExpr) -> BoundExpr fails { plasma.types.TypeError } {
+    match op {
+        .Arithmetic(a) => {
+            let types = plasma.types.arithmetic_type(a, left.data_type, right.data_type)?
+            node(.Binary(op), [implicit(move left, types.left)?, implicit(move right, types.right)?], types.result.clone())
+        },
+        .Comparison(_) => {
+            let common = plasma.types.comparison_type(left.data_type, right.data_type)?
+            node(.Binary(op), [implicit(move left, common)?, implicit(move right, common)?], .Boolean)
+        },
+        .And | .Or => {
+            let name = binary_text(op)
+            node(.Binary(op), [condition(move left, name)?, condition(move right, name)?], .Boolean)
+        },
+    }
+}
+
+pub fn BoundExpr.is_null(move input: BoundExpr, negated: bool) -> BoundExpr fails { plasma.types.TypeError } {
+    refuse_alias(input)?
+    node(.IsNull { negated }, [move input], .Boolean)
+}
+
+pub fn BoundExpr.between(move input: BoundExpr, move low: BoundExpr, move high: BoundExpr, negated: bool) -> BoundExpr fails { plasma.types.TypeError } {
+    let args: Vec<BoundExpr> = [move input, move low, move high]
+    let common = shared_comparison_type(args)?
+    node(.Between { negated }, all_implicit(move args, common)?, .Boolean)
+}
+
+pub fn BoundExpr.in_list(move input: BoundExpr, move items: Vec<BoundExpr>, negated: bool) -> BoundExpr fails { plasma.types.TypeError } {
+    require_items(items.len())?
+    let args = prepend(move input, move items)
+    let common = plasma.types.common_type([a.data_type.clone() for a in args])?
+    node(.InList { negated }, all_implicit(move args, common)?, .Boolean)
+}
+
+pub fn BoundExpr.like(move input: BoundExpr, move pattern: BoundExpr, move escape: Option<BoundExpr>, negated: bool) -> BoundExpr fails { plasma.types.TypeError } {
+    let has_escape = escape.is_some()
+    let args: Vec<BoundExpr> = [move input, move pattern]
+    push_some(mut args, move escape)
+    node(.Like { negated, has_escape }, all_implicit(move args, .Text)?, .Boolean)
+}
+
+/// `CAST`, or `TRY_CAST` when `or_null` is set.
+pub fn BoundExpr.cast(move input: BoundExpr, target: plasma.types.SqlType, or_null: bool) -> BoundExpr fails { plasma.types.TypeError } {
+    refuse_alias(input)?
+    if target is .Unknown {
+        fail plasma.types.TypeError { message: "cannot cast to unknown; choose a type such as text" }
+    }
+    plasma.types.require_cast(input.data_type, target, .Explicit)?
+    node(.Cast { target: target.clone(), or_null }, [move input], target.clone())
+}
+
+/// Converts to `target` without a written `CAST`, if the context allows it. An untyped `NULL` or a quoted
+/// string that becomes text turns into a typed literal; anything else that changes type gets a `Cast`.
+pub fn BoundExpr.coerce(move e: BoundExpr, target: plasma.types.SqlType, context: plasma.types.CastContext) -> BoundExpr fails { plasma.types.TypeError } {
+    if e.data_type == target { return e }
+    refuse_alias(e)?
+    plasma.types.require_cast(e.data_type, target, context)?
+    if e.op is .Literal(l) && l.data_type is .Unknown {
+        if l.value is .Null { return BoundExpr.literal(Literal.null(target)) }
+        if l.value is .Text(text) && target is .Text { return BoundExpr.literal(Literal.text(text)) }
+    }
+    node(.Cast { target: target.clone(), or_null: false }, [move e], target.clone())
+}
+
+/// Each branch is a `(WHEN, THEN)` pair. With an operand, `WHEN` is a value to compare it with.
+pub fn BoundExpr.case(move operand: Option<BoundExpr>, move branches: Vec<(BoundExpr, BoundExpr)>, move otherwise: Option<BoundExpr>) -> BoundExpr fails { plasma.types.TypeError } {
+    require_branches(branches.len())?
+    let has_operand = operand.is_some()
+    let has_else = otherwise.is_some()
+    let args = case_args(move operand, move branches, move otherwise)
+    let tests: Vec<plasma.types.SqlType> = []
+    let results: Vec<plasma.types.SqlType> = []
+    for i in 0..args.len() {
+        if is_case_result(has_operand, i, args.len(), has_else) {
+            results.push(args[i].data_type.clone())
+        } else {
+            tests.push(args[i].data_type.clone())
+        }
+    }
+    let test_type = if has_operand { shared_comparison(tests)? } else { plasma.types.SqlType.Boolean }
+    let result_type = plasma.types.common_type(results)?
+    let typed = Vec.with_capacity<BoundExpr>(args.len())
+    let count = args.len()
+    for arg in move args {
+        if is_case_result(has_operand, typed.len(), count, has_else) {
+            typed.push(implicit(move arg, result_type)?)
+        } else if has_operand {
+            typed.push(implicit(move arg, test_type)?)
+        } else {
+            typed.push(condition(move arg, "WHEN")?)
+        }
+    }
+    node(.Case { has_operand, has_else }, move typed, move result_type)
+}
+
+/// The caller resolves the function and passes arguments that already have its parameter types.
+pub fn BoundExpr.function(move function: BoundFunction, move args: Vec<BoundExpr>) -> BoundExpr fails { plasma.types.TypeError } {
+    for arg in args { refuse_alias(arg)? }
+    let data_type = function.returns.clone()
+    node(.Function(move function), move args, move data_type)
+}
+
+/// Like `function`. No arguments means all rows, as in `count(*)`.
+pub fn BoundExpr.aggregate(move function: BoundFunction, move args: Vec<BoundExpr>, distinct: bool, move filter: Option<BoundExpr>) -> BoundExpr fails { plasma.types.TypeError } {
+    require_distinct_args(function.name, distinct, args.len())?
+    let has_filter = filter.is_some()
+    if move filter is .Some(f) { args.push(condition(move f, "FILTER")?) }
+    for arg in args {
+        refuse_alias(arg)?
+        refuse_nested_aggregate(function.name, arg)?
+    }
+    let data_type = function.returns.clone()
+    node(.Aggregate { function: move function, distinct, has_filter }, move args, move data_type)
+}
+
+pub fn BoundExpr.alias(move input: BoundExpr, name: str) -> BoundExpr fails { plasma.types.TypeError } {
+    refuse_alias(input)?
+    let data_type = input.data_type.clone()
+    node(.Alias(name.clone()), [move input], move data_type)
+}
+
+priv fn node(move op: Op<BoundColumn, BoundFunction>, move args: Vec<BoundExpr>, move data_type: plasma.types.SqlType) -> BoundExpr {
+    let nullable = is_nullable(op, args)
+    BoundExpr { op, args, data_type, nullable }
+}
+
+priv fn is_nullable(op: Op<BoundColumn, BoundFunction>, args: [BoundExpr]) -> bool {
+    match op {
+        .Column(c) => c.nullable,
+        .Literal(l) => l.value is .Null,
+        .IsNull { .. } => false,
+        .Binary(b) if b is .Comparison(.IsDistinctFrom) | .Comparison(.IsNotDistinctFrom) => false,
+        .Not | .Negate | .Binary(_) | .Between { .. } | .InList { .. } | .Like { .. } | .Alias(_) => any_nullable(args),
+        .Cast { or_null, .. } => or_null || any_nullable(args),
+        .Case { has_operand, has_else } => {
+            if !has_else { return true }
+            for i in 0..args.len() {
+                if args[i].nullable && is_case_result(has_operand, i, args.len(), has_else) { return true }
+            }
+            false
+        },
+        .Function(f) => returns_null(f.nulls, args),
+        .Aggregate { function, has_filter, .. } => {
+            returns_null(function.nulls, args[0..if has_filter { args.len() - 1 } else { args.len() }])
+        },
+    }
+}
+
+priv fn any_nullable(args: [BoundExpr]) -> bool {
+    for arg in args {
+        if arg.nullable { return true }
+    }
+    false
+}
+
+priv fn returns_null(rule: NullRule, args: [BoundExpr]) -> bool {
+    match rule {
+        .Never => false,
+        .Possible => true,
+        .AnyArgument => any_nullable(args),
+        .EveryArgument => {
+            for arg in args {
+                if !arg.nullable { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn implicit(move e: BoundExpr, target: plasma.types.SqlType) -> BoundExpr fails { plasma.types.TypeError } {
+    refuse_alias(e)?
+    BoundExpr.coerce(move e, target, .Implicit)?
+}
+
+priv fn all_implicit(move args: Vec<BoundExpr>, target: plasma.types.SqlType) -> Vec<BoundExpr> fails { plasma.types.TypeError } {
+    let out = Vec.with_capacity<BoundExpr>(args.len())
+    for arg in move args { out.push(implicit(move arg, target)?) }
+    out
+}
+
+priv fn condition(move e: BoundExpr, clause: str) -> BoundExpr fails { plasma.types.TypeError } {
+    if !(e.data_type is .Boolean | .Unknown) {
+        fail plasma.types.TypeError { message: "$clause needs a boolean, not ${e.data_type.name()}; write a comparison, for example x <> 0" }
+    }
+    implicit(move e, .Boolean)?
+}
+
+priv fn shared_comparison_type(args: [BoundExpr]) -> plasma.types.SqlType fails { plasma.types.TypeError } {
+    shared_comparison([a.data_type.clone() for a in args])?
+}
+
+// Integers first, like plasma.types.common_type, so that the order of the values does not matter.
+priv fn shared_comparison(types: [plasma.types.SqlType]) -> plasma.types.SqlType fails { plasma.types.TypeError } {
+    let known: Vec<plasma.types.SqlType> = [t.clone() for t in types if t.is_integer()]
+    for t in types {
+        if !t.is_integer() && !(t is .Unknown) { known.push(t.clone()) }
+    }
+    if known.is_empty() { return .Text }
+    let out = known[0].clone()
+    for t in known { out = plasma.types.comparison_type(out, t)? }
+    out
+}
+
+priv fn refuse_alias(e: BoundExpr) fails { plasma.types.TypeError } {
+    if e.op is .Alias(name) {
+        fail plasma.types.TypeError { message: "an alias cannot be used inside another expression; remove AS ${quote_identifier(name)} or move it to the outermost expression" }
+    }
+}
+
+priv fn refuse_nested_aggregate(name: str, e: BoundExpr) fails { plasma.types.TypeError } {
+    if contains(e, { n => n.op is .Aggregate { .. } }) {
+        fail plasma.types.TypeError { message: "aggregate calls cannot be nested inside $name(...); compute the inner aggregate in a subquery first" }
+    }
+}
+
+impl ExprNode for BoundExpr {
+    fn children(e: BoundExpr) -> [BoundExpr] { e.args }
+    fn display_op(e: BoundExpr) -> Op<ColumnName, str> { displayed(e.op) }
+    fn same_node(a: BoundExpr, b: BoundExpr) -> bool { a.op == b.op }
+    fn node_type(e: BoundExpr) -> plasma.types.SqlType { e.data_type.clone() }
+    fn take_children(mut e: BoundExpr) -> Vec<BoundExpr> { std.mem.take(mut e.args) }
+    fn replace_children(move e: BoundExpr, move args: Vec<BoundExpr>) -> BoundExpr fails { plasma.types.TypeError } {
+        for arg in args {
+            refuse_alias(arg)?
+            if e.op is .Aggregate { function, .. } { refuse_nested_aggregate(function.name, arg)? }
+        }
+        let BoundExpr { op, data_type, .. } = move e
+        node(move op, move args, move data_type)
+    }
+}
+
+priv fn displayed(op: Op<BoundColumn, BoundFunction>) -> Op<ColumnName, str> {
+    match op {
+        .Column(c) => .Column(c.name.clone()),
+        .Literal(l) => .Literal(l.clone()),
+        .Not => .Not,
+        .Negate => .Negate,
+        .Binary(b) => .Binary(b),
+        .IsNull { negated } => .IsNull { negated },
+        .Between { negated } => .Between { negated },
+        .InList { negated } => .InList { negated },
+        .Like { negated, has_escape } => .Like { negated, has_escape },
+        .Cast { target, or_null } => .Cast { target: target.clone(), or_null },
+        .Case { has_operand, has_else } => .Case { has_operand, has_else },
+        .Function(f) => .Function(f.name.clone()),
+        .Aggregate { function, distinct, has_filter } => .Aggregate { function: function.name.clone(), distinct, has_filter },
+        .Alias(name) => .Alias(name.clone()),
+    }
+}
+
+impl Eq for BoundExpr {
+    fn eq(a: BoundExpr, b: BoundExpr) -> bool { same_tree(a, b) }
+}
+
+impl Show for BoundExpr {
+    fn show(e: BoundExpr, mut s: str) { s.push(print_tree(e)) }
+}
+
+pub fn BoundExpr.to_sql(e: BoundExpr) -> str {
+    print_tree(e)
+}
