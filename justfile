@@ -22,7 +22,7 @@ check:
     blood check
     blood lint
 
-# Blood unit tests (pass a package path to narrow, e.g. `just test pkg/columnar`)
+# Blood unit tests (pass a package path to narrow, e.g. `just test pkg/core/columnar`)
 test *args:
     blood test {{args}}
 
