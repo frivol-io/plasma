@@ -11,6 +11,7 @@ columnar
 kernels
 execution
 expressions
+logical-plan
 ```
 
 ## Query lifecycle

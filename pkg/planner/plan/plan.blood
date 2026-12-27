@@ -1,0 +1,369 @@
+namespace plasma.plan
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    /// Left rows with at least one match, each once. Returns only the left columns.
+    Semi,
+    /// Left rows without a match. Returns only the left columns.
+    Anti,
+}
+
+@derive(Eq)
+pub struct NamedExpr {
+    pub expr: BoundExpr,
+    pub name: ColumnName,
+}
+
+@derive(Eq)
+pub struct SortKey {
+    pub expr: BoundExpr,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// What a node does with its inputs. Expressions refer to the input's columns by position; in a join's
+/// condition the right input's columns follow the left's.
+@derive(Eq)
+pub enum Operation {
+    /// Reads `columns` of the table called `source`, given as positions in `table`.
+    Scan { source: str, table: Vec<Field>, columns: Vec<u64> },
+    /// Rows of expressions without column references. `fields` gives the types, also when there are no rows.
+    Values { fields: Vec<Field>, rows: Vec<Vec<BoundExpr>> },
+    /// Keeps the rows for which the condition is true, not false or null.
+    Filter { condition: BoundExpr },
+    Project { exprs: Vec<NamedExpr> },
+    /// Returns the groups, then the aggregates. Without groups it returns exactly one row.
+    Aggregate { groups: Vec<NamedExpr>, aggregates: Vec<NamedExpr> },
+    /// Without a condition every pair of rows matches; an inner join is then a cross join.
+    Join { kind: JoinKind, condition: Option<BoundExpr> },
+    Sort { keys: Vec<SortKey> },
+    /// Skips `offset` rows, then returns at most `count`, or all of them.
+    Limit { count: Option<u64>, offset: u64 },
+    /// Keeps duplicates.
+    Union,
+}
+
+/// A logical plan: a tree of operations whose expressions are bound and checked.
+pub struct Plan {
+    priv op: Operation,
+    priv inputs: Vec<Plan>,
+    priv schema: Schema,
+}
+
+pub fn Plan.op(p: Plan) -> view Operation {
+    p.op
+}
+
+pub fn Plan.inputs(p: Plan) -> [Plan] {
+    p.inputs
+}
+
+pub fn Plan.schema(p: Plan) -> view Schema {
+    p.schema
+}
+
+pub fn Plan.into_parts(move p: Plan) -> (Operation, Vec<Plan>) {
+    let Plan { op, inputs, .. } = move p
+    (move op, move inputs)
+}
+
+pub fn Plan.scan(source: str, move table: Vec<Field>, move columns: Vec<u64>) -> Plan fails { plasma.types.TypeError } {
+    Plan.from_parts(.Scan { source: source.clone(), table, columns }, [])?
+}
+
+/// The columns are called `column1`, `column2` and so on, as in PostgreSQL.
+pub fn Plan.values(move rows: Vec<Vec<BoundExpr>>) -> Plan fails { plasma.types.TypeError } {
+    if rows.is_empty() {
+        fail plasma.types.TypeError { message: "VALUES needs at least one row; use an empty relation if there are none" }
+    }
+    let fields: Vec<Field> = []
+    for i in 0..rows[0].len() {
+        let types: Vec<plasma.types.SqlType> = []
+        for row in rows {
+            check_row(row.len(), rows[0].len())?
+            types.push(row[i].data_type.clone())
+        }
+        fields.push(Field { name: ColumnName.new("column${i + 1}"), data_type: common_column_type(types, i)?, nullable: false })
+    }
+    Plan.from_parts(.Values { fields, rows }, [])?
+}
+
+/// A relation with these columns and no rows.
+pub fn Plan.empty(move fields: Vec<Field>) -> Plan {
+    let schema = Schema { fields: fields.clone() }
+    Plan { op: .Values { fields, rows: [] }, inputs: [], schema }
+}
+
+pub fn Plan.filter(move input: Plan, move condition: BoundExpr) -> Plan fails { plasma.types.TypeError } {
+    Plan.from_parts(.Filter { condition }, [move input])?
+}
+
+/// Each output column takes its alias or the name PostgreSQL would give it.
+pub fn Plan.project(move input: Plan, move exprs: Vec<BoundExpr>) -> Plan fails { plasma.types.TypeError } {
+    let items = named(move exprs, input.schema.fields)
+    Plan.from_parts(.Project { exprs: move items }, [move input])?
+}
+
+/// Names a relation, as in `FROM (...) AS table (columns)`. Columns beyond the end of `columns` keep
+/// their names.
+pub fn Plan.rename(move input: Plan, table: str, columns: [str]) -> Plan fails { plasma.types.TypeError } {
+    let count = input.schema.len()
+    if columns.len() > count {
+        fail plasma.types.TypeError { message: "${quote_identifier(table)} has $count columns, but ${columns.len()} column names were given; remove the extra names" }
+    }
+    let exprs: Vec<NamedExpr> = []
+    for i in 0..count {
+        let name = if i < columns.len() { columns[i].clone() } else { input.schema.fields[i].name.name.clone() }
+        exprs.push(NamedExpr { expr: input.schema.column(i)?, name: ColumnName { qualifier: [table.clone()], name } })
+    }
+    Plan.from_parts(.Project { exprs }, [move input])?
+}
+
+/// Every aggregate must be a single aggregate call; compute on its result in a projection above.
+pub fn Plan.aggregate(move input: Plan, move groups: Vec<BoundExpr>, move aggregates: Vec<BoundExpr>) -> Plan fails { plasma.types.TypeError } {
+    let keys = named(move groups, input.schema.fields)
+    let calls = named(move aggregates, input.schema.fields)
+    Plan.from_parts(.Aggregate { groups: move keys, aggregates: move calls }, [move input])?
+}
+
+/// Removes duplicate rows, as in `SELECT DISTINCT` and `UNION` without `ALL`.
+pub fn Plan.distinct(move input: Plan) -> Plan fails { plasma.types.TypeError } {
+    let groups: Vec<BoundExpr> = []
+    for i in 0..input.schema.len() { groups.push(input.schema.column(i)?) }
+    Plan.aggregate(move input, move groups, [])?
+}
+
+pub fn Plan.join(move left: Plan, move right: Plan, kind: JoinKind, move condition: Option<BoundExpr>) -> Plan fails { plasma.types.TypeError } {
+    Plan.from_parts(.Join { kind, condition }, [move left, move right])?
+}
+
+pub fn Plan.sort(move input: Plan, move keys: Vec<SortKey>) -> Plan fails { plasma.types.TypeError } {
+    Plan.from_parts(.Sort { keys }, [move input])?
+}
+
+pub fn Plan.limit(move input: Plan, count: Option<u64>, offset: u64) -> Plan fails { plasma.types.TypeError } {
+    Plan.from_parts(.Limit { count, offset }, [move input])?
+}
+
+/// `UNION ALL`. Names come from the first input. An input whose column types differ from the common
+/// types gets a projection that casts them.
+pub fn Plan.union(move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
+    Plan.from_parts(.Union, move inputs)?
+}
+
+/// Builds any node, with the same checks and casts as the other constructors.
+pub fn Plan.from_parts(move op: Operation, move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
+    let arity: u64 = match op {
+        .Scan { .. } | .Values { .. } => 0,
+        .Join { .. } => 2,
+        .Union => std.num.max(inputs.len(), 1),
+        _ => 1,
+    }
+    if inputs.len() != arity {
+        fail plasma.types.TypeError { message: "plan node has ${inputs.len()} inputs but needs $arity; give it $arity" }
+    }
+    match move op {
+        .Scan { source, table, columns } => {
+            let fields: Vec<Field> = []
+            for i in columns {
+                if i >= table.len() { fail no_such_column(i, table.len()) }
+                fields.push(table[i].clone())
+            }
+            plan_node(.Scan { source, table, columns }, move inputs, move fields)
+        },
+        .Values { fields, rows } => values_node(move fields, move rows)?,
+        .Filter { condition } => {
+            let e = row_expr(boolean(move condition, "WHERE")?, inputs[0].schema.fields, "WHERE")?
+            pass_through(.Filter { condition: move e }, move inputs)
+        },
+        .Project { exprs } => {
+            let exprs = fitted_items(move exprs, inputs[0].schema.fields, "SELECT")?
+            let fields = item_fields(exprs)
+            plan_node(.Project { exprs }, move inputs, move fields)
+        },
+        .Aggregate { groups, aggregates } => aggregate_node(move groups, move aggregates, move inputs)?,
+        .Join { kind, condition } => join_node(kind, move condition, move inputs)?,
+        .Sort { keys } => {
+            if keys.is_empty() {
+                fail plasma.types.TypeError { message: "ORDER BY needs at least one key; leave out the sort instead" }
+            }
+            let checked: Vec<SortKey> = []
+            for key in move keys {
+                let SortKey { expr, descending, nulls_first } = move key
+                checked.push(SortKey { expr: row_expr(move expr, inputs[0].schema.fields, "ORDER BY")?, descending, nulls_first })
+            }
+            pass_through(.Sort { keys: move checked }, move inputs)
+        },
+        .Limit { count, offset } => pass_through(.Limit { count, offset }, move inputs),
+        .Union => union_node(move inputs)?,
+    }
+}
+
+priv fn plan_node(move op: Operation, move inputs: Vec<Plan>, move fields: Vec<Field>) -> Plan {
+    Plan { op, inputs, schema: Schema { fields } }
+}
+
+priv fn pass_through(move op: Operation, move inputs: Vec<Plan>) -> Plan {
+    let schema = inputs[0].schema.clone()
+    Plan { op, inputs, schema }
+}
+
+priv fn boolean(move e: BoundExpr, clause: str) -> BoundExpr fails { plasma.types.TypeError } {
+    refuse_alias(e)?
+    condition(move e, clause)?
+}
+
+priv fn named(move exprs: Vec<BoundExpr>, fields: [Field]) -> Vec<NamedExpr> {
+    let out = Vec.with_capacity<NamedExpr>(exprs.len())
+    for e in move exprs {
+        let name = output_name(e, fields)
+        out.push(NamedExpr { expr: without_alias(move e), name })
+    }
+    out
+}
+
+priv fn without_alias(move e: BoundExpr) -> BoundExpr {
+    if e.op is .Alias(_) { e.args[0].clone() } else { e }
+}
+
+priv fn fitted_items(move items: Vec<NamedExpr>, fields: [Field], clause: str) -> Vec<NamedExpr> fails { plasma.types.TypeError } {
+    let out = Vec.with_capacity<NamedExpr>(items.len())
+    for item in move items {
+        let NamedExpr { expr, name } = move item
+        out.push(NamedExpr { expr: row_expr(move expr, fields, clause)?, name })
+    }
+    out
+}
+
+priv fn item_fields(items: [NamedExpr]) -> Vec<Field> {
+    [Field { name: i.name.clone(), data_type: i.expr.data_type.clone(), nullable: i.expr.nullable } for i in items]
+}
+
+priv fn values_node(move fields: Vec<Field>, move rows: Vec<Vec<BoundExpr>>) -> Plan fails { plasma.types.TypeError } {
+    if !rows.is_empty() {
+        for i in 0..fields.len() { fields[i].nullable = false }
+    }
+    let checked = Vec.with_capacity<Vec<BoundExpr>>(rows.len())
+    for row in move rows {
+        check_row(row.len(), fields.len())?
+        let cells = Vec.with_capacity<BoundExpr>(row.len())
+        for cell in move row {
+            let i = cells.len()
+            let e = implicit(row_expr(move cell, [], "VALUES")?, fields[i].data_type)?
+            if e.nullable { fields[i].nullable = true }
+            cells.push(move e)
+        }
+        checked.push(move cells)
+    }
+    let schema = Schema { fields: fields.clone() }
+    Plan { op: .Values { fields, rows: move checked }, inputs: [], schema }
+}
+
+priv fn check_row(found: u64, wanted: u64) fails { plasma.types.TypeError } {
+    if found != wanted {
+        fail plasma.types.TypeError { message: "a VALUES row has $found values but the first has $wanted; give every row the same number" }
+    }
+}
+
+priv fn aggregate_node(move groups: Vec<NamedExpr>, move aggregates: Vec<NamedExpr>, move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
+    if groups.is_empty() && aggregates.is_empty() {
+        fail plasma.types.TypeError { message: "an aggregation needs at least one group or aggregate; add one" }
+    }
+    let input = inputs[0].schema.fields
+    let keys = fitted_items(move groups, input, "GROUP BY")?
+    let fields = item_fields(keys)
+    let checked = Vec.with_capacity<NamedExpr>(aggregates.len())
+    for item in move aggregates {
+        let NamedExpr { expr, name } = move item
+        let .Aggregate { function, .. } = expr.op else {
+            fail plasma.types.TypeError { message: "${name.to_sql()} is not an aggregate call; compute it in a projection above or below the aggregation" }
+        }
+        let never_null = function.nulls == .Never
+        let e = fitted(move expr, input)?
+        let nullable = e.nullable || (keys.is_empty() && !never_null)
+        fields.push(Field { name: name.clone(), data_type: e.data_type.clone(), nullable })
+        checked.push(NamedExpr { expr: move e, name })
+    }
+    plan_node(.Aggregate { groups: move keys, aggregates: move checked }, move inputs, move fields)
+}
+
+priv fn join_node(kind: JoinKind, move on: Option<BoundExpr>, move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
+    let both = inputs[0].schema.fields.clone()
+    both.append_move(inputs[1].schema.fields.clone())
+    let checked: Option<BoundExpr> = .None
+    if move on is .Some(e) {
+        checked = .Some(row_expr(boolean(move e, "ON")?, both, "ON")?)
+    }
+    let left = inputs[0].schema.fields
+    let right = inputs[1].schema.fields
+    let fields = match kind {
+        .Inner => move both,
+        .Left => joined(left.clone(), as_nullable(right)),
+        .Right => joined(as_nullable(left), right.clone()),
+        .Full => as_nullable(both),
+        .Semi | .Anti => left.clone(),
+    }
+    plan_node(.Join { kind, condition: move checked }, move inputs, move fields)
+}
+
+priv fn joined(move left: Vec<Field>, move right: Vec<Field>) -> Vec<Field> {
+    left.append_move(move right)
+    left
+}
+
+priv fn common_column_type(types: [plasma.types.SqlType], i: u64) -> plasma.types.SqlType fails { plasma.types.TypeError } {
+    plasma.types.common_type(types) catch {
+        plasma.types.TypeError { message } => fail plasma.types.TypeError { message: "column ${i + 1}: $message" },
+    }
+}
+
+priv fn union_node(move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
+    let width = inputs[0].schema.len()
+    for input in inputs {
+        if input.schema.len() != width {
+            fail plasma.types.TypeError { message: "UNION inputs have $width and ${input.schema.len()} columns; select the same number of columns in each" }
+        }
+    }
+    let fields: Vec<Field> = []
+    for i in 0..width {
+        let data_type = common_column_type([p.schema.fields[i].data_type.clone() for p in inputs], i)?
+        let nullable = false
+        for p in inputs { nullable = nullable || p.schema.fields[i].nullable }
+        fields.push(Field { name: ColumnName.new(inputs[0].schema.fields[i].name.name), data_type, nullable })
+    }
+    let cast = Vec.with_capacity<Plan>(inputs.len())
+    for input in move inputs { cast.push(with_types(move input, fields)?) }
+    plan_node(.Union, move cast, move fields)
+}
+
+priv fn with_types(move input: Plan, wanted: [Field]) -> Plan fails { plasma.types.TypeError } {
+    if field_types(input.schema.fields) == field_types(wanted) { return input }
+    let exprs: Vec<NamedExpr> = []
+    for i in 0..wanted.len() {
+        let expr = implicit(input.schema.column(i)?, wanted[i].data_type)?
+        exprs.push(NamedExpr { expr: move expr, name: input.schema.fields[i].name.clone() })
+    }
+    Plan.from_parts(.Project { exprs }, [move input])?
+}
+
+impl TreeNode for Plan {
+    fn children(p: Plan) -> [Plan] { p.inputs }
+    fn same_node(a: Plan, b: Plan) -> bool { a.op == b.op }
+    fn take_children(mut p: Plan) -> Vec<Plan> { std.mem.take(mut p.inputs) }
+    fn replace_children(move p: Plan, move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
+        let Plan { op, .. } = move p
+        Plan.from_parts(move op, move inputs)?
+    }
+    fn output_types(p: Plan) -> Vec<plasma.types.SqlType> { field_types(p.schema.fields) }
+    fn changed_types(before: [plasma.types.SqlType], after: [plasma.types.SqlType]) -> plasma.types.TypeError {
+        plasma.types.TypeError { message: "a rewrite changed the columns of a plan from (${type_names(before)}) to (${type_names(after)}); keep their number, order and types" }
+    }
+}
+
+impl Eq for Plan {
+    fn eq(a: Plan, b: Plan) -> bool { same_tree(a, b) }
+}

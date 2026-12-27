@@ -1,0 +1,75 @@
+# Logical plan
+
+A `Plan` (`pkg/planner/plan`) is a tree of operations. SQL and the DataFrame API both build it, the
+optimizer rewrites it, and the physical planner turns it into pipelines. Its expressions are always
+[bound](expressions.md): they refer to the columns of the node's input by position.
+
+## Nodes
+
+`op()` says what a node does, `inputs()` returns the plans below it, and `schema()` returns its output
+columns, each with a name, a type and whether it can be null.
+
+| `Operation` | Inputs | Output columns |
+|---|---|---|
+| `Scan` | none | the chosen `columns` of the table |
+| `Values` | none | one per value in a row, at the common type of all rows |
+| `Filter`, `Sort`, `Limit` | 1 | those of the input |
+| `Project` | 1 | one per expression |
+| `Aggregate` | 1 | the groups, then the aggregates |
+| `Join` | 2 | left, then right; only left for `Semi` and `Anti` |
+| `Union` | 1 or more | names from the first input, at the common type of all inputs |
+
+A scan names its table with a string, `source`. Whoever builds the plan decides what that string means.
+
+Other SQL constructs are combinations of these nodes:
+
+| SQL | Plan |
+|---|---|
+| `SELECT DISTINCT`, `UNION` without `ALL` | `Plan.distinct`: an `Aggregate` with every column as a group |
+| `CROSS JOIN` | `Join` of kind `Inner` without a condition |
+| `USING`, `NATURAL` | `Join` with a condition, then a `Project` that merges the columns |
+| `FROM (...) AS t (a, b)` | `Plan.rename`: a `Project` that renames the columns |
+| `HAVING` | `Filter` above the `Aggregate` |
+| `sum(a) + 1` | `Project` above the `Aggregate`, which only holds the calls themselves |
+| `SELECT` without `FROM` | `Project` above `Values` with one row and no columns |
+
+`Plan.empty` is a relation with columns but no rows, for example to replace `WHERE FALSE`.
+
+## Nullability
+
+- `Left` makes the right columns nullable, `Right` the left ones, and `Full` both.
+- A `Union` or `Values` column is nullable if it is in any input or row.
+- An `Aggregate` without groups returns one row even if its input is empty. Its aggregates are
+  therefore nullable, except those with the null rule `Never`, such as `count`. With groups, every group
+  has at least one row. A rule that removes the last constant group must not leave an `Aggregate`
+  without groups, because that returns a row for empty input.
+
+## Names
+
+A projected column keeps its qualifier, so `ORDER BY t.a` still works above it. An alias has none.
+Without an alias a column gets the name PostgreSQL would give it: the function's name, the name inside a
+`CAST` or `CASE`, or `?column?`. Names may repeat, because references use positions.
+
+## Checks
+
+Every constructor goes through `Plan.from_parts`, which works out the schema and refuses:
+
+- a `Filter` or `Join` condition that is not boolean
+- a reference to a column the input does not have, or that has another type
+- aggregate calls outside `Aggregate`, and anything but an aggregate call as an aggregate
+- inputs or rows with different numbers of columns, or without a common type
+
+`Union` and `Values` cast to the common type, so the executor always sees equal types. References take
+their nullability from the input.
+
+A column can have the type `unknown`, as in `SELECT NULL`. `Union` gives it a type from the other inputs.
+Anywhere else, whoever builds the plan must cast it, usually to `text`.
+
+## Rewriting
+
+`walk`, `contains` and `rewrite` work on plans as they do on expressions, and need no recursion for
+deep plans. `rewrite` builds each node again from its new inputs, so schemas and nullability stay right.
+What replaces a plan must have the same number of columns with the same types. A rule that removes
+columns therefore has to replace the parent and the child together.
+
+`into_parts` takes a node apart and `from_parts` puts one together.
