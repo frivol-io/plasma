@@ -24,6 +24,15 @@ copying. Plasma owns this layer and its Parquet reader and writer because Blood'
 Operators may use internal encodings (dictionary, constant, run-end), but everything crossing the
 C API is Arrow C Data Interface. Blood's codecs (zstd, gzip, deflate, snappy, lz4) are reused.
 
+Plasma also owns its CSV reader (`pkg/formats/csv`) rather than building on Blood's first-party
+`csv` package. Blood's `csv` is a byte-level scanner: it finds row and field boundaries and hands
+back `FieldSpan { start, end, quoting }` slices through a callback API. Plasma's reader does that
+scanning itself (`scan.blood`) and then parses each field straight into Arrow columnar builders
+(`parse.blood`, `column.blood`) with no per-row allocation and no intermediate record type.
+Adopting Blood's `csv` would mean rewriting the typed parsing layer onto its `FieldSink`/`RowSink`
+callbacks — the same work again, behind an extra abstraction, with no gain. Should Blood's `csv`
+grow typed columnar output, this decision can be revisited.
+
 (design-plan)=
 ## One plan, lazy first
 
