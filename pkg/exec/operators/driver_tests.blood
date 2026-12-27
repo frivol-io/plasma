@@ -1,0 +1,233 @@
+namespace plasma.exec.operators
+
+priv const DRIVER_ROWS: u64 = 10000
+
+priv fn driver_table() -> Vec<plasma.columnar.RecordBatch> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let cuts: Vec<u64> = [0, 3333, 3334, DRIVER_ROWS]
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    for c in 0..cuts.len() - 1 {
+        let k = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(cuts[c + 1] - cuts[c])
+        let v = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(cuts[c + 1] - cuts[c])
+        let s = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(cuts[c + 1] - cuts[c])
+        for i in cuts[c]..cuts[c + 1] {
+            k.push(i.to_i64())
+            if i % 11 == 0 { v.push_null() } else { v.push((i % 7).to_i64()) }
+            s.push(std.bytes.of_str("s${i % 5}").view_of())?
+        }
+        let fields: Vec<plasma.columnar.Field> = [
+            plasma.columnar.Field { name: "k", data_type: .Int64 },
+            plasma.columnar.Field { name: "v", data_type: .Int64 },
+            plasma.columnar.Field { name: "s", data_type: .Utf8 },
+        ]
+        let columns: Vec<plasma.columnar.Array> = [.I64(k.finish(.Int64)?), .I64(v.finish(.Int64)?), .Offsets32(s.finish(.Utf8)?)]
+        out.push(plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?)
+    }
+    out
+}
+
+priv fn driver_tables() -> Tables fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let t = Tables.new()
+    t.add("t", driver_table()?)
+    t.add("empty", Vec.new<plasma.columnar.RecordBatch>())
+    t
+}
+
+priv fn driver_scan(name: str) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let fields: Vec<plasma.plan.Field> = [
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: false },
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("v"), data_type: .BigInt, nullable: true },
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("s"), data_type: .Text, nullable: false },
+    ]
+    plasma.plan.Plan.scan(name, move fields, [0, 1, 2])?
+}
+
+priv fn big(n: i64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.coerce(plasma.plan.BoundExpr.literal(plasma.plan.Literal.number("$n")?), .BigInt, .Explicit)?
+}
+
+priv fn col(p: plasma.plan.Plan, i: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    p.schema().column(i)?
+}
+
+priv fn bin(op: plasma.plan.BinaryOp, move a: plasma.plan.BoundExpr, move b: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.binary(op, move a, move b)?
+}
+
+priv fn driver_cell(a: plasma.columnar.Array, i: u64) -> str {
+    if !a.is_valid(i) {
+        return "null"
+    }
+    match a {
+        .I64(x) => "${x.values()[i]}",
+        .I32(x) => "${x.values()[i]}",
+        .Boolean(x) => if x.view().get(i) == .Some(true) { "t" } else { "f" },
+        .Views(x) => {
+            let out = ""
+            if x.get(i) is .Some(b) {
+                std.text.push_utf8(mut out, b) catch { std.Malformed { .. } => return "<bad>" }
+            }
+            out
+        },
+        _ => "?",
+    }
+}
+
+priv fn driver_text(batches: [plasma.columnar.RecordBatch]) -> str {
+    let out = ""
+    for b in batches {
+        for r in 0..b.rows() {
+            if out.len() > 0 { out.push(";") }
+            for c in 0..b.column_count() {
+                if c > 0 { out.push(",") }
+                out.push(driver_cell(b.column(c), r))
+            }
+        }
+    }
+    out
+}
+
+priv fn run_plan(plan: plasma.plan.Plan, tables: Tables, workers: u64, morsel_rows: u64) -> str needs { std.tasks.Tasks, std.sys.Env } {
+    let out = try {
+        let physical = plan_pipelines(plan.clone())?
+        let batches = execute(physical, tables, plasma.exec.scheduler.Settings { workers, morsel_rows })?
+        driver_text(batches.view_of())
+    } catch { Error { message } => "error: $message" }
+    out
+}
+
+priv fn filtered_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan("t")?
+    let cond = bin(.And, bin(.Comparison(.Gt), col(t, 1)?, big(3)?)?, bin(.Comparison(.Eq), col(t, 2)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("s1")))?)?
+    let f = plasma.plan.Plan.filter(move t, move cond)?
+    let exprs: Vec<plasma.plan.BoundExpr> = [col(f, 0)?, bin(.Arithmetic(.Mul), col(f, 1)?, big(2)?)?]
+    plasma.plan.Plan.project(move f, move exprs)?
+}
+
+priv fn filtered_expected() -> str {
+    let out = ""
+    for i in 0..DRIVER_ROWS {
+        if i % 11 != 0 && i % 7 > 3 && i % 5 == 1 {
+            if out.len() > 0 { out.push(";") }
+            out.push("$i,${(i % 7) * 2}")
+        }
+    }
+    out
+}
+
+priv fn everything_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan("t")?
+    let quotient = bin(.Arithmetic(.Div), big(100)?, bin(.Arithmetic(.Sub), col(t, 0)?, big(9000)?)?)?
+    plasma.plan.Plan.filter(move t, bin(.Comparison(.GtEq), move quotient, big(-1000)?)?)?
+}
+
+priv fn empty_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    driver_scan("empty")?
+}
+
+priv fn missing_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    driver_scan("missing")?
+}
+
+test "filter and project give the same rows on one and many workers" {
+    let tables = driver_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let want = filtered_expected()
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let one = run_plan(filtered_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 1, 1000)
+        let four = run_plan(filtered_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 4, 1000)
+        let all = run_plan(filtered_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 0, 257)
+        assert one == want
+        assert four == want
+        assert all == want
+    }
+}
+
+priv fn limited_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan("t")?
+    let f = plasma.plan.Plan.filter(move t, bin(.Comparison(.Eq), plasma.plan.BoundExpr.cast(col(driver_scan("t")?, 2)?, .Text, false)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("s3")))?)?
+    let exprs: Vec<plasma.plan.BoundExpr> = [col(f, 0)?]
+    let p = plasma.plan.Plan.project(move f, move exprs)?
+    plasma.plan.Plan.limit(move p, .Some(4), 3)?
+}
+
+test "LIMIT and OFFSET take the first rows in input order" {
+    let tables = driver_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let one = run_plan(limited_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 1, 3)
+        let eight = run_plan(limited_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 8, 3)
+        assert one == "18;23;28;33"
+        assert eight == one
+    }
+}
+
+priv fn stops_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan("t")?
+    let quotient = bin(.Arithmetic(.Div), big(100)?, bin(.Arithmetic(.Sub), col(t, 0)?, big(9000)?)?)?
+    let f = plasma.plan.Plan.filter(move t, bin(.Comparison(.GtEq), move quotient, big(-1000)?)?)?
+    plasma.plan.Plan.limit(move f, .Some(10), 0)?
+}
+
+test "LIMIT stops reading once it has enough rows" {
+    let tables = driver_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let limited = run_plan(stops_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 4, 100)
+        assert limited.len() > 0
+        assert !limited.starts_with("error")
+        let everything = run_plan(everything_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 4, 100)
+        assert everything.starts_with("error: ")
+    }
+}
+
+priv fn expressions_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan("t")?
+    let f = plasma.plan.Plan.filter(move t, bin(.Comparison(.Lt), col(driver_scan("t")?, 0)?, big(12)?)?)?
+    let items: Vec<plasma.plan.BoundExpr> = [big(1)?, big(5)?]
+    let exprs: Vec<plasma.plan.BoundExpr> = [
+        col(f, 0)?,
+        plasma.plan.BoundExpr.is_null(col(f, 1)?, false)?,
+        plasma.plan.BoundExpr.between(col(f, 1)?, big(2)?, big(4)?, false)?,
+        plasma.plan.BoundExpr.in_list(col(f, 1)?, move items, true)?,
+        plasma.plan.BoundExpr.like(col(f, 2)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("s_")), .None, false)?,
+        plasma.plan.BoundExpr.negate(col(f, 1)?)?,
+        plasma.plan.BoundExpr.cast(col(f, 0)?, .Integer, false)?,
+    ]
+    plasma.plan.Plan.project(move f, move exprs)?
+}
+
+test "expressions follow SQL null rules" {
+    let tables = driver_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let out = run_plan(expressions_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 2, 5)
+        assert out == "0,t,null,null,t,null,0;1,f,f,f,t,-1,1;2,f,t,t,t,-2,2;3,f,t,t,t,-3,3;4,f,t,t,t,-4,4;5,f,f,f,t,-5,5;6,f,f,t,t,-6,6;7,f,f,t,t,0,7;8,f,f,f,t,-1,8;9,f,t,t,t,-2,9;10,f,t,t,t,-3,10;11,t,null,null,t,null,11"
+    }
+}
+
+priv fn union_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let rows: Vec<Vec<plasma.plan.BoundExpr>> = [[big(7)?, big(8)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("x"))], [big(9)?, big(10)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("y"))]]
+    let values = plasma.plan.Plan.values(move rows)?
+    let inputs: Vec<plasma.plan.Plan> = [driver_scan("empty")?, move values]
+    plasma.plan.Plan.union(move inputs)?
+}
+
+test "VALUES and UNION ALL pass rows through and empty tables give none" {
+    let tables = driver_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert run_plan(union_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 0, 100) == "7,8,x;9,10,y"
+        assert run_plan(empty_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 0, 100) == ""
+        assert run_plan(missing_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 0, 100) == "error: table \"missing\" is not registered; register it before running the query"
+    }
+}
