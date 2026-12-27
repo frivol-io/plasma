@@ -1,0 +1,210 @@
+namespace plasma.plan
+
+// How tightly each form binds, loosest first:
+// https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-PRECEDENCE
+priv const ALIAS: u64 = 0
+priv const OR: u64 = 1
+priv const AND: u64 = 2
+priv const NOT: u64 = 3
+priv const IS: u64 = 4
+priv const COMPARISON: u64 = 5
+priv const RANGE: u64 = 6
+priv const SUM: u64 = 7
+priv const PRODUCT: u64 = 8
+priv const SIGN: u64 = 9
+priv const PRIMARY: u64 = 10
+
+priv enum Piece {
+    Text(str),
+    /// Argument `index`, in parentheses if it binds more loosely than `loosest`.
+    Arg { index: u64, loosest: u64 },
+}
+
+priv enum Pending<T> {
+    Text(str),
+    Node { expr: view T, loosest: u64 },
+}
+
+pub fn Expr.to_sql(e: Expr) -> str {
+    print_tree(e)
+}
+
+impl Show for Expr {
+    fn show(e: Expr, mut s: str) { s.push(print_tree(e)) }
+}
+
+priv fn print_tree<T: ExprNode>(root: T) -> str {
+    let out = ""
+    let stack: Vec<Pending<T>> = [.Node { expr: root, loosest: ALIAS }]
+    while true {
+        let next = stack.pop() catch { NotFound => break }
+        match move next {
+            .Text(text) => out.push(text),
+            .Node { expr, loosest } => {
+                let op = T.display_op(expr)
+                let args = T.children(expr)
+                if level(op) < loosest {
+                    out.push("(")
+                    stack.push(.Text(")"))
+                }
+                let pieces = layout(op, args.len())
+                pieces.reverse()
+                for piece in move pieces {
+                    match move piece {
+                        .Text(text) => stack.push(.Text(move text)),
+                        .Arg { index, loosest } => stack.push(.Node { expr: args[index], loosest }),
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn level(op: Op<ColumnName, str>) -> u64 {
+    match op {
+        .Alias(_) => ALIAS,
+        .Not => NOT,
+        .Negate => SIGN,
+        .IsNull { .. } => IS,
+        .Between { .. } | .InList { .. } | .Like { .. } => RANGE,
+        .Binary(b) => binary_level(b),
+        .Literal(l) => if prints_minus(l) { SIGN } else { PRIMARY },
+        .Column(_) | .Cast { .. } | .Case { .. } | .Function(_) | .Aggregate { .. } => PRIMARY,
+    }
+}
+
+priv fn binary_level(op: BinaryOp) -> u64 {
+    match op {
+        .Or => OR,
+        .And => AND,
+        .Comparison(c) => if c is .IsDistinctFrom | .IsNotDistinctFrom { IS } else { COMPARISON },
+        .Arithmetic(a) => if a is .Add | .Sub { SUM } else { PRODUCT },
+    }
+}
+
+priv fn binary_text(op: BinaryOp) -> str {
+    match op {
+        .Or => "OR",
+        .And => "AND",
+        .Arithmetic(a) => a.symbol(),
+        .Comparison(c) => match c {
+            .Eq => "=",
+            .NotEq => "<>",
+            .Lt => "<",
+            .LtEq => "<=",
+            .Gt => ">",
+            .GtEq => ">=",
+            .IsDistinctFrom => "IS DISTINCT FROM",
+            .IsNotDistinctFrom => "IS NOT DISTINCT FROM",
+        },
+    }
+}
+
+priv fn layout(op: Op<ColumnName, str>, count: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    match op {
+        .Column(name) => push_text(mut out, name.to_sql()),
+        .Literal(l) => push_text(mut out, l.to_sql()),
+        .Not => {
+            push_text(mut out, "NOT ")
+            push_arg(mut out, 0, NOT)
+        },
+        .Negate => {
+            push_text(mut out, "-")
+            push_arg(mut out, 0, PRIMARY)
+        },
+        .Binary(b) => {
+            let own = binary_level(b)
+            let grows_left = b is .And | .Or | .Arithmetic(_)
+            push_arg(mut out, 0, if grows_left { own } else { own + 1 })
+            push_text(mut out, " ${binary_text(b)} ")
+            push_arg(mut out, 1, own + 1)
+        },
+        .IsNull { negated } => {
+            push_arg(mut out, 0, IS + 1)
+            push_text(mut out, if negated { " IS NOT NULL" } else { " IS NULL" })
+        },
+        .Between { negated } => {
+            push_arg(mut out, 0, RANGE + 1)
+            push_text(mut out, if negated { " NOT BETWEEN " } else { " BETWEEN " })
+            push_arg(mut out, 1, RANGE + 1)
+            push_text(mut out, " AND ")
+            push_arg(mut out, 2, RANGE + 1)
+        },
+        .InList { negated } => {
+            push_arg(mut out, 0, RANGE + 1)
+            push_text(mut out, if negated { " NOT IN (" } else { " IN (" })
+            push_list(mut out, 1, count)
+            push_text(mut out, ")")
+        },
+        .Like { negated, has_escape } => {
+            push_arg(mut out, 0, RANGE + 1)
+            push_text(mut out, if negated { " NOT LIKE " } else { " LIKE " })
+            push_arg(mut out, 1, RANGE + 1)
+            if has_escape {
+                push_text(mut out, " ESCAPE ")
+                push_arg(mut out, 2, RANGE + 1)
+            }
+        },
+        .Cast { target, or_null } => {
+            push_text(mut out, if or_null { "TRY_CAST(" } else { "CAST(" })
+            push_arg(mut out, 0, OR)
+            push_text(mut out, " AS ${target.name()})")
+        },
+        .Case { has_operand, has_else } => push_case(mut out, count, has_operand, has_else),
+        .Function(name) => {
+            push_text(mut out, "${function_name(name)}(")
+            push_list(mut out, 0, count)
+            push_text(mut out, ")")
+        },
+        .Aggregate { function, distinct, has_filter } => {
+            let inputs = if has_filter { count - 1 } else { count }
+            push_text(mut out, "${function_name(function)}(${if distinct { "DISTINCT " } else { "" }}")
+            if inputs == 0 { push_text(mut out, "*") }
+            push_list(mut out, 0, inputs)
+            push_text(mut out, ")")
+            if has_filter {
+                push_text(mut out, " FILTER (WHERE ")
+                push_arg(mut out, inputs, OR)
+                push_text(mut out, ")")
+            }
+        },
+        .Alias(name) => {
+            push_arg(mut out, 0, OR)
+            push_text(mut out, " AS ${quote_identifier(name)}")
+        },
+    }
+    out
+}
+
+priv fn push_case(mut out: Vec<Piece>, count: u64, has_operand: bool, has_else: bool) {
+    push_text(mut out, "CASE ")
+    for i in 0..count {
+        if has_else && i + 1 == count {
+            push_text(mut out, "ELSE ")
+        } else if is_case_result(has_operand, i, count, has_else) {
+            push_text(mut out, "THEN ")
+        } else if !has_operand || i > 0 {
+            push_text(mut out, "WHEN ")
+        }
+        push_arg(mut out, i, OR)
+        push_text(mut out, " ")
+    }
+    push_text(mut out, "END")
+}
+
+priv fn push_list(mut out: Vec<Piece>, from: u64, to: u64) {
+    for i in from..to {
+        if i > from { push_text(mut out, ", ") }
+        push_arg(mut out, i, OR)
+    }
+}
+
+priv fn push_text(mut out: Vec<Piece>, text: str) {
+    out.push(.Text(text.clone()))
+}
+
+priv fn push_arg(mut out: Vec<Piece>, index: u64, loosest: u64) {
+    out.push(.Arg { index, loosest })
+}
