@@ -1,0 +1,74 @@
+namespace plasma.optimizer
+
+priv fn plan_text(p: plasma.plan.Plan) -> str fails { Error } {
+    let out = optimize(p.clone(), default_rules(), false)?
+    assert out.unfinished.is_none()
+    assert out.plan.schema().types() == p.schema().types()
+    out.plan.outline(20)
+}
+
+priv fn count_rows() -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.aggregate(plasma.plan.BoundFunction { name: "count", returns: .BigInt, nulls: .Never }, [], false, .None)?
+}
+
+priv fn select_columns(p: plasma.plan.Plan, names: [str]) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let items: Vec<plasma.plan.BoundExpr> = []
+    for n in names { items.push(col(p, n)?) }
+    plasma.plan.Plan.project(p.clone(), move items)?
+}
+
+test "a scan reads only the columns the query uses" {
+    let a = part("a")?
+    assert plan_text(select_columns(a, ["a.note", "a.id"])?)? == "Project a.note, a.id\n  Scan a (id, note)"
+    assert plan_text(select_columns(where_all(a.clone(), [is_number(a, "a.n", "1")?])?, ["a.id"])?)? == "Project a.id\n  Filter a.n = 1\n    Scan a (id, n)"
+    assert plan_text(select_columns(a, ["a.id", "a.n", "a.price", "a.note"])?)? == A
+    assert plan_text(a)? == A
+}
+
+test "counting rows reads no columns if it can and keeps every row" {
+    let a = part("a")?
+    assert plan_text(plasma.plan.Plan.aggregate(a.clone(), [], [count_rows()?])?)? == "Aggregate count(*) AS count\n  Scan a ()"
+    let crossing = plasma.plan.Plan.aggregate(crossed(["a", "b"])?, [], [count_rows()?])?
+    assert plan_text(crossing)? == "Aggregate count(*) AS count\n  Join inner\n    Scan a (id)\n    Scan b (id)"
+    let both = plasma.plan.Plan.union([a.clone(), where_all(a.clone(), [is_number(a, "a.n", "1")?])?])?
+    assert plan_text(plasma.plan.Plan.aggregate(move both, [], [count_rows()?])?)? == "Aggregate count(*) AS count\n  Union\n    Scan a (id)\n    Project a.id\n      Filter a.n = 1\n        Scan a (id, n)"
+    let ones = plasma.plan.Plan.project(plasma.plan.Plan.limit(move a, .Some(2), 0)?, [number("1")?])?
+    assert plan_text(plasma.plan.Plan.aggregate(move ones, [], [count_rows()?])?)? == "Aggregate count(*) AS count\n  Project 1 AS \"?column?\"\n    Limit 2\n      Scan a ()"
+}
+
+test "joins, sorts and unions get only what is used above them or in them" {
+    let p = crossed(["a", "b"])?
+    let q = where_all(p.clone(), [same(p, "a.id", "b.id")?, is_number(p, "b.n", "3")?])?
+    assert plan_text(select_columns(q, ["a.note"])?)? == "Project a.note\n  Join inner on a.id = b.id\n    Scan a (id, note)\n    Project b.id\n      Filter b.n = 3\n        Scan b (id, n)"
+    let semi = plasma.plan.Plan.join(part("a")?, part("b")?, .Semi, .Some(same(p, "a.id", "b.n")?))?
+    assert plan_text(select_columns(semi, ["a.price"])?)? == "Project a.price\n  Join semi on a.id = b.n\n    Scan a (id, price)\n    Scan b (n)"
+    assert plan_text(select_columns(sorted(part("a")?)?, ["a.note"])?)? == "Project a.note\n  Sort a.id\n    Scan a (id, note)"
+    let both = plasma.plan.Plan.union([part("a")?, where_all(part("b")?, [is_number(part("b")?, "b.n", "1")?])?])?
+    assert plan_text(select_columns(both, ["note"])?)? == "Union\n  Scan a (note)\n  Project b.note\n    Filter b.n = 1\n      Scan b (n, note)"
+}
+
+test "an aggregate keeps its groups and drops results nobody uses" {
+    let a = part("a")?
+    let total = plasma.plan.BoundExpr.aggregate(plasma.plan.BoundFunction { name: "sum", returns: .Double, nulls: .AnyArgument }, [col(a, "a.price")?], false, .None)?
+    let p = plasma.plan.Plan.aggregate(a.clone(), [col(a, "a.id")?, col(a, "a.note")?], [total.clone(), count_rows()?])?
+    assert plan_text(select_columns(p, ["a.note", "count"])?)? == "Project a.note, count\n  Aggregate count(*) AS count by a.id, a.note\n    Scan a (id, note)"
+    let global = plasma.plan.Plan.aggregate(move a, [], [move total])?
+    let one = plasma.plan.Plan.project(move global, [number("1")?])?
+    assert plan_text(one)?.contains("Aggregate sum(a.price)")
+}
+
+test "names, order and repeated columns stay" {
+    let a = part("a")?
+    let p = select_columns(plasma.plan.Plan.rename(move a, "t", ["x", "y"])?, ["t.note", "t.y", "t.note"])?
+    let out = optimize(p.clone(), default_rules(), false)?
+    assert out.plan.schema() == p.schema()
+    assert scanned_columns(out.plan) == 2
+}
+
+test "removing columns takes one change and works on deep plans" {
+    let p = part("a")?
+    for _ in 0..20000 { p = sorted(move p)? }
+    let out = optimize(select_columns(p, ["a.note"])?, default_rules(), true)?
+    assert out.unfinished.is_none() && scanned_columns(out.plan) == 2
+    assert out.trace is .Some(t) && [s.rule.clone() for s in t.steps] == ["prune_columns"]
+}

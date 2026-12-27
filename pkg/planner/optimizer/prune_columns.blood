@@ -1,0 +1,223 @@
+namespace plasma.optimizer
+
+// A node taken apart. `needed` says which of its columns the node above uses, and `exact` whether that
+// node keeps or combines whole rows, so that columns it does not use should not reach it.
+priv struct Part {
+    op: Option<plasma.plan.Operation>,
+    inputs: Vec<u64>,
+    needed: Vec<bool>,
+    exact: bool,
+}
+
+// A rebuilt node, and where it has each column of the original.
+priv struct Pruned {
+    plan: plasma.plan.Plan,
+    moved: Vec<Option<u64>>,
+}
+
+priv fn prune_columns() -> Rule {
+    Rule.whole("prune_columns", { move p => try prune(move p) })
+}
+
+priv fn prune(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let out = without_unused_columns(p.clone())?
+    if out == p { .Unchanged(move p) } else { .Changed(move out) }
+}
+
+// Goes down once to collect the columns each node uses, then builds the nodes again from the bottom up.
+priv fn without_unused_columns(move p: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let parts: Vec<Part> = []
+    let width = p.schema().len()
+    let pending: Vec<(plasma.plan.Plan, Vec<bool>, bool, bool, Option<u64>)> = [(move p, Vec.filled(width, true), false, false, .None)]
+    while !pending.is_empty() {
+        let (node, needed, exact, only_counted, parent) = pending.pop() catch { NotFound => break }
+        let id = parts.len()
+        if parent is .Some(above) { parts[above].inputs.push(id) }
+        let widths = [i.schema().len() for i in node.inputs()]
+        let (op, inputs) = node.into_parts()
+        if !needed.is_empty() && !needed.contains(true) && !(only_counted && can_be_empty(op)) { needed[0] = true }
+        let wanted = needed_below(op, needed, widths)
+        let whole_rows = op is .Join { .. } | .Union | .Sort { .. }
+        let counts = op is .Project { .. } | .Aggregate { .. } || only_counted && op is .Filter { .. } | .Limit { .. }
+        parts.push(Part { op: .Some(move op), inputs: [], needed: move needed, exact })
+        while !inputs.is_empty() {
+            let input = inputs.pop() catch { NotFound => break }
+            let columns = wanted.pop() catch { NotFound => break }
+            pending.push((move input, move columns, whole_rows, counts, .Some(id)))
+        }
+    }
+    let built: Vec<Pruned> = []
+    while !parts.is_empty() {
+        let Part { op, inputs, needed, exact } = parts.pop() catch { NotFound => break }
+        let below: Vec<Pruned> = []
+        for _ in inputs { below.push(built.pop() catch { NotFound => break }) }
+        if move op is .Some(own) {
+            let out = rebuilt(move own, move below, needed)?
+            built.push(if exact { only_needed(move out, needed)? } else { move out })
+        }
+    }
+    taken(mut built, 0)?.plan
+}
+
+// The executor takes the number of rows from the columns. Only a scan can return rows without columns, and
+// only to nodes that do not combine them with other columns.
+priv fn can_be_empty(op: plasma.plan.Operation) -> bool {
+    !(op is .Project { .. } | .Union | .Values { .. })
+}
+
+// An aggregate keeps its groups, because they decide which rows there are. Without groups it returns a row
+// even if nobody uses its columns, and it needs one aggregate to exist.
+priv fn kept_of_aggregate(groups: u64, needed: [bool]) -> Vec<bool> {
+    let out = needed.to_vec()
+    for i in 0..groups { out[i] = true }
+    if !out.contains(true) { out[0] = true }
+    out
+}
+
+priv fn need(e: plasma.plan.BoundExpr, mut columns: Vec<bool>) {
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Column(c) { columns[c.index] = true }
+        .Continue
+    }
+}
+
+// The columns that this node uses of each input, for itself and for the node above it.
+priv fn needed_below(op: plasma.plan.Operation, needed: [bool], widths: [u64]) -> Vec<Vec<bool>> {
+    match op {
+        .Scan { .. } | .Values { .. } => [],
+        .Union => [needed.to_vec() for _ in widths],
+        .Limit { .. } => [needed.to_vec()],
+        .Filter { condition } => {
+            let out = needed.to_vec()
+            need(condition, mut out)
+            [move out]
+        },
+        .Sort { keys } => {
+            let out = needed.to_vec()
+            for k in keys { need(k.expr, mut out) }
+            [move out]
+        },
+        .Project { exprs } => {
+            let out: Vec<bool> = Vec.filled(widths[0], false)
+            for i in 0..exprs.len() {
+                if needed[i] { need(exprs[i].expr, mut out) }
+            }
+            [move out]
+        },
+        .Aggregate { groups, aggregates } => {
+            let out: Vec<bool> = Vec.filled(widths[0], false)
+            let kept = kept_of_aggregate(groups.len(), needed)
+            for g in groups { need(g.expr, mut out) }
+            for i in 0..aggregates.len() {
+                if kept[groups.len() + i] { need(aggregates[i].expr, mut out) }
+            }
+            [move out]
+        },
+        .Join { condition, .. } => {
+            let both = needed.to_vec()
+            for _ in both.len()..widths[0] + widths[1] { both.push(false) }
+            if condition is .Some(c) { need(c, mut both) }
+            [both[0..widths[0]].to_vec(), both[widths[0]..both.len()].to_vec()]
+        },
+    }
+}
+
+priv fn rebuilt(move op: plasma.plan.Operation, move below: Vec<Pruned>, needed: [bool]) -> Pruned fails { plasma.types.TypeError } {
+    let moved: Vec<Option<u64>> = []
+    let inputs: Vec<plasma.plan.Plan> = []
+    let start: u64 = 0
+    for b in move below {
+        let Pruned { plan, moved: places } = move b
+        for at in places { moved.push(if at is .Some(i) { .Some(start + i) } else { .None }) }
+        start += plan.schema().len()
+        inputs.push(move plan)
+    }
+    match move op {
+        .Scan { source, table, columns } => {
+            let kept = [columns[i] for i in 0..columns.len() if needed[i]]
+            Pruned { plan: plasma.plan.Plan.from_parts(.Scan { source, table, columns: move kept }, [])?, moved: compacted(needed) }
+        },
+        .Values { fields, rows } => {
+            let kept = [fields[i].clone() for i in 0..fields.len() if needed[i]]
+            let cells = Vec.with_capacity<Vec<plasma.plan.BoundExpr>>(rows.len())
+            for row in rows { cells.push([row[i].clone() for i in 0..row.len() if needed[i]]) }
+            Pruned { plan: plasma.plan.Plan.from_parts(.Values { fields: move kept, rows: move cells }, [])?, moved: compacted(needed) }
+        },
+        .Project { exprs } => {
+            let kept = kept_items(move exprs, needed, moved)?
+            Pruned { plan: plasma.plan.Plan.from_parts(.Project { exprs: move kept }, move inputs)?, moved: compacted(needed) }
+        },
+        .Aggregate { groups, aggregates } => {
+            let count = groups.len()
+            let kept = kept_of_aggregate(count, needed)
+            let keys = kept_items(move groups, kept[0..count], moved)?
+            let calls = kept_items(move aggregates, kept[count..kept.len()], moved)?
+            Pruned { plan: plasma.plan.Plan.from_parts(.Aggregate { groups: move keys, aggregates: move calls }, move inputs)?, moved: compacted(kept) }
+        },
+        .Filter { condition } => {
+            let fixed = follow(move condition, moved)?
+            Pruned { plan: plasma.plan.Plan.from_parts(.Filter { condition: move fixed }, move inputs)?, moved }
+        },
+        .Sort { keys } => {
+            let fixed = Vec.with_capacity<plasma.plan.SortKey>(keys.len())
+            for key in move keys {
+                let plasma.plan.SortKey { expr, descending, nulls_first } = move key
+                fixed.push(plasma.plan.SortKey { expr: follow(move expr, moved)?, descending, nulls_first })
+            }
+            Pruned { plan: plasma.plan.Plan.from_parts(.Sort { keys: move fixed }, move inputs)?, moved }
+        },
+        .Join { kind, condition } => {
+            let fixed: Option<plasma.plan.BoundExpr> = .None
+            if move condition is .Some(c) { fixed = .Some(follow(move c, moved)?) }
+            moved.truncate(needed.len())
+            Pruned { plan: plasma.plan.Plan.from_parts(.Join { kind, condition: move fixed }, move inputs)?, moved }
+        },
+        .Union => Pruned { plan: plasma.plan.Plan.union(move inputs)?, moved: compacted(needed) },
+        .Limit { count, offset } => Pruned { plan: plasma.plan.Plan.from_parts(.Limit { count, offset }, move inputs)?, moved },
+    }
+}
+
+// The new positions if only the columns in `kept` are left.
+priv fn compacted(kept: [bool]) -> Vec<Option<u64>> {
+    let next: u64 = 0
+    let out = Vec.with_capacity<Option<u64>>(kept.len())
+    for k in kept {
+        out.push(if k { .Some(next) } else { .None })
+        if k { next += 1 }
+    }
+    out
+}
+
+priv fn follow(move e: plasma.plan.BoundExpr, moved: [Option<u64>]) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.rewrite(move e) { move n =>
+        if n.op() is .Column(c) && moved[c.index] is .Some(i) && i != c.index {
+            plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: i, name: c.name.clone(), data_type: c.data_type.clone(), nullable: c.nullable })
+        } else {
+            move n
+        }
+    }?
+}
+
+priv fn kept_items(move items: Vec<plasma.plan.NamedExpr>, kept: [bool], moved: [Option<u64>]) -> Vec<plasma.plan.NamedExpr> fails { plasma.types.TypeError } {
+    let out: Vec<plasma.plan.NamedExpr> = []
+    let at: u64 = 0
+    for item in move items {
+        let plasma.plan.NamedExpr { expr, name } = move item
+        if kept[at] { out.push(plasma.plan.NamedExpr { expr: follow(move expr, moved)?, name }) }
+        at += 1
+    }
+    out
+}
+
+// Drops the columns that a node only needed for itself, such as those of a filter's condition.
+priv fn only_needed(move p: Pruned, needed: [bool]) -> Pruned fails { plasma.types.TypeError } {
+    let Pruned { plan, moved } = move p
+    let exprs: Vec<plasma.plan.NamedExpr> = []
+    for i in 0..needed.len() {
+        if needed[i] && moved[i] is .Some(at) {
+            exprs.push(plasma.plan.NamedExpr { expr: plan.schema().column(at)?, name: plan.schema().fields[at].name.clone() })
+        }
+    }
+    if exprs.len() == plan.schema().len() { return Pruned { plan, moved } }
+    Pruned { plan: plasma.plan.Plan.from_parts(.Project { exprs }, [move plan])?, moved: compacted(needed) }
+}

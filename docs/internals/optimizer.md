@@ -55,7 +55,7 @@ They follow these principles:
   `1 / x > 0 AND FALSE`, `1 / x + NULL`. PostgreSQL drops both. `may_fail` lists the operations
   that never raise; anything else counts as one that could, and so does an expression of more than 100
   nodes. `factor_conditions` changes the order of the parts, so it only runs if none of them can raise.
-- **Rows nobody reads are not computed.** An empty relation replaces a filter together with its
+- **Rows and columns nobody reads are not computed.** An empty relation replaces a filter together with its
   input, so an error in the input does not appear. PostgreSQL does the same.
 - **Only what holds for every value.** `x = x` and `x * 0` stay because of nulls and `NaN`.
 
@@ -122,6 +122,21 @@ Moving a filter down can hide an error, because an expression above it gets fewe
 
 A `Scan` has no field for a condition. A filter that reaches one stays directly above it, and that is where a
 file reader can find what it may skip.
+
+## Removing columns
+
+`prune_columns` goes down the whole plan once to collect which columns are used, then builds the plan again
+without the others:
+
+- A `Scan` lists only the columns that are read. `count(*)` needs none.
+- A `Project`, `Values` or `Aggregate` loses the results nobody uses. An error in one of those does not
+  appear any more. An `Aggregate` keeps all its groups, because they decide which rows there are.
+- `Join`, `Sort` and `Union` hold or combine whole rows. If a node below one returns a column that only its own
+  condition needed, a `Project` drops it first.
+
+The executor takes the number of rows from the columns. So only a `Scan` can end up without any, and only if
+nothing but filters and limits lies between it and a `Project` or `Aggregate`. Elsewhere one column stays,
+even if nobody uses it.
 
 ## Order
 
