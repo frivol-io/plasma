@@ -122,6 +122,8 @@ worker pushes the unit through the pipeline's operators:
   `IS [NOT] NULL`, `BETWEEN`, `IN`, `LIKE` and casts. `CASE` and function calls fail with a message
   for now.
 
+A batch without columns still has a row count, so `SELECT 1` and `count(*)` need no dummy column.
+
 The results are put back in unit order, so the rows come out in input order with any number of
 workers.
 
