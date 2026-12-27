@@ -17,3 +17,14 @@ They follow SQL rules:
   ``Int64 out of range in `+` ``. Float operations raise when a finite input gives an infinite result.
 - Division or remainder by zero raises `division by zero`.
 - `%` keeps the sign of the dividend (`-7 % 3` is `-1`).
+
+## Comparison and logic
+
+`compare` and `compare_scalar` evaluate `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS DISTINCT FROM` and
+`IS NOT DISTINCT FROM` on primitive arrays; `compare_utf8` and `compare_views` (with `_scalar`
+variants) do the same for strings, byte by byte. A null on either side gives null, except for the
+`DISTINCT` forms, which treat two nulls as equal. Floats follow PostgreSQL: `NaN` equals `NaN` and
+sorts above every other value.
+
+`and`, `or` and `not` use three-valued logic: `false AND NULL` is `false`, `true OR NULL` is `true`,
+and every other combination with a null is null. `is_null` and `is_not_null` never return null.
