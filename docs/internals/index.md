@@ -12,6 +12,7 @@ kernels
 execution
 expressions
 logical-plan
+optimizer
 ```
 
 ## Query lifecycle

@@ -1,0 +1,192 @@
+namespace plasma.optimizer
+
+priv const DEEP: u64 = 50000
+
+priv fn flags(source: str) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let ok = plasma.plan.Field { name: plasma.plan.ColumnName.new("ok"), data_type: .Boolean, nullable: false }
+    plasma.plan.Plan.scan(source, [move ok], [0])?
+}
+
+priv fn sorted(move p: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let key = plasma.plan.SortKey { expr: p.schema().column(0)?, descending: false, nulls_first: false }
+    plasma.plan.Plan.sort(move p, [move key])?
+}
+
+priv fn drop_double_not() -> Rule {
+    Rule.expr("drop_double_not", { move e => if e.op() is .Not && e.args()[0].op() is .Not { .Ok(.Changed(e.args()[0].args()[0].clone())) } else { .Ok(.Unchanged(move e)) } })
+}
+
+priv fn filter_below_sort() -> Rule {
+    Rule.node("filter_below_sort", { move p => try push_filter(move p) })
+}
+
+priv fn push_filter(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let .Filter { condition } = p.op() else { return .Unchanged(move p) }
+    if !(p.inputs()[0].op() is .Sort { .. }) { return .Unchanged(move p) }
+    let kept = condition.clone()
+    let (sort, below) = into_input(move p)?.into_parts()
+    let filtered = plasma.plan.Plan.from_parts(.Filter { condition: move kept }, move below)?
+    .Changed(plasma.plan.Plan.from_parts(move sort, [move filtered])?)
+}
+
+priv fn left_to_inner() -> Rule {
+    Rule.node("left_to_inner", { move p => try make_inner(move p) })
+}
+
+priv fn make_inner(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    if !(p.op() is .Join { kind: .Left, .. }) { return .Unchanged(move p) }
+    let (_, inputs) = p.into_parts()
+    .Changed(plasma.plan.Plan.from_parts(.Join { kind: .Inner, condition: .None }, move inputs)?)
+}
+
+priv fn known_not_null() -> Rule {
+    Rule.expr("known_not_null", { move e => if e.op() is .IsNull { negated: true } && !e.args()[0].nullable() { .Ok(.Changed(plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(true)))) } else { .Ok(.Unchanged(move e)) } })
+}
+
+priv fn set_count(name: str, apply: fn(move plasma.plan.Plan) -> Result<plasma.plan.Rewrite<plasma.plan.Plan>, plasma.types.TypeError>) -> Rule {
+    Rule.node(name, apply)
+}
+
+priv fn change_count(move p: plasma.plan.Plan, from: u64, to: u64) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    if p.op() is .Limit { count: .Some(n), .. } && n == from {
+        .Changed(plasma.plan.Plan.limit(into_input(move p)?, .Some(to), 0)?)
+    } else {
+        .Unchanged(move p)
+    }
+}
+
+priv fn rename_scan(move p: plasma.plan.Plan, from: str, to: str) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let found = plasma.plan.contains(p, { n => n.op() is .Scan { source, .. } && source == from })
+    if !found { return .Unchanged(move p) }
+    let replacement = flags(to)?
+    .Changed(plasma.plan.rewrite(move p) { move n => if n.op() is .Scan { source, .. } && source == from { replacement.clone() } else { move n } }?)
+}
+
+priv fn rename_columns(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> {
+    if p.op() is .Scan { .. } {
+        .Changed(plasma.plan.Plan.empty([plasma.plan.Field { name: plasma.plan.ColumnName.new("other"), data_type: .Boolean, nullable: false }]))
+    } else {
+        .Unchanged(move p)
+    }
+}
+
+test "rules run until nothing changes" {
+    let p = plasma.plan.Plan.filter(sorted(sorted(flags("a")?)?)?, flags("a")?.schema().column(0)?)?
+    let out = optimize(move p, [filter_below_sort()], false)?
+    assert out.plan.outline(9) == "Sort ok\n  Sort ok\n    Filter ok\n      Scan a (ok)"
+    assert out.unfinished.is_none() && out.trace.is_none()
+}
+
+test "a trace shows each change" {
+    let not_not = plasma.plan.BoundExpr.not(plasma.plan.BoundExpr.not(flags("a")?.schema().column(0)?)?)?
+    let p = plasma.plan.Plan.filter(sorted(flags("a")?)?, move not_not)?
+    let out = optimize(move p, [filter_below_sort(), drop_double_not()], true)?
+    let .Some(trace) = out.trace else { return std.test.fail_msg("no trace") }
+    assert trace.omitted == 0
+    assert trace.steps == [
+        Step { rule: "drop_double_not", before: "NOT NOT ok", after: "ok" },
+        Step { rule: "filter_below_sort", before: "Filter ok\n  Sort ok\n    Scan a (ok)", after: "Sort ok\n  Filter ok\n    Scan a (ok)" },
+    ]
+}
+
+test "a plan no rule matches comes back as it was" {
+    let p = sorted(flags("a")?)?
+    let out = optimize(p.clone(), default_rules(), true)?
+    assert out.plan == p
+    assert out.trace is .Some(t) && t.steps.is_empty()
+    assert optimize(p.clone(), [], false)?.plan == p
+}
+
+test "expression rules see what a rule below changed" {
+    let join = plasma.plan.Plan.join(flags("a")?, flags("b")?, .Left, .None)?
+    let present = plasma.plan.BoundExpr.is_null(join.schema().column(1)?, true)?
+    let p = plasma.plan.Plan.filter(move join, move present)?
+    let kept = optimize(p.clone(), [known_not_null()], false)?.plan
+    assert kept == p
+    let out = optimize(move p, [known_not_null(), left_to_inner()], false)?.plan
+    assert out.outline(1).starts_with("Filter TRUE")
+}
+
+test "rules on the whole plan alternate with the others" {
+    let first = Rule.whole("a_to_b", { move p => try rename_scan(move p, "a", "b") })
+    let second = Rule.whole("b_to_c", { move p => try rename_scan(move p, "b", "c") })
+    let p = plasma.plan.Plan.limit(plasma.plan.Plan.limit(flags("a")?, .Some(5), 0)?, .Some(3), 0)?
+    let out = optimize(move p, [move second, move first, merge_limits()], true)?
+    assert out.plan.outline(9) == "Limit 3\n  Scan c (ok)"
+    assert out.trace is .Some(t) && [s.rule.clone() for s in t.steps] == ["merge_limits", "a_to_b", "b_to_c"]
+    assert out.unfinished.is_none()
+}
+
+test "rules that undo each other stop and are named" {
+    let rules: Vec<Rule> = [
+        merge_limits(),
+        set_count("one_to_two", { move p => try change_count(move p, 1, 2) }),
+        set_count("two_to_one", { move p => try change_count(move p, 2, 1) }),
+    ]
+    let p = plasma.plan.Plan.limit(flags("a")?, .Some(1), 0)?
+    let out = optimize(move p, rules, true)?
+    let .Some(message) = out.unfinished else { return std.test.fail_msg("it finished") }
+    assert message == "the optimizer stopped before it finished, because these rules kept changing the plan: one_to_two, two_to_one"
+    assert out.plan.op() is .Limit { .. }
+    assert out.trace is .Some(t) && t.steps.len() == 1000 && t.omitted == 200
+}
+
+test "whole-plan rules that undo each other stop and are named" {
+    let rules: Vec<Rule> = [
+        Rule.whole("a_to_b", { move p => try rename_scan(move p, "a", "b") }),
+        Rule.whole("b_to_a", { move p => try rename_scan(move p, "b", "a") }),
+        merge_limits(),
+    ]
+    let out = optimize(flags("a")?, rules, false)?
+    assert out.unfinished is .Some(message) && message.ends_with("a_to_b, b_to_a")
+}
+
+test "a rule that keeps growing the plan stops" {
+    let grow = Rule.node("grow", { move p => match try plasma.plan.Plan.limit(move p, .Some(1), 0) {
+        .Ok(q) => .Ok(.Changed(q)),
+        .Err(e) => .Err(e),
+    } })
+    let out = optimize(flags("a")?, [move grow], false)?
+    assert out.unfinished is .Some(message) && message.ends_with("grow")
+}
+
+test "errors name the rule" {
+    let broken = Rule.node("broken", { move _p => .Err(plasma.types.TypeError { message: "no such luck" }) })
+    let widen = Rule.node("widen", { move _p => .Ok(.Changed(plasma.plan.Plan.empty([]))) })
+    let whole = Rule.whole("empty_it", { move _p => .Ok(.Changed(plasma.plan.Plan.empty([]))) })
+    let rename = Rule.node("rename", { move p => .Ok(rename_columns(move p)) })
+    let cases: Vec<(Rule, str)> = [
+        (move broken, "optimizer rule broken failed: no such luck. This is a bug in Plasma; please report it with the query"),
+        (move widen, "optimizer rule widen failed: a rewrite changed the columns of a plan from (boolean) to ()"),
+        (move whole, "optimizer rule empty_it failed: it changed the number or types of the columns"),
+        (move rename, "optimizer rules changed the names of the columns the query returns"),
+    ]
+    for (rule, want) in move cases {
+        let message = try {
+            let _ = optimize(flags("a")?, [move rule], false)?
+            "no error"
+        } catch {
+            Error { message } => message,
+            plasma.types.TypeError { message } => message,
+        }
+        assert message.starts_with(want)
+    }
+}
+
+test "deep plans and expressions stay fast and do not overflow the stack" {
+    let p = flags("a")?
+    for _ in 0..DEEP { p = plasma.plan.Plan.limit(move p, .Some(7), 0)? }
+    let out = optimize(move p, default_rules(), true)?
+    assert out.plan.outline(9) == "Limit 7\n  Scan a (ok)"
+    assert out.unfinished.is_none()
+    let p = flags("a")?
+    for _ in 0..DEEP { p = sorted(move p)? }
+    let ok = p.schema().column(0)?
+    let out = optimize(plasma.plan.Plan.filter(move p, move ok)?, [filter_below_sort(), drop_double_not()], false)?
+    assert out.unfinished.is_none()
+    assert out.plan.outline(2) == "Sort ok\n  Sort ok\n    ..."
+    let e = flags("a")?.schema().column(0)?
+    for _ in 0..DEEP { e = plasma.plan.BoundExpr.not(move e)? }
+    let out = optimize(plasma.plan.Plan.filter(flags("a")?, move e)?, [drop_double_not()], true)?
+    assert out.plan.outline(9) == "Filter ok\n  Scan a (ok)"
+}
