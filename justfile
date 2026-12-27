@@ -8,10 +8,11 @@ default:
     @just --list --unsorted
 
 [group('setup')]
-[doc('Install the pinned Blood toolchain, the Python environment and the prek git hooks')]
+[doc('Install the pinned Blood toolchain, its packages, the Python environment and the prek git hooks')]
 setup:
     curl -fsSL -o /tmp/blood-install.sh https://github.com/anomalyco/blood/raw/v{{blood_version}}/tools/install/install.sh
     sh /tmp/blood-install.sh --version {{blood_version}}
+    "$HOME/.blood/bin/blood" pkg fetch
     uv sync
     prek install --install-hooks
 
