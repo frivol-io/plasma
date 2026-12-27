@@ -6,12 +6,13 @@ Plasma is maintained by a small group of maintainers under the `frivol-io` GitHu
 
 - **Contributors**: anyone who opens an issue, reviews, or submits a pull request.
 - **Maintainers**: can review and merge pull requests, triage issues, and run gated benchmarks
-  (`ci:bench`). Maintainers are listed in [`.github/CODEOWNERS`](.github/CODEOWNERS).
+  (`ci:bench`). The maintainers are `feliblo` and `stanlocht`.
 
 ## Decisions
 
-- Day-to-day decisions happen in issues and pull requests. Every pull request needs approval from
-  at least one maintainer other than its author (once there are two or more maintainers).
+- Day-to-day decisions happen in issues and pull requests. Only maintainers can merge. Reviews
+  are not required while Plasma is pre-alpha
+  ([#187](https://github.com/frivol-io/plasma/issues/187) brings them back).
 - Design choices are described in [`docs/internals/design.md`](docs/internals/design.md).
   Changing one is proposed in a pull request that updates that page, and merged when the
   maintainers agree. If they can't agree, the project lead decides.
