@@ -111,6 +111,9 @@ own state while the morsels stream through, and the states are merged at the end
   merge is split into as many hash partitions as there are workers. Worker `p` merges partition `p`
   of every worker's table with `GroupTable.merge_partition` and `Accumulator.merge`, so the merge
   runs on all cores too and no group is merged twice. The output is the partitions one after another.
+- **Hash join build.** Each worker inserts its build morsels into its own `JoinBuilder`. Worker `p`
+  then builds partition `p` of the hash table with `JoinTable.build`. Probing is a streaming step:
+  every worker probes its morsels against all partitions, read-only.
 - **Sort.** Workers sort each morsel into a `SortedRun`, and `merge_runs` merges the runs ordered
   by morsel index. Equal keys then keep their input order, as with one worker. `ORDER BY ... LIMIT`
   keeps only the top rows of each run with `top_n_run`.

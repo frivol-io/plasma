@@ -127,6 +127,19 @@ build its own table and the results are merged at the end. `merge_partition(othe
 adds only the groups whose hash falls in partition `p` and gives the rest the id `NOT_IN_PARTITION`.
 Partitions use the high 32 bits of the hash, and the table's slots use the low bits. Decimal128 keys aren't supported yet.
 
+## Hash join
+
+A `JoinBuilder` collects the build side of an equi-join. `insert(keys, first_row)` adds one batch of
+key columns and numbers its rows from `first_row`, so rows from different morsels keep distinct
+numbers. Rows with a null in any key are left out, because `=` never matches null.
+`JoinTable.build(builders, p, partitions)` merges partition `p` of every builder with
+`GroupTable.merge_partition` and stores each key's build rows contiguously.
+
+`probe(parts, keys, matches)` encodes the probe keys like `GroupTable` does, picks the partition
+from the key's hash, and writes one `(probe row, build row)` pair to `JoinMatches` for every match.
+The probe side must have the same key types as the build side. `JoinMatches` holds the buffers and
+is reused across batches, so each probe worker keeps its own.
+
 ## Aggregate functions
 
 An `Accumulator` computes one aggregate for every group. `update(groups, group_count, values)`
