@@ -2,13 +2,24 @@ import ctypes
 import functools
 import pathlib
 import sys
+import threading
 
 ABI_VERSION = 1
 LIBRARY = pathlib.Path(__file__).parent / "_lib" / ("libplasma.dylib" if sys.platform == "darwin" else "libplasma.so")
 
+_thread = threading.local()
+
 
 class EngineError(RuntimeError):
-    pass
+    """A call into ``libplasma`` stopped on a Blood trap.
+
+    ``code`` is the value of ``blood_last_trap_code()``; the message names the trap and where it
+    happened.
+    """
+
+    def __init__(self, message: str, code: int) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @functools.cache
@@ -19,6 +30,7 @@ def library() -> ctypes.CDLL:
             "`uv sync --reinstall-package blood-plasma` with blood on PATH)"
         )
     lib = ctypes.CDLL(str(LIBRARY))
+    lib.blood_thread_enter.restype = ctypes.c_int32
     lib.blood_last_trap_code.restype = ctypes.c_int32
     lib.blood_last_trap_msg.restype = ctypes.c_char_p
     lib.plasma_abi_version.restype = ctypes.c_uint32
@@ -30,13 +42,31 @@ def library() -> ctypes.CDLL:
     return lib
 
 
+def _enter_thread(lib: ctypes.CDLL) -> None:
+    if getattr(_thread, "entered", False):
+        return
+    status = lib.blood_thread_enter()
+    if status:
+        raise EngineError(f"blood_thread_enter failed with status {status}", status)
+    _thread.entered = True
+
+
 def call(name: str, *args):
+    """Call ``name`` in ``libplasma`` and raise :class:`EngineError` if it trapped.
+
+    ctypes releases the GIL for the duration of the call.
+
+    >>> from plasma import _native
+    >>> _native.call("plasma_abi_version") == _native.ABI_VERSION
+    True
+    """
     lib = library()
+    _enter_thread(lib)
     result = getattr(lib, name)(*args)
     code = lib.blood_last_trap_code()
     if code:
         message = (lib.blood_last_trap_msg() or b"").decode(errors="replace")
-        raise EngineError(f"{name} trapped with code {code}: {message}")
+        raise EngineError(f"{name} stopped: {message}", code)
     return result
 
 

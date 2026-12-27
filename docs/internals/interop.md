@@ -35,6 +35,18 @@ the `plasma_` declarations of version N, and the `capi` check fails when the gen
 no longer matches them. Changing an exported function means bumping the version in
 `pkg/bindings/capi/lib.blood` and `python/plasma/_native.py` and adding the next `v<N>.h`.
 
+## Errors and threads
+
+A Blood trap inside a C API call doesn't crash the host. The call returns zero, and
+`blood_last_trap_code()` and `blood_last_trap_msg()` describe the trap on the same thread until its
+next call. `plasma._native.call` checks the code after every call and raises `EngineError`, with the
+code in `EngineError.code` and the trap message in the text. A zero return is not enough to tell
+success from a trap: `plasma_arrow_roundtrip` returns zero on success too.
+
+A thread that Blood didn't start calls `blood_thread_enter()` before its first call, so its Blood
+memory is freed when the thread exits. `plasma._native.call` does this once per Python thread.
+ctypes releases the GIL during every call, so Python threads can run engine calls at the same time.
+
 ## Limits
 
 Data is copied in both directions, because Blood can't yet hand its own memory to C
