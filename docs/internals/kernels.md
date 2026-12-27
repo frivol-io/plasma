@@ -131,7 +131,9 @@ Partitions use the high 32 bits of the hash, and the table's slots use the low b
 
 A `JoinBuilder` collects the build side of an equi-join. `insert(keys, first_row)` adds one batch of
 key columns and numbers its rows from `first_row`, so rows from different morsels keep distinct
-numbers. Rows with a null in any key are left out, because `=` never matches null.
+numbers. `JoinBuilder.new(types, nulls_equal)` takes one flag per key. A row with a null in a key
+whose flag is false is left out, because `=` never matches null. A key with the flag set treats
+null as a value, as `IS NOT DISTINCT FROM` does.
 `JoinTable.build(builders, p, partitions)` merges partition `p` of every builder with
 `GroupTable.merge_partition` and stores each key's build rows contiguously.
 
