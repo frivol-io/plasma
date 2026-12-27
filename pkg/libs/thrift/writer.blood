@@ -1,0 +1,193 @@
+namespace thrift
+
+pub struct Writer {
+    priv out: Vec<u8>,
+    priv stack: Vec<Frame>,
+    priv pending: Option<i16>,
+}
+
+pub fn Writer.new() -> Writer {
+    Writer.append_to(Vec.new<u8>())
+}
+
+pub fn Writer.append_to(move out: Vec<u8>) -> Writer {
+    Writer { out, stack: Vec.new<Frame>(), pending: .None }
+}
+
+pub fn Writer.finish(move w: Writer) -> Vec<u8> fails { Error } {
+    if w.stack.len() > 0 {
+        w.misuse("${w.stack.len()} structs, lists, sets or maps are unfinished; end every struct and write every announced element")?
+    }
+    let Writer { out, .. } = move w
+    out
+}
+
+pub fn Writer.begin_struct(mut w: Writer) fails { Error } {
+    w.begin(.Struct, code_of_type(.Struct))?
+    w.stack.push(Frame { shape: .Struct })
+}
+
+pub fn Writer.field(mut w: Writer, id: i16) fails { Error } {
+    if w.stack.len() == 0 || !(w.stack[w.stack.len() - 1].shape is .Struct) {
+        w.misuse("field needs an open struct; call begin_struct first and write every element of an open list, set or map")?
+    }
+    if w.pending is .Some(open) {
+        w.misuse("field $open has no value; write it before starting field $id")?
+    }
+    w.pending = .Some(id)
+}
+
+pub fn Writer.end_struct(mut w: Writer) fails { Error } {
+    if w.stack.len() == 0 || !(w.stack[w.stack.len() - 1].shape is .Struct) {
+        w.misuse("end_struct needs an open struct; write every element of an open list, set or map first")?
+    }
+    if w.pending is .Some(open) {
+        w.misuse("field $open has no value; write it before ending the struct")?
+    }
+    w.out.push(0u8)
+    w.stack.truncate(w.stack.len() - 1)
+    pop_finished(mut w.stack)
+}
+
+pub fn Writer.begin_list(mut w: Writer, elem: Type, len: u64) fails { Error } {
+    w.sequence(.List, elem, len)?
+}
+
+pub fn Writer.begin_set(mut w: Writer, elem: Type, len: u64) fails { Error } {
+    w.sequence(.Set, elem, len)?
+}
+
+pub fn Writer.begin_map(mut w: Writer, key: Type, value: Type, len: u64) fails { Error } {
+    w.check_len("map", len)?
+    w.begin(.Map, code_of_type(.Map))?
+    push_varint(mut w.out, len)
+    if len > 0 {
+        w.out.push((code_of_type(key) << 4u8) | code_of_type(value))
+    }
+    w.stack.push(Frame { shape: .Map, key, value, left: len * 2 })
+    pop_finished(mut w.stack)
+}
+
+pub fn Writer.write_bool(mut w: Writer, value: bool) fails { Error } {
+    let code: u8 = if value { 1 } else { 2 }
+    let in_field = w.pending is .Some(_)
+    w.begin(.Bool, code)?
+    if !in_field {
+        w.out.push(code)
+    }
+    pop_finished(mut w.stack)
+}
+
+pub fn Writer.write_i8(mut w: Writer, value: i8) fails { Error } {
+    w.begin(.I8, code_of_type(.I8))?
+    w.out.push(value.to_u8())
+    pop_finished(mut w.stack)
+}
+
+pub fn Writer.write_i16(mut w: Writer, value: i16) fails { Error } {
+    w.integer(.I16, value.to_i64())?
+}
+
+pub fn Writer.write_i32(mut w: Writer, value: i32) fails { Error } {
+    w.integer(.I32, value.to_i64())?
+}
+
+pub fn Writer.write_i64(mut w: Writer, value: i64) fails { Error } {
+    w.integer(.I64, value)?
+}
+
+pub fn Writer.write_double(mut w: Writer, value: f64) fails { Error } {
+    w.begin(.Double, code_of_type(.Double))?
+    w.out.push_u64_le(std.f64.to_bits(value))
+    pop_finished(mut w.stack)
+}
+
+pub fn Writer.write_binary(mut w: Writer, value: [u8]) fails { Error } {
+    w.check_len("binary value", value.len())?
+    w.begin(.Binary, code_of_type(.Binary))?
+    push_varint(mut w.out, value.len())
+    w.out.push_bytes(value)
+    pop_finished(mut w.stack)
+}
+
+pub fn Writer.write_string(mut w: Writer, value: str) fails { Error } {
+    w.write_binary(value)?
+}
+
+pub fn Writer.write_uuid(mut w: Writer, value: [u8]) fails { Error } {
+    if value.len() != 16 {
+        w.misuse("a uuid has 16 bytes, not ${value.len()}")?
+    }
+    w.begin(.Uuid, code_of_type(.Uuid))?
+    w.out.push_bytes(value)
+    pop_finished(mut w.stack)
+}
+
+priv fn Writer.sequence(mut w: Writer, kind: Type, elem: Type, len: u64) fails { Error } {
+    w.check_len(kind.name(), len)?
+    w.begin(kind, code_of_type(kind))?
+    let code = code_of_type(elem)
+    if len < 15 {
+        w.out.push((len.to_u8() << 4u8) | code)
+    } else {
+        w.out.push(240u8 | code)
+        push_varint(mut w.out, len)
+    }
+    w.stack.push(Frame { shape: .List, value: elem, left: len })
+    pop_finished(mut w.stack)
+}
+
+priv fn Writer.integer(mut w: Writer, kind: Type, value: i64) fails { Error } {
+    w.begin(kind, code_of_type(kind))?
+    push_varint(mut w.out, zigzag(value))
+    pop_finished(mut w.stack)
+}
+
+priv fn Writer.begin(mut w: Writer, kind: Type, code: u8) fails { Error } {
+    if w.stack.len() == 0 {
+        return
+    }
+    let last = w.stack.len() - 1
+    let top = w.stack[last]
+    if top.shape is .Struct {
+        let id = w.pending ?? return w.misuse("a struct value needs a field id; call field first")?
+        w.pending = .None
+        let delta = id.to_i64() - top.last_id.to_i64()
+        if delta >= 1 && delta <= 15 {
+            w.out.push((delta.to_u8() << 4u8) | code)
+        } else {
+            w.out.push(code)
+            push_varint(mut w.out, zigzag(id.to_i64()))
+        }
+        w.stack[last].last_id = id
+        return
+    }
+    let want = next_type(top)
+    if kind != want {
+        w.misuse("the open container holds ${want.name()} here, not ${kind.name()}")?
+    }
+    w.stack[last].left = top.left - 1
+}
+
+priv fn Writer.check_len(w: Writer, name: str, len: u64) fails { Error } {
+    if len > MAX_SIZE {
+        fail Error { kind: .LimitExceeded, offset: w.out.len(), message: "$name has length $len; Thrift allows at most $MAX_SIZE" }
+    }
+}
+
+priv fn Writer.misuse(w: Writer, move message: str) fails { Error } {
+    fail Error { kind: .Misuse, offset: w.out.len(), message }
+}
+
+priv fn push_varint(mut out: Vec<u8>, value: u64) {
+    let rest = value
+    while rest >= 128 {
+        out.push((rest & 127).to_u8() | 128u8)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+priv fn zigzag(value: i64) -> u64 {
+    if value >= 0 { value.to_u64() << 1 } else { ((value ^ -1).to_u64() << 1) | 1 }
+}
