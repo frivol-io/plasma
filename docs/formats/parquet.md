@@ -2,8 +2,9 @@
 
 :::{note}
 Status: `pkg/formats/parquet` reads columns into record batches and writes them. It has no
-Python or SQL API yet, reads a file that is already in memory, and runs on one thread. Not there yet:
-skipping data with statistics ([#98](https://github.com/frivol-io/plasma/issues/98)).
+Python or SQL API yet, reads a file that is already in memory, and runs on one thread. It can skip data
+that a condition rules out, but queries do not pass their filters to it yet
+([#60](https://github.com/frivol-io/plasma/issues/60)).
 :::
 
 ## Reading a file
@@ -31,11 +32,45 @@ row. Several readers can share one `FileMetadata`.
 | `verify_checksums` | true | Check the checksum of each page that has one |
 | `max_memory` | 1 GiB | Most bytes of decompressed pages, dictionaries and output to hold at once |
 | `wide_timestamp_unit` | see [below](#timestamps-in-96-bits) | Unit for timestamps stored in 96 bits |
+| `condition` | none | Skip data in which no row can meet this. See [Skipping data](#skipping-data) |
 
 Nested columns read as Arrow `List` and `Struct` arrays: groups become structs, `LIST`-annotated
 groups become lists (the standard 3-level encoding and two-level repeated fields), and definition
 and repetition levels rebuild nulls, empty lists and nesting. Other encodings of lists, maps and
 other exotic group annotations are rejected with an error that names the column.
+
+## Skipping data
+
+```text
+let r = plasma.formats.parquet.Reader.new(file, metadata, plasma.formats.parquet.ReadOptions {
+    columns: .Some(["id", "price"]),
+    condition: .Some(.Compare { column: "day", comparison: .GreaterOrEqual, value: .Date(20_000) }),
+})?
+```
+
+A condition compares a column with a value (`Compare`), or with several (`In`), or asks for nulls
+(`IsNull`, `IsNotNull`). `All` and `Any` combine conditions. A column in a condition does not have to be
+one of the columns you read.
+
+**Filter the batches as well.** The reader only leaves out data in which no row can meet the condition.
+Other rows that do not meet it still come back. The reader skips row groups by the statistics of their
+column chunks. `Reader.counts()` tells how many it read and skipped.
+
+Comparisons follow SQL: a null meets none of them, NaN equals NaN and is larger than any other float,
+and -0.0 equals 0.0. The value has to be of the column's kind. Integers and decimals compare with each
+other at any scale, and times at any unit. A `Timestamp` with `utc` only compares with columns that are
+adjusted to UTC.
+
+When in doubt, the reader keeps the data. It does so for:
+
+- a column that is nested or that the file does not have, and a value of another kind than the column;
+- INT96 and 12-byte timestamps, and types whose order Plasma does not know, such as INTERVAL;
+- bounds in a file that does not name their order, unless they are the deprecated `min` and `max` of
+  signed integers. Those are wrong for unsigned numbers, strings and some decimals in old files;
+- bounds that the type cannot hold, a minimum above the maximum, and null counts outside the row group;
+- floats that may include NaN, if NaN meets the condition.
+
+The reader has to believe what the file says about its data, and it does not check data that it skips.
 
 ## Types
 

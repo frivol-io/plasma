@@ -1,0 +1,135 @@
+namespace plasma.formats.parquet
+
+/// What the wanted rows have in common. The reader uses it to leave out row groups and pages in which
+/// no row can meet it. Rows that do not meet it still come back, so filter the batches as well.
+pub enum Condition {
+    Compare { column: str, comparison: Comparison, value: Literal },
+    /// The column equals one of the values.
+    In { column: str, values: Vec<Literal> },
+    IsNull { column: str },
+    IsNotNull { column: str },
+    All { parts: Vec<Condition> },
+    Any { parts: Vec<Condition> },
+}
+
+/// Comparisons follow SQL: a null meets none of them, NaN equals NaN and is larger than any other
+/// float, and -0.0 equals 0.0.
+@derive(Copy, Eq, Show)
+pub enum Comparison { Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual }
+
+/// A value to compare a column with. The reader skips nothing if the column has another kind of type.
+pub enum Literal {
+    Boolean(bool),
+    /// An integer, or a decimal without its point: 1.50 is 150 with scale 2.
+    Exact { unscaled: plasma.columnar.Int128, scale: u8 },
+    /// Compared with the exact value of a FLOAT, so round it first if the filter does.
+    Double(f64),
+    Text(str),
+    Binary(Vec<u8>),
+    /// Days since 1970-01-01.
+    Date(i32),
+    /// Since midnight.
+    Time { value: i64, unit: plasma.columnar.TimeUnit },
+    /// Since 1970-01-01 00:00:00. `utc` says whether it is an instant or a local time.
+    Timestamp { value: i64, unit: plasma.columnar.TimeUnit, utc: bool },
+}
+
+/// A condition with its columns looked up and its values in the terms of those columns.
+priv enum Check {
+    /// Any row may meet it.
+    Open,
+    /// The column compares like this with one of `values`.
+    Compare { column: u64, comparison: Comparison, values: Vec<Key> },
+    IsNull { column: u64 },
+    IsNotNull { column: u64 },
+    All { parts: Vec<Check> },
+    Any { parts: Vec<Check> },
+}
+
+@derive(Copy)
+priv struct CheckedColumn {
+    leaf: Leaf,
+    chunk: u64,
+}
+
+priv fn compile(c: Condition, metadata: FileMetadata, mut columns: Vec<CheckedColumn>) -> Check {
+    match c {
+        .Compare { column, comparison, value } => {
+            let i = checked_column(metadata, column, mut columns) ?? return .Open
+            let key = literal_key(columns[i].leaf, value) ?? return .Open
+            .Compare { column: i, comparison, values: [key] }
+        },
+        .In { column, values } => {
+            let i = checked_column(metadata, column, mut columns) ?? return .Open
+            let keys = Vec.with_capacity<Key>(values.len())
+            for value in values {
+                keys.push(literal_key(columns[i].leaf, value) ?? return .Open)
+            }
+            .Compare { column: i, comparison: .Equal, values: keys }
+        },
+        .IsNull { column } => .IsNull { column: checked_column(metadata, column, mut columns) ?? return .Open },
+        .IsNotNull { column } => .IsNotNull { column: checked_column(metadata, column, mut columns) ?? return .Open },
+        .All { parts } => .All { parts: [compile(p, metadata, mut columns) for p in parts] },
+        .Any { parts } => .Any { parts: [compile(p, metadata, mut columns) for p in parts] },
+    }
+}
+
+priv fn checked_column(metadata: FileMetadata, name: str, mut columns: Vec<CheckedColumn>) -> Option<u64> {
+    let i = metadata.columns.find_index { c => c.name == name } ?? return .None
+    let .Flat { leaf } = metadata.columns[i].shape else { return .None }
+    let chunk = metadata.columns[i].leaf
+    let known = columns.find_index { c => c.chunk == chunk }
+    if known.is_some() { return known }
+    columns.push(CheckedColumn { leaf, chunk })
+    .Some(columns.len() - 1)
+}
+
+/// Whether some row may meet the condition. `known` has one entry per checked column.
+priv fn may_match(check: Check, known: Vec<Facts>) -> bool {
+    match check {
+        .Open => true,
+        .Compare { column, .. } | .IsNull { column } | .IsNotNull { column } => row_may_match(check, known[column]),
+        .All { parts } => parts.all { p => may_match(p, known) },
+        .Any { parts } => parts.any { p => may_match(p, known) },
+    }
+}
+
+/// Like `may_match`, for a condition on a single column.
+priv fn row_may_match(check: Check, f: Facts) -> bool {
+    match check {
+        .Compare { comparison, values, .. } => values.any { v => may_compare(comparison, v, f) },
+        .IsNull { .. } => f.nulls,
+        .IsNotNull { .. } => f.values,
+        .Open | .All { .. } | .Any { .. } => true,
+    }
+}
+
+priv fn may_compare(comparison: Comparison, value: Key, f: Facts) -> bool {
+    if !f.values { return false }
+    if f.nans && holds(comparison, compare_keys(.Real(std.f64.NAN), value)) { return true }
+    let low = compare_known(f.low, value)
+    let high = compare_known(f.high, value)
+    match comparison {
+        .Equal => low != .Some(.Greater) && high != .Some(.Less),
+        .NotEqual => low != .Some(.Equal) || high != .Some(.Equal),
+        .Less | .LessOrEqual => holds(comparison, low),
+        .Greater | .GreaterOrEqual => holds(comparison, high),
+    }
+}
+
+priv fn compare_known(bound: Option<Key>, value: Key) -> Option<std.Ordering> {
+    compare_keys(bound ?? return .None, value)
+}
+
+/// An unknown order counts as one that may hold.
+priv fn holds(comparison: Comparison, order: Option<std.Ordering>) -> bool {
+    let known = order ?? return true
+    match comparison {
+        .Equal => known == .Equal,
+        .NotEqual => known != .Equal,
+        .Less => known == .Less,
+        .LessOrEqual => known != .Greater,
+        .Greater => known == .Greater,
+        .GreaterOrEqual => known != .Less,
+    }
+}
