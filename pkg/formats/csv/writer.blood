@@ -1,0 +1,279 @@
+namespace plasma.formats.csv
+
+@derive(Eq, Show)
+pub struct WriteError {
+    message: str,
+}
+
+pub struct Writer {
+    priv schema: plasma.columnar.Schema,
+    priv formats: Vec<Format>,
+    priv layout: Layout,
+    priv header: bool,
+    priv rows: u64,
+    priv text: str,
+    priv scratch: std.bytes.Bytes,
+}
+
+priv struct Layout {
+    delimiter: u8,
+    quote: Option<u8>,
+    null_text: str,
+    trailing: bool,
+    single: bool,
+    plain_values: bool,
+}
+
+@derive(Copy)
+priv enum Format {
+    Plain,
+    Date,
+    Timestamp { per_second: i64, places: u64, zoned: bool },
+    Decimal { precision: u8, scale: i8 },
+}
+
+pub fn Writer.new(move schema: plasma.columnar.Schema, move dialect: Dialect, mut out: std.bytes.Bytes) -> Writer fails { InvalidOptions } {
+    dialect.validate()?
+    check_schema(schema)?
+    if starts_with_bom(dialect.null_text) {
+        fail InvalidOptions { message: "null_text must not start with a byte order mark, because readers remove it" }
+    }
+    let formats = Vec.with_capacity<Format>(schema.len())
+    for f in schema.fields {
+        formats.push(format_of(f.data_type))
+    }
+    let layout = Layout {
+        delimiter: dialect.delimiter,
+        quote: dialect.quote,
+        null_text: dialect.null_text.clone(),
+        trailing: dialect.trailing_delimiter,
+        single: schema.len() == 1,
+        plain_values: !in_values(dialect.delimiter) && !in_values(dialect.quote ?? dialect.delimiter) && dialect.null_text.len() == 0,
+    }
+    if dialect.header {
+        let start = out.len()
+        for i in 0..schema.len() {
+            let name = schema.fields[i].name
+            if i > 0 {
+                out.push_byte(layout.delimiter)
+            }
+            layout.push_text(mut out, name, i == 0, true) catch { Refusal { message } => {
+                out.truncate(start)
+                fail InvalidOptions { message: "column name `$name`: $message" }
+            } }
+        }
+        layout.end_row(mut out)
+    }
+    Writer { schema, formats, layout, header: dialect.header, rows: 0, text: "", scratch: std.bytes.Bytes.new() }
+}
+
+pub fn Writer.write_batch(mut w: Writer, batch: plasma.columnar.RecordBatch, mut out: std.bytes.Bytes) fails { WriteError } {
+    w.check_batch(batch)?
+    let start = out.len()
+    let width = batch.column_count()
+    for row in 0..batch.rows() {
+        for i in 0..width {
+            if i > 0 {
+                out.push_byte(w.layout.delimiter)
+            }
+            let first = i == 0 && row == 0 && w.rows == 0 && !w.header
+            w.push_cell(batch.column(i), w.formats[i], row, first, mut out) catch { Refusal { message } => {
+                out.truncate(start)
+                fail WriteError { message: "row ${w.rows + row + 1}, column `${w.schema.fields[i].name}`: $message" }
+            } }
+        }
+        w.layout.end_row(mut out)
+    }
+    w.rows = w.rows + batch.rows()
+}
+
+priv fn Writer.check_batch(w: Writer, batch: plasma.columnar.RecordBatch) fails { WriteError } {
+    let given = batch.schema()
+    if given.len() != w.schema.len() {
+        fail WriteError { message: "the batch has ${given.len()} columns, but the writer's schema has ${w.schema.len()}" }
+    }
+    for i in 0..given.len() {
+        let want = w.schema.fields[i]
+        let got = given.fields[i]
+        if got.name != want.name || got.data_type != want.data_type {
+            fail WriteError { message: "column ${i + 1} of the batch is `${got.name}` (${got.data_type}), but the writer's schema has `${want.name}` (${want.data_type})" }
+        }
+        if !want.nullable && got.nullable && batch.column(i).null_count() > 0 {
+            fail WriteError { message: "column `${want.name}` has nulls, but the writer's schema says it is not nullable" }
+        }
+    }
+}
+
+priv fn Writer.push_cell(mut w: Writer, a: plasma.columnar.Array, format: Format, row: u64, first: bool, mut out: std.bytes.Bytes) fails { Refusal } {
+    let start = out.len()
+    let present = match a {
+        .Boolean(x) => if x.view().get(row) is .Some(v) {
+            out.push_str(if v { "true" } else { "false" })
+            true
+        } else {
+            false
+        },
+        .I8(x) => push_signed(x.view().get(row).map { move v => v.to_i64() }, mut out),
+        .I16(x) => push_signed(x.view().get(row).map { move v => v.to_i64() }, mut out),
+        .I32(x) => if format is .Date {
+            if x.view().get(row) is .Some(v) {
+                push_date(mut out, v.to_i64())?
+                true
+            } else {
+                false
+            }
+        } else {
+            push_signed(x.view().get(row).map { move v => v.to_i64() }, mut out)
+        },
+        .I64(x) => if x.view().get(row) is .Some(v) {
+            match format {
+                .Timestamp { per_second, places, zoned } => push_timestamp(mut out, v, per_second, places, zoned)?,
+                .Date => push_date64(mut out, v)?,
+                _ => out.push_i64(v),
+            }
+            true
+        } else {
+            false
+        },
+        .U8(x) => push_unsigned(x.view().get(row).map { move v => v.to_u64() }, mut out),
+        .U16(x) => push_unsigned(x.view().get(row).map { move v => v.to_u64() }, mut out),
+        .U32(x) => push_unsigned(x.view().get(row).map { move v => v.to_u64() }, mut out),
+        .U64(x) => push_unsigned(x.view().get(row), mut out),
+        .F32(x) => if x.view().get(row) is .Some(v) {
+            push_f32(mut out, mut w.text, v)
+            true
+        } else {
+            false
+        },
+        .F64(x) => if x.view().get(row) is .Some(v) {
+            push_f64(mut out, mut w.text, v)
+            true
+        } else {
+            false
+        },
+        .I128(x) => if x.view().get(row) is .Some(v) {
+            if format is .Decimal { precision, scale } {
+                push_decimal(mut out, v, precision, scale)?
+            }
+            true
+        } else {
+            false
+        },
+        .Offsets32(x) => return w.push_optional_text(x.get(row), first, mut out)?,
+        .Offsets64(x) => return w.push_optional_text(x.get(row), first, mut out)?,
+        .Views(x) => return w.push_optional_text(x.get(row), first, mut out)?,
+    }
+    if !present {
+        out.push_str(w.layout.null_text)
+    } else if !w.layout.plain_values {
+        w.scratch.clear()
+        w.scratch.push_bytes(out.view_of()[start..])
+        out.truncate(start)
+        w.layout.push_text(mut out, w.scratch, first, false)?
+    }
+}
+
+priv fn Writer.push_optional_text(w: Writer, text: Option<[u8]>, first: bool, mut out: std.bytes.Bytes) fails { Refusal } {
+    if text is .Some(bytes) {
+        w.layout.push_text(mut out, bytes, first, false)?
+    } else {
+        out.push_str(w.layout.null_text)
+    }
+}
+
+@inline
+priv fn push_signed(v: Option<i64>, mut out: std.bytes.Bytes) -> bool {
+    if v is .Some(x) {
+        out.push_i64(x)
+        return true
+    }
+    false
+}
+
+@inline
+priv fn push_unsigned(v: Option<u64>, mut out: std.bytes.Bytes) -> bool {
+    if v is .Some(x) {
+        out.push_u64(x)
+        return true
+    }
+    false
+}
+
+priv fn Layout.end_row(l: Layout, mut out: std.bytes.Bytes) {
+    if l.trailing {
+        out.push_byte(l.delimiter)
+    }
+    out.push_byte('\n')
+}
+
+priv fn Layout.push_text(l: Layout, mut out: std.bytes.Bytes, bytes: [u8], first: bool, name: bool) fails { Refusal } {
+    let quote = l.quote ?? l.delimiter
+    let special = false
+    for c in bytes {
+        special = special || c == l.delimiter || c == quote || c == '\n' || c == '\r'
+    }
+    let null_text: [u8] = l.null_text
+    let as_null = !name && bytes == null_text
+    let blank = bytes.len() == 0 && l.single && !l.trailing
+    let bom = first && starts_with_bom(bytes)
+    if !special && !as_null && !blank && !bom {
+        out.push_bytes(bytes)
+        return
+    }
+    if l.quote.is_none() {
+        if special {
+            fail Refusal { message: "the text contains the delimiter, CR or LF, which needs quotes; set a quote or another delimiter" }
+        }
+        if as_null {
+            fail Refusal { message: "the text equals null_text and would read as null; set a quote or another null_text" }
+        }
+        if bom {
+            fail Refusal { message: "the text starts with a byte order mark, which readers remove; set a quote" }
+        }
+        if name {
+            fail Refusal { message: "an empty name on its own would read as a blank line; set a quote or name the column" }
+        }
+        return
+    }
+    out.push_byte(quote)
+    let from: u64 = 0
+    while from < bytes.len() {
+        let at = std.bytes.find_byte(bytes, from, bytes.len(), quote)
+        out.push_bytes(bytes[from..at])
+        if at < bytes.len() {
+            out.push_byte(quote)
+            out.push_byte(quote)
+            at = at + 1
+        }
+        from = at
+    }
+    out.push_byte(quote)
+}
+
+priv fn format_of(t: plasma.columnar.DataType) -> Format {
+    match t {
+        .Date32 | .Date64 => .Date,
+        .Timestamp { unit, timezone } => .Timestamp {
+            per_second: units_per_second(unit),
+            places: match unit {
+                .Second => 0,
+                .Millisecond => 3,
+                .Microsecond => 6,
+                .Nanosecond => 9,
+            },
+            zoned: timezone.is_some(),
+        },
+        .Decimal128 { precision, scale } => .Decimal { precision, scale },
+        _ => .Plain,
+    }
+}
+
+// Whether a formatted number, date or Boolean can contain `c`.
+priv fn in_values(c: u8) -> bool {
+    let lower = c | 32
+    digit(c) <= 9 || (lower >= 'a' && lower <= 'z') || c == '+' || c == '-' || c == '.' || c == ':' || c == ' '
+}
+
+priv fn starts_with_bom(b: [u8]) -> bool {
+    b.starts_with(b"\xef\xbb\xbf")
+}

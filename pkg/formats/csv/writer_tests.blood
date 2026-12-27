@@ -1,0 +1,456 @@
+namespace plasma.formats.csv
+
+priv fn batch_of(schema: plasma.columnar.Schema, move columns: Vec<plasma.columnar.Array>) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidBatch } {
+    plasma.columnar.RecordBatch.new(schema.clone(), move columns)?
+}
+
+priv fn written(batches: [plasma.columnar.RecordBatch], move dialect: Dialect) -> str {
+    let out = std.bytes.Bytes.new()
+    try {
+        let w = Writer.new(batches[0].schema().to_owned(), move dialect, mut out)?
+        for b in batches {
+            w.write_batch(b, mut out)?
+        }
+    } catch {
+        InvalidOptions { message } => return "options: $message",
+        WriteError { message } => return "error: $message",
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn texts(values: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(values.len())
+    for v in values {
+        if v is .Some(s) { b.push(s)? } else { b.push_null() }
+    }
+    .Offsets32(b.finish(.Utf8)?)
+}
+
+priv fn i64s(values: [Option<i64>], move t: plasma.columnar.DataType) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .I64(b.finish(move t)?)
+}
+
+priv fn f64s(values: [f64]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(values.len())
+    for v in values {
+        b.push(v)
+    }
+    .F64(b.finish(.Float64)?)
+}
+
+priv fn one(move a: plasma.columnar.Array, move dialect: Dialect) -> str fails { plasma.columnar.InvalidBatch } {
+    let schema = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "c", data_type: a.data_type() }] }
+    let batch = batch_of(schema, [move a])?
+    written([move batch], move dialect)
+}
+
+priv fn bare() -> Dialect {
+    Dialect { header: false }
+}
+
+priv fn decimal_text(lo: u64, hi: i64, precision: u8, scale: i8) -> str {
+    let out = std.bytes.Bytes.new()
+    push_decimal(mut out, plasma.columnar.Int128 { lo, hi }, precision, scale) catch { Refusal { message } => return message }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn timestamp_text(value: i64, per_second: i64, places: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_timestamp(mut out, value, per_second, places, false) catch { Refusal { message } => return message }
+    std.text.from_utf8_lossy(out)
+}
+
+test "text is quoted only when it has to be" {
+    let a = texts([.Some("plain"), .Some("a,b"), .Some("say \"hi\""), .Some("one\ntwo"), .Some("one\rtwo"), .Some(" spaced "), .Some("\"")])?
+    assert one(move a, bare())? == "plain\n\"a,b\"\n\"say \"\"hi\"\"\"\n\"one\ntwo\"\n\"one\rtwo\"\n spaced \n\"\"\"\"\n"
+}
+
+test "null and empty text are written differently" {
+    let two = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "a", data_type: .Utf8 }, plasma.columnar.Field { name: "b", data_type: .Utf8 }] }
+    let b = batch_of(two, [texts([.None, .Some("")])?, texts([.Some("NULL"), .None])?])?
+    assert written([b.clone()], bare()) == ",NULL\n\"\",\n"
+    assert written([move b], .{ header: false, null_text: "NULL" }) == "NULL,\"NULL\"\n,NULL\n"
+}
+
+test "a single column writes null as a blank line and empty text in quotes" {
+    let values: Vec<Option<str>> = [.None, .Some(""), .Some("x"), .None]
+    assert one(texts(values)?, bare())? == "\n\"\"\nx\n\n"
+    assert one(texts(values)?, .{ header: false, null_text: "NA" })? == "NA\n\"\"\nx\nNA\n"
+}
+
+test "header names are quoted like text" {
+    let names = ["a,b", "say \"x\"", "", "line\nbreak"]
+    let fields = Vec.new<plasma.columnar.Field>()
+    for n in names {
+        fields.push(plasma.columnar.Field { name: n.clone(), data_type: .Utf8 })
+    }
+    let out = std.bytes.Bytes.new()
+    let _ = Writer.new(.{ fields }, .{}, mut out)?
+    assert out.to_str()? == "\"a,b\",\"say \"\"x\"\"\",,\"line\nbreak\"\n"
+}
+
+test "a header with one empty name is not a blank line" {
+    let out = std.bytes.Bytes.new()
+    let _ = Writer.new(.{ fields: [plasma.columnar.Field { name: "", data_type: .Utf8 }] }, .{}, mut out)?
+    assert out.to_str()? == "\"\"\n"
+}
+
+test "a byte order mark in the first field survives in quotes" {
+    assert one(texts([.Some("\u{feff}x"), .Some("\u{feff}x")])?, bare())? == "\"\u{feff}x\"\n\u{feff}x\n"
+}
+
+test "floats use the shortest text that reads back the same" {
+    let a = f64s([0.1, 100.0, -0.0, 1.0e20, 5.0e-324, 1.7976931348623157e308, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY])?
+    assert one(move a, bare())? == "0.1\n100.0\n-0.0\n1e20\n5e-324\n1.7976931348623157e308\nNaN\nInfinity\n-Infinity\n"
+}
+
+test "integers cover their whole range" {
+    assert one(i64s([.Some(std.i64.MIN), .Some(0), .Some(std.i64.MAX), .None], .Int64)?, .{})? == "c\n-9223372036854775808\n0\n9223372036854775807\n\n"
+}
+
+test "decimals keep every digit" {
+    assert decimal_text(1234, 0, 5, 2) == "12.34"
+    assert decimal_text(18446744073709550382, -1, 5, 2) == "-12.34"
+    assert decimal_text(5, 0, 5, 2) == "0.05"
+    assert decimal_text(0, 0, 5, 2) == "0.00"
+    assert decimal_text(123, 0, 5, 0) == "123"
+    assert decimal_text(123, 0, 3, -2) == "12300"
+    assert decimal_text(0, 0, 3, -2) == "0"
+    assert decimal_text(687399551400673279, 5421010862427522170, 38, 0) == "99999999999999999999999999999999999999"
+    assert decimal_text(17759344522308878337, -5421010862427522171, 38, 38) == "-0.99999999999999999999999999999999999999"
+    assert decimal_text(68739955140067328, 542101086242752217, 38, 37) == "1.0000000000000000000000000000000000000"
+    assert decimal_text(0, 1, 38, 0) == "18446744073709551616"
+    assert decimal_text(0, -1, 38, 19) == "-1.8446744073709551616"
+    assert decimal_text(1, 0, 38, 38) == "0.00000000000000000000000000000000000001"
+}
+
+test "decimals beyond their precision are refused" {
+    assert decimal_text(1000, 0, 3, 1) == "the value has 4 digits, more than Decimal128(3, 1) holds"
+    assert decimal_text(687399551400673280, 5421010862427522170, 38, 0).starts_with("the value has 39 digits")
+    assert decimal_text(0, std.i64.MIN, 38, 0).starts_with("the value has 39 digits")
+}
+
+test "timestamps drop trailing zeros and work before 1970" {
+    assert timestamp_text(0, 1, 0) == "1970-01-01 00:00:00"
+    assert timestamp_text(1709209800500, 1000, 3) == "2024-02-29 12:30:00.5"
+    assert timestamp_text(-1, 1000000, 6) == "1969-12-31 23:59:59.999999"
+    assert timestamp_text(std.i64.MIN, 1000000000, 9) == "1677-09-21 00:12:43.145224192"
+    assert timestamp_text(std.i64.MAX, 1000000000, 9) == "2262-04-11 23:47:16.854775807"
+    assert timestamp_text(1000001, 1000000, 6) == "1970-01-01 00:00:01.000001"
+}
+
+test "years outside 0000 to 9999 are refused" {
+    assert timestamp_text(253402300799, 1, 0) == "9999-12-31 23:59:59"
+    assert timestamp_text(253402300800, 1, 0) == "the year 10000 is outside 0000 to 9999"
+    assert timestamp_text(-62167219201, 1, 0) == "the year -1 is outside 0000 to 9999"
+    assert timestamp_text(std.i64.MAX, 1, 0).starts_with("the year ")
+    assert timestamp_text(std.i64.MIN, 1, 0).starts_with("the year ")
+}
+
+test "a Date64 that is not a whole day is refused" {
+    assert one(i64s([.Some(-86400000)], .Date64)?, bare())? == "1969-12-31\n"
+    assert one(i64s([.Some(1)], .Date64)?, bare())?.starts_with("error: row 1, column `c`: the Date64 value 1 is not a whole day")
+}
+
+test "a timestamp with a time zone is written in UTC" {
+    assert one(i64s([.Some(0)], .Timestamp { unit: .Second, timezone: .Some("Europe/Amsterdam") })?, bare())? == "1970-01-01 00:00:00Z\n"
+}
+
+test "TPC-H rows end with a delimiter" {
+    let two = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "a", data_type: .Int64 }, plasma.columnar.Field { name: "b", data_type: .Utf8 }] }
+    let b = batch_of(two, [i64s([.Some(1), .None], .Int64)?, texts([.Some("a \"b\", c"), .None])?])?
+    assert written([move b], Dialect.tpch()) == "1|a \"b\", c|\n||\n"
+}
+
+test "without quotes, text that would not read back is refused" {
+    assert one(texts([.Some("ok"), .Some("a|b")])?, Dialect.tpch())?.starts_with("error: row 2, column `c`: the text contains the delimiter")
+    assert one(texts([.Some("a\nb")])?, Dialect.tpch())?.starts_with("error: row 1")
+    assert one(texts([.Some("")])?, Dialect.tpch())?.contains("equals null_text")
+    assert one(texts([.Some("\u{feff}")])?, Dialect.tpch())?.contains("byte order mark")
+    assert one(texts([.Some("a")])?, .{ quote: .None, null_text: "\u{feff}" })?.starts_with("options: null_text")
+    assert one(i64s([.Some(-5)], .Int64)?, .{ delimiter: '-', quote: .None, header: false })?.starts_with("error: row 1")
+    let out = std.bytes.Bytes.new()
+    let refused = try {
+        Writer.new(.{ fields: [plasma.columnar.Field { name: "", data_type: .Utf8 }] }, .{ quote: .None }, mut out)?
+        false
+    } catch {
+        InvalidOptions { .. } => true
+    }
+    assert refused
+    assert out.is_empty()
+}
+
+test "values that clash with the dialect are quoted" {
+    assert one(i64s([.Some(-5), .Some(7), .None], .Int64)?, .{ delimiter: '-', header: false, null_text: "7" })? == "\"-5\"\n\"7\"\n7\n"
+}
+
+test "a failed batch leaves the output as it was" {
+    let schema = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "c", data_type: .Date64 }] }
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(schema.clone(), .{}, mut out)?
+    let good = batch_of(schema, [i64s([.Some(0)], .Date64)?])?
+    let bad = batch_of(schema, [i64s([.Some(0), .Some(5)], .Date64)?])?
+    w.write_batch(good, mut out)?
+    let message = try {
+        w.write_batch(bad, mut out)?
+        "no error"
+    } catch {
+        WriteError { message } => message
+    }
+    assert message.starts_with("row 3, column `c`")
+    w.write_batch(good, mut out)?
+    assert out.to_str()? == "c\n1970-01-01\n1970-01-01\n"
+}
+
+test "a batch must match the writer's schema" {
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(schema_of([.Int64]), .{}, mut out)?
+    let other = batch_of(schema_of([.Date64]), [i64s([.Some(0)], .Date64)?])?
+    let failed = try {
+        w.write_batch(other, mut out)?
+        ""
+    } catch {
+        WriteError { message } => message
+    }
+    assert failed.starts_with("column 1 of the batch is `c1`")
+}
+
+test "unsupported columns are refused before anything is written" {
+    let out = std.bytes.Bytes.new()
+    let message = try {
+        Writer.new(schema_of([.Binary]), .{}, mut out)?
+        ""
+    } catch {
+        InvalidOptions { message } => message
+    }
+    assert message.contains("use Utf8 instead")
+    assert out.is_empty()
+}
+
+@derive(Copy)
+priv struct Random {
+    state: u64,
+}
+
+@overflow(wrap)
+priv fn Random.next(mut r: Random) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15
+    std.hash.wymix(r.state, 0xa0761d6478bd642f)
+}
+
+priv fn Random.below(mut r: Random, n: u64) -> u64 {
+    r.next() % n
+}
+
+priv fn Random.text(mut r: Random, dialect: Dialect) -> str {
+    let pieces = [",", "|", ";", "-", "\"", "'", "\n", "\r", "\r\n", " ", "", "NULL", "\u{feff}", "\u{1f600}", "true", "7", "a value longer than twelve bytes"]
+    let out = ""
+    for _ in 0..r.below(5) {
+        out.push(pieces[r.below(pieces.len())])
+    }
+    if dialect.quote.is_some() {
+        return out
+    }
+    let bytes: [u8] = out
+    for c in bytes {
+        if c == dialect.delimiter || c == '\n' || c == '\r' {
+            return "x"
+        }
+    }
+    if out == dialect.null_text || out.starts_with("\u{feff}") { "x" } else { out }
+}
+
+priv fn random_values<T: plasma.columnar.Native + Copy>(mut r: Random, rows: u64, t: plasma.columnar.DataType, value: u64 -> T) -> plasma.columnar.PrimitiveArray<T> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<T>(rows)
+    for _ in 0..rows {
+        if r.below(5) == 0 {
+            b.push_null()
+        } else {
+            let bits = if r.below(6) == 0 { r.below(3).wrapping_sub(1) } else { r.next() }
+            b.push(value(bits))
+        }
+    }
+    b.finish(t.clone())?
+}
+
+priv fn random_column(mut r: Random, rows: u64, t: plasma.columnar.DataType, dialect: Dialect) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    match t {
+        .Boolean => {
+            let b = plasma.columnar.BooleanBuilder.with_capacity(rows)
+            for _ in 0..rows {
+                if r.below(5) == 0 { b.push_null() } else { b.push(r.below(2) == 0) }
+            }
+            .Boolean(b.finish())
+        },
+        .Int8 => .I8(random_values<i8>(mut r, rows, t) { x => x.to_i8() }?),
+        .Int16 => .I16(random_values<i16>(mut r, rows, t) { x => x.to_i16() }?),
+        .Int32 => .I32(random_values<i32>(mut r, rows, t) { x => x.to_i32() }?),
+        .Int64 => .I64(random_values<i64>(mut r, rows, t) { x => x.to_i64() }?),
+        .UInt8 => .U8(random_values<u8>(mut r, rows, t) { x => x.to_u8() }?),
+        .UInt16 => .U16(random_values<u16>(mut r, rows, t) { x => x.to_u16() }?),
+        .UInt32 => .U32(random_values<u32>(mut r, rows, t) { x => x.to_u32() }?),
+        .UInt64 => .U64(random_values<u64>(mut r, rows, t) { x => x + 0 }?),
+        .Float32 => .F32(random_values<f32>(mut r, rows, t) { x => std.f32.from_bits(x.to_u32()) }?),
+        .Float64 => .F64(random_values<f64>(mut r, rows, t) { x => std.f64.from_bits(x) }?),
+        .Date32 => .I32(random_values<i32>(mut r, rows, t) { x => (x % 3652425).to_i32() - 719528 }?),
+        .Date64 => .I64(random_values<i64>(mut r, rows, t) { x => ((x % 3652425).to_i64() - 719528) * 86400000 }?),
+        .Timestamp { unit: .Nanosecond, .. } => .I64(random_values<i64>(mut r, rows, t) { x => x.to_i64() }?),
+        .Timestamp { unit, .. } => {
+            let per = units_per_second(unit)
+            .I64(random_values<i64>(mut r, rows, t) { x => (x % (315569520000 * per.to_u64())).to_i64() - 62167219200 * per }?)
+        },
+        .Decimal128 { precision, .. } => {
+            let digits = precision.to_u64()
+            .I128(random_values<plasma.columnar.Int128>(mut r, rows, t) { x => random_decimal(x, digits) }?)
+        },
+        .Utf8 => .Offsets32(random_strings<i32>(mut r, rows, t, dialect)?),
+        .LargeUtf8 => .Offsets64(random_strings<i64>(mut r, rows, t, dialect)?),
+        _ => .Views(random_strings<i32>(mut r, rows, .Utf8, dialect)?.to_view()?),
+    }
+}
+
+priv fn random_decimal(x: u64, digits: u64) -> plasma.columnar.Int128 {
+    if digits <= 18 {
+        return plasma.columnar.Int128.from_i64(x.to_i64() % POW10[digits].to_i64())
+    }
+    plasma.columnar.Int128 { lo: x, hi: x.wrapping_mul(0x9e3779b97f4a7c15).to_i64() % 5421010862427522170 }
+}
+
+priv fn random_strings<O: plasma.columnar.Offset + Copy>(mut r: Random, rows: u64, t: plasma.columnar.DataType, dialect: Dialect) -> plasma.columnar.VarBinaryArray<O> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<O>(rows)
+    for _ in 0..rows {
+        if r.below(5) == 0 { b.push_null() } else { b.push(r.text(dialect))? }
+    }
+    b.finish(t.clone())?
+}
+
+priv fn supported_types() -> Vec<plasma.columnar.DataType> {
+    [
+        .Boolean,
+        .Int8,
+        .Int16,
+        .Int32,
+        .Int64,
+        .UInt8,
+        .UInt16,
+        .UInt32,
+        .UInt64,
+        .Float32,
+        .Float64,
+        .Date32,
+        .Date64,
+        .Timestamp { unit: .Second, timezone: .None },
+        .Timestamp { unit: .Millisecond, timezone: .Some("UTC") },
+        .Timestamp { unit: .Microsecond, timezone: .None },
+        .Timestamp { unit: .Nanosecond, timezone: .Some("Asia/Tokyo") },
+        .Decimal128 { precision: 9, scale: 2 },
+        .Decimal128 { precision: 5, scale: -3 },
+        .Decimal128 { precision: 38, scale: 0 },
+        .Decimal128 { precision: 38, scale: 20 },
+        .Decimal128 { precision: 38, scale: 38 },
+        .Utf8,
+        .LargeUtf8,
+        .Utf8View,
+    ]
+}
+
+priv fn dialects() -> Vec<Dialect> {
+    [
+        .{},
+        bare(),
+        .{ null_text: "NULL" },
+        .{ header: false, null_text: "7" },
+        .{ delimiter: '-', quote: .Some('\''), header: false },
+        .{ delimiter: '1', quote: .Some('2') },
+        .{ delimiter: ';', quote: .Some('t'), null_text: "NULL" },
+        .{ trailing_delimiter: true, header: false },
+        Dialect.tpch(),
+        .{ delimiter: ';', quote: .None, null_text: "NULL" },
+    ]
+}
+
+priv fn rows_of(batch: plasma.columnar.RecordBatch) -> Vec<str> {
+    let rows = Vec.new<str>()
+    for i in 0..batch.rows() {
+        let cells = Vec.new<str>()
+        for c in 0..batch.column_count() {
+            cells.push(text_cell(batch.column(c), i))
+        }
+        rows.push(std.text.join(cells, "/"))
+    }
+    rows
+}
+
+test "every supported type reads back as written, in every dialect" (seed: u64) {
+    let r = Random { state: seed }
+    let layouts: Vec<Vec<plasma.columnar.DataType>> = [supported_types()]
+    for t in supported_types() {
+        layouts.push([t.clone()])
+    }
+    for dialect in dialects() {
+        for types in layouts {
+            let columns = Vec.new<plasma.columnar.Array>()
+            for t in types {
+                columns.push(random_column(mut r, 40, t, dialect)?)
+            }
+            let schema = schema_of(types.clone())
+            let batch = batch_of(schema, move columns)?
+            let out = std.bytes.Bytes.new()
+            let w = Writer.new(schema.clone(), dialect.clone(), mut out)?
+            w.write_batch(batch, mut out)?
+            assert read(out, .Some(schema), .{ dialect: dialect.clone() }) == rows_of(batch)
+        }
+    }
+}
+
+priv fn lineitem_batches() -> Vec<plasma.columnar.RecordBatch> fails { InvalidOptions, Error } {
+    let r = Reader.new("lineitem.tbl", lineitem(), .Some(lineitem_schema()), .{ dialect: Dialect.tpch() })?
+    let batches = Vec.new<plasma.columnar.RecordBatch>()
+    while r.next_batch()? is .Some(b) {
+        batches.push(b)
+    }
+    batches
+}
+
+test "writing does not allocate per row" {
+    let batches = lineitem_batches()?
+    let out = std.bytes.Bytes.with_capacity(1 << 21)
+    let w = Writer.new(lineitem_schema(), Dialect.tpch(), mut out)?
+    w.write_batch(batches[0], mut out)?
+    let before = std.perf.heap_allocs()
+    w.write_batch(batches[1], mut out)?
+    let used = std.perf.heap_allocs() - before
+    assert used < 64
+}
+
+test "TPC-H lineitem rows are written back, with every decimal place" {
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(lineitem_schema(), Dialect.tpch(), mut out)?
+    for b in lineitem_batches()? {
+        w.write_batch(b, mut out)?
+    }
+    let row = "1|155190|7706|1|17.00|21168.23|0.04|0.02|N|O|1996-03-13|1996-02-12|1996-03-22|DELIVER IN PERSON|TRUCK|egular courts above the|\n"
+    let text = out.to_str()?
+    assert text.len() == 8192 * row.len()
+    assert text.starts_with(row)
+    assert text.ends_with(row)
+}
+
+pub fn bench_write_lineitem_1mb(mut b: std.perf.Bencher) -> u64 {
+    let batches = lineitem_batches() catch { InvalidOptions { .. } => return 0, Error { .. } => return 0 }
+    let out = std.bytes.Bytes.new()
+    let w = Writer.new(lineitem_schema(), Dialect.tpch(), mut out) catch { InvalidOptions { .. } => return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        for batch in batches {
+            w.write_batch(batch, mut out) catch { WriteError { .. } => return 0 }
+        }
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
