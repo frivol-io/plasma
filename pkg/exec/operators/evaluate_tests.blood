@@ -1,0 +1,488 @@
+namespace plasma.exec.operators
+
+priv fn e_column(index: u64, move t: plasma.types.SqlType) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let schema = plasma.plan.Schema { fields: [plasma.plan.Field { name: plasma.plan.ColumnName.new("c$i"), data_type: t.clone(), nullable: true } for i in 0..8] }
+    schema.column(index)?
+}
+
+priv fn a_and_b(rows: [Row]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let columns: Vec<plasma.columnar.Array> = []
+    for c in 0..2 {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows.len())
+        for r in rows { b.push_option(r.cells[c]) }
+        columns.push(.I64(b.finish(.Int64)?))
+    }
+    let fields = [plasma.columnar.Field { name: "c$i", data_type: .Int64 } for i in 0..2]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+priv fn cell_text(a: plasma.columnar.Array, i: u64) -> str {
+    match a {
+        .Boolean(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .I8(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .I16(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .I32(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .I64(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .U8(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .U16(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .U32(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .U64(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .F32(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .F64(x) => if x.view().get(i) is .Some(v) { "$v" } else { "null" },
+        .I128(x) => if x.view().get(i) is .Some(v) { "${v.lo.to_i64()}" } else { "null" },
+        .Views(x) => if x.get(i) is .Some(v) { std.text.from_utf8_lossy(v) } else { "null" },
+        _ => "unexpected layout",
+    }
+}
+
+priv fn expect(name: str, got: str, want: str) needs { std.test.Asserts } {
+    std.test.assert_eq("$name gave $got", got, want)
+}
+
+// The value of `e` for every row, or the error, computed the way a query computes it.
+priv fn outcome(e: plasma.plan.BoundExpr, batch: plasma.columnar.RecordBatch) -> str {
+    try {
+        let a = evaluate(e, batch)?
+        assert a.len() == batch.rows() && a.data_type() == e.data_type().to_arrow()
+        std.text.join([cell_text(a, i) for i in 0..batch.rows()], " ")
+    } catch {
+        Error { message } => "error: $message",
+    }
+}
+
+// A slow evaluator for one row, over integers, with 1 and 0 for true and false. It only looks at the
+// arguments that SQL needs. The batch evaluator has to agree with it on random expressions.
+@derive(Copy)
+priv struct Raised {}
+
+priv fn slow(e: plasma.plan.BoundExpr, r: Row) -> Option<i64> fails { Raised } {
+    let args = e.args()
+    match e.op() {
+        .Column(c) => r.cells[c.index],
+        .Literal(l) => match l.value() {
+            .Exact(v) => .Some(v.lo.to_i64()),
+            .Boolean(v) => truth(v),
+            _ => .None,
+        },
+        .Not => slow_not(slow(args[0], r)?),
+        .IsNull { negated } => truth(slow(args[0], r)?.is_none() != negated),
+        .Negate => if slow(args[0], r)? is .Some(v) { .Some(0 - v) } else { .None },
+        .Between { negated } => {
+            let x = slow(args[0], r)?
+            let low = slow_binary(.Comparison(.GtEq), x, slow(args[1], r)?)?
+            let both = if low == .Some(0) { low } else { slow_binary(.And, low, slow_binary(.Comparison(.LtEq), x, slow(args[2], r)?)?)? }
+            if negated { slow_not(both) } else { both }
+        },
+        .InList { negated } => {
+            let x = slow(args[0], r)?
+            let found: Option<i64> = .Some(0)
+            for i in 1..args.len() {
+                if found == .Some(1) { break }
+                found = slow_binary(.Or, found, slow_binary(.Comparison(.Eq), x, slow(args[i], r)?)?)?
+            }
+            if negated { slow_not(found) } else { found }
+        },
+        .Case { has_operand, has_else } => {
+            let at: u64 = if has_operand { 1 } else { 0 }
+            let x: Option<i64> = if has_operand { slow(args[0], r)? } else { .None }
+            while at + 1 < args.len() {
+                let w = slow(args[at], r)?
+                let chosen = if has_operand { slow_binary(.Comparison(.Eq), x, w)? } else { w }
+                if chosen == .Some(1) { return slow(args[at + 1], r)? }
+                at += 2
+            }
+            if has_else { slow(args[at], r)? } else { .None }
+        },
+        .Function(_) => {
+            for a in args { if slow(a, r)? is .Some(v) { return .Some(v) } }
+            .None
+        },
+        .Binary(op) => {
+            let x = slow(args[0], r)?
+            if (op is .And && x == .Some(0)) || (op is .Or && x == .Some(1)) { return x }
+            slow_binary(op, x, slow(args[1], r)?)?
+        },
+        _ => slow(args[0], r)?,
+    }
+}
+
+priv fn slow_not(v: Option<i64>) -> Option<i64> {
+    if v is .Some(x) { .Some(1 - x) } else { .None }
+}
+
+priv fn slow_binary(op: plasma.plan.BinaryOp, a: Option<i64>, b: Option<i64>) -> Option<i64> fails { Raised } {
+    match op {
+        .Comparison(.IsDistinctFrom) => return truth(a != b),
+        .Comparison(.IsNotDistinctFrom) => return truth(a == b),
+        .And => return if a == .Some(0) || b == .Some(0) { .Some(0) } else if a is .None || b is .None { .None } else { .Some(1) },
+        .Or => return if a == .Some(1) || b == .Some(1) { .Some(1) } else if a is .None || b is .None { .None } else { .Some(0) },
+        _ => {},
+    }
+    let x = a ?? return .None
+    let y = b ?? return .None
+    match op {
+        .Comparison(.Eq) => truth(x == y),
+        .Comparison(.NotEq) => truth(x != y),
+        .Comparison(.Lt) => truth(x < y),
+        .Comparison(.LtEq) => truth(x <= y),
+        .Comparison(.Gt) => truth(x > y),
+        .Comparison(.GtEq) => truth(x >= y),
+        .Arithmetic(.Add) => .Some(x + y),
+        .Arithmetic(.Sub) => .Some(x - y),
+        .Arithmetic(.Mul) => .Some(x.wrapping_mul(y)),
+        .Arithmetic(division) => {
+            if y == 0 { fail Raised {} }
+            .Some(if division == .Div { x / y } else { x % y })
+        },
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct Dice {
+    state: u64,
+}
+
+priv fn roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (d.state >> 33) % sides
+}
+
+priv fn random_number(mut d: Dice, depth: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    if depth == 0 || roll(mut d, 6) == 0 {
+        return match roll(mut d, 8) {
+            0 | 1 | 2 => e_column(0, .BigInt)?,
+            3 | 4 | 5 => e_column(1, .BigInt)?,
+            6 => plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(.BigInt)),
+            _ => number(roll(mut d, 3))?,
+        }
+    }
+    match roll(mut d, 8) {
+        0 => plasma.plan.BoundExpr.binary(.Arithmetic(.Add), random_number(mut d, depth - 1)?, random_number(mut d, depth - 1)?)?,
+        1 => plasma.plan.BoundExpr.binary(.Arithmetic(.Sub), random_number(mut d, depth - 1)?, random_number(mut d, depth - 1)?)?,
+        2 => plasma.plan.BoundExpr.negate(random_number(mut d, depth - 1)?)?,
+        3 => plasma.plan.BoundExpr.binary(.Arithmetic(if roll(mut d, 2) == 0 { .Div } else { .Rem }), random_number(mut d, depth - 1)?, random_number(mut d, depth - 1)?)?,
+        4 | 5 => {
+            let args: Vec<plasma.plan.BoundExpr> = []
+            for _ in 0..roll(mut d, 3) + 1 { args.push(random_number(mut d, depth - 1)?) }
+            plasma.plan.BoundExpr.function(plasma.plan.BoundFunction { name: "coalesce", returns: .BigInt, nulls: .EveryArgument }, move args)?
+        },
+        _ => {
+            let has_operand = roll(mut d, 2) == 0
+            let operand: Option<plasma.plan.BoundExpr> = if has_operand { .Some(random_number(mut d, depth - 1)?) } else { .None }
+            let branches: Vec<(plasma.plan.BoundExpr, plasma.plan.BoundExpr)> = []
+            for _ in 0..roll(mut d, 3) + 1 {
+                let when = if has_operand { random_number(mut d, depth - 1)? } else { random_condition(mut d, depth - 1)? }
+                branches.push((move when, random_number(mut d, depth - 1)?))
+            }
+            let otherwise: Option<plasma.plan.BoundExpr> = if roll(mut d, 2) == 0 { .Some(random_number(mut d, depth - 1)?) } else { .None }
+            plasma.plan.BoundExpr.case(move operand, move branches, move otherwise)?
+        },
+    }
+}
+
+priv const COMPARISONS: [plasma.plan.Comparison; 8] = [.Eq, .NotEq, .Lt, .LtEq, .Gt, .GtEq, .IsDistinctFrom, .IsNotDistinctFrom]
+
+priv fn random_condition(mut d: Dice, depth: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    if depth == 0 {
+        return if roll(mut d, 4) == 0 {
+            plasma.plan.BoundExpr.literal(if roll(mut d, 3) == 0 { plasma.plan.Literal.null(.Boolean) } else { plasma.plan.Literal.boolean(roll(mut d, 2) == 0) })
+        } else {
+            compare(COMPARISONS[roll(mut d, 8)], random_number(mut d, 0)?, random_number(mut d, 0)?)?
+        }
+    }
+    match roll(mut d, 9) {
+        0 | 1 => plasma.plan.BoundExpr.binary(.And, random_condition(mut d, depth - 1)?, random_condition(mut d, depth - 1)?)?,
+        2 | 3 => plasma.plan.BoundExpr.binary(.Or, random_condition(mut d, depth - 1)?, random_condition(mut d, depth - 1)?)?,
+        4 => plasma.plan.BoundExpr.not(random_condition(mut d, depth - 1)?)?,
+        5 => plasma.plan.BoundExpr.is_null(random_number(mut d, depth - 1)?, roll(mut d, 2) == 0)?,
+        6 => plasma.plan.BoundExpr.between(random_number(mut d, depth - 1)?, random_number(mut d, depth - 1)?, random_number(mut d, depth - 1)?, roll(mut d, 2) == 0)?,
+        7 => {
+            let items: Vec<plasma.plan.BoundExpr> = []
+            for _ in 0..roll(mut d, 4) + 1 { items.push(random_number(mut d, depth - 1)?) }
+            plasma.plan.BoundExpr.in_list(random_number(mut d, depth - 1)?, move items, roll(mut d, 2) == 0)?
+        },
+        _ => compare(COMPARISONS[roll(mut d, 8)], random_number(mut d, depth - 1)?, random_number(mut d, depth - 1)?)?,
+    }
+}
+
+priv fn pairs() -> Vec<Row> {
+    let values: [Option<i64>; 5] = [.None, .Some(0), .Some(1), .Some(2), .Some(-3)]
+    [row([values[i / 5], values[i % 5]]) for i in 0..25]
+}
+
+test "random expressions agree with a row by row evaluator" {
+    let d = Dice { state: 7 }
+    let raised: u64 = 0
+    let finished: u64 = 0
+    for round in 0..3000 {
+        let is_number = round % 2 == 0
+        let e = if is_number { random_number(mut d, round % 5)? } else { random_condition(mut d, round % 5)? }
+        // Fewer rows, so that more expressions finish without an error.
+        let rows: Vec<Row> = []
+        for r in pairs() { if round % 3 == 0 || roll(mut d, 4) == 0 { rows.push(r.clone()) } }
+        let cells: Vec<str> = []
+        let error = false
+        for r in rows {
+            let v = slow(e, r) catch { Raised {} => {
+                error = true
+                .None
+            } }
+            cells.push(if v is .Some(n) { if is_number { "$n" } else { "${n == 1}" } } else { "null" })
+        }
+        let got = outcome(e, a_and_b(rows)?)
+        if error {
+            raised += 1
+            assert got.starts_with("error: ") && got.contains("zero")
+        } else {
+            finished += 1
+            expect(e.to_sql(), got, std.text.join(cells, " "))
+        }
+    }
+    assert raised > 300 && finished > 300
+}
+
+priv fn e_cast(move e: plasma.plan.BoundExpr, t: plasma.types.SqlType) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.cast(move e, t, false)?
+}
+
+priv fn e_text(v: str) -> plasma.plan.BoundExpr {
+    plasma.plan.BoundExpr.literal(plasma.plan.Literal.text(v))
+}
+
+// One column of type `t`, made from text.
+priv fn one_column(t: plasma.types.SqlType, cells: [Option<str>]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.kernels.CastError } {
+    let b = plasma.columnar.ViewBuilder.with_capacity(cells.len())
+    for c in cells { if c is .Some(text) { b.push(text) } else { b.push_null() } }
+    let column = plasma.kernels.cast(.Views(b.finish(.Utf8View)?), t.to_arrow())?
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "c0", data_type: t.to_arrow() }] }, [move column])?
+}
+
+test "arithmetic and comparison work for every number type" {
+    let types: [plasma.types.SqlType; 10] = [.TinyInt, .SmallInt, .Integer, .BigInt, .UTinyInt, .USmallInt, .UInteger, .UBigInt, .Real, .Double]
+    for t in types {
+        let batch = one_column(t, [.Some("7"), .None, .Some("3")])?
+        let x = e_column(0, t.clone())?
+        let two = e_cast(number(2)?, t)?
+        let results: Vec<str> = []
+        for op in [plasma.types.ArithmeticOp.Add, .Sub, .Mul, .Rem] {
+            results.push(outcome(plasma.plan.BoundExpr.binary(.Arithmetic(op), x.clone(), two.clone())?, batch))
+        }
+        results.push(outcome(plasma.plan.BoundExpr.binary(.Arithmetic(.Add), two.clone(), x.clone())?, batch))
+        results.push(outcome(plasma.plan.BoundExpr.binary(.Arithmetic(.Add), x.clone(), x.clone())?, batch))
+        results.push(outcome(compare(.Gt, x.clone(), e_cast(number(3)?, t)?)?, batch))
+        results.push(outcome(compare(.Gt, e_cast(number(4)?, t)?, x.clone())?, batch))
+        results.push(outcome(compare(.IsNotDistinctFrom, x.clone(), x.clone())?, batch))
+        let wanted = if t is .Real | .Double {
+            "9.0 null 5.0; 5.0 null 1.0; 14.0 null 6.0; 1.0 null 1.0; 9.0 null 5.0; 14.0 null 6.0; true null false; false null true; true true true"
+        } else {
+            "9 null 5; 5 null 1; 14 null 6; 1 null 1; 9 null 5; 14 null 6; true null false; false null true; true true true"
+        }
+        expect(t.name(), std.text.join(results, "; "), wanted)
+    }
+}
+
+test "minus works for signed numbers" {
+    let types: [plasma.types.SqlType; 6] = [.TinyInt, .SmallInt, .Integer, .BigInt, .Real, .Double]
+    for t in types {
+        expect(t.name(), outcome(plasma.plan.BoundExpr.negate(e_column(0, t.clone())?)?, one_column(t, [.Some("7"), .None, .Some("-3")])?), if t is .Real | .Double { "-7.0 null 3.0" } else { "-7 null 3" })
+    }
+    expect("zero", outcome(plasma.plan.BoundExpr.negate(e_column(0, .Double)?)?, one_column(.Double, [.Some("0")])?), "-0.0")
+    let overflow = outcome(plasma.plan.BoundExpr.negate(e_column(0, .TinyInt)?)?, one_column(.TinyInt, [.Some("-128")])?)
+    expect("overflow", overflow, "error: Int8 out of range in `-`; cast to a wider type first")
+    let unsigned = outcome(plasma.plan.BoundExpr.negate(e_column(0, .UTinyInt)?)?, one_column(.UTinyInt, [.Some("255")])?)
+    expect("unsigned", unsigned, "-255")
+}
+
+test "text, dates and booleans compare" {
+    let text = one_column(.Text, [.Some("apple"), .None, .Some("a text longer than twelve bytes"), .Some("")])?
+    expect("text", outcome(compare(.Lt, e_column(0, .Text)?, e_text("apple"))?, text), "false null true true")
+    expect("text columns", outcome(compare(.Eq, e_column(0, .Text)?, e_column(0, .Text)?)?, text), "true null true true")
+    let dates = one_column(.Date, [.Some("2024-02-29"), .None, .Some("1969-12-31")])?
+    expect("date", outcome(compare(.GtEq, e_column(0, .Date)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.date(0)))?, dates), "true null false")
+    let flags = one_column(.Boolean, [.Some("true"), .None, .Some("false")])?
+    let yes = plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(true))
+    expect("boolean", outcome(compare(.Lt, e_column(0, .Boolean)?, yes.clone())?, flags), "false null true")
+    expect("boolean distinct", outcome(compare(.IsDistinctFrom, e_column(0, .Boolean)?, move yes)?, flags), "false true true")
+}
+
+test "times and timestamps compare" {
+    let time: plasma.types.SqlType = .Timestamp { unit: .Microsecond, timezone: .None }
+    let batch = one_column(time, [.Some("2024-01-01 10:00:00"), .None])?
+    let noon = plasma.plan.BoundExpr.literal(plasma.plan.Literal.timestamp(0, .Microsecond, .None)?)
+    expect("timestamp", outcome(compare(.Gt, e_column(0, time.clone())?, move noon)?, batch), "true null")
+    for unit in [plasma.columnar.TimeUnit.Second, .Microsecond] {
+        let l = plasma.plan.BoundExpr.literal(plasma.plan.Literal.time(5, unit)?)
+        expect("time literal", outcome(l.clone(), a_and_b([row([.None, .None]), row([.None, .None])])?), "5 5")
+        expect("time", outcome(compare(.Eq, l.clone(), l.clone())?, a_and_b([row([.None, .None])])?), "true")
+    }
+}
+
+test "decimal arithmetic uses the scales of both sides" {
+    let money = plasma.types.SqlType.decimal(10, 2)?
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(2)
+    b.push(plasma.columnar.Int128.from_i64(300))
+    b.push_null()
+    let schema = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "c0", data_type: money.to_arrow() }] }
+    let batch = plasma.columnar.RecordBatch.new(move schema, [.I128(b.finish(money.to_arrow())?)])?
+    let c = e_column(0, money.clone())?
+    let half = plasma.plan.BoundExpr.literal(plasma.plan.Literal.number("0.5")?)
+    let nothing = plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(money))
+    // The unscaled results of 3.00 * 0.5, 0.5 - 3.00, 3.00 + 3.00, 0.5 * 0.5 and 3.00 + null.
+    expect("times", outcome(plasma.plan.BoundExpr.binary(.Arithmetic(.Mul), c.clone(), half.clone())?, batch), "1500 null")
+    expect("minus", outcome(plasma.plan.BoundExpr.binary(.Arithmetic(.Sub), half.clone(), c.clone())?, batch), "-250 null")
+    expect("plus", outcome(plasma.plan.BoundExpr.binary(.Arithmetic(.Add), c.clone(), c.clone())?, batch), "600 null")
+    expect("constants", outcome(plasma.plan.BoundExpr.binary(.Arithmetic(.Mul), half.clone(), half.clone())?, batch), "25 25")
+    expect("null right", outcome(plasma.plan.BoundExpr.binary(.Arithmetic(.Add), c.clone(), nothing.clone())?, batch), "null null")
+    expect("null left", outcome(plasma.plan.BoundExpr.binary(.Arithmetic(.Add), nothing.clone(), c.clone())?, batch), "null null")
+}
+
+test "text functions agree with PostgreSQL" {
+    let batch = one_column(.Text, [.Some("  Straße "), .None, .Some("")])?
+    let names: [(str, str); 4] = [("lower", "  straße |null|"), ("upper", "  STRASSE |null|"), ("trim", "Straße|null|"), ("length", "9|null|0")]
+    for (name, want) in names {
+        let e = plasma.plan.bind_function(name, [e_column(0, .Text)?])?
+        let got = outcome(e, batch)
+        // Upper case never changes the number of characters, so ß stays.
+        let expected = if name == "upper" { "  STRAßE  null " } else { std.text.replace(want, "|", " ") }
+        expect(name, got, expected)
+    }
+}
+
+test "substring takes constants and columns" {
+    let numbers = a_and_b([row([.Some(2), .Some(3)]), row([.Some(-1), .Some(4)]), row([.None, .Some(1)]), row([.Some(9), .None])])?
+    let start = e_cast(e_column(0, .BigInt)?, .Integer)?
+    let length = e_cast(e_column(1, .BigInt)?, .Integer)?
+    let two = e_cast(number(2)?, .Integer)?
+    expect("columns", outcome(plasma.plan.bind_function("substring", [e_text("héllo"), start.clone(), length.clone()])?, numbers), "éll hé null null")
+    expect("start", outcome(plasma.plan.bind_function("substring", [e_text("héllo"), start.clone()])?, numbers), "éllo héllo null ")
+    expect("mixed", outcome(plasma.plan.bind_function("substring", [e_text("héllo"), two.clone(), move length])?, numbers), "éll éllo é null")
+    expect("mixed length", outcome(plasma.plan.bind_function("substring", [e_text("héllo"), move start, two.clone()])?, numbers), "él  null ")
+    let texts = one_column(.Text, [.Some("héllo"), .None])?
+    expect("constants", outcome(plasma.plan.bind_function("substring", [e_column(0, .Text)?, two.clone(), two.clone()])?, texts), "él null")
+    let none = plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(.Integer))
+    expect("null length", outcome(plasma.plan.bind_function("substring", [e_column(0, .Text)?, two.clone(), none.clone()])?, texts), "null null")
+    expect("null start", outcome(plasma.plan.bind_function("substring", [e_column(0, .Text)?, move none])?, texts), "null null")
+}
+
+priv fn e_like(move a: plasma.plan.BoundExpr, move pattern: plasma.plan.BoundExpr, move escape: Option<plasma.plan.BoundExpr>, negated: bool) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.like(move a, move pattern, move escape, negated)?
+}
+
+test "LIKE takes constants and columns" {
+    let texts = one_column(.Text, [.Some("50% off"), .Some("50 off"), .None])?
+    expect("pattern", outcome(e_like(e_column(0, .Text)?, e_text("50\\%%"), .None, false)?, texts), "true false null")
+    expect("escape", outcome(e_like(e_column(0, .Text)?, e_text("50!%%"), .Some(e_text("!")), true)?, texts), "false true null")
+    expect("null pattern", outcome(e_like(e_column(0, .Text)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(.Text)), .None, false)?, texts), "null null null")
+    expect("pattern column", outcome(e_like(e_text("50% off"), e_column(0, .Text)?, .None, false)?, texts), "true false null")
+    expect("both columns", outcome(e_like(e_column(0, .Text)?, e_column(0, .Text)?, .None, false)?, texts), "true true null")
+    expect("escape column", outcome(e_like(e_column(0, .Text)?, e_text("a"), .Some(e_column(0, .Text)?), false)?, texts), "error: Plasma cannot run LIKE with an escape character that is not constant yet; rewrite c0 LIKE 'a' ESCAPE c0 without it")
+}
+
+test "skipped rows do not raise text or cast errors" {
+    let texts = one_column(.Text, [.Some("12"), .Some("twelve"), .None])?
+    let as_number = e_cast(e_column(0, .Text)?, .BigInt)?
+    let is_number = compare(.Eq, e_column(0, .Text)?, e_text("12"))?
+    expect("bare", outcome(as_number, texts), "error: cannot cast 'twelve' to Int64; use TRY_CAST to get NULL instead")
+    expect("case", outcome(plasma.plan.BoundExpr.case(.None, [(move is_number, as_number.clone())], .None)?, texts), "12 null null")
+    expect("try_cast", outcome(plasma.plan.BoundExpr.cast(e_column(0, .Text)?, .BigInt, true)?, texts), "12 null null")
+}
+
+priv fn decimal_column(t: plasma.types.SqlType, cells: [Option<plasma.columnar.Int128>]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(cells.len())
+    for c in cells { b.push_option(c) }
+    let schema = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "c0", data_type: t.to_arrow() }] }
+    plasma.columnar.RecordBatch.new(move schema, [.I128(b.finish(t.to_arrow())?)])?
+}
+
+test "decimals compare and change sign" {
+    let money = plasma.types.SqlType.decimal(10, 2)?
+    let price = plasma.plan.BoundExpr.literal(plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(125), money)?)
+    let batch = decimal_column(money, [.Some(plasma.columnar.Int128.from_i64(-300)), .None, .Some(plasma.columnar.Int128.from_i64(125)), .Some(plasma.columnar.Int128.from_i64(0))])?
+    let c = e_column(0, money.clone())?
+    expect("less", outcome(compare(.Lt, c.clone(), price.clone())?, batch), "true null false true")
+    expect("greater", outcome(compare(.Gt, price.clone(), c.clone())?, batch), "true null false true")
+    expect("distinct", outcome(compare(.IsDistinctFrom, c.clone(), price.clone())?, batch), "true true false true")
+    expect("between", outcome(plasma.plan.BoundExpr.between(c.clone(), c.clone(), price.clone(), false)?, batch), "true null true true")
+    expect("in", outcome(plasma.plan.BoundExpr.in_list(c.clone(), [price.clone()], false)?, batch), "false null true false")
+    expect("minus", outcome(plasma.plan.BoundExpr.negate(c.clone())?, batch), "300 null -125 0")
+    expect("minus keeps the type", outcome(compare(.Eq, plasma.plan.BoundExpr.negate(plasma.plan.BoundExpr.negate(c.clone())?)?, c.clone())?, batch), "true null true true")
+    let wide = plasma.types.SqlType.decimal(38, 0)?
+    let high = plasma.columnar.Int128 { lo: 0, hi: 5 }
+    let negated = evaluate(plasma.plan.BoundExpr.negate(e_column(0, wide.clone())?)?, decimal_column(wide, [.Some(high), .Some(plasma.columnar.Int128 { lo: 1, hi: -1 })])?)?
+    assert negated is .I128(x) && x.values() == [plasma.columnar.Int128 { lo: 0, hi: -5 }, plasma.columnar.Int128 { lo: std.u64.MAX, hi: 0 }]
+}
+
+priv fn e_arithmetic(op: plasma.types.ArithmeticOp, move a: plasma.plan.BoundExpr, move b: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.binary(.Arithmetic(op), move a, move b)?
+}
+
+test "dates and timestamps move by days and intervals" {
+    let hour = plasma.plan.BoundExpr.literal(plasma.plan.Literal.interval(3_600_000_000, .Microsecond))
+    let one = e_cast(number(1)?, .Integer)?
+    let dates = one_column(.Date, [.Some("2024-02-28"), .None, .Some("1969-12-31")])?
+    let d = e_column(0, .Date)?
+    let shown: plasma.types.SqlType = .Text
+    expect("date plus days", outcome(e_cast(e_arithmetic(.Add, d.clone(), one.clone())?, shown)?, dates), "2024-02-29 null 1970-01-01")
+    expect("days plus date", outcome(e_cast(e_arithmetic(.Add, one.clone(), d.clone())?, shown)?, dates), "2024-02-29 null 1970-01-01")
+    expect("date minus days", outcome(e_cast(e_arithmetic(.Sub, d.clone(), one.clone())?, shown)?, dates), "2024-02-27 null 1969-12-30")
+    expect("days between", outcome(e_arithmetic(.Sub, d.clone(), plasma.plan.BoundExpr.literal(plasma.plan.Literal.date(0)))?, dates), "19781 null -1")
+    expect("date minus interval", outcome(e_cast(e_arithmetic(.Sub, d.clone(), hour.clone())?, shown)?, dates), "2024-02-27 23:00:00 null 1969-12-30 23:00:00")
+    expect("filter", outcome(compare(.LtEq, d.clone(), e_arithmetic(.Sub, plasma.plan.BoundExpr.literal(plasma.plan.Literal.date(0)), hour.clone())?)?, dates), "false null true")
+    let time: plasma.types.SqlType = .Timestamp { unit: .Microsecond, timezone: .None }
+    let times = one_column(time, [.Some("2023-12-31 23:30:00"), .None])?
+    let t = e_column(0, time.clone())?
+    expect("interval plus timestamp", outcome(e_cast(e_arithmetic(.Add, hour.clone(), t.clone())?, shown)?, times), "2024-01-01 00:30:00 null")
+    expect("between timestamps", outcome(e_arithmetic(.Sub, e_arithmetic(.Add, t.clone(), hour.clone())?, t.clone())?, times), "3600000000 null")
+    expect("intervals", outcome(e_arithmetic(.Sub, hour.clone(), e_arithmetic(.Add, hour.clone(), hour.clone())?)?, times), "-3600000000 -3600000000")
+    expect("minus interval", outcome(plasma.plan.BoundExpr.negate(move hour)?, times), "-3600000000 -3600000000")
+    let last = plasma.plan.BoundExpr.literal(plasma.plan.Literal.date(std.i32.MAX))
+    expect("overflow", outcome(e_arithmetic(.Add, move last, move one)?, times), "error: date out of range in `+`; use a smaller number of days or a shorter interval")
+}
+
+test "expressions without a kernel are refused before the query runs" {
+    let empty = a_and_b([])?
+    let time: plasma.types.SqlType = .Time { unit: .Microsecond }
+    let utc: plasma.types.SqlType = .Timestamp { unit: .Microsecond, timezone: .Some("UTC") }
+    let zoned: plasma.types.SqlType = .Timestamp { unit: .Microsecond, timezone: .Some("Europe/Brussels") }
+    let day: plasma.types.SqlType = .Interval { unit: .Microsecond }
+    let stamp: plasma.types.SqlType = .Timestamp { unit: .Microsecond, timezone: .None }
+    let cases = [
+        e_cast(e_column(0, time.clone())?, .Text)?,
+        e_cast(e_column(0, zoned.clone())?, stamp)?,
+        e_cast(e_column(0, utc.clone())?, .Text)?,
+        e_arithmetic(.Add, e_column(0, time.clone())?, e_column(1, day.clone())?)?,
+        e_arithmetic(.Mul, e_column(0, day.clone())?, number(2)?)?,
+        plasma.plan.bind_function("greatest", [number(1)?, number(2)?])?,
+    ]
+    let wanted = [
+        "cast time(6) to text yet; rewrite CAST(c0 AS text) without it",
+        "cast timestamp(6) with time zone to timestamp(6) yet; rewrite CAST(c0 AS timestamp(6)) without it",
+        "cast timestamp(6) with time zone to text yet; rewrite CAST(c0 AS text) without it",
+        "compute time(6) + interval day to second(6) yet; rewrite c0 + c1 without it",
+        "compute interval day to second(6) * double precision yet; rewrite c0 * CAST(CAST(... AS bigint) AS double precision) without it",
+        "run the function greatest yet; rewrite greatest(CAST(1 AS bigint), CAST(2 AS bigint)) without it",
+    ]
+    for i in 0..cases.len() { expect("case $i", outcome(cases[i], empty), "error: Plasma cannot ${wanted[i]}") }
+}
+
+test "points in time keep their value when the time zone allows it" {
+    let stamp: plasma.types.SqlType = .Timestamp { unit: .Microsecond, timezone: .None }
+    let utc: plasma.types.SqlType = .Timestamp { unit: .Millisecond, timezone: .Some("UTC") }
+    let zoned: plasma.types.SqlType = .Timestamp { unit: .Second, timezone: .Some("Europe/Brussels") }
+    let times = one_column(stamp, [.Some("1970-01-01 00:01:00"), .None])?
+    let there = e_cast(e_cast(e_column(0, stamp.clone())?, utc)?, zoned)?
+    expect("seconds", outcome(there, times), "60 null")
+}
+
+test "deep expressions do not use up the stack" {
+    let sum = e_column(0, .BigInt)?
+    let all = compare(.Gt, e_column(0, .BigInt)?, number(0)?)?
+    for _ in 0..3000 {
+        sum = plus(move sum, number(1)?)?
+        all = both_hold(compare(.Gt, number(9)?, e_column(0, .BigInt)?)?, move all)?
+    }
+    let batch = a_and_b([row([.Some(5), .None]), row([.None, .None])])?
+    expect("sum", outcome(sum, batch), "3005 null")
+    expect("and", outcome(all, batch), "true null")
+}

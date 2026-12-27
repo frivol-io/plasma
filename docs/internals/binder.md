@@ -55,7 +55,7 @@ columns are limited, so that a short query cannot use up memory.
 
 `function.blood` lists the functions with their parameter types, result type and `NullRule`. Being in the
 list means that a call can be checked and planned. Whether the executor has it is a separate question:
-no function runs from SQL yet, and the physical planner has to refuse what it cannot run. Add a function
+[the executor](execution.md#expressions) refuses a call it cannot run before it reads data. Add a function
 only if its types and nulls are exactly known, and add it to [functions](../sql/functions.md) too.
 
 ## Errors

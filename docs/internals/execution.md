@@ -117,10 +117,7 @@ worker pushes the unit through the pipeline's operators:
   gives it, so text is `Utf8View` from here on.
 - **Values** evaluates each row into a one-row batch. **Union** passes on the batches of its inputs.
 - **Filter** evaluates its condition and keeps the rows where it is true; null drops the row.
-- **Project** evaluates each expression into a new column. `evaluate(expr, batch)` handles columns,
-  literals, `NOT`, negation, arithmetic, comparisons, `AND`/`OR` with SQL's three-valued logic,
-  `IS [NOT] NULL`, `BETWEEN`, `IN`, `LIKE` and casts. `CASE` and function calls fail with a message
-  for now.
+- **Project** evaluates each expression into a new column.
 
 A batch without columns still has a row count, so `SELECT 1` and `count(*)` need no dummy column.
 
@@ -187,6 +184,32 @@ of a unit are therefore never in memory together, also with several nested loops
 
 What the pairs become can still be large: a result, a full sort, a hash table and the inputs of a union
 are held in memory. A sort with `first` keeps at most about twice that many rows per unit.
+
+### Expressions
+
+`evaluate(expr, batch)` turns the expression into a list of instructions and runs each of them on the
+whole batch. Each instruction has a selection, the rows it may look at. `AND`, `OR`, `CASE`, `COALESCE`,
+`IN` and `BETWEEN` narrow that selection for the arguments they guard:
+
+- The right side of `AND` runs for the rows where the left side is not false, and that of `OR` where the
+  left side is not true. `WHERE k <> 0 AND 10 / k > 1` therefore never divides by zero.
+- A `CASE` result runs for the rows that reach it, and a `COALESCE` argument for the rows where all earlier
+  ones are null.
+- The tested value of `IN`, `BETWEEN` and `CASE x WHEN` is computed once.
+
+If a guarded argument cannot raise an error, it runs for all rows, because that is faster.
+
+`execute` checks every expression of the plan before it reads any data. An expression without a kernel
+gives an error even if no row would reach it. Among those that do not run yet:
+
+- functions other than `coalesce`, `lower`, `upper`, `trim`, `length` and `substring`
+- casts from `time` and `interval`
+- casts between a `timestamp` and a time zone other than UTC, and from `timestamp with time zone` to `text`
+- a `time` plus or minus anything, and an `interval` times or divided by a number
+- `LIKE` with an escape character that is not constant
+
+A `Limit` does not guard the expressions before it. They run for a whole unit, so a row after the last one
+the query returns can still raise an error.
 
 ### Pipeline breakers
 
