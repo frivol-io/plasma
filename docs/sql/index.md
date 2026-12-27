@@ -1,7 +1,8 @@
 # SQL reference
 
 :::{note}
-Status: Plasma reads the [tokens](lexical-structure.md) and the [SELECT statements](select.md) described here, but cannot run SQL yet. See [the design notes](../internals/design.md#sql-dialect).
+Status: Plasma parses the [SELECT statements](select.md) and [joins](joins.md) described here, but cannot run
+SQL yet. See [the design notes](../internals/design.md#sql-dialect).
 :::
 
 Plasma implements the SQL:2016 query language. Where the standard leaves behaviour open, Plasma
@@ -13,6 +14,7 @@ the differences from PostgreSQL, each with tested examples.
 
 cast
 data-types
+joins
 lexical-structure
 select
 ```

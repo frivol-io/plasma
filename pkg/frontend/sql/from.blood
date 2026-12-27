@@ -1,0 +1,148 @@
+namespace plasma.sql
+
+priv fn parse_from(mut p: Parser) -> Vec<TableId> fails { SyntaxError } {
+    let from: Vec<TableId> = []
+    if !eat_keyword(mut p, .From) { return from }
+    from.push(parse_joined_table(mut p)?)
+    while eat(mut p, .Comma) {
+        from.push(parse_joined_table(mut p)?)
+    }
+    from
+}
+
+priv fn push_table(mut p: Parser, start: u64, move kind: TableRefKind, move alias: Option<TableAlias>) -> TableId {
+    let span = since(p, start)
+    p.tables.push(TableRef { kind, alias, span })
+    TableId { index: p.tables.len() - 1 }
+}
+
+// The right side of CROSS and NATURAL joins is a single table. Other joins take every join up to their
+// ON or USING, so `a JOIN b JOIN c ON x ON y` is `a JOIN (b JOIN c ON x) ON y`.
+priv fn parse_joined_table(mut p: Parser) -> TableId fails { SyntaxError } {
+    if p.depth == MAX_NESTING {
+        fail SyntaxError { message: "joins are nested more than $MAX_NESTING levels deep; simplify them, for example by writing each ON right after its JOIN", span: here(p) }
+    }
+    p.depth += 1
+    let start = here(p).start
+    let left = parse_table(mut p)?
+    while true {
+        let (op, right): (JoinOp, TableId) = match kind(p) {
+            .Keyword(.Cross) => {
+                advance(mut p)
+                expect(mut p, .Keyword(.Join), "JOIN after CROSS")?
+                (.Cross, parse_table(mut p)?)
+            }
+            .Keyword(.Natural) => {
+                advance(mut p)
+                let join = parse_join_words(mut p)?
+                (.Natural(join), parse_table(mut p)?)
+            }
+            .Keyword(.Join | .Inner | .Left | .Right | .Full) => {
+                let join = parse_join_words(mut p)?
+                let right = parse_joined_table(mut p)?
+                (parse_join_condition(mut p, join)?, right)
+            }
+            _ => break
+        }
+        left = push_table(mut p, start, .Join { op, left, right }, .None)
+    }
+    p.depth -= 1
+    left
+}
+
+priv fn parse_join_words(mut p: Parser) -> JoinKind fails { SyntaxError } {
+    let join: JoinKind = match kind(p) {
+        .Keyword(.Left) => .Left,
+        .Keyword(.Right) => .Right,
+        .Keyword(.Full) => .Full,
+        _ => .Inner,
+    }
+    if join != .Inner {
+        advance(mut p)
+        let _ = eat_keyword(mut p, .Outer)
+    } else {
+        let _ = eat_keyword(mut p, .Inner)
+    }
+    expect(mut p, .Keyword(.Join), "JOIN")?
+    join
+}
+
+priv fn parse_join_condition(mut p: Parser, join: JoinKind) -> JoinOp fails { SyntaxError } {
+    if eat_keyword(mut p, .On) {
+        return .On { kind: join, condition: parse_expr(mut p, 0, .Anywhere)? }
+    }
+    if !eat_keyword(mut p, .Using) {
+        let e = unexpected(p, "ON or USING after the joined table")
+        e.message.push("; add a condition, or write CROSS JOIN to pair every row")
+        fail e
+    }
+    expect(mut p, .LeftParen, "`(` and a list of columns after USING")?
+    let columns = parse_name_list(mut p, "a column name in USING")?
+    let alias: Option<Name> = .None
+    if eat_keyword(mut p, .As) {
+        alias = .Some(expect_name(mut p, "an alias for the USING columns")?)
+    }
+    .Using { kind: join, columns, alias }
+}
+
+priv fn parse_table(mut p: Parser) -> TableId fails { SyntaxError } {
+    let start = here(p).start
+    match kind(p) {
+        .LeftParen => return parse_parenthesized_join(mut p)?,
+        .Keyword(.Lateral) => fail unsupported(p, "LATERAL is not supported yet; name a table"),
+        .Keyword(.Only) => fail unsupported(p, "ONLY is not supported, because Plasma tables have no inheritance; remove it"),
+        _ => {}
+    }
+    let first = expect_name(mut p, "a table name")?
+    let name = parse_dotted(mut p, move first)?
+    if kind(p) == .LeftParen {
+        fail unsupported(p, "table functions are not supported yet; name a table")
+    }
+    let alias = parse_table_alias(mut p)?
+    if kind(p) == .Keyword(.Tablesample) {
+        fail unsupported(p, "TABLESAMPLE is not supported yet; remove it")
+    }
+    push_table(mut p, start, .Named(name), move alias)
+}
+
+priv fn parse_parenthesized_join(mut p: Parser) -> TableId fails { SyntaxError } {
+    let open = here(p)
+    refuse_subquery(p)?
+    advance(mut p)
+    let inner = parse_joined_table(mut p)?
+    if kind(p) == .Comma {
+        fail SyntaxError { message: "tables in parentheses must be joined; write CROSS JOIN instead of the comma", span: here(p) }
+    }
+    expect(mut p, .RightParen, "a join or `)`")?
+    if p.tables[inner.index].alias.is_some() || !(p.tables[inner.index].kind is .Join { .. }) {
+        fail SyntaxError { message: "parentheses in FROM must hold a join, not a single table or a join with an alias; remove them", span: open }
+    }
+    let alias = parse_table_alias(mut p)?
+    if alias.is_some() {
+        p.tables[inner.index].alias = move alias
+        p.tables[inner.index].span = since(p, open.start)
+    }
+    inner
+}
+
+priv fn parse_table_alias(mut p: Parser) -> Option<TableAlias> fails { SyntaxError } {
+    let start = here(p).start
+    if !eat_keyword(mut p, .As) && !takes_name(kind(p)) {
+        return .None
+    }
+    let name = expect_name(mut p, "a table alias")?
+    let columns: Vec<Name> = []
+    if eat(mut p, .LeftParen) {
+        columns = parse_name_list(mut p, "a column alias")?
+    }
+    .Some(TableAlias { name, columns, span: since(p, start) })
+}
+
+priv fn parse_name_list(mut p: Parser, what: str) -> Vec<Name> fails { SyntaxError } {
+    let names: Vec<Name> = [expect_name(mut p, what)?]
+    while eat(mut p, .Comma) {
+        names.push(expect_name(mut p, what)?)
+    }
+    expect(mut p, .RightParen, "`,` or `)` in the list of names")?
+    names
+}
