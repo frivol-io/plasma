@@ -1,0 +1,208 @@
+namespace plasma.types
+
+priv fn result_name(op: ArithmeticOp, a: SqlType, b: SqlType) -> str {
+    let t = arithmetic_type(op, a, b) catch { TypeError { .. } => return "-" }
+    t.result.name()
+}
+
+priv fn arithmetic_error(op: ArithmeticOp, a: SqlType, b: SqlType) -> str {
+    let message = try {
+        arithmetic_type(op, a, b)?
+        "no error"
+    } catch {
+        TypeError { message } => message,
+    }
+    message
+}
+
+priv fn all_ops() -> Vec<ArithmeticOp> {
+    [.Add, .Sub, .Mul, .Div, .Rem]
+}
+
+test "integer and float operators over every pair" {
+    let types = sample_types()?
+    let digits: Vec<u64> = [3, 5, 10, 19, 3, 5, 10, 20]
+    for op in all_ops() {
+        for i in 2..12 {
+            for j in 2..12 {
+                let common = supertype_name(types[i], types[j])
+                let want = if i >= 10 || j >= 10 {
+                    if i == 10 && j == 10 { "real" } else { "double precision" }
+                } else if common.starts_with("decimal") {
+                    match op {
+                        .Add | .Sub => "decimal(21, 0)",
+                        .Mul => "decimal(${std.num.min(digits[i - 2] + digits[j - 2], 38)}, 0)",
+                        .Div => "-",
+                        .Rem => "decimal(${std.num.min(digits[i - 2], digits[j - 2])}, 0)",
+                    }
+                } else {
+                    common
+                }
+                std.test.assert_eq("${types[i].name()} ${op.symbol()} ${types[j].name()}", result_name(op, types[i], types[j]), want)
+            }
+        }
+    }
+}
+
+// d date, t time, s timestamp, z timestamptz, i interval, n integer, f double, - no operator; rows are
+// the left operand. The pairs follow https://www.postgresql.org/docs/current/functions-datetime.html
+// plus the implicit casts between these types.
+test "date and time operators over every pair" {
+    let samples = sample_types()?
+    let picked: Vec<u64> = [15, 16, 17, 18, 19, 4, 11, 0]
+    let codes = "dtszinf"
+    let grids: Vec<[str; 8]> = [
+        ["-s--sd--", "s-szt--t", "-s--s--s", "-z--z--z", "stszi--i", "d----nfn", "-----fff", "-tszinf-"],
+        ["nsiisd-n", "-i--t--i", "isiis--i", "iziiz--i", "-i--i--i", "-----nfn", "-----fff", "niiiinf-"],
+        ["--------", "--------", "--------", "--------", "-----iii", "----infn", "----ifff", "----inf-"],
+        ["--------", "--------", "--------", "--------", "-----iii", "-----nfn", "-----fff", "-----nf-"],
+        ["--------", "--------", "--------", "--------", "--------", "-----nfn", "-----fff", "-----nf-"],
+    ]
+    let ops = all_ops()
+    for k in 0..ops.len() {
+        for i in 0..8 {
+            for j in 0..8 {
+                let a = samples[picked[i]].clone()
+                let b = samples[picked[j]].clone()
+                let code = grids[k][i][j..j + 1]
+                let want = if code == "-" { "-" } else { samples[picked[codes.find(code)?]].name() }
+                std.test.assert_eq("${a.name()} ${ops[k].symbol()} ${b.name()}", result_name(ops[k], a, b), want)
+            }
+        }
+    }
+}
+
+test "boolean, text and bytea have no arithmetic" {
+    let types = sample_types()?
+    let without: Vec<SqlType> = [.Boolean, .Text, .Bytea]
+    for op in all_ops() {
+        for a in without {
+            for b in types {
+                assert result_name(op, a, b) == "-"
+                assert result_name(op, b, a) == "-"
+            }
+        }
+    }
+}
+
+test "operands reach the types the operator asks for implicitly" {
+    let types = wide_types()?
+    for op in all_ops() {
+        for a in types {
+            for b in types {
+                if result_name(op, a, b) != "-" {
+                    let t = arithmetic_type(op, a, b)?
+                    assert cast_context(a, t.left) == .Some(.Implicit)
+                    assert cast_context(b, t.right) == .Some(.Implicit)
+                }
+            }
+        }
+    }
+}
+
+test "operands are cast before the operator runs" {
+    let ts = SqlType.Timestamp { unit: .Microsecond, timezone: .None }
+    let interval = SqlType.Interval { unit: .Microsecond }
+    assert arithmetic_type(.Add, .Date, .SmallInt)? == ArithmeticType { left: .Date, right: .Integer, result: .Date }
+    assert arithmetic_type(.Add, .Date, .Time { unit: .Microsecond })? == ArithmeticType { left: ts.clone(), right: interval.clone(), result: ts.clone() }
+    assert arithmetic_type(.Sub, ts, .Date)? == ArithmeticType { left: ts.clone(), right: ts.clone(), result: interval.clone() }
+    assert arithmetic_type(.Mul, .Integer, interval)? == ArithmeticType { left: .Double, right: interval.clone(), result: interval.clone() }
+    assert arithmetic_type(.Add, .Integer, SqlType.decimal(5, 2)?)? == ArithmeticType { left: SqlType.decimal(10, 0)?, right: SqlType.decimal(5, 2)?, result: SqlType.decimal(13, 2)? }
+    assert arithmetic_type(.Add, ts, .Unknown)?.right == interval
+}
+
+test "the finer unit wins" {
+    let seconds = SqlType.Timestamp { unit: .Second, timezone: .Some("Asia/Tokyo") }
+    let t = arithmetic_type(.Add, seconds, .Interval { unit: .Nanosecond })?
+    assert t.result == .Timestamp { unit: .Nanosecond, timezone: .Some("Asia/Tokyo") }
+    assert t.left == t.result
+    assert arithmetic_type(.Mul, .Interval { unit: .Second }, .Double)?.result == .Interval { unit: .Microsecond }
+}
+
+test "decimal precision and scale" {
+    let cases: Vec<(ArithmeticOp, (u64, u64), (u64, u64), str)> = [
+        (.Add, (10, 2), (10, 2), "decimal(11, 2)"),
+        (.Add, (10, 2), (5, 4), "decimal(13, 4)"),
+        (.Sub, (3, 0), (4, 4), "decimal(8, 4)"),
+        (.Mul, (10, 2), (5, 3), "decimal(15, 5)"),
+        (.Rem, (10, 2), (5, 3), "decimal(5, 3)"),
+        (.Rem, (2, 2), (5, 0), "decimal(2, 2)"),
+        (.Div, (10, 2), (5, 3), "decimal(27, 16)"),
+        (.Div, (1, 0), (1, 0), "decimal(17, 16)"),
+        (.Div, (20, 18), (5, 0), "decimal(20, 18)"),
+        (.Add, (38, 0), (38, 0), "decimal(38, 0)"),
+        (.Add, (38, 10), (38, 10), "decimal(38, 10)"),
+        (.Sub, (38, 0), (38, 38), "decimal(38, 38)"),
+        (.Mul, (38, 10), (38, 10), "decimal(38, 20)"),
+        (.Mul, (38, 19), (38, 19), "decimal(38, 38)"),
+        (.Mul, (38, 20), (38, 19), "-"),
+        (.Rem, (38, 0), (38, 38), "decimal(38, 38)"),
+        (.Div, (28, 0), (5, 0), "decimal(38, 10)"),
+        (.Div, (38, 0), (38, 0), "decimal(38, 6)"),
+        (.Div, (38, 10), (38, 10), "decimal(38, 10)"),
+        (.Div, (38, 0), (38, 38), "decimal(38, 38)"),
+    ]
+    for c in cases {
+        let a = SqlType.decimal(c.1.0, c.1.1)?
+        let b = SqlType.decimal(c.2.0, c.2.1)?
+        std.test.assert_eq("${a.name()} ${c.0.symbol()} ${b.name()}", result_name(c.0, a, b), c.3.clone())
+    }
+}
+
+test "every decimal pair gives a valid type or an error" {
+    for op in all_ops() {
+        for p in 1..=38 {
+            for q in 1..=38 {
+                let scales: Vec<(u64, u64)> = [(0, 0), (p, q), (p, 0), (0, q), (p / 2, q / 3)]
+                for s in scales {
+                    let a = DecimalType.new(p, s.0)?
+                    let b = DecimalType.new(q, s.1)?
+                    let r = decimal_result(op, a, b) catch {
+                        TypeError { .. } => {
+                            assert op == .Mul && s.0 + s.1 > 38
+                            continue
+                        },
+                    }
+                    assert DecimalType.new(r.precision(), r.scale())? == r
+                    if op == .Mul {
+                        assert r.scale() == s.0 + s.1
+                    } else {
+                        assert r.scale() >= std.num.max(s.0, s.1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "ubigint with signed integers" {
+    assert result_name(.Add, .UBigInt, .BigInt) == "decimal(21, 0)"
+    assert result_name(.Mul, .UBigInt, .BigInt) == "decimal(38, 0)"
+    assert result_name(.Rem, .UBigInt, .Integer) == "decimal(10, 0)"
+    assert result_name(.Div, .UBigInt, .UInteger) == "ubigint"
+    let message = arithmetic_error(.Div, .UBigInt, .Integer)
+    assert message.contains("ubigint / integer")
+    assert message.contains("CAST(... AS bigint)")
+}
+
+test "negation" {
+    let types = sample_types()?
+    let want = [
+        "-", "-", "tinyint", "smallint", "integer", "bigint", "smallint", "integer", "bigint", "decimal(20, 0)", "real",
+        "double precision", "decimal(10, 2)", "-", "-", "-", "-", "-", "-", "interval day to second(6)",
+    ]
+    for i in 0..types.len() {
+        let got = try { negation_type(types[i])?.name() } catch { TypeError { .. } => "-" }
+        std.test.assert_eq("- ${types[i].name()}", got, want[i].clone())
+    }
+}
+
+test "arithmetic errors name both types and suggest a cast" {
+    assert arithmetic_error(.Add, .Text, .Integer) == "operator does not exist: text + integer; add an explicit cast, for example CAST(<text value> AS integer)"
+    assert arithmetic_error(.Add, .Date, .BigInt).contains("date + bigint; add an explicit cast, for example CAST(<bigint value> AS integer)")
+    assert arithmetic_error(.Add, .Unknown, .Unknown).contains("unknown + unknown; cast the operands")
+    assert arithmetic_error(.Add, .Date, .Unknown).contains("date + unknown; cast the operands")
+    assert arithmetic_error(.Add, .Time { unit: .Microsecond }, .Time { unit: .Microsecond }).contains("AS interval day to second(6))")
+    assert arithmetic_error(.Mul, SqlType.decimal(38, 30)?, SqlType.decimal(20, 10)?).contains("needs 40 digits after the decimal point")
+    assert arithmetic_error(.Mul, SqlType.decimal(38, 30)?, SqlType.decimal(20, 10)?).contains("decimal(38, 8)")
+}
