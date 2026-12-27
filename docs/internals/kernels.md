@@ -104,6 +104,9 @@ treats as equal hash the same:
 - every null hashes to `NULL_HASH`, so nulls group together;
 - a dictionary hashes like its decoded values.
 
+Decimals hash their digits without the scale. `1.5` and `1.50` hash the same only after a cast to one
+type, which the planner adds to comparisons and join keys.
+
 ## Casts
 
 `cast(array, type)` converts an `Array` to another type and raises `CastError` when a value doesn't
@@ -124,13 +127,14 @@ per row, adding new keys as it meets them. Keys follow SQL grouping: nulls form 
 matches `NaN`, and `0.0` matches `-0.0`.
 
 Each row's key is encoded into bytes: a validity byte, then 8 canonical bytes for numbers, booleans
-and dates, or a length and the bytes for strings. The table hashes and compares these encodings in
+and dates, 16 for decimals, or a length and the bytes for strings. All batches must have the type the
+table was made for, so decimal keys always share one scale. The table hashes and compares these encodings in
 an open-addressing table that doubles when it is half full. A warm table reuses its buffers, so
 inserting a batch doesn't allocate. `keys()` decodes the groups back into columns of the original
 types. `merge(other, ids)` adds another table's groups, so each worker of the morsel scheduler can
 build its own table and the results are merged at the end. `merge_partition(other, p, partitions, ids)`
 adds only the groups whose hash falls in partition `p` and gives the rest the id `NOT_IN_PARTITION`.
-Partitions use the high 32 bits of the hash, and the table's slots use the low bits. Decimal128 keys aren't supported yet.
+Partitions use the high 32 bits of the hash, and the table's slots use the low bits.
 
 ## Hash join
 
