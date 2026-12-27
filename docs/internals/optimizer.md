@@ -133,9 +133,9 @@ without the others:
 - `Join`, `Sort` and `Union` hold or combine whole rows. If a node below one returns a column that only its own
   condition needed, a `Project` drops it first.
 
-The executor takes the number of rows from the columns. So only a `Scan` can end up without any, and only if
-nothing but filters and limits lies between it and a `Project` or `Aggregate`. Elsewhere one column stays,
-even if nobody uses it.
+Any node except an `Aggregate` can end up without columns, for example below `count(*)`. Its rows still count,
+because a [batch](columnar.md) knows its number of rows. An `Aggregate` without groups always returns one row,
+so it keeps one aggregate even if nobody uses it: a plan cannot have an `Aggregate` with nothing to compute.
 
 ## Order
 

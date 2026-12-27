@@ -1,0 +1,117 @@
+namespace plasma.exec.operators
+
+priv fn rows_counted(move p: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    plasma.plan.Plan.aggregate(move p, [], [agg_call("count", [], false)?])?
+}
+
+priv fn small_v(p: plasma.plan.Plan, column: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    bin(.Comparison(.Lt), col(p, column)?, big(3)?)?
+}
+
+// `t` has 10000 rows. In the 9090 where `v` is not null, `v` is `k % 7`, and 3897 of them are below 3.
+test "counting rows gives the same number after columns are removed" {
+    let t = driver_scan("t")?
+    let small = plasma.plan.Plan.filter(t.clone(), small_v(t, 1)?)?
+    let pairs = plasma.plan.Plan.join(t.clone(), small.clone(), .Inner, .Some(bin(.Comparison(.Eq), col(t, 0)?, plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: 3, name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: false }))?))?
+    let either = plasma.plan.Plan.union([t.clone(), small.clone(), t.clone()])?
+    let ordered = plasma.plan.Plan.sort(t.clone(), [plasma.plan.SortKey { expr: col(t, 1)?, descending: false, nulls_first: false }])?
+    let constants = plasma.plan.Plan.values([[big(1)?, big(2)?], [big(3)?, big(4)?], [big(5)?, big(6)?]])?
+    let total = plasma.plan.Plan.aggregate(t.clone(), [], [agg_call("sum", [col(t, 0)?], false)?])?
+    let grouped = plasma.plan.Plan.aggregate(t.clone(), [col(t, 2)?], [agg_call("sum", [col(t, 0)?], false)?])?
+    let cases: Vec<(plasma.plan.Plan, str)> = [
+        (t.clone(), "10000"),
+        (small.clone(), "3897"),
+        (move pairs, "3897"),
+        (move either, "23897"),
+        (plasma.plan.Plan.union([plasma.plan.Plan.project(plasma.plan.Plan.limit(move small, .Some(5), 3)?, [col(t, 1)?, col(t, 0)?])?, constants.clone()])?, "8"),
+        (plasma.plan.Plan.limit(move ordered, .Some(9), 9995)?, "5"),
+        (plasma.plan.Plan.project(t.clone(), [big(1)?])?, "10000"),
+        (plasma.plan.Plan.limit(move constants, .Some(2), 0)?, "2"),
+        (move total, "1"),
+        (move grouped, "5"),
+        (driver_scan("empty")?, "0"),
+    ]
+    let tables = driver_tables()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for (input, want) in cases {
+            let p = rows_counted(input.clone())?
+            let less = plasma.optimizer.optimize(p.clone(), plasma.optimizer.default_rules(), false)?.plan.clone()
+            for workers in [1u64, 4] {
+                expect("${p.outline(9)} on $workers workers", run_plan(p, tables, workers, 1000), want)
+                expect("${less.outline(9)} on $workers workers", run_plan(less, tables, workers, 1000), want)
+            }
+        }
+    }
+}
+
+priv fn no_fields() -> plasma.plan.Schema {
+    plasma.plan.Schema { fields: [] }
+}
+
+// A count over a hash join, with neither side reading a column and `left` and `right` in place of its keys. The planner only
+// accepts keys that use columns, so no plan leads here yet.
+priv fn join_without_columns(kind: plasma.plan.JoinKind, left: plasma.plan.BoundExpr, right: plasma.plan.BoundExpr) -> PhysicalPlan fails { Error, plasma.types.TypeError } {
+    let a = plasma.plan.Plan.scan("three", driver_scan("t")?.schema().fields.clone(), [0])?
+    let b = plasma.plan.Plan.scan("two", driver_scan("t")?.schema().fields.clone(), [0])?
+    let same = bin(.Comparison(.Eq), col(a, 0)?, plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: 1, name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: false }))?
+    let out = plan_pipelines(rows_counted(plasma.plan.Plan.join(move a, move b, kind, .Some(move same))?)?)?
+    let (built, probing) = if kind == .Right { (left.clone(), right.clone()) } else { (right.clone(), left.clone()) }
+    for i in 0..out.pipelines.len() - 1 {
+        out.pipelines[i].input = no_fields()
+        if out.pipelines[i].source is .Scan { source, table, .. } { out.pipelines[i].source = .Scan { source: source.clone(), table: table.clone(), columns: [] } }
+        if out.pipelines[i].sink is .HashTable { .. } { out.pipelines[i].sink = .HashTable { keys: [JoinKey { expr: built.clone(), nulls_equal: false }] } }
+        for o in 0..out.pipelines[i].operators.len() {
+            if out.pipelines[i].operators[o] is .HashProbe(probe) {
+                out.pipelines[i].operators[o] = .HashProbe(Probe { build: probe.build, kind, keys: [JoinKey { expr: probing.clone(), nulls_equal: false }], leftover: .None, output: no_fields() })
+            }
+        }
+    }
+    out
+}
+
+test "joins of inputs without columns count their rows" {
+    let tables = Tables.new()
+    tables.add("three", [plasma.kernels.take_batch(driver_table()?[0], [0, 1, 2])?])
+    tables.add("two", [plasma.kernels.take_batch(driver_table()?[0], [0, 1])?])
+    let cases: Vec<(plasma.plan.JoinKind, str, str)> = [(.Inner, "6", "0"), (.Left, "6", "3"), (.Right, "6", "2"), (.Full, "6", "5"), (.Semi, "3", "0"), (.Anti, "0", "3")]
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for (kind, all, none) in cases {
+            for (key, want) in [(big(1)?, all.clone()), (big(2)?, none.clone())] {
+                let p = join_without_columns(kind, big(1)?, key)?
+                for workers in [1u64, 4] {
+                    let batches = execute(p, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 1 })?
+                    expect("${kind.name()} on $workers workers", driver_text(batches.view_of()), want)
+                }
+            }
+        }
+    }
+}
+
+test "joins without a condition count their rows" {
+    let fields = driver_scan("t")?.schema().fields.clone()
+    let tables = Tables.new()
+    tables.add("three", [plasma.kernels.take_batch(driver_table()?[0], [0, 1, 2])?])
+    tables.add("two", [plasma.kernels.take_batch(driver_table()?[0], [0, 1])?])
+    tables.add("none", [])
+    // The rows of three x two, three x none and none x two.
+    let cases: Vec<(plasma.plan.JoinKind, str, str, str)> = [(.Inner, "6", "0", "0"), (.Left, "6", "3", "0"), (.Right, "6", "0", "2"), (.Full, "6", "3", "2"), (.Semi, "3", "0", "0"), (.Anti, "0", "3", "0")]
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for (kind, both, no_right, no_left) in cases {
+            for (left, right, want) in [("three", "two", both.clone()), ("three", "none", no_right.clone()), ("none", "two", no_left.clone())] {
+                let a = plasma.plan.Plan.scan(left, fields.clone(), [0, 1])?
+                let b = plasma.plan.Plan.scan(right, fields.clone(), [0])?
+                let p = rows_counted(plasma.plan.Plan.join(move a, move b, kind, .None)?)?
+                let less = plasma.optimizer.optimize(p.clone(), plasma.optimizer.default_rules(), false)?.plan.clone()
+                assert !less.outline(9).contains("(k")
+                let ones = plasma.plan.Plan.project(less.inputs()[0].clone(), [big(1)?])?
+                for workers in [1u64, 4] {
+                    for morsel_rows in [1u64, 4, 1000] {
+                        expect("$left ${kind.name()} $right on $workers workers", run_plan(p, tables, workers, morsel_rows), want)
+                        expect("$left ${kind.name()} $right as ones on $workers workers", "${run_plan(ones, tables, workers, morsel_rows).split("1").len() - 1}", want)
+                        expect("$left ${kind.name()} $right without columns on $workers workers", run_plan(less, tables, workers, morsel_rows), want)
+                    }
+                }
+            }
+        }
+    }
+}
