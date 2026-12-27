@@ -1,0 +1,157 @@
+namespace plasma.kernels
+
+priv fn nested_longs(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .I64(b.finish(.Int64)?)
+}
+
+priv fn nested_bits(values: [bool]) -> plasma.columnar.Bitmap {
+    let b = plasma.columnar.BitmapBuilder.with_capacity(values.len())
+    for v in values {
+        b.push(v)
+    }
+    b.finish()
+}
+
+priv fn list_of(move values: plasma.columnar.Array, offsets: [i32], valid: Option<[bool]>) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let offs = Vec.with_capacity<i32>(offsets.len())
+    for o in offsets {
+        offs.push(o)
+    }
+    let validity: Option<plasma.columnar.Bitmap> = if valid is .Some(v) { .Some(nested_bits(v)) } else { .None }
+    let t = plasma.columnar.DataType.list(values.data_type())
+    .List(plasma.columnar.ListArray.new(move t, plasma.columnar.Buffer.from_vec(move offs), move values, move validity)?)
+}
+
+priv fn lists_text(a: plasma.columnar.Array) -> str {
+    let out = ""
+    for i in 0..a.len() {
+        if i > 0 { out.push(" ") }
+        out.push(cell_text(a, i))
+    }
+    out
+}
+
+priv fn cell_text(a: plasma.columnar.Array, i: u64) -> str {
+    if !a.is_valid(i) {
+        return "null"
+    }
+    match a {
+        .I64(x) => "${x.values()[i]}",
+        .List(x) => {
+            let (start, end) = x.value_range(i)
+            let out = "["
+            for j in start..end {
+                if j > start { out.push(",") }
+                out.push(cell_text(x.values(), j))
+            }
+            out.push("]")
+            out
+        },
+        .Struct(x) => {
+            let out = "{"
+            for c in 0..x.child_count() {
+                if c > 0 { out.push(",") }
+                out.push(cell_text(x.child(c), i))
+            }
+            out.push("}")
+            out
+        },
+        .FixedSizeList(x) => {
+            let out = "["
+            for j in 0..x.size() {
+                if j > 0 { out.push(",") }
+                out.push(cell_text(x.values(), i * x.size() + j))
+            }
+            out.push("]")
+            out
+        },
+        _ => "?",
+    }
+}
+
+test "take and slice keep list values, empty lists and nulls" {
+    let out = try {
+        let lists = list_of(nested_longs([.Some(1), .Some(2), .None, .Some(4), .Some(5)])?, [0, 2, 2, 3, 5], .Some([true, true, false, true]))?
+        let rows: Vec<u32> = [3, 2, 1, 0, 0]
+        let taken = take(lists, rows.view_of())?
+        let sliced = slice(lists, 1, 3)?
+        "${lists_text(taken)} | ${lists_text(sliced)}"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "[4,5] null [] [1,2] [1,2] | [] null [4,5]"
+}
+
+test "take works on lists nested three deep" {
+    let out = try {
+        let inner = list_of(nested_longs([.Some(1), .Some(2), .Some(3)])?, [0, 1, 3], .None)?
+        let middle = list_of(move inner, [0, 2, 2], .None)?
+        let outer = list_of(move middle, [0, 1, 2], .Some([true, true]))?
+        let rows: Vec<u32> = [1, 0]
+        lists_text(take(outer, rows.view_of())?)
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "[[]] [[[1],[2,3]]]"
+}
+
+test "filter on structs keeps child rows aligned" {
+    let out = try {
+        let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "a", data_type: .Int64 }, plasma.columnar.Field { name: "b", data_type: plasma.columnar.DataType.list(.Int64) }]
+        let children: Vec<plasma.columnar.Array> = [nested_longs([.Some(1), .Some(2), .None])?, list_of(nested_longs([.Some(7), .Some(8)])?, [0, 1, 1, 2], .None)?]
+        let s: plasma.columnar.Array = .Struct(plasma.columnar.StructArray.new(.Struct { fields }, 3, move children, .Some(nested_bits([true, false, true])))?)
+        let keep = plasma.columnar.BooleanBuilder.with_capacity(3)
+        keep.push(true)
+        keep.push(true)
+        keep.push(false)
+        let first_two = lists_text(filter(s, keep.finish().view())?)
+        let last = lists_text(slice(s, 2, 1)?)
+        "$first_two | $last"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "{1,[7]} null | {null,[8]}"
+}
+
+test "take on fixed-size lists and maps" {
+    let out = try {
+        let fixed: plasma.columnar.Array = .FixedSizeList(plasma.columnar.FixedSizeListArray.new(plasma.columnar.DataType.fixed_size_list(.Int64, 2), 3, nested_longs([.Some(1), .Some(2), .Some(3), .Some(4), .Some(5), .None])?, .None)?)
+        let rows: Vec<u32> = [2, 0]
+        let fixed_text = lists_text(take(fixed, rows.view_of())?)
+        let map_type = plasma.columnar.DataType.map(.Int64, .Int64)
+        let entry_type = match map_type {
+            .Map { field, .. } => field.view().data_type.clone(),
+            _ => plasma.columnar.DataType.Int64,
+        }
+        let entry_children: Vec<plasma.columnar.Array> = [nested_longs([.Some(1), .Some(2), .Some(3)])?, nested_longs([.Some(10), .Some(20), .None])?]
+        let entries: plasma.columnar.Array = .Struct(plasma.columnar.StructArray.new(move entry_type, 3, move entry_children, .None)?)
+        let offs: Vec<i32> = [0, 2, 3]
+        let m: plasma.columnar.Array = .Map(plasma.columnar.ListArray.new(map_type.clone(), plasma.columnar.Buffer.from_vec(move offs), move entries, .None)?)
+        let taken = take(m, rows.view_of()[1..2])?
+        let taken_ok = taken.data_type() == map_type && taken.len() == 1
+        "$fixed_text $taken_ok"
+    } catch { plasma.columnar.InvalidArray { message } => message }
+    assert out == "[5,null] [1,2] true"
+}
+
+test "nested types are named and refused where they are not supported yet" {
+    let t = plasma.columnar.DataType.map(.Utf8, plasma.columnar.DataType.list(.Int64))
+    assert type_label(t) == "Map(Utf8, List(Int64))"
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "x", data_type: .Float64 }]
+    assert type_label(.Struct { fields }) == "Struct(x Float64)"
+    let message = try {
+        let lists = list_of(nested_longs([.Some(1)])?, [0, 1], .None)?
+        let keys: Vec<plasma.columnar.Array> = [move lists]
+        let orders: Vec<SortKey> = [SortKey.asc()]
+        sort_indices(keys.view_of(), orders.view_of())?
+        ""
+    } catch {
+        plasma.columnar.InvalidArray { message } => message,
+        SortError { message } => message,
+    }
+    assert message == "cannot sort by nested column 0 (List(Int64)) yet"
+    let grouped = try {
+        let types: Vec<plasma.columnar.DataType> = [plasma.columnar.DataType.list(.Int64)]
+        GroupTable.new(move types)?
+        true
+    } catch { GroupError { .. } => false }
+    assert !grouped
+}
