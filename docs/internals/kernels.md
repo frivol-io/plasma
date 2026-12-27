@@ -123,7 +123,9 @@ and dates, or a length and the bytes for strings. The table hashes and compares 
 an open-addressing table that doubles when it is half full. A warm table reuses its buffers, so
 inserting a batch doesn't allocate. `keys()` decodes the groups back into columns of the original
 types. `merge(other, ids)` adds another table's groups, so each worker of the morsel scheduler can
-build its own table and the results are merged at the end. Decimal128 keys aren't supported yet.
+build its own table and the results are merged at the end. `merge_partition(other, p, partitions, ids)`
+adds only the groups whose hash falls in partition `p` and gives the rest the id `NOT_IN_PARTITION`.
+Partitions use the high 32 bits of the hash, and the table's slots use the low bits. Decimal128 keys aren't supported yet.
 
 ## Aggregate functions
 
@@ -145,6 +147,12 @@ Strings compare byte by byte. Two choices differ from PostgreSQL, which uses exa
 results: integer `AVG` is a `Float64`, and `SUM` of `Int64` raises on overflow.
 `COUNT(DISTINCT)` keeps a `GroupTable` of (group, value) pairs.
 
+`merge(other, ids, group_count)` folds another worker's accumulator into this one, using the ids
+from `GroupTable.merge` or `merge_partition`, and skips groups that are `NOT_IN_PARTITION`. Counts
+and sums add, minimums and maximums compare, and `COUNT(DISTINCT)` inserts the other worker's
+(group, value) pairs, so a value counted by two workers counts once. Float sums can differ in the
+last bits between 1 and N workers, because the additions happen in a different order.
+
 `SUM`, `MIN` and `MAX` of an `Int64` column without nulls into a single group (an aggregate
 without `GROUP BY`) skip the per-row work. `SUM` adds the high and low 32 bits of each value in two
 separate totals, which cannot overflow for fewer than 2^31 rows and which the compiler vectorizes,
@@ -157,6 +165,12 @@ reorders any column. Each `SortKey` sets the direction and where nulls go. `Sort
 nulls last and `SortKey.desc()` puts them first, as PostgreSQL does by default. Equal rows keep
 their input order. `top_n(keys, orders, limit)` returns the first `limit` rows of that order
 using a heap, without sorting everything, for `ORDER BY ... LIMIT`.
+
+`sort_run` and `top_n_run` return a `SortedRun`: the row order plus the encoded keys. Workers sort
+each morsel into a run, and `merge_runs(runs, limit)` merges them with a heap of run
+heads into `RunRow { run, row }` pairs. On equal keys the earlier run comes first, so merging runs
+of consecutive morsels in order gives exactly the order of one stable sort over all the rows.
+Runs must have the same key types and orders.
 
 Each row's keys are encoded into bytes that compare in the right order with a plain byte
 comparison: a null marker, then big-endian integers with the sign bit flipped, floats mapped so
