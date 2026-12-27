@@ -62,7 +62,8 @@ of `a`.
 Parentheses must hold a join: `FROM (a)` is an error, and so is `FROM (a, b)`.
 
 Joins can nest 250 levels deep, counting parentheses and joins that still wait for their condition. A
-chain that groups from the left can be any length.
+chain that groups from the left can be any length. The tables of one `FROM` can have 200,000 columns
+together, and `USING` or `NATURAL FULL JOIN` can merge one column of at most 100 tables.
 
 ## Not supported yet
 
