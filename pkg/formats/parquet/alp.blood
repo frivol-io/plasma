@@ -1,0 +1,96 @@
+namespace plasma.formats.parquet
+
+priv const F64_POWERS: [f64; 19] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18]
+priv const F64_INVERSES: [f64; 19] = [1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17, 1e-18]
+priv const F32_POWERS: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10]
+priv const F32_INVERSES: [f32; 11] = [1e0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10]
+
+priv const ALP_HEADER: u64 = 7
+
+priv fn alp_cut() -> Error {
+    malformed("the ALP data is cut off")
+}
+
+/// Turns ALP floats of `width` bytes into PLAIN ones, following
+/// https://github.com/apache/parquet-format/blob/master/AlpEncoding.md.
+priv fn alp_floats(src: [u8], width: u64, max_values: u64, mut memory: Memory, mut out: Vec<u8>) fails { Error } {
+    if src.len() < ALP_HEADER { fail alp_cut() }
+    if src[0] != 0 || src[1] != 0 {
+        fail unsupported("the page uses ALP mode ${src[0]} with integer encoding ${src[1]}; Plasma knows only mode 0 with encoding 0")
+    }
+    let log = src[2].to_u64()
+    if log < 3 || log > 15 { fail malformed("the ALP vector size 2^$log is outside 2^3 to 2^15") }
+    let size: u64 = 1 << log
+    let total = std.bytes.load_u32_le(src, 3).to_u64()
+    if total > max_values {
+        fail malformed("the ALP data holds $total values but the page has room for $max_values")
+    }
+    let body = src[ALP_HEADER..]
+    let vectors = (total + size - 1) / size
+    if 4 * vectors > body.len() { fail alp_cut() }
+    grow(mut memory, width * total)?
+    out.reserve(width * total)
+    for i in 0..vectors {
+        let offset = std.bytes.load_u32_le(body, 4 * i).to_u64()
+        if offset > body.len() { fail malformed("ALP vector $i starts past the end of the page") }
+        alp_vector(body[offset..], width, std.num.min(size, total - i * size), mut out)?
+    }
+}
+
+priv fn alp_vector(src: [u8], width: u64, n: u64, mut out: Vec<u8>) fails { Error } {
+    let header = 5 + width
+    if src.len() < header { fail alp_cut() }
+    let exponent = src[0].to_u64()
+    let factor = src[1].to_u64()
+    let exceptions = std.bytes.load_u16_le(src, 2).to_u64()
+    let bits = src[4 + width].to_u64()
+    let highest: u64 = if width == 4 { 10 } else { 18 }
+    if exponent > highest || factor > exponent || bits > 8 * width || exceptions > n {
+        fail malformed("an ALP vector of $n values has exponent $exponent, factor $factor, $bits bits per value and $exceptions exceptions")
+    }
+    let positions = header + (n * bits + 7) / 8
+    let values = positions + 2 * exceptions
+    if src.len() < values + width * exceptions { fail alp_cut() }
+    let start = out.len()
+    let packed = src[header..positions]
+    if width == 4 {
+        let up = F32_POWERS[factor]
+        let down = F32_INVERSES[exponent]
+        let base = std.bytes.load_u32_le(src, 4)
+        for i in 0..n {
+            let x = base.wrapping_add(load_bits(packed, i * bits, bits).to_u32()).to_i32()
+            out.push_u32_le((x.to_f32() * up * down).to_bits())
+        }
+    } else {
+        let up = F64_POWERS[factor]
+        let down = F64_INVERSES[exponent]
+        let base = std.bytes.load_u64_le(src, 4)
+        for i in 0..n {
+            let x = base.wrapping_add(load_wide(packed, i * bits, bits)).to_i64()
+            out.push_u64_le((x.to_f64() * up * down).to_bits())
+        }
+    }
+    for i in 0..exceptions {
+        let position = std.bytes.load_u16_le(src, positions + 2 * i).to_u64()
+        if position >= n { fail malformed("an ALP exception is at position $position of a vector with $n values") }
+        out.copy_from_slice(start + width * position, src, values + width * i, width)
+    }
+}
+
+/// Turns BYTE_STREAM_SPLIT values of `width` bytes into PLAIN ones.
+priv fn join_streams(src: [u8], width: u64, mut memory: Memory, mut out: Vec<u8>) fails { Error } {
+    if src.len() % width != 0 {
+        fail malformed("byte stream split data of ${src.len()} bytes is not a whole number of $width-byte values")
+    }
+    grow(mut memory, src.len())?
+    let n = src.len() / width
+    let start = out.len()
+    out.resize_u8(start + src.len(), 0)
+    let dst = out.slice_mut(start, start + src.len())
+    for k in 0..width {
+        let stream = src[k * n..(k + 1) * n]
+        for i in 0..n {
+            dst[i * width + k] = stream[i]
+        }
+    }
+}
