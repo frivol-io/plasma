@@ -1,7 +1,7 @@
 # SELECT
 
 :::{note}
-Status: Plasma parses the statements described here but cannot run them yet.
+Status: Plasma parses, checks and plans the statements described here but cannot run them yet.
 :::
 
 ```text
@@ -43,6 +43,48 @@ columns: `lineitem AS l (order_key, part_key)`.
 An item is an expression, `*`, or `*` with a table name, such as `l.*`. Name an expression with
 `AS label`. Any keyword can be a label after `AS`. `AS` can be left out, except before some keywords
 such as `YEAR`; the error message says when it is needed.
+
+The select list and `ORDER BY` can have 200,000 columns together, counting each column that `*` returns.
+
+A column without a label gets the name PostgreSQL gives it: the name of the column or function, the
+type of a cast, `case`, or `?column?`. A cast and a `CASE` take the name of the column or function inside
+them if there is one; for `CASE` that is the `ELSE` value. A quoted string or `NULL` without a type is
+returned as `text`.
+
+## GROUP BY and HAVING
+
+A query with `GROUP BY`, `HAVING` or an aggregate returns one row for each group. Without `GROUP BY` the
+whole input is one group, so there is exactly one row, also when the input is empty.
+
+An item of `GROUP BY` is one of these:
+
+- an expression over the columns of `FROM`
+- the position of a column in the select list, such as `1`
+- a label from the select list, alone. If `FROM` has a column with that name, the column is used.
+
+Outside aggregates, the select list, `HAVING` and `ORDER BY` can use only grouped expressions, on their own or
+inside bigger ones:
+
+```sql
+SELECT (x + 1) * 2 FROM t GROUP BY x + 1;  -- fine
+SELECT x FROM t GROUP BY x + 1;            -- error: x has more than one value in a group
+```
+
+Plasma tables have no primary keys, so grouping by a key does not make the other columns of that table
+available, as it does in PostgreSQL. Add them to `GROUP BY`.
+
+## ORDER BY
+
+An item is a position, a label or an expression. A label must stand alone and wins over a column of the same
+name, the opposite of `GROUP BY`. An expression need not be in the select list, except with
+`SELECT DISTINCT`.
+
+Nulls sort as if they were larger than every value: last for `ASC`, first for `DESC`. `NULLS FIRST` and
+`NULLS LAST` change that.
+
+## LIMIT and OFFSET
+
+Both take a whole number from 0, written out. `NULL` means no limit, or no offset.
 
 ## Operator precedence
 
@@ -108,6 +150,7 @@ and `CUBE`; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `CO
 - The select list cannot be empty.
 - `t.*` must be a whole item in the select list, without a label. PostgreSQL also accepts it inside
   an expression, such as `count(t.*)`.
+- `LIMIT` and `OFFSET` cannot be calculations, such as `LIMIT 5 + 5`, or fractions. PostgreSQL rounds them.
 - The size or precision of a type must be a whole number, not an expression.
 - The type of a constant such as `DATE '2024-01-31'` can have a size only if it is a built-in type, as
   in `NUMERIC(10, 2) '1.5'`.

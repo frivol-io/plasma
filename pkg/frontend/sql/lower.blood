@@ -1,0 +1,464 @@
+namespace plasma.sql
+
+/// The most columns that a select list and ORDER BY can have together.
+pub const MAX_SELECT_COLUMNS: u64 = 200000
+
+// A column merged by a chain of FULL JOINs is a long expression, and * repeats it in few characters.
+priv const MAX_SELECT_NODES: u64 = 2000000
+
+// Every join holds a description of all its columns, so a long chain of joins of wide tables would
+// otherwise use memory quadratic in its length.
+priv const MAX_JOINED_COLUMNS: u64 = 2000000
+
+/// A select item, or an ORDER BY expression that is not in the select list and is dropped after sorting.
+priv struct Output {
+    expr: plasma.plan.BoundExpr,
+    name: plasma.plan.ColumnName,
+    written: Option<ExprId>,
+    span: Span,
+}
+
+@derive(Copy)
+priv struct Label {
+    output: u64,
+    ambiguous: bool,
+}
+
+priv struct Outputs {
+    items: Vec<Output>,
+    exprs: plasma.plan.ExprSet,
+    first: Vec<u64>,
+    visible: u64,
+    nodes: u64,
+    by_name: std.BTreeMap<str, Label>,
+}
+
+/// Parses one SELECT statement, resolves its names in `catalog` and returns its logical plan.
+pub fn plan_query<C: plasma.plan.Catalog>(source: str, catalog: C) -> plasma.plan.Plan fails { SyntaxError, BindError } {
+    let ast = parse(source)?
+    lower(ast, catalog)?
+}
+
+/// The logical plan of a parsed SELECT statement.
+pub fn lower<C: plasma.plan.Catalog>(ast: Ast, catalog: C) -> plasma.plan.Plan fails { BindError } {
+    let query = ast.query
+    let select = query.select
+    let BoundFrom { tables, scope } = bind_from(ast, catalog)?
+    let plan = from_plan(ast, move tables)?
+    if select.filter is .Some(e) {
+        let condition = bind_labelled(ast, e, scope, .Where, true)?
+        plan = with_type_span(try plasma.plan.Plan.filter(move plan, move condition), ast.expr(e).span)?
+    }
+    let outputs = select_outputs(ast, scope)?
+    let groups: Vec<plasma.plan.BoundExpr> = []
+    let chosen = std.Set.new<u64>()
+    for e in select.group_by {
+        if group_expr(ast, e, scope, outputs, mut chosen)? is .Some(group) { groups.push(group) }
+    }
+    let having: Option<plasma.plan.BoundExpr> = .None
+    if select.having is .Some(e) { having = .Some(bind_labelled(ast, e, scope, .Having, true)?) }
+    let visible = outputs.visible
+    let keys: Vec<plasma.plan.SortKey> = []
+    let sorted = std.Set.new<u64>()
+    for item in query.order_by {
+        let at = sort_output(ast, item.expr, scope, mut outputs)?
+        if select.distinct && at >= visible {
+            fail BindError { message: "with SELECT DISTINCT, ORDER BY can only use what is in the select list; add this expression to the select list", span: item.span }
+        }
+        if sorted.contains(at) { continue }
+        sorted.insert(at)
+        let descending = item.direction == .Descending
+        let nulls_first = if item.nulls is .Some(order) { order == .First } else { descending }
+        keys.push(plasma.plan.SortKey { expr: position_of(outputs, at), descending, nulls_first })
+    }
+    let (count, offset) = limits(ast)?
+
+    let items = std.mem.take(mut outputs.items)
+    let grouped = !groups.is_empty() || having.is_some()
+    for item in items { grouped = grouped || has_aggregate(item.expr) }
+    if grouped {
+        plan = with_groups(ast, scope, move plan, groups, move having, mut items)?
+    }
+    let names = [i.name.clone() for i in items]
+    let exprs: Vec<plasma.plan.NamedExpr> = []
+    for item in move items {
+        let Output { expr, name, .. } = move item
+        exprs.push(plasma.plan.NamedExpr { expr, name })
+    }
+    let span = select.span
+    plan = with_type_span(try plasma.plan.Plan.from_parts(.Project { exprs: move exprs }, [move plan]), span)?
+    if select.distinct {
+        if visible == 0 { fail BindError { message: "SELECT DISTINCT needs at least one column, but these tables have none; select a value", span } }
+        plan = with_type_span(try plasma.plan.Plan.distinct(move plan), span)?
+    }
+    if !keys.is_empty() { plan = with_type_span(try plasma.plan.Plan.sort(move plan, move keys), span)? }
+    if count.is_some() || offset > 0 { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, offset), span)? }
+    if names.len() > visible { plan = with_type_span(try first_columns(move plan, names[0..visible]), span)? }
+    plan
+}
+
+priv fn from_plan(ast: Ast, move tables: Vec<BoundTable>) -> plasma.plan.Plan fails { BindError } {
+    let plans: Vec<Option<plasma.plan.Plan>> = []
+    let total: u64 = 0
+    for table in move tables {
+        let t = ast.tables[plans.len()]
+        let plan = match move table {
+            .Table { source, fields } => {
+                let columns = [i for i in 0..fields.len()]
+                with_type_span(try plasma.plan.Plan.scan(source, move fields, move columns), t.span)?
+            },
+            .Join { kind, condition } => {
+                let .Join { left, right, .. } = t.kind else { fail used_twice(t) }
+                let l = std.mem.take(mut plans[left.index]) ?? fail used_twice(t)
+                let r = std.mem.take(mut plans[right.index]) ?? fail used_twice(t)
+                joined_plan(move l, move r, kind, move condition, mut total, t.span)?
+            },
+        }
+        plans.push(.Some(move plan))
+    }
+    let all: Option<plasma.plan.Plan> = .None
+    for id in ast.query.select.from {
+        let t = ast.table(id)
+        let next = std.mem.take(mut plans[id.index]) ?? fail used_twice(t)
+        all = match move all {
+            .None => .Some(move next),
+            .Some(plan) => .Some(joined_plan(move plan, move next, .Inner, .None, mut total, t.span)?),
+        }
+    }
+    if move all is .Some(plan) { return plan }
+    let row: Vec<Vec<plasma.plan.BoundExpr>> = [[]]
+    with_type_span(try plasma.plan.Plan.values(move row), ast.query.select.span)?
+}
+
+priv fn joined_plan(move left: plasma.plan.Plan, move right: plasma.plan.Plan, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, mut total: u64, span: Span) -> plasma.plan.Plan fails { BindError } {
+    total += left.schema().len() + right.schema().len()
+    if total > MAX_JOINED_COLUMNS {
+        fail BindError { message: "the joins of this query have more than $MAX_JOINED_COLUMNS columns together, counting each column in every join it goes through; join fewer or narrower tables", span }
+    }
+    with_type_span(try plasma.plan.Plan.join(move left, move right, kind, move condition), span)?
+}
+
+priv fn select_outputs(ast: Ast, scope: plasma.plan.Scope) -> Outputs fails { BindError } {
+    let out = Outputs { items: [], exprs: plasma.plan.ExprSet.new(), first: [], visible: 0, nodes: 0, by_name: std.BTreeMap.new() }
+    for item in ast.query.select.items {
+        match item.kind {
+            .Wildcard { qualifier } => {
+                for column in move bind_wildcard(qualifier, scope, item.span)? {
+                    let plasma.plan.NamedExpr { expr, name } = move column
+                    let _ = add_output(mut out, Output { expr: typed(move expr, item.span)?, name, written: .None, span: item.span })?
+                }
+            },
+            .Expr { expr: id, alias } => {
+                let expr = typed(bind_expr(ast, id, scope, .Select)?, item.span)?
+                let name = output_name(ast, id, alias, expr)
+                let _ = add_output(mut out, Output { expr: move expr, name, written: .Some(id), span: ast.expr(id).span })?
+            },
+        }
+    }
+    out.visible = out.items.len()
+    for at in 0..out.visible {
+        let name = out.items[at].name.name.clone()
+        let known = out.by_name.get_cloned(name)
+        if known is .Some(label) {
+            if label.ambiguous || out.items[label.output].expr == out.items[at].expr { continue }
+            out.by_name.insert(move name, Label { output: label.output, ambiguous: true })
+        } else {
+            out.by_name.insert(move name, Label { output: at, ambiguous: false })
+        }
+    }
+    out
+}
+
+priv fn add_output(mut out: Outputs, move output: Output) -> u64 fails { BindError } {
+    let at = out.items.len()
+    if at >= MAX_SELECT_COLUMNS {
+        fail BindError { message: "the select list has more than $MAX_SELECT_COLUMNS columns; select fewer, and write * only once", span: output.span }
+    }
+    plasma.plan.walk(output.expr) { _ =>
+        out.nodes += 1
+        .Continue
+    }
+    if out.nodes > MAX_SELECT_NODES {
+        fail BindError { message: "the select list has more than $MAX_SELECT_NODES operators, values and column references; select fewer columns, and write * only once", span: output.span }
+    }
+    let known = out.exprs.len()
+    let id = out.exprs.add(output.expr)
+    if id == known { out.first.push(at) }
+    out.items.push(move output)
+    at
+}
+
+// A quoted string or NULL that nothing gave a type becomes text.
+priv fn typed(move e: plasma.plan.BoundExpr, span: Span) -> plasma.plan.BoundExpr fails { BindError } {
+    if !(e.data_type() is .Unknown) { return e }
+    with_type_span(try plasma.plan.BoundExpr.coerce(move e, .Text, .Implicit), span)?
+}
+
+priv fn position_of(outputs: Outputs, at: u64) -> plasma.plan.BoundExpr {
+    let e = outputs.items[at].expr
+    plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: at, name: outputs.items[at].name.clone(), data_type: e.data_type().to_owned(), nullable: e.nullable() })
+}
+
+// PostgreSQL looks up a name alone in GROUP BY as an input column first, and in ORDER BY as a label
+// first. Inside a bigger expression names are always input columns. A select item that is grouped by twice
+// is returned once.
+priv fn group_expr(ast: Ast, id: ExprId, scope: plasma.plan.Scope, outputs: Outputs, mut used: std.Set<u64>) -> Option<plasma.plan.BoundExpr> fails { BindError } {
+    let e = ast.expr(id)
+    let chosen = by_position(ast, id, .GroupBy, outputs)?
+    if chosen.is_none() && e.kind is .Column(name) && name.len() == 1 && !scope.has_column(name[0].text) {
+        chosen = by_label(name[0], .GroupBy, outputs)?
+    }
+    let .Some(at) = chosen else { return .Some(typed(bind_labelled(ast, id, scope, .GroupBy, false)?, e.span)?) }
+    if used.contains(at) { return .None }
+    used.insert(at)
+    let output = outputs.items[at]
+    if has_aggregate(output.expr) {
+        fail BindError { message: "aggregate functions are not allowed in GROUP BY, and this stands for one in the select list; ${aggregate_hint(.GroupBy)}", span: e.span }
+    }
+    .Some(output.expr.clone())
+}
+
+priv fn sort_output(ast: Ast, id: ExprId, scope: plasma.plan.Scope, mut outputs: Outputs) -> u64 fails { BindError } {
+    let e = ast.expr(id)
+    if by_position(ast, id, .OrderBy, outputs)? is .Some(at) { return at }
+    if e.kind is .Column(name) && name.len() == 1 {
+        if by_label(name[0], .OrderBy, outputs)? is .Some(at) { return at }
+    }
+    let expr = typed(bind_labelled(ast, id, scope, .OrderBy, false)?, e.span)?
+    if outputs.exprs.find(expr) is .Some(known) { return outputs.first[known] }
+    let name = output_name(ast, id, .None, expr)
+    let at = add_output(mut outputs, Output { expr: move expr, name, written: .Some(id), span: e.span })?
+    at
+}
+
+priv fn by_position(ast: Ast, id: ExprId, clause: Clause, outputs: Outputs) -> Option<u64> fails { BindError } {
+    let e = ast.expr(id)
+    let (constant, negative) = signed_constant(ast, id)
+    let columns = if outputs.visible == 1 { "1 column" } else { "${outputs.visible} columns" }
+    match constant.kind {
+        .Integer { digits, radix } => {
+            let position = whole_number(if radix == 10 { digits.clone() } else { decimal_digits(digits, radix) }) ?? 0
+            if position == 0 || position > outputs.visible || negative {
+                fail BindError { message: "this position in ${clause.name()} is not in the select list, which has $columns; count the columns from 1", span: e.span }
+            }
+            .Some(position - 1)
+        },
+        .Null | .Boolean(_) | .Decimal(_) | .String(_) | .BitString { .. } => {
+            fail BindError { message: "a constant in ${clause.name()} must be the position of a column in the select list, which has $columns; write a whole number from 1, or a column", span: e.span }
+        },
+        _ => .None,
+    }
+}
+
+// Minus signs before a number are part of the constant, as in PostgreSQL.
+priv fn signed_constant(ast: Ast, id: ExprId) -> (view Expr, bool) {
+    let constant: view Expr = ast.expr(id)
+    let negative = false
+    while constant.kind is .Unary { op: .Minus, operand } {
+        constant = ast.expr(operand)
+        negative = !negative
+    }
+    (constant, negative)
+}
+
+priv fn by_label(name: Name, clause: Clause, outputs: Outputs) -> Option<u64> fails { BindError } {
+    let .Some(label) = outputs.by_name.get_cloned(name.text) else { return .None }
+    if label.ambiguous {
+        fail BindError { message: "${clause.name()} ${plasma.plan.ColumnName.new(name.text).to_sql()} is ambiguous, because the select list has different columns with this name; use the position of one, or give them different labels", span: name.span }
+    }
+    .Some(label.output)
+}
+
+// Labels are not names that an expression can use, which is a common surprise.
+priv fn bind_labelled(ast: Ast, id: ExprId, scope: plasma.plan.Scope, clause: Clause, condition: bool) -> plasma.plan.BoundExpr fails { BindError } {
+    let bound = if condition { try bind_condition(ast, id, scope, clause) } else { try bind_expr(ast, id, scope, clause) }
+    match move bound {
+        .Ok(e) => e,
+        .Err(e) => {
+            let .Some(name) = misplaced_label(ast, e.span, scope) else { fail e }
+            let label = plasma.plan.ColumnName.new(name).to_sql()
+            let rule = if clause is .GroupBy | .OrderBy { "which ${clause.name()} can use alone but not inside an expression" } else { "which ${clause.name()} cannot use" }
+            fail BindError { message: "column $label does not exist; $label is a label in the select list, $rule, so write out what it stands for", span: e.span }
+        },
+    }
+}
+
+priv fn misplaced_label(ast: Ast, span: Span, scope: plasma.plan.Scope) -> Option<str> {
+    for e in ast.exprs {
+        if e.span != span { continue }
+        let .Column(name) = e.kind else { continue }
+        if name.len() != 1 || scope.has_column(name[0].text) { continue }
+        for item in ast.query.select.items {
+            if item.kind is .Expr { alias: .Some(alias), .. } && alias.text == name[0].text { return .Some(alias.text.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn has_aggregate(e: plasma.plan.BoundExpr) -> bool {
+    plasma.plan.contains(e, { n => n.op() is .Aggregate { .. } })
+}
+
+// Adds the aggregation and HAVING, and makes the outputs refer to its columns.
+priv fn with_groups(ast: Ast, scope: plasma.plan.Scope, move input: plasma.plan.Plan, groups: [plasma.plan.BoundExpr], move having: Option<plasma.plan.BoundExpr>, mut items: Vec<Output>) -> plasma.plan.Plan fails { BindError } {
+    let grouping = plasma.plan.Grouping.new()
+    for g in groups { grouping.group_by(g) }
+    let parts: Vec<plasma.plan.GroupedExpr> = []
+    for item in items {
+        parts.push(grouping.collect(item.expr.clone()) catch {
+            plasma.plan.UngroupedColumn { column, occurrence } => fail ungrouped(ast, scope, item.written, item.span, column, occurrence, groups.is_empty()),
+        })
+    }
+    let kept: Option<plasma.plan.GroupedExpr> = .None
+    if move having is .Some(condition) {
+        let id = ast.query.select.having
+        let span = if id is .Some(e) { ast.expr(e).span } else { ast.query.select.span }
+        kept = .Some(grouping.collect(move condition) catch {
+            plasma.plan.UngroupedColumn { column, occurrence } => fail ungrouped(ast, scope, id, span, column, occurrence, groups.is_empty()),
+        })
+    }
+    let span = ast.query.select.span
+    let plan = with_type_span(try grouping.plan(move input), span)?
+    let schema = plan.schema().to_owned()
+    if move kept is .Some(condition) {
+        let above = with_type_span(try condition.above(grouping, schema), span)?
+        plan = with_type_span(try plasma.plan.Plan.filter(move plan, move above), span)?
+    }
+    let at: u64 = 0
+    for part in move parts {
+        items[at].expr = with_type_span(try part.above(grouping, schema), items[at].span)?
+        at += 1
+    }
+    plan
+}
+
+// Finds the text of the reference: the one after `occurrence` others to the same input column.
+priv fn ungrouped(ast: Ast, scope: plasma.plan.Scope, written: Option<ExprId>, span: Span, column: plasma.plan.BoundColumn, occurrence: u64, no_groups: bool) -> BindError {
+    let name = column.name.to_sql()
+    let hint = if no_groups {
+        "with an aggregate or HAVING but no GROUP BY the query returns one row; add GROUP BY $name, or use an aggregate such as max($name)"
+    } else {
+        "add it to GROUP BY, or use an aggregate such as max($name); grouping by a key is not enough, because Plasma tables have no primary keys"
+    }
+    let message = "column $name has more than one value in a group; $hint"
+    let .Some(root) = written else { return BindError { message, span } }
+    let left = occurrence
+    let pending: Vec<ExprId> = [root]
+    while !pending.is_empty() {
+        let e = ast.expr(pending.pop() catch { NotFound => break })
+        if e.kind is .Column(names) {
+            let found = bind_column(ast, names, scope, .Select) catch { BindError { .. } => continue }
+            if plasma.plan.contains(found, { n => n.op() is .Column(c) && c.index == column.index }) {
+                if left == 0 { return BindError { message, span: e.span } }
+                left -= 1
+            }
+            continue
+        }
+        let operands: Vec<ExprId> = []
+        push_operands(e.kind, mut operands)
+        operands.reverse()
+        pending.append_move(move operands)
+    }
+    BindError { message, span }
+}
+
+priv fn first_columns(move plan: plasma.plan.Plan, names: [plasma.plan.ColumnName]) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let exprs = Vec.with_capacity<plasma.plan.NamedExpr>(names.len())
+    for i in 0..names.len() { exprs.push(plasma.plan.NamedExpr { expr: plan.schema().column(i)?, name: names[i].clone() }) }
+    plasma.plan.Plan.from_parts(.Project { exprs }, [move plan])?
+}
+
+priv fn limits(ast: Ast) -> (Option<u64>, u64) fails { BindError } {
+    let count: Option<u64> = if ast.query.limit is .Some(id) { row_count(ast, id, "LIMIT")? } else { .None }
+    let offset: Option<u64> = if ast.query.offset is .Some(id) { row_count(ast, id, "OFFSET")? } else { .None }
+    (count, offset ?? 0)
+}
+
+// Null means no limit, or no offset.
+priv fn row_count(ast: Ast, id: ExprId, clause: str) -> Option<u64> fails { BindError } {
+    let e = ast.expr(id)
+    let (constant, negative) = signed_constant(ast, id)
+    let count: Option<u64> = match constant.kind {
+        .Null => return .None,
+        .Integer { digits, radix } => whole_number(if radix == 10 { digits.clone() } else { decimal_digits(digits, radix) }),
+        .Decimal(digits) => whole_number(digits),
+        .String(text) => {
+            let n = std.text.parse_i64(text.trim()) catch { _ => fail wrong_count(clause, e.span) }
+            if n < 0 { negative = !negative }
+            .Some(if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() })
+        },
+        .Boolean(_) | .BitString { .. } => .None,
+        _ => fail BindError { message: "$clause must be a number that is written out; columns and calculations are not supported there", span: e.span },
+    }
+    let .Some(n) = count else { fail wrong_count(clause, e.span) }
+    if n > std.i64.MAX.to_u64() { fail wrong_count(clause, e.span) }
+    if negative && n > 0 { fail BindError { message: "$clause must not be negative; use 0 or more", span: e.span } }
+    .Some(n)
+}
+
+priv fn wrong_count(clause: str, span: Span) -> BindError {
+    BindError { message: "$clause needs a whole number from 0 to ${std.i64.MAX}; change it", span }
+}
+
+priv fn whole_number(digits: str) -> Option<u64> {
+    let literal = plasma.plan.Literal.number(digits) catch { plasma.types.TypeError { .. } => return .None }
+    let .Exact(n) = literal.value() else { return .None }
+    let whole = if literal.data_type() is .Decimal { spec } { spec.scale() == 0 } else { true }
+    if whole && n.hi == 0 { .Some(n.lo) } else { .None }
+}
+
+// The names that PostgreSQL gives to columns without a label. A cast or CASE takes the name of what it
+// contains, if that has one.
+priv fn output_name(ast: Ast, id: ExprId, alias: Option<Name>, expr: plasma.plan.BoundExpr) -> plasma.plan.ColumnName {
+    if alias is .Some(a) { return plasma.plan.ColumnName.new(a.text) }
+    if expr.op() is .Column(c) && ast.expr(id).kind is .Column(names) {
+        return plasma.plan.ColumnName.qualified(c.name.qualifier, names[names.len() - 1].text)
+    }
+    let fallback = ""
+    let e = ast.expr(id)
+    while true {
+        let inside: ExprId = match e.kind {
+            .Column(names) => return plasma.plan.ColumnName.new(names[names.len() - 1].text),
+            .Call { name, .. } => {
+                let called = name[name.len() - 1].text
+                return plasma.plan.ColumnName.new(if called == "trim" { "btrim" } else { called.clone() })
+            },
+            .TypedLiteral { ty, .. } => {
+                if fallback.is_empty() { fallback = type_label(ty) }
+                break
+            },
+            .Cast { operand, ty } => {
+                if fallback.is_empty() { fallback = type_label(ty) }
+                operand
+            },
+            .Case { otherwise, .. } => {
+                if fallback.is_empty() { fallback = "case" }
+                otherwise ?? break
+            },
+            _ => break,
+        }
+        e = ast.expr(inside)
+    }
+    plasma.plan.ColumnName.new(if fallback.is_empty() { "?column?" } else { fallback })
+}
+
+priv fn type_label(ty: TypeName) -> str {
+    match ty.base {
+        .Named(name) => name[name.len() - 1].text.clone(),
+        .Boolean => "bool",
+        .SmallInt => "int2",
+        .Integer => "int4",
+        .BigInt => "int8",
+        .Real => "float4",
+        .Float => if !ty.modifiers.is_empty() && ty.modifiers[0] <= 24 { "float4" } else { "float8" },
+        .DoublePrecision => "float8",
+        .Numeric => "numeric",
+        .Char => "bpchar",
+        .Varchar => "varchar",
+        .Bit => "bit",
+        .BitVarying => "varbit",
+        .Time { with_time_zone } => if with_time_zone { "timetz" } else { "time" },
+        .Timestamp { with_time_zone } => if with_time_zone { "timestamptz" } else { "timestamp" },
+        .Interval(_) => "interval",
+    }
+}
