@@ -1,0 +1,388 @@
+namespace plasma.formats.parquet
+
+/// Builds the column chunk of one column in the current row group.
+priv struct ColumnWriter {
+    layout: Layout,
+    dictionary: Dictionary = Dictionary {},
+    /// Whether new values still go into the dictionary.
+    interning: bool,
+    levels: Bits = Bits {},
+    page_rows: u64 = 0,
+    indices: Vec<u32> = [],
+    values: Vec<u8> = [],
+    bits: Bits = Bits {},
+    /// Finished pages without the dictionary page.
+    pages: Vec<u8> = [],
+    uncompressed: u64 = 0,
+    rows: u64 = 0,
+    dictionary_pages: u64 = 0,
+    plain_pages: u64 = 0,
+    bounds: Bounds = Bounds {},
+}
+
+/// Working memory that the columns share.
+priv struct Scratch {
+    valid: Bits = Bits {},
+    words: Vec<u64> = [],
+    bytes: Vec<u8> = [],
+    ends: Vec<u64> = [],
+    body: Vec<u8> = [],
+    compressed: Vec<u8> = [],
+    compressor: Compressor,
+}
+
+@derive(Copy)
+priv struct PageLimits {
+    rows: u64,
+    bytes: u64,
+    dictionary: u64,
+    observe: bool,
+}
+
+/// What the footer says about a finished column chunk.
+priv struct ChunkSummary {
+    rows: u64,
+    offset: u64,
+    dictionary_bytes: u64,
+    compressed: u64,
+    uncompressed: u64,
+    dictionary_pages: u64,
+    plain_pages: u64,
+    statistics: Option<ColumnStatistics>,
+}
+
+priv fn buffered(c: ColumnWriter) -> u64 {
+    c.pages.len() + c.values.len() + 4 * c.indices.len() + c.bits.bytes.len() + c.levels.bytes.len() + dictionary_memory(c.dictionary)
+}
+
+/// Adds rows `from..to` of `array`.
+priv fn append_rows(mut c: ColumnWriter, array: plasma.columnar.Array, from: u64, to: u64, limits: PageLimits, mut s: Scratch) fails { Error } {
+    let at = from
+    while at < to {
+        let width = std.num.max(plain_width(c.layout.leaf), 1)
+        let most = std.num.max(std.num.min(limits.rows, limits.bytes / width), 1)
+        if c.page_rows >= most { flush_page(mut c, mut s)? }
+        let n = std.num.min(to - at, most - c.page_rows)
+        append_step(mut c, array, at, n, limits, mut s)?
+        at += n
+    }
+}
+
+priv fn append_step(mut c: ColumnWriter, array: plasma.columnar.Array, at: u64, n: u64, limits: PageLimits, mut s: Scratch) fails { Error } {
+    clear_bits(mut s.valid)
+    if array is .Boolean(x) {
+        append_booleans(mut c, x.slice(at, n), limits, mut s.valid)
+        append_levels(mut c, s.valid, 0, n)
+        return
+    }
+    if c.layout.leaf.physical is .ByteArray | .FixedLenByteArray {
+        s.bytes.clear()
+        s.ends.clear()
+        stage_bytes(c.layout, array, at, n, mut s.valid, mut s.bytes, mut s.ends)?
+        append_strings_step(mut c, n, limits, mut s)?
+        return
+    }
+    s.words.clear()
+    stage_words(c.layout, array, at, n, mut s.valid, mut s.words)?
+    let order = c.layout.order
+    if c.interning {
+        let before = c.indices.len()
+        let known = c.dictionary.words.len()
+        if intern_words(mut c.dictionary, s.words, plain_width(c.layout.leaf), limits.dictionary, mut c.indices) {
+            if limits.observe {
+                // Every NaN counts, but other values only matter once.
+                if order is .Float | .Double {
+                    observe_words(mut c.bounds, order, s.words)
+                } else {
+                    observe_words(mut c.bounds, order, c.dictionary.words.view_of()[known..])
+                }
+            }
+            append_levels(mut c, s.valid, 0, n)
+            return
+        }
+        c.indices.truncate(before)
+        stop_interning(mut c, mut s)?
+    }
+    if limits.observe { observe_words(mut c.bounds, order, s.words) }
+    append_plain_words(c.layout.leaf, s.words, mut c.values)
+    append_levels(mut c, s.valid, 0, n)
+}
+
+/// Ends the page that uses the dictionary, so that the next one can hold plain values.
+priv fn stop_interning(mut c: ColumnWriter, mut s: Scratch) fails { Error } {
+    if c.page_rows > 0 { flush_page(mut c, mut s)? }
+    c.interning = false
+    if c.dictionary_pages == 0 { clear_dictionary(mut c.dictionary) }
+}
+
+priv fn append_plain_words(leaf: Leaf, words: [u64], mut out: Vec<u8>) {
+    out.reserve(plain_width(leaf) * words.len())
+    if plain_width(leaf) == 4 {
+        for w in words {
+            out.push_u32_le(w.to_u32())
+        }
+    } else {
+        for w in words {
+            out.push_u64_le(w)
+        }
+    }
+}
+
+priv fn append_booleans(mut c: ColumnWriter, v: plasma.columnar.BooleanView, limits: PageLimits, mut present: Bits) {
+    push_validity(v.validity, v.len(), mut present)
+    let from = c.bits.len
+    if v.validity is .Some(valid) {
+        for i in 0..valid.len {
+            if valid.get(i) { push_word(mut c.bits, if v.values.get(i) { 1 } else { 0 }, 1) }
+        }
+    } else {
+        push_bits(mut c.bits, v.values.bytes, v.values.offset, v.values.len)
+    }
+    if !limits.observe { return }
+    let trues = count_set_from(c.bits, from)
+    let both: [u64; 2] = [if trues < c.bits.len - from { 0 } else { 1 }, if trues > 0 { 1 } else { 0 }]
+    if c.bits.len > from { observe_words(mut c.bounds, .Unsigned, both) }
+}
+
+/// Adds `n` rows whose definition levels start at bit `at` of `valid`.
+priv fn append_levels(mut c: ColumnWriter, valid: Bits, at: u64, n: u64) {
+    c.page_rows += n
+    if !c.layout.leaf.optional { return }
+    let from = c.levels.len
+    push_bits(mut c.levels, valid.bytes, at, n)
+    c.bounds.nulls += n - count_set_from(c.levels, from)
+}
+
+/// Adds the strings in `s`, which are the values of `n` rows without the nulls.
+priv fn append_strings_step(mut c: ColumnWriter, n: u64, limits: PageLimits, mut s: Scratch) fails { Error } {
+    let prefix: u64 = if c.layout.leaf.physical is .ByteArray { 4 } else { 0 }
+    let order = c.layout.order
+    if c.interning {
+        let before = c.indices.len()
+        let known = c.dictionary.ends.len()
+        let from: u64 = 0
+        for end in s.ends {
+            let Some(i) = intern_bytes(mut c.dictionary, s.bytes.view_of()[from..end], prefix, limits.dictionary) else { break }
+            c.indices.push(i)
+            from = end
+        }
+        if c.indices.len() - before == s.ends.len() {
+            if limits.observe {
+                for i in known..c.dictionary.ends.len() {
+                    observe_bytes(mut c.bounds, order, entry(c.dictionary, i))
+                }
+            }
+            append_levels(mut c, s.valid, 0, n)
+            return
+        }
+        c.indices.truncate(before)
+        stop_interning(mut c, mut s)?
+    }
+    if c.values.len() + s.bytes.len() + prefix * s.ends.len() <= limits.bytes {
+        append_plain_bytes(mut c, s.bytes, s.ends, limits.observe)
+        append_levels(mut c, s.valid, 0, n)
+        return
+    }
+    let next: u64 = 0
+    let from: u64 = 0
+    let first: u64 = 0
+    for row in 0..n {
+        if load_bits(s.valid.bytes, row, 1) == 0 { continue }
+        let end = s.ends[next]
+        let size = prefix + end - from
+        if size > MAX_VALUE_BYTES { fail page_too_large(size) }
+        if c.values.len() + size > limits.bytes && c.page_rows + row - first > 0 {
+            append_levels(mut c, s.valid, first, row - first)
+            first = row
+            flush_page(mut c, mut s)?
+        }
+        let value = s.bytes.view_of()[from..end]
+        if limits.observe { observe_bytes(mut c.bounds, order, value) }
+        if prefix > 0 { c.values.push_u32_le(value.len().to_u32()) }
+        c.values.push_bytes(value)
+        from = end
+        next += 1
+    }
+    append_levels(mut c, s.valid, first, n - first)
+}
+
+/// Adds values that all fit in the current page.
+priv fn append_plain_bytes(mut c: ColumnWriter, bytes: [u8], ends: [u64], observe: bool) {
+    let prefixed = c.layout.leaf.physical is .ByteArray
+    let from: u64 = 0
+    if observe {
+        for end in ends {
+            observe_bytes(mut c.bounds, c.layout.order, bytes[from..end])
+            from = end
+        }
+    }
+    if !prefixed {
+        c.values.push_bytes(bytes)
+        return
+    }
+    c.values.reserve(bytes.len() + 4 * ends.len())
+    from = 0
+    for end in ends {
+        c.values.push_u32_le((end - from).to_u32())
+        c.values.push_bytes(bytes[from..end])
+        from = end
+    }
+}
+
+/// Leaves room in a page for the levels and for data that grows when it is compressed.
+priv const MAX_VALUE_BYTES: u64 = 1 << 30
+
+/// Whether the dictionary makes the first page smaller. Later pages can only add to the savings, and
+/// a column of distinct values would otherwise fill the whole dictionary for nothing.
+priv fn dictionary_helps(c: ColumnWriter) -> bool {
+    let leaf = c.layout.leaf
+    let plain: u64 = 0
+    if leaf.physical is .ByteArray {
+        for i in c.indices {
+            plain += 4 + entry(c.dictionary, i.to_u64()).len()
+        }
+    } else {
+        plain = plain_width(leaf) * c.indices.len()
+    }
+    c.dictionary.size + c.indices.len() * index_width(c.dictionary.hashes.len()) / 8 < plain
+}
+
+/// Replaces the indices of the page by the values they stand for.
+priv fn expand_page(mut c: ColumnWriter) {
+    let leaf = c.layout.leaf
+    let indices = std.mem.take(mut c.indices)
+    for i in indices {
+        match leaf.physical {
+            .ByteArray => {
+                let value = entry(c.dictionary, i.to_u64())
+                c.values.push_u32_le(value.len().to_u32())
+                c.values.push_bytes(value)
+            },
+            .FixedLenByteArray => c.values.push_bytes(entry(c.dictionary, i.to_u64())),
+            .Int32 | .Float => c.values.push_u32_le(c.dictionary.words[i.to_u64()].to_u32()),
+            _ => c.values.push_u64_le(c.dictionary.words[i.to_u64()]),
+        }
+    }
+}
+
+priv fn flush_page(mut c: ColumnWriter, mut s: Scratch) fails { Error } {
+    if c.interning && c.dictionary_pages == 0 && c.indices.len() > 0 && !dictionary_helps(c) {
+        expand_page(mut c)
+        clear_dictionary(mut c.dictionary)
+        c.interning = false
+    }
+    s.body.clear()
+    if c.layout.leaf.optional {
+        s.body.push_u32_le(0)
+        encode_bit_runs(c.levels, mut s.body)
+        s.body.put_u32_le(0, (s.body.len() - 4).to_u32())
+    }
+    let coded = c.indices.len() > 0
+    if coded {
+        let width = index_width(c.dictionary.hashes.len())
+        s.body.push(width.to_u8())
+        encode_runs(c.indices, width, mut s.body)
+        c.dictionary_pages += 1
+    } else {
+        s.body.push_bytes(c.values)
+        s.body.push_bytes(c.bits.bytes)
+        c.plain_pages += 1
+    }
+    let encoding = if coded { RLE_DICTIONARY } else { PLAIN }
+    c.uncompressed += push_page(DATA_PAGE, encoding, c.page_rows, s.body, mut s.compressor, mut s.compressed, mut c.pages)?
+    c.rows += c.page_rows
+    c.page_rows = 0
+    c.indices.clear()
+    c.values.clear()
+    clear_bits(mut c.bits)
+    clear_bits(mut c.levels)
+}
+
+/// Appends a page and returns its size with the header and before compression.
+priv fn push_page(kind: i32, encoding: i32, values: u64, body: [u8], mut compressor: Compressor, mut compressed: Vec<u8>, mut out: Vec<u8>) -> u64 fails { Error } {
+    compress(mut compressor, body, mut compressed)?
+    let largest = std.i32.MAX.to_u64()
+    if body.len() > largest || compressed.len() > largest { fail page_too_large(body.len()) }
+    let before = out.len()
+    let w = thrift.Writer.append_to(std.mem.take(mut out))
+    write_header(mut w, kind, encoding, values.to_i32(), body.len().to_i32(), compressed) catch { e => fail cannot_encode(e) }
+    out = w.finish() catch { e => fail cannot_encode(e) }
+    let header = out.len() - before
+    out.push_bytes(compressed)
+    header + body.len()
+}
+
+priv fn cannot_encode(e: thrift.Error) -> Error {
+    Error { kind: .LimitExceeded, message: "the metadata of the file cannot be written: ${e.message}" }
+}
+
+priv fn write_header(mut w: thrift.Writer, kind: i32, encoding: i32, values: i32, size: i32, stored: [u8]) fails { thrift.Error } {
+    w.begin_struct()?
+    w.field(1)?
+    w.write_i32(kind)?
+    w.field(2)?
+    w.write_i32(size)?
+    w.field(3)?
+    w.write_i32(stored.len().to_i32())?
+    w.field(4)?
+    w.write_i32(std.hash.crc32(stored).to_i32())?
+    w.field(if kind == DATA_PAGE { 5 } else { 7 })?
+    w.begin_struct()?
+    w.field(1)?
+    w.write_i32(values)?
+    w.field(2)?
+    w.write_i32(encoding)?
+    if kind == DATA_PAGE {
+        for id in 3..5i16 {
+            w.field(id)?
+            w.write_i32(RLE)?
+        }
+    }
+    w.end_struct()?
+    w.end_struct()?
+}
+
+/// Appends the finished column chunk to `out` and makes `c` ready for the next row group. `offset` is
+/// the position in the file of the end of `out`.
+priv fn finish_chunk(mut c: ColumnWriter, offset: u64, interning: bool, limits: PageLimits, statistics_bytes: u64, mut s: Scratch, mut out: Vec<u8>) -> ChunkSummary fails { Error } {
+    if c.page_rows > 0 { flush_page(mut c, mut s)? }
+    let before = out.len()
+    let uncompressed = c.uncompressed
+    if c.dictionary_pages > 0 {
+        s.body.clear()
+        if c.layout.leaf.physical is .ByteArray {
+            for i in 0..c.dictionary.ends.len() {
+                let value = entry(c.dictionary, i)
+                s.body.push_u32_le(value.len().to_u32())
+                s.body.push_bytes(value)
+            }
+        } else if c.layout.leaf.physical is .FixedLenByteArray {
+            s.body.push_bytes(c.dictionary.bytes)
+        } else {
+            append_plain_words(c.layout.leaf, c.dictionary.words, mut s.body)
+        }
+        uncompressed += push_page(DICTIONARY_PAGE, PLAIN, c.dictionary.hashes.len(), s.body, mut s.compressor, mut s.compressed, mut out)?
+    }
+    let dictionary_bytes = out.len() - before
+    out.push_bytes(c.pages)
+    let statistics: Option<ColumnStatistics> = if limits.observe { .Some(summarize(c.bounds, c.layout.leaf, c.layout.order, statistics_bytes)) } else { .None }
+    let summary = ChunkSummary {
+        rows: c.rows,
+        offset,
+        dictionary_bytes,
+        compressed: out.len() - before,
+        uncompressed,
+        dictionary_pages: c.dictionary_pages,
+        plain_pages: c.plain_pages,
+        statistics,
+    }
+    clear_dictionary(mut c.dictionary)
+    c.interning = interning
+    c.pages = []
+    c.uncompressed = 0
+    c.rows = 0
+    c.dictionary_pages = 0
+    c.plain_pages = 0
+    c.bounds = Bounds {}
+    summary
+}

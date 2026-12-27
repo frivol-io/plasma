@@ -1,11 +1,10 @@
 # Parquet
 
 :::{note}
-Status: `pkg/formats/parquet` reads flat columns into record batches. It has no Python or SQL API
-yet, works on a file that is already in memory, and runs on one thread. Not there yet: skipping data
-with statistics ([#98](https://github.com/frivol-io/plasma/issues/98)), writing
-([#99](https://github.com/frivol-io/plasma/issues/99)) and nested columns
-([#100](https://github.com/frivol-io/plasma/issues/100)).
+Status: `pkg/formats/parquet` reads flat columns into record batches and writes them. It has no
+Python or SQL API yet, reads a file that is already in memory, and runs on one thread. Not there yet:
+skipping data with statistics ([#98](https://github.com/frivol-io/plasma/issues/98)) and nested
+columns ([#100](https://github.com/frivol-io/plasma/issues/100)).
 :::
 
 ## Reading a file
@@ -85,3 +84,74 @@ read fewer columns at once.
 
 The reader accepts two common mistakes of older writers: a row count in the footer that differs from
 the row groups, and a column chunk size that leaves out the header of the dictionary page.
+
+## Writing a file
+
+```text
+let w = plasma.formats.parquet.Writer.new(schema, plasma.formats.parquet.WriteOptions {
+    compression: .Zstd,
+})?
+for batch in batches {
+    w.write(batch)?
+    file.append(w.take_output())
+}
+file.append(w.finish()?)
+```
+
+The writer makes bytes and does no I/O. `take_output()` returns the bytes that are ready; store them
+in the order you get them. `finish()` returns the rest of the file, which cannot be read without it.
+`flush()` ends the current row group. After an error the file cannot be finished.
+
+| `WriteOptions` | Default | Meaning |
+|---|---|---|
+| `compression` | `.Snappy` | `.Uncompressed`, `.Snappy`, `.Gzip`, `.Zstd` or `.Lz4Raw` |
+| `row_group_rows` | 1,048,576 | Most rows in a row group |
+| `row_group_bytes` | 128 MiB | End the row group when this much of it is waiting in memory |
+| `page_rows` | 20,480 | Most rows in a page |
+| `page_bytes` | 1 MiB | Most plain bytes in a page. A larger value gets a page of its own |
+| `dictionary_bytes` | 1 MiB | Most bytes in the dictionary of a column chunk. 0 turns dictionaries off |
+| `statistics` | true | Write statistics for each column chunk |
+| `statistics_bytes` | 64 | Longest string to store as minimum or maximum |
+
+Brotli, LZO and the deprecated LZ4 codec cannot be chosen.
+
+### Memory
+
+Parquet stores a row group column by column, so the writer keeps the encoded pages and dictionaries of
+the current row group. It checks their size every 2,048 rows. Buffers double as they grow, so peak use
+is about three times `row_group_bytes`: writing random integers with the default of 128 MiB peaked at
+330 MiB for 640 MB and for 1.3 GB of output. Large strings add to that, because the values of
+2,048 rows are copied at a time. Bytes that you do not take stay in memory too, and so does a small
+summary of every column chunk, for the footer.
+
+### Written types
+
+Arrow types are written as the [table above](#types) pairs them, with these additions:
+
+- Timestamps are never written as INT96.
+- All string and binary layouts are written as BYTE_ARRAY and read back as Utf8 or Binary.
+- Decimals use INT32 up to 9 digits, INT64 up to 18 and FIXED_LEN_BYTE_ARRAY above that. A value with
+  more digits than its column allows is an error.
+- Parquet has no seconds, so seconds become milliseconds. A value that does not fit is an error.
+- Date64 becomes DATE. A value that is not a whole day is an error.
+- A timestamp with a time zone is stored in UTC. The name of the zone is not stored.
+- Duration columns are refused, because Parquet has no type for them.
+- Two columns with the same name are refused.
+
+A column that is nullable in the schema is OPTIONAL, and others are REQUIRED. The field metadata
+`PARQUET:field_id` becomes the field ID, and schema metadata becomes key-value metadata, except
+`ARROW:schema`.
+
+### Encodings
+
+Pages are version 1 and have a checksum. Values go into a dictionary at first. If that does not make the
+first page smaller, the column chunk is written with PLAIN. If the dictionary reaches its limit later,
+the rest of the column chunk is PLAIN. Booleans are always PLAIN.
+
+### Statistics
+
+Each column chunk gets a null count, and a minimum and maximum if it has values. They follow the order
+that the format defines for the type, and the footer says so. For floats, NaN is counted and never a
+bound, and a bound of zero is written as -0.0 for the minimum and +0.0 for the maximum. A string longer
+than `statistics_bytes` is shortened to a bound that still holds and marked as not exact. If no such
+bound exists, both are left out. There is no page index and there are no Bloom filters.
