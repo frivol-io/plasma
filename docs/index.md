@@ -1,6 +1,6 @@
 # Plasma
 
-Plasma is a fast dataframe and SQL engine written in [Blood](https://github.com/anomalyco/blood),
+Plasma is a bloody fast dataframe and SQL engine written in [Blood](https://github.com/anomalyco/blood),
 with a Python-native API.
 
 :::{warning}

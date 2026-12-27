@@ -1,6 +1,6 @@
 # Plasma
 
-**A fast dataframe and SQL engine written in [Blood](https://github.com/anomalyco/blood), with a Python-native API.**
+**A bloody fast dataframe and SQL engine written in [Blood](https://github.com/anomalyco/blood), with a Python-native API.**
 
 > [!WARNING]
 > Plasma is **pre-alpha**. Nothing works end to end yet and every API will change.
