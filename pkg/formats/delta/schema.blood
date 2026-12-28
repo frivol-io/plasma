@@ -1,45 +1,75 @@
 namespace plasma.formats.delta
 
-// Reads the JSON form of a table schema.
-priv fn parse_schema(text: str) -> plasma.columnar.Schema fails { Error } {
-    let root = whole_object(text, "the table schema")?
-    if text_member(root, "type")? != .Some("struct") { fail damaged("the table schema is not a struct") }
-    plasma.columnar.Schema { fields: struct_fields(root)? }
+priv struct TableSchema {
+    schema: plasma.columnar.Schema,
+    stored: Vec<StoredField>,
 }
 
-priv fn struct_fields(m: Members) -> Vec<plasma.columnar.Field> fails { Error } {
+// Reads the JSON form of a table schema.
+priv fn parse_schema(text: str, mapping: ColumnMapping) -> TableSchema fails { Error } {
+    let root = whole_object(text, "the table schema")?
+    if text_member(root, "type")? != .Some("struct") { fail damaged("the table schema is not a struct") }
+    let ids = Set.new<i32>()
+    let stored: Vec<StoredField> = []
+    let fields = struct_fields(root, mapping, mut ids, mut stored)?
+    TableSchema { schema: plasma.columnar.Schema { fields }, stored }
+}
+
+priv fn struct_fields(m: Members, mapping: ColumnMapping, mut ids: Set<i32>, mut stored: Vec<StoredField>) -> Vec<plasma.columnar.Field> fails { Error } {
     let items = items_member(m, "fields")? ?? fail missing_member(m, "fields")
     let fields = Vec.with_capacity<plasma.columnar.Field>(items.len())
     let seen = Set.new<str>()
+    let stored_names = Set.new<str>()
     for v in items {
         if v.kind != .Object { fail wrong_member(m, "fields", "an array of objects") }
         let values = plasma.formats.json.object_keys(m.data, v) catch { e => fail json_error(m.place, e) }
         let f = Members { data: m.data, place: m.place.clone(), values }
         let name = text_member(f, "name")? ?? fail missing_member(f, "name")
-        if seen.contains(name.lower()) { fail damaged("${m.place}: two columns are called `$name`, or differ only in upper and lower case") }
-        seen.insert(name.lower())
+        if !seen.insert(name.lower()) { fail damaged("${m.place}: two columns are called `$name`, or differ only in upper and lower case") }
         f.place = "the type of column `$name`"
+        let place = stored_field(f, name, mapping, mut ids)?
+        if !stored_names.insert(place.name.lower()) { fail damaged("${m.place}: two columns have the physical name `${place.name}`") }
         let nullable = if member(f, "nullable") is .Some(n) { n.kind != .Bool || n.bool_value } else { true }
-        fields.push(plasma.columnar.Field { name, data_type: member_type(f, "type")?, nullable })
+        fields.push(plasma.columnar.Field { name, data_type: member_type(f, "type", mapping, mut ids, mut place.children)?, nullable })
+        stored.push(place)
     }
     fields
 }
 
-priv fn member_type(m: Members, name: str) -> plasma.columnar.DataType fails { Error } {
+priv fn stored_field(f: Members, name: str, mapping: ColumnMapping, mut ids: Set<i32>) -> StoredField fails { Error } {
+    if mapping == .None { return StoredField { name: name.clone(), id: 0, children: [] } }
+    let m = object_member(f, "metadata")? ?? fail missing_member(f, "metadata")
+    m.place = "the metadata of column `$name`"
+    let stored = text_member(m, "delta.columnMapping.physicalName")? ?? fail missing_member(m, "delta.columnMapping.physicalName")
+    if mapping == .Name { return StoredField { name: stored, id: 0, children: [] } }
+    let id = needed(m, "delta.columnMapping.id")?
+    if id < std.i32.MIN.to_i64() || id > std.i32.MAX.to_i64() { fail damaged("the column `$name` has the id $id, which does not fit in 32 bits") }
+    if !ids.insert(id.to_i32()) { fail damaged("two columns of the table have the id $id") }
+    StoredField { name: stored, id: id.to_i32(), children: [] }
+}
+
+priv fn member_type(m: Members, name: str, mapping: ColumnMapping, mut ids: Set<i32>, mut stored: Vec<StoredField>) -> plasma.columnar.DataType fails { Error } {
     let v = member(m, name) ?? fail missing_member(m, name)
     if v.kind == .Text { return primitive_type(text_member(m, name)? ?? "", m.place)? }
     let inner = object_member(m, name)? ?? fail missing_member(m, name)
     inner.place = m.place.clone()
     match text_member(inner, "type")? ?? fail missing_member(inner, "type") {
-        "struct" => .Struct { fields: struct_fields(inner)? },
+        "struct" => .Struct { fields: struct_fields(inner, mapping, mut ids, mut stored)? },
         "array" => {
             let nullable = if member(inner, "containsNull") is .Some(n) { n.kind != .Bool || n.bool_value } else { true }
-            .List { field: Box.new(plasma.columnar.Field { name: "element", data_type: member_type(inner, "elementType")?, nullable }) }
+            let item = StoredField { name: "element", id: 0, children: [] }
+            let data_type = member_type(inner, "elementType", mapping, mut ids, mut item.children)?
+            stored.push(item)
+            .List { field: Box.new(plasma.columnar.Field { name: "element", data_type, nullable }) }
         },
         "map" => {
             let nullable = if member(inner, "valueContainsNull") is .Some(n) { n.kind != .Bool || n.bool_value } else { true }
-            let key = plasma.columnar.Field { name: "key", data_type: member_type(inner, "keyType")?, nullable: false }
-            let value = plasma.columnar.Field { name: "value", data_type: member_type(inner, "valueType")?, nullable }
+            let keys = StoredField { name: "key", id: 0, children: [] }
+            let values = StoredField { name: "value", id: 0, children: [] }
+            let key = plasma.columnar.Field { name: "key", data_type: member_type(inner, "keyType", mapping, mut ids, mut keys.children)?, nullable: false }
+            let value = plasma.columnar.Field { name: "value", data_type: member_type(inner, "valueType", mapping, mut ids, mut values.children)?, nullable }
+            stored.push(keys)
+            stored.push(values)
             .Map { field: Box.new(plasma.columnar.Field { name: "key_value", data_type: .Struct { fields: [key, value] }, nullable: false }), keys_sorted: false }
         },
         other => fail unsupported("${m.place} is `$other`, which Plasma does not support"),
