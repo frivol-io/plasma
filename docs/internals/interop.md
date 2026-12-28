@@ -69,8 +69,12 @@ A result without rows has one batch without rows. A request may also name result
 and it refuses a result that has handed out batches. A closed or unknown handle is an error that says so.
 
 The Python `Result` holds a handle. `to_reader()` wraps `plasma_result_next` in a
-`pyarrow.RecordBatchReader`, which also gives `__arrow_c_stream__`. The query still runs to the end before
-the first batch; a result that runs its last pipeline as batches are taken comes next.
+`pyarrow.RecordBatchReader`, which also gives `__arrow_c_stream__`.
+
+`plasma_sql_open` runs every pipeline of the query but the last. When the last one streams (see
+[results taken one batch at a time](execution.md#results-taken-one-batch-at-a-time)), each `plasma_result_next`
+runs one more round of it, so a result larger than `memory_limit` can be read. `plasma_result_rows`
+and passing the result as a table run the rest of the query first and keep its batches.
 
 ## ABI version
 

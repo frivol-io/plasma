@@ -50,11 +50,18 @@ pub fn sql(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_ar
 }
 
 priv fn answer_request(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.columnar.RecordBatch needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
-    let out = answer_batches(request, schemas, arrays, true)?
-    out.pop() catch { std.NotFound { .. } => fail QueryError { message: "the query returned no batch" } }
+    let Prepared { plan, tables, settings } = prepare_request(request, schemas, arrays)?
+    plasma.exec.operators.execute_into_batch(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
 }
 
-priv fn answer_batches(request: [u8], schemas: [u64], arrays: [u64], whole: bool) -> Vec<plasma.columnar.RecordBatch> needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
+// A planned query with its tables, ready to run.
+priv struct Prepared {
+    plan: plasma.exec.operators.PhysicalPlan,
+    tables: plasma.exec.operators.Tables,
+    settings: plasma.exec.scheduler.Settings,
+}
+
+priv fn prepare_request(request: [u8], schemas: [u64], arrays: [u64]) -> Prepared needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
     let r = parse_request(request)?
     if r.tables.len() != schemas.len() || r.tables.len() != arrays.len() {
         fail QueryError { message: "the request names ${r.tables.len()} input batches but passes ${schemas.len()} schemas and ${arrays.len()} arrays; pass one schema and one array for each name in `tables`" }
@@ -74,7 +81,7 @@ priv fn answer_batches(request: [u8], schemas: [u64], arrays: [u64], whole: bool
             batches.push(move b)
         }
     }
-    run_query(r.query, r.files, names, move batches, plasma.exec.scheduler.Settings { memory_limit: r.memory_limit }, whole)?
+    prepare_query(r.query, r.files, names, move batches, plasma.exec.scheduler.Settings { memory_limit: r.memory_limit })?
 }
 
 priv fn parse_request(request: [u8]) -> SqlRequest fails { QueryError } {
@@ -86,17 +93,18 @@ priv fn parse_request(request: [u8]) -> SqlRequest fails { QueryError } {
 /// Runs one SQL query on all cores and returns its rows as one record batch. `names[i]` is the table of
 /// `batches[i]`, and a table may have several batches with the same columns.
 pub fn run_sql(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
-    let out = run_query(query, files, names, move batches, settings, true)?
-    out.pop() catch { std.NotFound { .. } => fail QueryError { message: "the query returned no batch" } }
+    let Prepared { plan, tables, .. } = prepare_query(query, files, names, move batches, settings)?
+    plasma.exec.operators.execute_into_batch(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
 }
 
 /// Like `run_sql`, but returns the rows in the batches the query made, without copying them into one. A query
 /// without rows returns one batch without rows.
 pub fn run_sql_batches(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
-    run_query(query, files, names, move batches, settings, false)?
+    let Prepared { plan, tables, .. } = prepare_query(query, files, names, move batches, settings)?
+    plasma.exec.operators.execute_into_batches(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
 }
 
-priv fn run_query(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, whole: bool) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+priv fn prepare_query(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> Prepared needs { std.sys.Fs } fails { QueryError } {
     if names.len() != batches.len() {
         fail QueryError { message: "${names.len()} table names for ${batches.len()} batches; name the table of every batch" }
     }
@@ -140,17 +148,8 @@ priv fn run_query(query: str, files: [FileSource], names: [str], move batches: V
     }
     let optimized = plasma.optimizer.optimize_with(move plan, statistics, false) catch { plasma.optimizer.Error { message } => fail QueryError { message } }
     let plasma.optimizer.Optimized { plan: better, .. } = move optimized
-    try {
-        let physical = plasma.exec.operators.plan_pipelines(move better)?
-        if whole {
-            let one: Vec<plasma.columnar.RecordBatch> = [plasma.exec.operators.execute_into_batch(physical, tables, settings)?]
-            one
-        } else {
-            plasma.exec.operators.execute_into_batches(physical, tables, settings)?
-        }
-    } catch {
-        plasma.exec.operators.Error { message } => fail QueryError { message },
-    }
+    let plan = plasma.exec.operators.plan_pipelines(move better) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    Prepared { plan, tables, settings }
 }
 
 priv fn add_file(mut catalog: plasma.plan.MemoryCatalog, mut tables: plasma.exec.operators.Tables, f: FileSource) needs { std.sys.Fs } fails { QueryError } {

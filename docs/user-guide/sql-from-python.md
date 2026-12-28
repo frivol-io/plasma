@@ -52,11 +52,14 @@ plasma._sql.SqlError: table shipments does not exist, ... Plasma looked for `shi
 
 A `Result` holds the rows in the engine, in the batches the query made, until you take them:
 
-- `num_rows` and `columns` describe it without taking the rows;
+- `columns` describes it without taking the rows, and `num_rows` counts them, which runs the rest of
+  the query;
 - `to_arrow()` returns a `pyarrow.Table` and keeps it, so you can call it again;
 - `to_pandas()` returns a `pandas.DataFrame`;
 - `to_reader()` returns a `pyarrow.RecordBatchReader` that takes one batch at a time from the engine,
-  which frees each batch as you take it. Any library that reads the Arrow PyCapsule interface
+  which frees each batch as you take it. When the query ends in a plain `SELECT ... FROM ... WHERE`
+  or a join, without `ORDER BY`, `GROUP BY` or `LIMIT`, the engine makes each batch as you ask for it,
+  so a result larger than `memory_limit` fits. Any library that reads the Arrow PyCapsule interface
   (`__arrow_c_stream__`) reads the result the same way, for example `pyarrow.table(result)`;
 - passing it to another `pm.sql` call uses it as a table, without going through pyarrow.
 
