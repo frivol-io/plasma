@@ -2,15 +2,19 @@ namespace plasma.formats.delta
 
 priv const MAX_LOG_MEMORY: u64 = 1 << 32
 priv const ACTION_COLUMNS: [str; 5] = ["protocol", "metaData", "add", "sidecar", "checkpointMetadata"]
+priv const OTHER_COLUMNS: [str; 3] = ["remove", "txn", "domainMetadata"]
 
-// Reads a Parquet file of actions. It leaves out `remove`: a checkpoint has a file either as added or as
-// removed, and removed files are only kept for VACUUM.
+// Reads a Parquet file of actions. Reading a table does not need `remove`: a checkpoint has a file either as
+// added or as removed, and removed files are only kept for VACUUM.
 priv fn read_parquet_actions(file: [u8], mut out: Actions) fails { Error } {
     let key = out.key.clone()
     let metadata = plasma.formats.parquet.read_metadata(file, MAX_LOG_MEMORY) catch { e => fail parquet_error(key, e) }
     let columns: Vec<str> = []
     for name in ACTION_COLUMNS {
         if metadata.columns.any({ c => c.name == name }) { columns.push(name.clone()) }
+    }
+    if out.detail == .Everything {
+        for name in OTHER_COLUMNS { if metadata.columns.any({ c => c.name == name }) { columns.push(name.clone()) } }
     }
     if columns.is_empty() { return }
     let options = plasma.formats.parquet.ReadOptions { columns: .Some(columns), batch_rows: 65536, max_memory: MAX_LOG_MEMORY }
@@ -32,6 +36,9 @@ priv fn read_actions(name: str, a: plasma.columnar.StructArray, mut out: Actions
         "metaData" => read_tables(a, mut out)?,
         "add" => read_added(a, mut out)?,
         "sidecar" => read_sidecars(a, mut out)?,
+        "remove" => read_removed(a, mut out)?,
+        "txn" => read_applications(a, mut out)?,
+        "domainMetadata" => read_domains(a, mut out)?,
         _ => read_checkpoint_version(a, mut out)?,
     }
 }
@@ -153,6 +160,7 @@ priv fn read_tables(a: plasma.columnar.StructArray, mut out: Actions) fails { Er
             name: text_value(a, child_index(a, "name"), row),
             description: text_value(a, child_index(a, "description"), row),
             provider: provider_of(a.child(format), row, out.key)?,
+            format_options: options_of(a.child(format), row),
             schema: needed_text(a, "schemaString", row, out.key)?,
             partition_columns: text_list(a, child_index(a, "partitionColumns"), row) ?? fail missing_field(out.key, "partitionColumns"),
             created: integer_value(a, child_index(a, "createdTime"), row),
@@ -168,6 +176,53 @@ priv fn provider_of(format: plasma.columnar.Array, row: u64, key: str) -> str fa
     }
 }
 
+priv fn options_of(format: plasma.columnar.Array, row: u64) -> Vec<(str, Option<str>)> {
+    match format {
+        .Struct(x) => text_map(x, child_index(x, "options"), row) ?? [],
+        _ => [],
+    }
+}
+
+priv fn flag_value(a: plasma.columnar.StructArray, child: Option<u64>, row: u64) -> Option<bool> {
+    let i = child ?? return .None
+    if value_at(a.child(i), row) is .Some(.Boolean(v)) { .Some(v) } else { .None }
+}
+
+priv fn read_removed(a: plasma.columnar.StructArray, mut out: Actions) fails { Error } {
+    let vectors = child_index(a, "deletionVector")
+    for row in 0..a.len() {
+        if !a.is_valid(row) { continue }
+        out.removed.push(RemovedFile {
+            path: needed_text(a, "path", row, out.key)?,
+            deletion_vector: vector_value(a, vectors, row, out.key)?,
+            deleted: integer_value(a, child_index(a, "deletionTimestamp"), row),
+            extended: flag_value(a, child_index(a, "extendedFileMetadata"), row),
+            partition_values: text_map(a, child_index(a, "partitionValues"), row),
+            size: integer_value(a, child_index(a, "size"), row),
+            base_row_id: integer_value(a, child_index(a, "baseRowId"), row),
+            row_commit_version: integer_value(a, child_index(a, "defaultRowCommitVersion"), row),
+        })
+    }
+}
+
+priv fn read_applications(a: plasma.columnar.StructArray, mut out: Actions) fails { Error } {
+    for row in 0..a.len() {
+        if !a.is_valid(row) { continue }
+        out.applications.push(AppTransaction { app: needed_text(a, "appId", row, out.key)?, version: needed_integer(a, "version", row, out.key)?, updated: integer_value(a, child_index(a, "lastUpdated"), row) })
+    }
+}
+
+priv fn read_domains(a: plasma.columnar.StructArray, mut out: Actions) fails { Error } {
+    for row in 0..a.len() {
+        if !a.is_valid(row) { continue }
+        out.domains.push(DomainMetadata {
+            domain: needed_text(a, "domain", row, out.key)?,
+            configuration: text_value(a, child_index(a, "configuration"), row) ?? "",
+            removed: flag_value(a, child_index(a, "removed"), row) == .Some(true),
+        })
+    }
+}
+
 priv fn read_added(a: plasma.columnar.StructArray, mut out: Actions) fails { Error } {
     let paths = child_index(a, "path")
     let partitions = child_index(a, "partitionValues")
@@ -180,14 +235,21 @@ priv fn read_added(a: plasma.columnar.StructArray, mut out: Actions) fails { Err
     for row in 0..a.len() {
         if !a.is_valid(row) { continue }
         let statistics = if text_value(a, json, row) is .Some(text) { StoredStatistics.Json(text) } else { parsed_statistics(a, parsed, row) }
-        out.added.push(AddedFile {
+        let file = AddedFile {
             path: text_value(a, paths, row) ?? fail missing_field(out.key, "path"),
             partition_values: text_map(a, partitions, row) ?? fail missing_field(out.key, "partitionValues"),
             size: integer_value(a, sizes, row) ?? fail missing_field(out.key, "size"),
             modified: integer_value(a, times, row) ?? fail missing_field(out.key, "modificationTime"),
             statistics,
             deletion_vector: vector_value(a, vectors, row, out.key)?,
-        })
+        }
+        if out.detail == .Everything {
+            file.tags = text_map(a, child_index(a, "tags"), row)
+            file.base_row_id = integer_value(a, child_index(a, "baseRowId"), row)
+            file.row_commit_version = integer_value(a, child_index(a, "defaultRowCommitVersion"), row)
+            file.clustering = text_value(a, child_index(a, "clusteringProvider"), row)
+        }
+        out.added.push(file)
     }
 }
 

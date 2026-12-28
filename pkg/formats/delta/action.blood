@@ -13,6 +13,7 @@ priv struct TableDescription {
     name: Option<str>,
     description: Option<str>,
     provider: str,
+    format_options: Vec<(str, Option<str>)>,
     schema: str,
     partition_columns: Vec<str>,
     created: Option<i64>,
@@ -26,16 +27,45 @@ priv struct AddedFile {
     modified: i64,
     statistics: StoredStatistics,
     deletion_vector: Option<VectorSource>,
+    // Only checkpoints need the fields below.
+    tags: Option<Vec<(str, Option<str>)>> = .None,
+    base_row_id: Option<i64> = .None,
+    row_commit_version: Option<i64> = .None,
+    clustering: Option<str> = .None,
 }
 
 priv struct RemovedFile {
     path: str,
     deletion_vector: Option<VectorSource>,
+    // Milliseconds since 1970-01-01.
+    deleted: Option<i64> = .None,
+    extended: Option<bool> = .None,
+    partition_values: Option<Vec<(str, Option<str>)>> = .None,
+    size: Option<i64> = .None,
+    base_row_id: Option<i64> = .None,
+    row_commit_version: Option<i64> = .None,
 }
 
-// The actions of one commit or checkpoint that matter for reading. Others are ignored, as the protocol asks.
+priv struct AppTransaction {
+    app: str,
+    version: i64,
+    updated: Option<i64>,
+}
+
+priv struct DomainMetadata {
+    domain: str,
+    configuration: str,
+    removed: bool,
+}
+
+// Reading a table needs less of the log than writing a checkpoint, which has to keep everything.
+@derive(Copy, Eq)
+priv enum Detail { Reading, Everything }
+
+// The actions of one commit or checkpoint. Others are ignored, as the protocol asks.
 priv struct Actions {
     key: str,
+    detail: Detail = .Reading,
     protocol: Option<Protocol> = .None,
     table: Option<TableDescription> = .None,
     added: Vec<AddedFile> = [],
@@ -44,6 +74,11 @@ priv struct Actions {
     checkpoint_version: Option<i64> = .None,
     // Milliseconds since 1970-01-01.
     commit_time: Option<i64> = .None,
+    // Names the write that made this commit.
+    transaction: Option<str> = .None,
+    // These are only there with `Detail.Everything`.
+    applications: Vec<AppTransaction> = [],
+    domains: Vec<DomainMetadata> = [],
 }
 
 priv fn set_protocol(mut out: Actions, reader: i64, writer: i64, move reader_features: Option<Vec<str>>, move writer_features: Option<Vec<str>>) fails { Error } {
@@ -57,8 +92,8 @@ priv fn set_table(mut out: Actions, move t: TableDescription) fails { Error } {
     out.table = .Some(t)
 }
 
-priv fn read_json_actions(data: [u8], key: str) -> Actions fails { Error } {
-    let out = Actions { key: key.clone() }
+priv fn read_json_actions(data: [u8], key: str, detail: Detail) -> Actions fails { Error } {
+    let out = Actions { key: key.clone(), detail }
     let at: u64 = 0
     let line: u64 = 0
     let some = false
@@ -87,6 +122,7 @@ priv fn read_line(m: Members, mut out: Actions) fails { Error } {
             name: text_member(t, "name")?,
             description: text_member(t, "description")?,
             provider: text_member(format, "provider")? ?? fail missing_member(format, "provider"),
+            format_options: map_member(format, "options")? ?? [],
             schema: text_member(t, "schemaString")? ?? fail missing_member(t, "schemaString"),
             partition_columns: texts_member(t, "partitionColumns")? ?? fail missing_member(t, "partitionColumns"),
             created: integer_member(t, "createdTime")?,
@@ -95,19 +131,49 @@ priv fn read_line(m: Members, mut out: Actions) fails { Error } {
     }
     if object_member(m, "add")? is .Some(a) {
         let statistics: StoredStatistics = if text_member(a, "stats")? is .Some(text) { .Json(text) } else { .Missing }
-        out.added.push(AddedFile {
+        let file = AddedFile {
             path: text_member(a, "path")? ?? fail missing_member(a, "path"),
             partition_values: map_member(a, "partitionValues")? ?? fail missing_member(a, "partitionValues"),
             size: needed(a, "size")?,
             modified: needed(a, "modificationTime")?,
             statistics,
             deletion_vector: vector_member(a)?,
-        })
+        }
+        if out.detail == .Everything {
+            file.tags = map_member(a, "tags")?
+            file.base_row_id = integer_member(a, "baseRowId")?
+            file.row_commit_version = integer_member(a, "defaultRowCommitVersion")?
+            file.clustering = text_member(a, "clusteringProvider")?
+        }
+        out.added.push(file)
     }
     if object_member(m, "remove")? is .Some(r) {
-        out.removed.push(RemovedFile { path: text_member(r, "path")? ?? fail missing_member(r, "path"), deletion_vector: vector_member(r)? })
+        let file = RemovedFile { path: text_member(r, "path")? ?? fail missing_member(r, "path"), deletion_vector: vector_member(r)? }
+        if out.detail == .Everything {
+            file.deleted = integer_member(r, "deletionTimestamp")?
+            file.extended = if member(r, "extendedFileMetadata") is .Some(v) && v.kind == .Bool { .Some(v.bool_value) } else { .None }
+            file.partition_values = map_member(r, "partitionValues")?
+            file.size = integer_member(r, "size")?
+            file.base_row_id = integer_member(r, "baseRowId")?
+            file.row_commit_version = integer_member(r, "defaultRowCommitVersion")?
+        }
+        out.removed.push(file)
     }
-    if member(inside(m, "commitInfo"), "inCommitTimestamp") is .Some(v) && v.kind == .Int { out.commit_time = .Some(v.int_value) }
+    let info = inside(m, "commitInfo")
+    if member(info, "inCommitTimestamp") is .Some(v) && v.kind == .Int { out.commit_time = .Some(v.int_value) }
+    if member(info, "txnId") is .Some(v) && v.kind == .Text { out.transaction = text_member(info, "txnId")? }
+    if out.detail == .Everything {
+        if object_member(m, "txn")? is .Some(t) {
+            out.applications.push(AppTransaction { app: text_member(t, "appId")? ?? fail missing_member(t, "appId"), version: needed(t, "version")?, updated: integer_member(t, "lastUpdated")? })
+        }
+        if object_member(m, "domainMetadata")? is .Some(d) {
+            out.domains.push(DomainMetadata {
+                domain: text_member(d, "domain")? ?? fail missing_member(d, "domain"),
+                configuration: text_member(d, "configuration")? ?? "",
+                removed: if member(d, "removed") is .Some(v) { v.kind == .Bool && v.bool_value } else { false },
+            })
+        }
+    }
     if object_member(m, "sidecar")? is .Some(s) { out.sidecars.push(text_member(s, "path")? ?? fail missing_member(s, "path")) }
     if object_member(m, "checkpointMetadata")? is .Some(c) { out.checkpoint_version = .Some(needed(c, "version")?) }
 }
