@@ -47,6 +47,7 @@ priv struct PhaseState {
 
 priv struct PhaseJob {
     units: Vec<plasma.columnar.RecordBatch>,
+    scan: Option<ScanSource>,
     // Units go through `operators` from this one on, and their output comes after that of earlier runs.
     first_operator: u64,
     first_index: u64,
@@ -79,7 +80,15 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
         }
         state.unit_rows = 0
         state.unit_start = state.sorted.len()
-        run_unit(job, mut state, job.units[m.index], job.first_index + m.index) catch {
+        let input = try {
+            if job.scan is .Some(src) { read_slice(src, m.index)? } else { copy_batch(job.units[m.index])? }
+        } catch {
+            Error { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        run_unit(job, mut state, move input, job.first_index + m.index) catch {
             Error { message } => {
                 state.error = .Some(message)
                 return .Stop
@@ -102,10 +111,10 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
 
 // Sends a unit through the operators into the sink. A nested loop returns its rows in batches, and each one
 // goes all the way down before the next is made. `loops` holds the loops that are not done, the innermost last.
-priv fn run_unit(job: PhaseJob, mut state: PhaseState, input: plasma.columnar.RecordBatch, index: u64) fails { Error } {
+priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: plasma.columnar.RecordBatch, index: u64) fails { Error } {
     let loops: Vec<PairWorkAt> = []
     let from = job.first_operator
-    let next: Option<plasma.columnar.RecordBatch> = .Some(copy_batch(input)?)
+    let next: Option<plasma.columnar.RecordBatch> = .Some(move input)
     while move next is .Some(ready) {
         let (batch, reached) = run_operators(job.operators, from, move ready, job.joins, mut state.scratch)?
         if reached < job.operators.len() && job.operators[reached] is .NestedLoop(spec) {
@@ -174,8 +183,13 @@ pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.schedul
             .Sort { keys, first } => .Sort(sort_plan(keys, first)),
             .HashTable { .. } | .KeepRows => .Collect,
         }
-        let units = source_units(p, tables, outputs, joins, settings.morsel_rows)?
-        let batches = run_pipeline(p.operators, move units, settings, move sink, mut joins)?
+        let batches = if p.source is .Scan { source, table, columns } && !has_nested_loop(p.operators) {
+            let t = find_table(tables, source) ?? fail Error { message: "table \"$source\" is not registered; register it before running the query" }
+            let scan = ScanSource { batches: tables.data[t], slices: scan_slices(tables.data[t], table.len(), settings.morsel_rows)?, table: [f.clone() for f in table], columns: columns.clone() }
+            run_pipeline(p.operators, .Scan(move scan), settings, move sink, mut joins)?
+        } else {
+            run_pipeline(p.operators, .Batches(source_units(p, tables, outputs, joins, settings)?), settings, move sink, mut joins)?
+        }
         if p.sink is .HashTable { keys } {
             joins.push(.Some(build_join(move batches, keys, p.output(), settings)?))
             outputs.push(Vec.new<plasma.columnar.RecordBatch>())
@@ -230,26 +244,29 @@ priv fn check_expressions(plan: PhysicalPlan) fails { Error } {
     }
 }
 
-priv fn run_pipeline(operators: [Operator], move units: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+priv fn run_pipeline(operators: [Operator], move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     let start: u64 = 0
-    let batches = move units
     for i in 0..operators.len() {
         if operators[i] is .Limit { count, offset } {
             let phase = clone_operators(operators[start..i])
             let needed = if count is .Some(c) { offset + c } else { std.u64.MAX }
-            batches = limit_rows(run_phase(move phase, move batches, needed, settings, .Collect, mut joins)?, count, offset)?
+            let limited = limit_rows(run_phase(move phase, move input, needed, settings, .Collect, mut joins)?, count, offset)?
+            input = .Batches(move limited)
             start = i + 1
         }
     }
-    run_phase(clone_operators(operators[start..operators.len()]), move batches, std.u64.MAX, settings, move sink, mut joins)?
+    run_phase(clone_operators(operators[start..operators.len()]), move input, std.u64.MAX, settings, move sink, mut joins)?
 }
 
-priv fn run_phase(move operators: Vec<Operator>, move units: Vec<plasma.columnar.RecordBatch>, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     let plan_copy: Option<AggPlan> = if sink is .Aggregate(plan) { .Some(clone_plan(plan)) } else { .None }
     let sort_copy: Option<SortPlan> = if sink is .Sort(plan) { .Some(clone_sort_plan(plan)) } else { .None }
-    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins) }
+    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins) }
     let states = Vec.new<PhaseState>()
-    job.units = cut_for_pairs(move units, job.operators, job.joins)?
+    match move input {
+        .Batches(units) => job.units = cut_for_pairs(move units, job.operators, job.joins)?,
+        .Scan(source) => job.scan = .Some(move source),
+    }
     run_units(mut job, mut states, settings)?
     for i in 0..job.operators.len() {
         if job.operators[i] is .NestedLoop(spec) && spec.kind == .Full {
@@ -320,14 +337,16 @@ priv fn run_phase(move operators: Vec<Operator>, move units: Vec<plasma.columnar
 
 // Runs the units of `job` and records which rows of full joins they matched.
 priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings) needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
-    let count = job.units.len()
+    let count = if job.scan is .Some(src) { src.slices.len() } else { job.units.len() }
     if count == 0 {
+        job.scan = .None
         return
     }
     let done = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count) catch {
         plasma.exec.scheduler.SettingsError { message } => fail Error { message },
     }
     job.first_index += count
+    job.scan = .None
     for i in 0..job.operators.len() {
         let build = match job.operators[i] {
             .HashProbe(probe) if probe.kind == .Full => probe.build,
@@ -414,16 +433,13 @@ priv fn limit_rows(move batches: Vec<plasma.columnar.RecordBatch>, count: Option
     out
 }
 
-priv fn source_units(p: Pipeline, tables: Tables, outputs: [Vec<plasma.columnar.RecordBatch>], joins: [Option<BuiltJoin>], morsel_rows: u64) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+priv fn source_units(p: Pipeline, tables: Tables, outputs: [Vec<plasma.columnar.RecordBatch>], joins: [Option<BuiltJoin>], settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let morsel_rows = settings.morsel_rows
     match p.source {
         .Scan { source, table, columns } => {
             let t = find_table(tables, source) ?? fail Error { message: "table \"$source\" is not registered; register it before running the query" }
-            let units = Vec.new<plasma.columnar.RecordBatch>()
-            for b in tables.data[t] {
-                let scanned = scan_columns(b, table, columns)?
-                split_into(mut units, scanned, morsel_rows)?
-            }
-            units
+            let scan = ScanSource { batches: tables.data[t], slices: scan_slices(tables.data[t], table.len(), morsel_rows)?, table: [f.clone() for f in table], columns: columns.clone() }
+            scan_units(move scan, settings)?
         },
         .Values { rows } => {
             let units = Vec.with_capacity<plasma.columnar.RecordBatch>(rows.len())
@@ -461,24 +477,6 @@ priv fn source_units(p: Pipeline, tables: Tables, outputs: [Vec<plasma.columnar.
     }
 }
 
-priv fn scan_columns(b: plasma.columnar.RecordBatch, table: [plasma.plan.Field], columns: [u64]) -> plasma.columnar.RecordBatch fails { Error } {
-    if b.column_count() != table.len() {
-        fail Error { message: "a batch has ${b.column_count()} columns but the table has ${table.len()}" }
-    }
-    let fields = Vec.with_capacity<plasma.columnar.Field>(columns.len())
-    let out = Vec.with_capacity<plasma.columnar.Array>(columns.len())
-    for c in columns {
-        let want = table[c].data_type.to_arrow()
-        let a = b.column(c)
-        let column = if a.data_type() == want { copied(a)? } else {
-            plasma.kernels.cast(a, want) catch { plasma.kernels.CastError { message } => fail Error { message: "column ${table[c].name.name}: $message" } }
-        }
-        fields.push(plasma.columnar.Field { name: table[c].name.name.clone(), data_type: want, nullable: table[c].nullable })
-        out.push(move column)
-    }
-    new_batch(move fields, move out, b.rows())?
-}
-
 priv fn split_into(mut units: Vec<plasma.columnar.RecordBatch>, move b: plasma.columnar.RecordBatch, morsel_rows: u64) fails { Error } {
     let n = b.rows()
     if n <= morsel_rows {
@@ -496,14 +494,14 @@ priv fn split_into(mut units: Vec<plasma.columnar.RecordBatch>, move b: plasma.c
 }
 
 priv fn slice_batch(b: plasma.columnar.RecordBatch, offset: u64, len: u64) -> plasma.columnar.RecordBatch fails { Error } {
-    let rows = Vec.with_capacity<u32>(len)
-    for r in offset..offset + len {
-        rows.push(r.to_u32())
+    if offset + len > b.rows() {
+        fail Error { message: "rows $offset to ${offset + len} are past the end of a batch of ${b.rows()} rows" }
     }
-    plasma.kernels.take_batch(b, rows.view_of()) catch {
-        plasma.columnar.InvalidArray { message } => fail Error { message },
-        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    let columns = Vec.with_capacity<plasma.columnar.Array>(b.column_count())
+    for c in 0..b.column_count() {
+        columns.push(plasma.kernels.slice(b.column(c), offset, len) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
     }
+    new_batch(b.schema().fields.clone(), move columns, len)?
 }
 
 priv fn copy_batch(b: plasma.columnar.RecordBatch) -> plasma.columnar.RecordBatch fails { Error } {

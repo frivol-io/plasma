@@ -1,0 +1,125 @@
+namespace plasma.exec.operators
+
+@derive(Copy)
+priv struct ScanSlice {
+    batch: u64,
+    offset: u64,
+    len: u64,
+}
+
+// A table read slice by slice on the workers, so the copies and casts of a scan use every core.
+priv struct ScanSource {
+    batches: view Vec<plasma.columnar.RecordBatch>,
+    slices: Vec<ScanSlice>,
+    table: Vec<plasma.plan.Field>,
+    columns: Vec<u64>,
+}
+
+priv enum Input {
+    Batches(Vec<plasma.columnar.RecordBatch>),
+    Scan(ScanSource),
+}
+
+priv struct ScanJob {
+    source: ScanSource,
+}
+
+priv struct ScanState {
+    pieces: Vec<Piece>,
+    error: Option<str>,
+}
+
+impl plasma.exec.scheduler.MorselWork<ScanState> for ScanJob {
+    fn start(job: ScanJob, worker: u64) -> ScanState {
+        ScanState { pieces: Vec.new<Piece>(), error: .None }
+    }
+
+    fn step(job: ScanJob, mut state: ScanState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let batch = read_slice(job.source, m.index) catch {
+            Error { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        state.pieces.push(Piece { index: m.index, batch })
+        .Continue
+    }
+}
+
+priv fn scan_slices(batches: [plasma.columnar.RecordBatch], width: u64, morsel_rows: u64) -> Vec<ScanSlice> fails { Error } {
+    let slices = Vec.new<ScanSlice>()
+    for i in 0..batches.len() {
+        let b = batches[i]
+        if b.column_count() != width {
+            fail Error { message: "a batch has ${b.column_count()} columns but the table has $width" }
+        }
+        let at: u64 = 0
+        while at < b.rows() {
+            let len = if b.rows() - at < morsel_rows { b.rows() - at } else { morsel_rows }
+            slices.push(ScanSlice { batch: i, offset: at, len })
+            at = at + len
+        }
+    }
+    slices
+}
+
+priv fn read_slice(src: ScanSource, i: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let s = src.slices[i]
+    let b = src.batches[s.batch]
+    let fields = Vec.with_capacity<plasma.columnar.Field>(src.columns.len())
+    let out = Vec.with_capacity<plasma.columnar.Array>(src.columns.len())
+    for c in src.columns {
+        let f = src.table[c]
+        let want = f.data_type.to_arrow()
+        let part = plasma.kernels.slice(b.column(c), s.offset, s.len) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+        let column = if part.data_type() == want { move part } else {
+            plasma.kernels.cast(part, want) catch { plasma.kernels.CastError { message } => fail Error { message: "column ${f.name.name}: $message" } }
+        }
+        fields.push(plasma.columnar.Field { name: f.name.name.clone(), data_type: want, nullable: f.nullable })
+        out.push(move column)
+    }
+    new_batch(move fields, move out, s.len)?
+}
+
+priv fn scan_units(move source: ScanSource, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let count = source.slices.len()
+    if count == 0 {
+        return Vec.new<plasma.columnar.RecordBatch>()
+    }
+    let job = ScanJob { source }
+    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let slots = Vec.with_capacity<Option<plasma.columnar.RecordBatch>>(count)
+    for _ in 0..count {
+        slots.push(.None)
+    }
+    for s in 0..states.len() {
+        if states[s].error is .Some(message) {
+            fail Error { message: message.clone() }
+        }
+        let pieces = std.mem.take(mut states[s].pieces)
+        for piece in move pieces {
+            let Piece { index, batch } = move piece
+            slots[index] = .Some(move batch)
+        }
+    }
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(count)
+    for i in 0..count {
+        if std.mem.take(mut slots[i]) is .Some(b) {
+            out.push(b)
+        } else {
+            fail Error { message: "slice $i of a scan was not read" }
+        }
+    }
+    out
+}
+
+priv fn has_nested_loop(operators: [Operator]) -> bool {
+    for op in operators {
+        if op is .NestedLoop(_) {
+            return true
+        }
+    }
+    false
+}
