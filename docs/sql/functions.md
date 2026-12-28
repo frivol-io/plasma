@@ -39,6 +39,7 @@ The functions that only work with `OVER`, such as `rank` and `lag`, are on the p
 | `greatest(x, ...)`, `least(x, ...)` | the largest or smallest value; nulls are skipped | every input is null |
 | `length(text)` | the number of characters, as `integer` | the input is null |
 | `lower(text)`, `upper(text)` | the text in lower or upper case | the input is null |
+| `nullif(a, b)` | null when `a = b`, otherwise `a` | `a` is null, or `a = b` |
 | `substring(text, start [, length])` | the characters from position `start`, counting from 1; also written `substring(text FROM start FOR length)` | any input is null |
 | `trim(text)` | the text without spaces at both ends | the input is null |
 
