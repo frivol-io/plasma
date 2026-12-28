@@ -1,7 +1,7 @@
 # Delta Lake
 
 :::{note}
-Status: `pkg/formats/delta` finds the newest version of a table, but does not read its rows yet.
+Status: `pkg/formats/delta` finds the newest version of a table and reads its rows.
 Deletion vectors, column mapping, older versions and writing are not supported yet, and there is no SQL or
 Python API.
 :::
@@ -12,7 +12,7 @@ Python API.
 provide { objstore.Local(objstore.LocalRoot.open("/data")?) } {
     let table = plasma.formats.delta.Snapshot.open("sales")?
     for i in 0..table.files.len() {
-        let statistics = table.statistics(i)?
+        let batches = table.read_file(i)?
     }
 }
 ```
@@ -53,6 +53,17 @@ Any other type is an error.
 A partition value of a `timestamp` column can be written without a time zone. It is then in the time zone of
 the system that wrote it, which the log does not name. Plasma takes it as UTC, so the value is off if that
 system used another time zone.
+
+## Rows
+
+`read_file(i)` reads `files[i]` and gives batches with the columns of the table schema, in that order.
+
+- Partition columns come from the log, also if the file has a column with that name.
+- A column or struct field that the file does not have is null. This happens when a column was added later.
+- A column that the table schema does not have is left out.
+- A column with another type, or whose name differs only in upper and lower case, is an error.
+
+The whole file is read into memory. It can have up to 4 GiB.
 
 ## Tables that give an error
 
