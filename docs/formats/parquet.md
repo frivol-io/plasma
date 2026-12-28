@@ -32,10 +32,11 @@ row. Several readers can share one `FileMetadata`.
 | `wide_timestamp_unit` | see [below](#timestamps-in-96-bits) | Unit for timestamps stored in 96 bits |
 | `condition` | none | Skip data in which no row can meet this. See [Skipping data](#skipping-data) |
 
-Nested columns read as Arrow `List` and `Struct` arrays: groups become structs, `LIST`-annotated
-groups become lists (the standard 3-level encoding and two-level repeated fields), and definition
-and repetition levels rebuild nulls, empty lists and nesting. Other encodings of lists, maps and
-other exotic group annotations are rejected with an error that names the column.
+Nested columns read as Arrow `List`, `Map` and `Struct` arrays: groups become structs, `LIST`-annotated
+groups become lists (the standard 3-level encoding and two-level repeated fields), `MAP`-annotated groups
+become maps, and definition and repetition levels rebuild nulls, empty lists and nesting. Other encodings
+of lists and maps, and maps whose keys are optional, are rejected with an error that names the column. So
+are columns nested more than 100 levels deep.
 
 ### On all cores
 
