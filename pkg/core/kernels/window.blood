@@ -1,0 +1,116 @@
+namespace plasma.kernels
+
+/// The rows from `from` to `to` that start a new group in columns that are sorted: row 0, and each row with a
+/// key that is not the same as in the row before it. Nulls are the same as each other, and so are NaNs, and 0.0
+/// and -0.0.
+pub fn key_changes(keys: [view plasma.columnar.Array], from: u64, to: u64) -> Vec<u32> fails { SortError } {
+    let changed: Vec<bool> = Vec.filled(to - from, false)
+    if from == 0 && to > 0 { changed[0] = true }
+    for key in keys {
+        if to > key.len() { fail SortError { message: "rows $from to $to are past the end of a column of ${key.len()} rows" } }
+        match key {
+            .Boolean(x) => {
+                let v = x.view()
+                note_changes(mut changed, from) { r => v.get(r) == v.get(r - 1) }
+            },
+            .I8(x) => number_changes(mut changed, from, x.view()),
+            .I16(x) => number_changes(mut changed, from, x.view()),
+            .I32(x) => number_changes(mut changed, from, x.view()),
+            .I64(x) => number_changes(mut changed, from, x.view()),
+            .U8(x) => number_changes(mut changed, from, x.view()),
+            .U16(x) => number_changes(mut changed, from, x.view()),
+            .U32(x) => number_changes(mut changed, from, x.view()),
+            .U64(x) => number_changes(mut changed, from, x.view()),
+            .F32(x) => number_changes(mut changed, from, x.view()),
+            .F64(x) => number_changes(mut changed, from, x.view()),
+            .I128(x) => number_changes(mut changed, from, x.view()),
+            .Offsets32(x) => note_changes(mut changed, from) { r => same_bytes(x.get(r), x.get(r - 1)) },
+            .Offsets64(x) => note_changes(mut changed, from) { r => same_bytes(x.get(r), x.get(r - 1)) },
+            .Views(x) => note_changes(mut changed, from) { r => same_bytes(x.get(r), x.get(r - 1)) },
+            _ => fail SortError { message: "cannot group sorted ${type_label(key.data_type())} values yet" },
+        }
+    }
+    let out: Vec<u32> = []
+    for i in 0..changed.len() { if changed[i] { out.push((from + i).to_u32()) } }
+    out
+}
+
+@inline(always)
+priv fn note_changes(mut changed: Vec<bool>, from: u64, same: u64 -> bool) {
+    for i in 0..changed.len() { if !changed[i] && !same(from + i) { changed[i] = true } }
+}
+
+priv fn number_changes<T: plasma.columnar.Native + SqlOrd + Copy>(mut changed: Vec<bool>, from: u64, v: plasma.columnar.PrimitiveView<T>) {
+    note_changes(mut changed, from) { r =>
+        let valid = v.is_valid(r)
+        valid == v.is_valid(r - 1) && (!valid || SqlOrd.sql_eq(v.values[r], v.values[r - 1]))
+    }
+}
+
+priv fn same_bytes(a: Option<[u8]>, b: Option<[u8]>) -> bool {
+    if a is .Some(x) && b is .Some(y) { std.bytes.cmp(x, y) == .Equal } else { a.is_none() && b.is_none() }
+}
+
+/// Adds the groups of `other` after those of `acc`, which has `group_count` of them.
+pub fn Accumulator.append(mut acc: Accumulator, move other: Accumulator, group_count: u64) fails { AggregateError } {
+    if other.func != acc.func || other.input != acc.input || acc.func == .CountDistinct {
+        fail AggregateError { message: "cannot put ${other.func.name()} of ${type_label(other.input)} after ${acc.func.name()} of ${type_label(acc.input)}" }
+    }
+    ensure_groups(mut acc, group_count)
+    let Accumulator { counts, ints, uints, floats, texts, decimals, sums, .. } = move other
+    acc.counts.append_move(move counts)
+    acc.ints.append_move(move ints)
+    acc.uints.append_move(move uints)
+    acc.floats.append_move(move floats)
+    acc.texts.append_move(move texts)
+    acc.decimals.append_move(move decimals)
+    acc.sums.append_move(move sums)
+}
+
+/// Adds every group to the one after it, first to last, except to a group for which `first` is true. Each then
+/// has the total of all groups since the last `first`.
+pub fn Accumulator.running(mut acc: Accumulator, first: [bool]) fails { AggregateError } {
+    if acc.func == .CountDistinct { fail AggregateError { message: "COUNT(DISTINCT) has no running total yet" } }
+    ensure_groups(mut acc, first.len())
+    for g in 1..first.len() {
+        if first[g] || acc.counts[g - 1] == 0 { continue }
+        if acc.kind == .Bytes && (acc.func == .Min || acc.func == .Max) {
+            let c = if acc.counts[g] == 0 { 0 } else { compare_bytes(acc.texts[g - 1].view_of(), acc.texts[g].view_of()) }
+            if acc.counts[g] == 0 || acc.func == .Min && c < 0 || acc.func == .Max && c > 0 {
+                let before = acc.texts[g - 1].clone()
+                acc.texts[g] = move before
+            }
+            acc.counts[g] += acc.counts[g - 1]
+            continue
+        }
+        add_previous(mut acc, g)?
+    }
+}
+
+@inline
+priv fn add_previous(mut acc: Accumulator, g: u64) fails { AggregateError } {
+    let empty = acc.counts[g] == 0
+    acc.counts[g] += acc.counts[g - 1]
+    let sums = acc.func == .Sum || acc.func == .Avg
+    if !sums && acc.func != .Min && acc.func != .Max { return }
+    match acc.kind {
+        .Decimal => {
+            if sums {
+                let before = acc.sums[g - 1]
+                add_sum(mut acc.sums[g], before)
+            } else {
+                let (before, own) = (acc.decimals[g - 1], acc.decimals[g])
+                if empty || acc.func == .Min && SqlOrd.sql_lt(before, own) || acc.func == .Max && SqlOrd.sql_lt(own, before) { acc.decimals[g] = before }
+            }
+        },
+        .Signed if acc.func == .Sum => acc.ints[g] = std.i64.checked_add(acc.ints[g], acc.ints[g - 1]) catch { std.Overflow { .. } => fail sum_overflow() },
+        .Unsigned if acc.func == .Sum => acc.uints[g] = std.u64.checked_add(acc.uints[g], acc.uints[g - 1]) catch { std.Overflow { .. } => fail sum_overflow() },
+        .Signed if !sums => if empty || (acc.ints[g - 1] < acc.ints[g]) == (acc.func == .Min) { acc.ints[g] = acc.ints[g - 1] },
+        .Unsigned if !sums => if empty || (acc.uints[g - 1] < acc.uints[g]) == (acc.func == .Min) { acc.uints[g] = acc.uints[g - 1] },
+        .Float if !sums => {
+            let (before, own) = (acc.floats[g - 1], acc.floats[g])
+            if empty || acc.func == .Min && float_less(before, own) || acc.func == .Max && float_less(own, before) { acc.floats[g] = before }
+        },
+        _ => acc.floats[g] = acc.floats[g - 1] + acc.floats[g],
+    }
+}

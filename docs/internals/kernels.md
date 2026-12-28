@@ -205,6 +205,21 @@ without `GROUP BY`) skip the per-row work. `SUM` adds the high and low 32 bits o
 separate totals, which cannot overflow for fewer than 2^31 rows and which the compiler vectorizes,
 then checks that the combined total fits in 64 bits.
 
+### Running totals
+
+For [window functions](execution.md#window-functions) an `Accumulator` can turn its groups into running totals.
+`running(first)` adds to each group the total of the group before it, unless `first` is true for it.
+`append(other, group_count)` puts the groups of another accumulator behind the first `group_count` of this one.
+
+## Frames of a window
+
+`key_changes(keys, from, to)` returns the rows where a key differs from that of the row before, as `GROUP BY` compares
+them. In sorted rows that is where partitions and groups of ties start.
+
+`RangeSearch` finds one end of a `RANGE` frame with an offset by binary search in the sorted key. Integers, decimals, dates and
+times compare the distance between two keys with the offset in 128 bits, so nothing overflows. Floats follow
+PostgreSQL: `NaN` is only near other `NaN`s.
+
 ## Sorting
 
 `sort_indices(keys, orders)` returns the row order for one or more key columns; `take` then
