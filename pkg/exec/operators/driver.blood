@@ -17,8 +17,9 @@ pub fn Tables.add(mut t: Tables, name: str, move batches: Vec<plasma.columnar.Re
     t.files.push(.None)
 }
 
-/// Registers a file as a table. The bytes of a `.parquet` file stay in memory, and each scan decodes only
-/// the columns and row groups it needs. Any other file is read as CSV into batches.
+/// Registers a file as a table. Of a `.parquet` file only the footer and the page indexes are read; each scan
+/// reads the row groups it needs from disk and decodes only the columns it needs. Any other file is read as CSV
+/// into batches.
 pub fn Tables.add_file(mut t: Tables, name: str, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if is_parquet(path) {
         let file = open_parquet(path)?
@@ -34,7 +35,7 @@ pub fn Tables.add_file(mut t: Tables, name: str, path: str) needs { std.sys.Fs }
 pub fn Tables.statistics_of(t: Tables, name: str) -> Option<plasma.types.TableStatistics> {
     let i = find_table(t, name) ?? return .None
     if t.files[i] is .Some(f) {
-        return .Some(plasma.formats.parquet.table_statistics(f.file, f.metadata))
+        return .Some(plasma.formats.parquet.table_statistics_from(known_bytes(f, [], 0), f.metadata))
     }
     let rows: u64 = 0
     for b in t.data[i] {
@@ -94,6 +95,7 @@ priv struct PhaseJob {
     memory: view plasma.memory.Manager,
     // A round that stops to spill resumes with the morsel at `start_at`.
     start_at: u64,
+    loaded: LoadedGroups,
 }
 
 impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
@@ -157,7 +159,8 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
 
 // Decodes row group `g` and sends each of its batches through the operators as part of one unit.
 priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64) fails { Error } {
-    let r = plasma.formats.parquet.Reader.new(src.file.file, src.file.metadata, one_group(src.plan.options, src.groups[g])) catch {
+    let at = g - job.start_at
+    let r = plasma.formats.parquet.Reader.over(known_bytes(src.file, job.loaded.parts[at], job.loaded.offsets[at]), src.file.metadata, one_group(src.plan.options, src.groups[g])) catch {
         plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
     }
     while next_group_batch(src, mut r)? is .Some(batch) {
@@ -434,7 +437,7 @@ priv fn remove_spills(move files: Vec<plasma.memory.SpillFile>) needs { std.sys.
 priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, mut files: Vec<plasma.memory.SpillFile>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let plan_copy: Option<AggPlan> = if sink is .Aggregate(plan) { .Some(clone_plan(plan)) } else { .None }
     let sort_copy: Option<SortPlan> = if sink is .Sort(plan) { .Some(clone_sort_plan(plan)) } else { .None }
-    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, start_at: 0 }
+    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] } }
     if plan_copy is .Some(_) {
         job.agg_partitions = plasma.exec.scheduler.worker_count(settings, 0xffffffff) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
         if memory.budget() != std.u64.MAX { job.agg_partitions = job.agg_partitions * SPILL_PARTITIONS_PER_WORKER }
@@ -525,9 +528,27 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
         job.groups = .None
         return
     }
+    let round = count
+    if job.groups is .Some(_) {
+        let workers = plasma.exec.scheduler.worker_count(settings, count) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+        round = GROUPS_PER_WORKER * workers
+    }
+    let done = Vec.new<PhaseState>()
+    let loaded: u64 = 0
     job.start_at = 0
     while job.start_at < count {
-        let done = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count - job.start_at) catch {
+        let end = std.num.min(count, job.start_at + round)
+        let buffers = LoadedGroups { parts: std.mem.take(mut job.loaded.parts), offsets: std.mem.take(mut job.loaded.offsets) }
+        if job.groups is .Some(src) {
+            job.memory.free(loaded)
+            loaded = load_groups(src, mut buffers, job.start_at, end)?
+            hold(job.memory, loaded)?
+        }
+        job.loaded = move buffers
+        for s in 0..done.len() {
+            done[s].last = 0
+        }
+        plasma.exec.scheduler.run_on(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, end - job.start_at, mut done) catch {
             plasma.exec.scheduler.SettingsError { message } => fail Error { message },
         }
         for i in 0..job.operators.len() {
@@ -558,12 +579,14 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
                 }
             }
         }
-        states.append_move(move done)
-        if !paused || failed {
+        if failed || job.emitted.load(.Acquire) >= job.needed {
             break
         }
-        job.start_at = reached
+        job.start_at = if paused { reached } else { end }
     }
+    job.memory.free(loaded)
+    job.loaded = LoadedGroups { parts: [], offsets: [] }
+    states.append_move(move done)
     job.start_at = 0
     job.first_index += count
     job.scan = .None
