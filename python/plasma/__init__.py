@@ -5,6 +5,8 @@
 '0.0.0'
 """
 
-__all__ = ["__version__"]
+from plasma._sql import Result, SqlError, sql
+
+__all__ = ["Result", "SqlError", "__version__", "sql"]
 
 __version__ = "0.0.0"
