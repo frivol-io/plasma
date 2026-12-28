@@ -125,7 +125,7 @@ Anything that some row group does not say, or that skipping would not trust, is 
 
 Other annotations, and annotations that the format does not allow on the physical type, are ignored.
 So is the Arrow schema that some writers store in the file. A field ID becomes the field metadata
-`PARQUET:field_id`.
+`PARQUET:field_id`. The IDs of nested fields are in `metadata.columns[i].children`.
 
 ### Timestamps in 96 bits
 
