@@ -64,7 +64,7 @@ not fit is an error.
 
 ## Common type
 
-`CASE`, `COALESCE`, `UNION`, `VALUES` and `IN` lists need one type for all their inputs:
+`CASE`, `COALESCE`, `UNION`, `INTERSECT`, `EXCEPT`, `VALUES` and `IN` lists need one type for all their inputs:
 
 | Inputs | Common type |
 |---|---|

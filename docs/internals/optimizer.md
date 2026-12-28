@@ -116,8 +116,8 @@ and becomes null. Add an operation to `evaluate.blood` once it has a kernel.
 | `Join` | see below |
 | `Limit` | nothing, because it would pick other rows |
 
-Below an `Aggregate`, `Intersect` or `Except`, a `real` or `double precision` column only moves as a direct operand of a comparison, `BETWEEN`, `IN` or
-`IS NULL`. `0.0` and `-0.0` are one group, but `CAST(x AS text)` tells them apart.
+Below an `Aggregate`, `Intersect` or `Except`, a `real` or `double precision` column only moves as a direct
+operand of a comparison, `BETWEEN`, `IN` or `IS NULL`. `0.0` and `-0.0` are one group, but `CAST(x AS text)` tells them apart.
 
 For a join it depends on the kind. "Left" means parts that read only the left input:
 

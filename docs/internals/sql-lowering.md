@@ -27,6 +27,21 @@ The physical planner recognises a `Limit` above a `Sort` as a top-N, so the last
 `FROM a, b WHERE a.x = b.x` becomes a `Join` without a condition below a `Filter`. Lowering does not move
 conditions; that is the optimizer's work.
 
+## Set operations
+
+The syntax tree keeps a chain such as `a UNION b INTERSECT c` in the order it is written, and lowering decides
+how it groups. A query in parentheses is only a node of its own if the parentheses matter. Each `SELECT` is
+lowered as above. `ORDER BY`, `LIMIT` and `OFFSET` at the end go above the last operation.
+
+| SQL | Nodes |
+|---|---|
+| `UNION ALL` | `Union` |
+| `UNION` | `Aggregate` with every column as a group, above a `Union` |
+| `INTERSECT`, `EXCEPT` | `Intersect`, `Except` |
+
+A `SELECT` in a set operation leaves an untyped `NULL` or string without a type, so that the other side can
+give it one. With `DISTINCT`, `GROUP BY` or `ORDER BY` it becomes text first, as in PostgreSQL.
+
 ## Grouping
 
 `plasma.plan.Grouping` splits expressions into an `Aggregate` and what is computed above it. It searches
@@ -49,8 +64,8 @@ Bound expressions do not keep how a column was written, so output names come fro
 ## Subqueries in FROM
 
 `from_clause` in `sources.blood` builds the names and the plan of `FROM` together. For a subquery it calls
-`lower_query`, so lowering recurses once per level of nesting. The parser allows 50 levels, because a deeper
-query would run out of stack.
+`lower_query`, so lowering recurses once per level of nesting, as it does for a query in parentheses in a set
+operation. The parser allows 50 levels of both together, because a deeper query would run out of stack.
 
 ## Subqueries in expressions
 

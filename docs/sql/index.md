@@ -1,8 +1,8 @@
 # SQL reference
 
 :::{note}
-Status: Plasma parses the [SELECT statements](select.md), [joins](joins.md) and [EXPLAIN](explain.md) described here, but cannot run
-SQL yet. See [the design notes](../internals/design.md#sql-dialect).
+Status: Plasma parses the [SELECT statements](select.md), [joins](joins.md),
+[set operations](set-operations.md) and [EXPLAIN](explain.md) described here, but cannot run SQL yet. See [the design notes](../internals/design.md#sql-dialect).
 :::
 
 Plasma implements the SQL:2016 query language. Where the standard leaves behaviour open, Plasma
@@ -20,6 +20,7 @@ functions
 joins
 lexical-structure
 select
+set-operations
 string-functions
 subqueries
 ```

@@ -11,7 +11,8 @@ priv fn expr(source: str) -> str {
     let ast = parse("SELECT $source") catch {
         SyntaxError { message, span } => return "error ${span.start}..${span.end}: $message",
     }
-    match ast.query.select.items[0].kind {
+    let .Select(select) = ast.query.first else { return "parentheses" }
+    match select.items[0].kind {
         .Expr { expr: id, .. } => expr_tree(ast, id),
         .Wildcard { .. } => "wildcard",
     }
@@ -35,8 +36,9 @@ priv fn names_tree(names: Vec<Name>) -> str {
 }
 
 priv fn query_tree(ast: Ast, q: Query) -> str {
-    let out = if q.select.distinct { "select distinct" } else { "select" }
-    for item in q.select.items {
+    let .Select(select) = q.first else { return "parentheses" }
+    let out = if select.distinct { "select distinct" } else { "select" }
+    for item in select.items {
         match item.kind {
             .Wildcard { qualifier } => out.push(if qualifier.is_empty() { " *" } else { " ${names_tree(qualifier)}.*" }),
             .Expr { expr: id, alias } => {
@@ -45,10 +47,10 @@ priv fn query_tree(ast: Ast, q: Query) -> str {
             }
         }
     }
-    for table in q.select.from { out.push(" | from ${table_tree(ast, table)}") }
-    if q.select.filter is .Some(id) { out.push(" | where ${expr_tree(ast, id)}") }
-    if !q.select.group_by.is_empty() { out.push(" | group${list_tree(ast, q.select.group_by)}") }
-    if q.select.having is .Some(id) { out.push(" | having ${expr_tree(ast, id)}") }
+    for table in select.from { out.push(" | from ${table_tree(ast, table)}") }
+    if select.filter is .Some(id) { out.push(" | where ${expr_tree(ast, id)}") }
+    if !select.group_by.is_empty() { out.push(" | group${list_tree(ast, select.group_by)}") }
+    if select.having is .Some(id) { out.push(" | having ${expr_tree(ast, id)}") }
     for item in q.order_by {
         out.push(" | order ${expr_tree(ast, item.expr)}")
         if item.direction == .Descending { out.push(" desc") }
@@ -548,8 +550,6 @@ test "features that are planned are named, not reported as syntax errors" {
     assert rejects("select sum(a) over (partition by b)", "over", "window functions")
     assert rejects("select a from t window w as ()", "window", "window functions")
     assert rejects("with x as (select 1) select 1", "with", "WITH is not supported yet")
-    assert rejects("select 1 intersect select 2", "intersect", "INTERSECT")
-    assert rejects("(select 1)", "(", "a query in parentheses")
     assert rejects("values (1)", "values", "VALUES")
     assert rejects("table t", "table", "TABLE")
     assert rejects("select a group by rollup (a)", "rollup", "ROLLUP")
@@ -620,12 +620,13 @@ test "clause spans cover the source text" {
     let source = " select a as b , t.* from s.t as x ( c ) where d order by a desc nulls last limit 1 ;"
     let ast = parse(source)?
     let q = ast.query
+    let .Select(select) = q.first else { return assert false }
     assert source[q.span.start..q.span.end] == "select a as b , t.* from s.t as x ( c ) where d order by a desc nulls last limit 1"
-    assert source[q.select.span.start..q.select.span.end] == "select a as b , t.* from s.t as x ( c ) where d"
-    assert source[q.select.items[0].span.start..q.select.items[0].span.end] == "a as b"
-    assert source[q.select.items[1].span.start..q.select.items[1].span.end] == "t.*"
+    assert source[select.span.start..select.span.end] == "select a as b , t.* from s.t as x ( c ) where d"
+    assert source[select.items[0].span.start..select.items[0].span.end] == "a as b"
+    assert source[select.items[1].span.start..select.items[1].span.end] == "t.*"
     assert source[q.order_by[0].span.start..q.order_by[0].span.end] == "a desc nulls last"
-    let table = ast.table(q.select.from[0])
+    let table = ast.table(select.from[0])
     assert source[table.span.start..table.span.end] == "s.t as x ( c )"
     let .Named(name) = table.kind else { return assert false }
     assert source[name[1].span.start..name[1].span.end] == "t"
@@ -700,8 +701,51 @@ test "UNION parses branches with ALL and DISTINCT" {
     assert ast.query.set_ops.len() == 1
     assert ast.query.order_by.len() == 1 && ast.query.limit is .Some(_)
     assert ast.to_sql() == "SELECT 1 UNION SELECT 2 ORDER BY 1 LIMIT 3"
-    assert rejects("select 1 intersect select 2", "intersect", "INTERSECT")
-    assert rejects("select 1 except select 2", "except", "EXCEPT")
+}
+
+test "INTERSECT and EXCEPT parse with ALL and DISTINCT" {
+    let ast = parse("select 1 intersect select 2 intersect all select 3 except distinct select 4 except all select 5")?
+    let distinct = [op for (op, _) in ast.query.set_ops]
+    assert distinct == [SetOp.Intersect { distinct: true }, SetOp.Intersect { distinct: false }, SetOp.Except { distinct: true }, SetOp.Except { distinct: false }]
+    assert ast.to_sql() == "SELECT 1 INTERSECT SELECT 2 INTERSECT ALL SELECT 3 EXCEPT SELECT 4 EXCEPT ALL SELECT 5"
+}
+
+test "only parentheses around a query that matter are kept" {
+    let cases = [
+        ("(select 1)", "SELECT 1"),
+        ("(((select 1 order by 1 limit 2)))", "SELECT 1 ORDER BY 1 LIMIT 2"),
+        ("(select a from t order by a) limit 2 offset 1", "SELECT a FROM t ORDER BY a LIMIT 2 OFFSET 1"),
+        ("(select a from t) order by a limit 2", "SELECT a FROM t ORDER BY a LIMIT 2"),
+        ("((select 1) union (select 2)) order by 1", "SELECT 1 UNION SELECT 2 ORDER BY 1"),
+        ("(select 1 union select 2) except select 3", "(SELECT 1 UNION SELECT 2) EXCEPT SELECT 3"),
+        ("select 1 except ((select 2 except all select 3))", "SELECT 1 EXCEPT (SELECT 2 EXCEPT ALL SELECT 3)"),
+        ("(select 1 limit 1) union all ((select 2) order by 1) offset 3", "(SELECT 1 LIMIT 1) UNION ALL (SELECT 2 ORDER BY 1) OFFSET 3"),
+        ("(select 1 union (select 2 intersect select 3 limit 1)) limit 4", "SELECT 1 UNION (SELECT 2 INTERSECT SELECT 3 LIMIT 1) LIMIT 4"),
+    ]
+    for (source, want) in cases {
+        std.test.assert_eq(source, parse(source)?.to_sql(), want)
+        assert survives(source)
+    }
+    let ast = parse("select 1 union (select 2 union (select 3 union select 4))")?
+    assert ast.queries.len() == 2 && ast.query.set_ops[0].1 is .Query(QueryId { index: 1 })
+}
+
+test "set operations with a mistake say what to do" {
+    assert rejects("select 1 order by 1 union select 2", "union", "`union` cannot follow ORDER BY, LIMIT or OFFSET")
+    assert rejects("(select 1 limit 1 except select 2)", "except", "put this SELECT in parentheses")
+    assert rejects("(select 1 limit 1) limit 2", "limit", "already has LIMIT or OFFSET")
+    assert rejects("(select 1 offset 1) order by 1", "order", "already has LIMIT or OFFSET")
+    assert rejects("(select 1 order by 1) order by 1", "order", "already has ORDER BY")
+    assert rejects("select 1 union 2", "2", "expected SELECT")
+    assert rejects("select 1 union all", "", "expected SELECT")
+    assert rejects("select 1 intersect values (1)", "values", "VALUES is not supported yet")
+    assert rejects("(select 1", "", "`)` at the end of the query")
+    assert rejects("(select 1 where", "", "expected")
+    assert rejects("()", ")", "expected SELECT")
+    let deep = "${repeated("(", 50)}select 1${repeated(")", 50)}"
+    assert parse(deep)?.to_sql() == "SELECT 1"
+    assert rejects("($deep)", "(", "more than 50 levels deep")
+    assert parse_message(repeated("(", 100000)).contains("more than 50 levels deep")
 }
 
 priv fn statement_text(source: str) -> str {
@@ -727,7 +771,7 @@ test "what EXPLAIN cannot do is refused by name" {
     assert statement_text("explain (format json) select 1").starts_with("`(`: options of EXPLAIN, such as (FORMAT JSON) or (ANALYZE), are not supported yet")
     assert statement_text("explain (analyze, buffers) select 1").starts_with("`(`: options of EXPLAIN")
     assert statement_text("explain (").starts_with("`(`: options of EXPLAIN")
-    assert statement_text("explain (select 1)").starts_with("`(`: a query in parentheses is not supported yet")
+    assert statement_text("explain (select 1) union select 2") == "explain SELECT 1 UNION SELECT 2"
     assert statement_text("explain explain select 1").starts_with("`explain`: EXPLAIN cannot explain another EXPLAIN")
     assert statement_text("explain") == "``: expected SELECT, but found the end of the SQL text; only SELECT and EXPLAIN SELECT are supported so far"
     assert statement_text("explain insert into t values (1)").starts_with("`insert`: expected SELECT")
