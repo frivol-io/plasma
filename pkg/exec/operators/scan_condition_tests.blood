@@ -1,0 +1,333 @@
+namespace plasma.exec.operators
+
+// The table `t` in memory and as the bytes of a Parquet file.
+priv struct Stored {
+    catalog: plasma.plan.MemoryCatalog,
+    tables: Tables,
+    file: Vec<u8>,
+    metadata: plasma.formats.parquet.FileMetadata,
+    columns: Vec<StoredColumn>,
+}
+
+// Every row group has two rows, and the values grow from one to the next until a row group of unusual values
+// and one of nulls.
+priv fn kinds() -> Stored fails { plasma.formats.parquet.Error, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.kernels.CastError, plasma.plan.NameError, plasma.types.TypeError } {
+    let time: plasma.types.SqlType = .Timestamp { unit: .Microsecond, timezone: .None }
+    let money = plasma.types.SqlType.decimal(10, 2)?
+    let columns: Vec<(str, plasma.types.SqlType, Vec<Option<str>>)> = [
+        ("id", .BigInt, cells("1 2 3 4 5 6 7 8 9 10")),
+        ("small", .Integer, cells("-9 -5 0 1 10 11 2147483647 -2147483648 null null")),
+        ("money", move money, cells("-1.50 0.00 1.00 1.01 1.50 2.25 99999999.99 -99999999.99 null null")),
+        ("r", .Real, cells("-1.5 -0.1 0.1 0.2 16777216 16777218 NaN -0.0 null null")),
+        ("f", .Double, cells("-1.5 -0.1 0.1 0.2 1e300 Infinity NaN 0.0 null null")),
+        ("name", .Text, cells("Zoe _ a ab abc b é zz null null")),
+        ("day", .Date, cells("1969-12-31 1970-01-01 2024-02-28 2024-02-29 2024-03-01 2024-03-02 0001-01-01 9999-12-31 null null")),
+        ("at", move time, cells("1969-12-31T23:59:59.5 1970-01-01T00:00:00 2024-02-29T00:00:00 2024-02-29T12:00:00.000001 2024-03-01T00:00:00 2024-03-02T00:00:00 0001-01-01T00:00:00 9999-12-31T00:00:00 null null")),
+        ("ok", .Boolean, cells("false false true true false true true false null null")),
+    ]
+    let fields: Vec<plasma.columnar.Field> = []
+    let arrays: Vec<plasma.columnar.Array> = []
+    for (name, t, values) in columns {
+        fields.push(plasma.columnar.Field { name: name.clone(), data_type: t.to_arrow() })
+        arrays.push(items_column(t, values)?)
+    }
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move arrays)?
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: 2 })?
+    w.write(batch)?
+    let file = w.finish()?
+    let metadata = plasma.formats.parquet.read_metadata(file, plasma.formats.parquet.DEFAULT_MAX_MEMORY)?
+    let catalog = plasma.plan.MemoryCatalog.new()
+    catalog.add(plasma.plan.Table { name: ["t"], source: "t", columns: [plasma.plan.TableColumn { name: c.0.clone(), data_type: c.1.clone(), nullable: true } for c in columns] })?
+    let tables = Tables.new()
+    tables.add("t", [move batch])
+    Stored { catalog, tables, file, metadata, columns: [StoredColumn { name: c.0.clone(), data_type: .Some(c.1.clone()) } for c in columns] }
+}
+
+priv fn nullable_field(name: str, data_type: plasma.types.SqlType) -> plasma.plan.Field {
+    plasma.plan.Field { name: plasma.plan.ColumnName.new(name), data_type: data_type.clone(), nullable: true }
+}
+
+priv fn cells(text: str) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for word in text.split(" ") { out.push(if word == "null" { .None } else { .Some(word.replace("T", " ")) }) }
+    out
+}
+
+priv fn planned(query: str, on: Stored) -> PhysicalPlan fails { Error } {
+    try {
+        plan_pipelines(plasma.optimizer.optimize(plasma.sql.plan_query(query, on.catalog)?, plasma.optimizer.default_rules(), false)?.plan.clone())?
+    } catch {
+        plasma.sql.SyntaxError { message, .. } => fail Error { message: "$query: $message" },
+        plasma.sql.BindError { message, .. } => fail Error { message: "$query: $message" },
+        plasma.optimizer.Error { message } => fail Error { message },
+        Error { message } => fail Error { message },
+    }
+}
+
+// The filter of the first scan as a condition for the file.
+priv fn handed_over(plan: PhysicalPlan, on: Stored) -> Option<plasma.formats.parquet.Condition> {
+    let .Scan { filter: .Some(e), .. } = plan.pipelines[0].source else { return .None }
+    condition_for(e, on.columns)
+}
+
+// Runs a query on the rows that a reader returns for the condition of its scan, or on all rows. The number
+// is that of the row groups the reader skipped.
+priv fn ran(query: str, on: Stored, skipping: bool, workers: u64) -> (str, u64) needs { std.tasks.Tasks, std.sys.Env } {
+    try {
+        let plan = planned(query, on)?
+        let settings = plasma.exec.scheduler.Settings { workers, morsel_rows: 3 }
+        if !skipping { return (result_text(execute(plan, on.tables, settings)?), 0) }
+        let r = plasma.formats.parquet.Reader.new(on.file, on.metadata, plasma.formats.parquet.ReadOptions { condition: handed_over(plan, on) })?
+        let batches = Vec.new<plasma.columnar.RecordBatch>()
+        while r.next_batch()? is .Some(b) { batches.push(move b) }
+        let tables = Tables.new()
+        tables.add("t", move batches)
+        (result_text(execute(plan, tables, settings)?), r.counts().row_groups_skipped_by_statistics)
+    } catch {
+        Error { message } => ("error: $message", 0),
+        plasma.formats.parquet.Error { message, .. } => ("error: $message", 0),
+    }
+}
+
+priv fn result_text(batches: [plasma.columnar.RecordBatch]) -> str {
+    let rows: Vec<str> = []
+    for b in batches {
+        for r in 0..b.rows() { rows.push(std.text.join([cell_text(b.column(c), r) for c in 0..b.column_count()], ",")) }
+    }
+    std.text.join(rows, ";")
+}
+
+priv fn condition_text(c: plasma.formats.parquet.Condition) -> str {
+    match c {
+        .Compare { column, comparison, value } => "$column ${"$comparison".replace("Comparison.", "")} ${value_text(value)}",
+        .In { column, values } => "$column In [${std.text.join([value_text(v) for v in values], ", ")}]",
+        .IsNull { column } => "$column IsNull",
+        .IsNotNull { column } => "$column IsNotNull",
+        .All { parts } => "All(${std.text.join([condition_text(p) for p in parts], "; ")})",
+        .Any { parts } => "Any(${std.text.join([condition_text(p) for p in parts], "; ")})",
+    }
+}
+
+priv fn value_text(v: plasma.formats.parquet.Literal) -> str {
+    match v {
+        .Boolean(b) => "$b",
+        .Exact { unscaled, scale } => "${unscaled.lo.to_i64()}e-$scale",
+        .Double(d) => "$d",
+        .Text(s) => "'$s'",
+        .Binary(b) => "${b.len()} bytes",
+        .Date(d) => "day $d",
+        .Time { value, unit } => "time $value ${"$unit".replace("TimeUnit.", "")}",
+        .Timestamp { value, unit, utc } => "$value ${"$unit".replace("TimeUnit.", "")} ${if utc { "utc" } else { "local" }}",
+    }
+}
+
+priv fn given(filter: str, on: Stored) -> str fails { Error } {
+    let plan = planned("SELECT id FROM t WHERE $filter", on)?
+    let .Scan { filter: .Some(e), .. } = plan.pipelines[0].source else { return "nothing handed over" }
+    if condition_for(e, on.columns) is .Some(c) { condition_text(c) } else { "nothing" }
+}
+
+test "filters become conditions for the reader" {
+    let on = kinds()?
+    let cases: Vec<(str, str)> = [
+        ("small = 5", "small Equal 5e-0"),
+        ("5 < small", "small Greater 5e-0"),
+        ("5 >= small", "small LessOrEqual 5e-0"),
+        ("small <> 5", "small NotEqual 5e-0"),
+        ("id > 5", "id Greater 5e-0"),
+        ("small < 1.5", "small Less 15e-1"),
+        ("money = 1", "money Equal 100e-2"),
+        ("money < 1.005", "money Less 1005e-3"),
+        ("r > 0.5", "r Greater 0.5"),
+        ("r = CAST(0.1 AS real)", "r Equal 0.10000000149011612"),
+        ("r = CAST(0.1 AS double precision)", "r Equal 0.1"),
+        ("name >= 'b'", "name GreaterOrEqual 'b'"),
+        ("day = DATE '1970-01-02'", "day Equal day 1"),
+        ("ok", "ok Equal true"),
+        ("NOT ok", "ok Equal false"),
+        ("name IS NULL", "name IsNull"),
+        ("NOT name IS NULL", "name IsNotNull"),
+        ("small BETWEEN 1 AND 3", "All(small GreaterOrEqual 1e-0; small LessOrEqual 3e-0)"),
+        ("small NOT BETWEEN 1 AND 3", "Any(small Less 1e-0; small Greater 3e-0)"),
+        ("small BETWEEN 1 AND id", "All(small GreaterOrEqual 1e-0)"),
+        ("small NOT BETWEEN 1 AND id", "nothing"),
+        ("small IN (1, 3)", "small In [1e-0, 3e-0]"),
+        ("small IN (1, NULL)", "small In [1e-0]"),
+        ("small IN (1, id)", "nothing"),
+        ("small NOT IN (1, 3)", "All(small NotEqual 1e-0; small NotEqual 3e-0)"),
+        ("small NOT IN (1, id)", "All(small NotEqual 1e-0)"),
+        ("small IS DISTINCT FROM 5", "Any(small NotEqual 5e-0; small IsNull)"),
+        ("small IS NOT DISTINCT FROM 5", "small Equal 5e-0"),
+        ("small IS DISTINCT FROM NULL", "small IsNotNull"),
+        ("small = 1 AND name LIKE 'a%'", "All(small Equal 1e-0)"),
+        ("small = 1 OR name LIKE 'a%'", "nothing"),
+        ("small = 1 OR id = 2 OR small = 3", "Any(small Equal 3e-0; small Equal 1e-0; id Equal 2e-0)"),
+        ("(small = 1 AND name LIKE 'a%') OR id = 2", "Any(All(small Equal 1e-0); id Equal 2e-0)"),
+        ("NOT (small = 1 OR name LIKE 'a%')", "All(small NotEqual 1e-0)"),
+        ("NOT (small = 1 AND name LIKE 'a%')", "nothing"),
+        ("small = id", "nothing"),
+        ("small > CAST(0.5 AS double precision)", "nothing"),
+        ("id > CAST(0.5 AS double precision)", "nothing"),
+        ("CAST(f AS text) = '1'", "nothing"),
+        ("CAST(name AS bigint) = 1", "nothing handed over"),
+        ("CAST(money AS bigint) = 1", "nothing handed over"),
+        ("small + 1 = 5", "nothing handed over"),
+        ("small = 5 AND 10 / id > 1", "small Equal 5e-0"),
+        ("10 / id > 1 AND small = 5", "nothing handed over"),
+    ]
+    for case in cases {
+        let got = given(case.0, on)?
+        std.test.assert_eq("${case.0} gave $got", got, case.1)
+    }
+}
+
+priv fn moment(unit: plasma.columnar.TimeUnit, move timezone: Option<str>) -> plasma.types.SqlType {
+    .Timestamp { unit, timezone }
+}
+
+test "a cast that can move a value past another is not looked through" {
+    assert keeps_values(.TinyInt, .BigInt) && keeps_values(.UBigInt, .TinyInt) && keeps_values(.Integer, plasma.types.SqlType.decimal(12, 2)?)
+    assert keeps_values(plasma.types.SqlType.decimal(5, 2)?, plasma.types.SqlType.decimal(9, 4)?)
+    assert !keeps_values(plasma.types.SqlType.decimal(5, 2)?, plasma.types.SqlType.decimal(9, 1)?)
+    assert !keeps_values(plasma.types.SqlType.decimal(5, 0)?, .BigInt)
+    assert keeps_values(.Real, .Double) && !keeps_values(.Double, .Real) && !keeps_values(.Integer, .Double) && !keeps_values(.BigInt, .Real)
+    assert !keeps_values(.Text, .Integer) && !keeps_values(.Integer, .Text) && !keeps_values(.Boolean, .Integer) && !keeps_values(.Integer, .Boolean)
+    assert keeps_values(moment(.Second, .None), moment(.Nanosecond, .None)) && !keeps_values(moment(.Nanosecond, .None), moment(.Second, .None))
+    assert !keeps_values(moment(.Second, .None), moment(.Second, .Some("UTC"))) && !keeps_values(.Date, moment(.Second, .None))
+}
+
+test "a column takes conditions only if the file has it in the type of the table" {
+    let file: Vec<StoredColumn> = [
+        StoredColumn { name: "a", data_type: .Some(.Integer) },
+        StoredColumn { name: "b", data_type: .Some(.BigInt) },
+        StoredColumn { name: "c", data_type: .None },
+    ]
+    let fields: Vec<plasma.plan.Field> = [nullable_field("x$i", .BigInt) for i in 0..4]
+    let known: Vec<bool> = []
+    for i in 0..4 {
+        let column = plasma.plan.BoundExpr.is_null(plasma.plan.Schema { fields: fields.clone() }.column(i)?, false)?
+        known.push(condition_for(column, file).is_some())
+    }
+    assert known == [false, true, false, false]
+}
+
+test "conditions nested deeply are left out" {
+    let file: Vec<StoredColumn> = [StoredColumn { name: "ok", data_type: .Some(.Boolean) }]
+    let e = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: 0, name: plasma.plan.ColumnName.new("ok"), data_type: .Boolean, nullable: true })
+    let long = e.clone()
+    for _ in 0..10000 { long = plasma.plan.BoundExpr.binary(.Or, move long, e.clone())? }
+    assert condition_for(long, file).is_some()
+    for _ in 0..10000 { e = plasma.plan.BoundExpr.not(move e)? }
+    assert condition_for(e, file).is_none()
+}
+
+// The rows were worked out by hand from the values in `kinds`.
+test "a query skips row groups and gives the same rows" {
+    let on = kinds()?
+    let cases: Vec<(str, str, u64)> = [
+        ("SELECT id FROM t WHERE id = 5", "5", 4),
+        ("SELECT id FROM t WHERE id > 100", "", 5),
+        ("SELECT id FROM t WHERE id <= 2 OR id = 9", "1;2;9", 3),
+        ("SELECT id FROM t WHERE small BETWEEN 1 AND 10", "4;5", 2),
+        ("SELECT id FROM t WHERE money = 1", "3", 3),
+        ("SELECT id FROM t WHERE money > 1.499 AND money < 2", "5", 3),
+        ("SELECT id FROM t WHERE r = 16777217", "", 4),
+        ("SELECT id FROM t WHERE r > CAST(0.1 AS double precision) AND r < 1", "3;4", 3),
+        ("SELECT id FROM t WHERE r = 0", "8", 4),
+        ("SELECT id FROM t WHERE f = CAST('NaN' AS double precision)", "7", 4),
+        ("SELECT id FROM t WHERE f > 1", "5;6;7", 3),
+        ("SELECT id FROM t WHERE name >= 'ab' AND name < 'b'", "4;5", 3),
+        ("SELECT id FROM t WHERE day = DATE '2024-02-29'", "4", 3),
+        ("SELECT id FROM t WHERE at >= TIMESTAMP '2024-02-29 12:00:00' AND at < TIMESTAMP '2025-01-01 00:00:00'", "4;5;6", 2),
+        ("SELECT id FROM t WHERE ok AND id < 7", "3;4;6", 3),
+        ("SELECT id FROM t WHERE small IS NULL", "9;10", 4),
+        ("SELECT id FROM t WHERE small IS NOT NULL AND id > 6", "7;8", 4),
+        ("SELECT id FROM t WHERE small IS DISTINCT FROM 5 AND id > 8", "9;10", 4),
+        ("SELECT count(*) FROM t WHERE id > 6", "4", 3),
+        ("SELECT count(*) FROM t", "10", 0),
+        ("SELECT id FROM t WHERE id > 6 ORDER BY id DESC LIMIT 2", "10;9", 3),
+        ("SELECT id FROM t WHERE 10 / id > 4 AND id < 100", "1;2", 0),
+    ]
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for (query, want, skipped) in cases {
+            for workers in [1u64, 4] {
+                let (rows, count) = ran(query, on, true, workers)
+                std.test.assert_eq("$query gave $rows", rows, want)
+                std.test.assert_eq("$query skipped $count", count, skipped)
+                let (all, _) = ran(query, on, false, workers)
+                std.test.assert_eq("$query without skipping gave $all", all, want)
+            }
+        }
+    }
+}
+
+priv const LITERALS: [str; 34] = [
+    "0", "1", "-5", "10", "2147483647", "9223372036854775807", "NULL", "1.5", "1.005", "-1.50", "0.1", "99999999.99",
+    "CAST(0.1 AS real)", "CAST(0.1 AS double precision)", "CAST('NaN' AS double precision)", "CAST('NaN' AS real)", "CAST('-0.0' AS double precision)",
+    "CAST('-0.0' AS real)", "CAST('Infinity' AS double precision)", "CAST(16777217 AS double precision)", "CAST(16777216 AS real)",
+    "''", "'a'", "'ab'", "'abc'", "'é'", "'Zoe'", "DATE '2024-02-29'", "DATE '1969-12-31'", "DATE '9999-12-31'",
+    "TIMESTAMP '2024-02-29 00:00:00'", "TIMESTAMP '1969-12-31 23:59:59.5'", "TIMESTAMP '2024-02-29 12:00:00.000001'", "true",
+]
+
+priv fn random_literal(mut d: Dice, kind: u64) -> str {
+    let (from, to): (u64, u64) = match kind {
+        0 | 1 | 2 | 3 | 4 => (0, 21),
+        5 => (21, 27),
+        6 | 7 => (27, 33),
+        _ => (33, 34),
+    }
+    if roll(mut d, 12) == 0 { "NULL" } else { LITERALS[from + roll(mut d, to - from)].clone() }
+}
+
+priv fn random_test(mut d: Dice) -> str {
+    let names: [str; 9] = ["id", "small", "money", "r", "f", "name", "day", "at", "ok"]
+    let kind = roll(mut d, 9)
+    let column = names[kind].clone()
+    if kind < 5 && roll(mut d, 6) == 0 {
+        let targets: [str; 5] = ["double precision", "numeric(20,4)", "numeric(12,1)", "real", "bigint"]
+        column = "CAST($column AS ${targets[roll(mut d, 5)]})"
+    }
+    let a = random_literal(mut d, kind)
+    let b = random_literal(mut d, kind)
+    let negated = if roll(mut d, 2) == 0 { "NOT " } else { "" }
+    let signs: [str; 8] = ["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]
+    match roll(mut d, 9) {
+        0 => "$column ${negated}BETWEEN $a AND $b",
+        1 | 2 => "$column ${negated}IN ($a, $b, ${random_literal(mut d, kind)})",
+        3 => "$column IS ${negated}NULL",
+        4 => "$a ${signs[roll(mut d, 8)]} $column",
+        5 => if kind < 5 { "$column ${signs[roll(mut d, 8)]} ${names[roll(mut d, 5)]}" } else { "$column = $column" },
+        _ => "$column ${signs[roll(mut d, 8)]} $a",
+    }
+}
+
+priv fn random_filter(mut d: Dice, depth: u64) -> str {
+    if depth == 0 { return random_test(mut d) }
+    match roll(mut d, 6) {
+        0 | 1 => "(${random_filter(mut d, depth - 1)} AND ${random_filter(mut d, depth - 1)})",
+        2 | 3 => "(${random_filter(mut d, depth - 1)} OR ${random_filter(mut d, depth - 1)})",
+        4 => "NOT (${random_filter(mut d, depth - 1)})",
+        _ => random_test(mut d),
+    }
+}
+
+test "random filters give the same rows with and without skipping" {
+    let on = kinds()?
+    let d = Dice { state: 60 }
+    let (answered, skipping, rowful) = (0u64, 0u64, 0u64)
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for round in 0..4000 {
+            let query = "SELECT id FROM t WHERE ${random_filter(mut d, round % 4)}"
+            let (rows, count) = ran(query, on, true, 1)
+            let (all, _) = ran(query, on, false, 1)
+            // Skipping can hide an error, in a row where the parts handed to the scan are null.
+            if !all.starts_with("error") { std.test.assert_eq("$query gave $rows, without skipping $all", rows, all) }
+            if !all.starts_with("error") { answered += 1 }
+            if count > 0 {
+                skipping += 1
+                if rows != "" { rowful += 1 }
+            }
+        }
+    }
+    std.test.assert_eq("$answered answered, $skipping skipped, $rowful of them with rows", answered > 2000 && skipping > 1000 && rowful > 500, true)
+}

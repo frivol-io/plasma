@@ -191,6 +191,21 @@ of a unit are therefore never in memory together, also with several nested loops
 What the pairs become can still be large: a result, a full sort, a hash table and the inputs of a union
 are held in memory. A sort with `first` keeps at most about twice that many rows per unit.
 
+### Filters as Parquet conditions
+
+`condition_for` turns the filter of a scan into a [condition](../formats/parquet.md#skipping-data) for the Parquet
+reader. Every row for which the filter is true meets the condition; others may meet it too. No scan uses it yet
+([#60](https://github.com/frivol-io/plasma/issues/60)).
+
+It translates comparisons of a column with a literal, `BETWEEN`, `IN`, `IS NULL`, `IS DISTINCT FROM`, boolean
+columns, and `AND`, `OR` and `NOT` of those. A part it cannot translate is left out of an `AND`, but makes a
+whole `OR` impossible to translate.
+
+- A cast around the column is ignored if it keeps every value: integers to integers or decimals, decimals to the same
+  or a larger scale, `real` to `double precision`, times to a finer unit. Other casts can round, so `CAST(big AS
+  double precision) = 0.5` is not translated.
+- A column is only used if the file stores it in the type the table gives it.
+
 ### Expressions
 
 `evaluate(expr, batch)` turns the expression into a list of instructions and runs each of them on the

@@ -1,0 +1,201 @@
+namespace plasma.exec.operators
+
+// Conditions nested deeper than this are not translated.
+priv const MAX_CONDITION_LEVELS: u64 = 64
+
+priv enum Operand {
+    Null,
+    Value(plasma.formats.parquet.Literal),
+}
+
+// A column of a file. `data_type` is missing if SQL has no such type, or if several columns have this name.
+priv struct StoredColumn {
+    name: str,
+    data_type: Option<plasma.types.SqlType>,
+}
+
+// A condition that every row meets for which `filter` is true, or `.None` if there is no such condition
+// for this file. Other rows may meet it too. Column `i` of the filter is column `i` of the file.
+priv fn condition_for(filter: plasma.plan.BoundExpr, file: [StoredColumn]) -> Option<plasma.formats.parquet.Condition> {
+    condition_when(filter, true, file, 0)
+}
+
+// Like `condition_for`, for the rows where `e` is `wanted`. Rows where it is null count as neither.
+priv fn condition_when(e: plasma.plan.BoundExpr, wanted: bool, file: [StoredColumn], level: u64) -> Option<plasma.formats.parquet.Condition> {
+    if level == MAX_CONDITION_LEVELS { return .None }
+    let args = e.args()
+    match e.op() {
+        .Literal(l) => match l.value() {
+            .Boolean(v) if v == wanted => .Some(.All { parts: [] }),
+            .Boolean(_) | .Null => .Some(never()),
+            _ => .None,
+        },
+        .Column(_) => column_meets(stored_column(e, file) ?? return .None, .Equal, .Value(.Boolean(wanted))),
+        .Not => condition_when(args[0], !wanted, file, level + 1),
+        .Binary(.And) | .Binary(.Or) => {
+            let is_and = e.op() is .Binary(.And)
+            combined(is_and == wanted, [condition_when(part, wanted, file, level + 1) for part in chain(e, is_and)])
+        },
+        .Binary(.Comparison(c)) => {
+            let (column, value, flipped) = match (stored_column(args[0], file), operand(args[1])) {
+                (.Some(name), .Some(v)) => (name, v, false),
+                _ => (stored_column(args[1], file) ?? return .None, operand(args[0]) ?? return .None, true),
+            }
+            let comparison = if flipped { swapped(c) } else { c }
+            column_compares(column, if wanted { comparison } else { opposite(comparison) }, move value)
+        },
+        .IsNull { negated } => {
+            let column = stored_column(args[0], file) ?? return .None
+            if negated == wanted { .Some(.IsNotNull { column }) } else { .Some(.IsNull { column }) }
+        },
+        .Between { negated } => {
+            let column = stored_column(args[0], file) ?? return .None
+            let inside = negated != wanted
+            let low: Option<plasma.formats.parquet.Condition> = if operand(args[1]) is .Some(v) { column_meets(column.clone(), if inside { .GreaterOrEqual } else { .Less }, move v) } else { .None }
+            let high: Option<plasma.formats.parquet.Condition> = if operand(args[2]) is .Some(v) { column_meets(column.clone(), if inside { .LessOrEqual } else { .Greater }, move v) } else { .None }
+            combined(inside, [move low, move high])
+        },
+        .InList { negated } => {
+            let column = stored_column(args[0], file) ?? return .None
+            if negated != wanted { return in_values(move column, args[1..]) }
+            combined(true, [if operand(a) is .Some(v) { column_meets(column.clone(), .NotEqual, move v) } else { .None } for a in args[1..]])
+        },
+        _ => .None,
+    }
+}
+
+// The operands of a run of `AND`s, or of `OR`s.
+priv fn chain(e: plasma.plan.BoundExpr, is_and: bool) -> Vec<view plasma.plan.BoundExpr> {
+    let nodes: Vec<view plasma.plan.BoundExpr> = [e]
+    let out: Vec<view plasma.plan.BoundExpr> = []
+    let next: u64 = 0
+    while next < nodes.len() {
+        let n = nodes[next]
+        next += 1
+        if n.op() is .Binary(.And) && is_and || n.op() is .Binary(.Or) && !is_and {
+            let args = n.args()
+            for i in 0..args.len() {
+                let arg: view plasma.plan.BoundExpr = args[i]
+                nodes.push(arg)
+            }
+        } else {
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn never() -> plasma.formats.parquet.Condition {
+    .Any { parts: [] }
+}
+
+// Rows that meet all of `parts` may be described by some of them. Rows that meet any of them may not.
+priv fn combined(all: bool, move parts: Vec<Option<plasma.formats.parquet.Condition>>) -> Option<plasma.formats.parquet.Condition> {
+    let known = Vec.with_capacity<plasma.formats.parquet.Condition>(parts.len())
+    for part in move parts {
+        if move part is .Some(c) { known.push(move c) } else if !all { return .None }
+    }
+    if all {
+        if known.is_empty() { .None } else { .Some(.All { parts: known }) }
+    } else {
+        .Some(.Any { parts: known })
+    }
+}
+
+priv fn in_values(move column: str, items: [plasma.plan.BoundExpr]) -> Option<plasma.formats.parquet.Condition> {
+    let values = Vec.with_capacity<plasma.formats.parquet.Literal>(items.len())
+    for item in items {
+        if (operand(item) ?? return .None) is .Value(v) { values.push(move v) }
+    }
+    .Some(.In { column, values })
+}
+
+priv fn column_compares(move column: str, c: plasma.plan.Comparison, move value: Operand) -> Option<plasma.formats.parquet.Condition> {
+    let is_null = value is .Null
+    match c {
+        .Eq => column_meets(move column, .Equal, move value),
+        .NotEq => column_meets(move column, .NotEqual, move value),
+        .Lt => column_meets(move column, .Less, move value),
+        .LtEq => column_meets(move column, .LessOrEqual, move value),
+        .Gt => column_meets(move column, .Greater, move value),
+        .GtEq => column_meets(move column, .GreaterOrEqual, move value),
+        .IsDistinctFrom => {
+            if is_null { return .Some(.IsNotNull { column }) }
+            combined(false, [column_meets(column.clone(), .NotEqual, move value), .Some(.IsNull { column: column.clone() })])
+        },
+        .IsNotDistinctFrom => if is_null { .Some(.IsNull { column }) } else { column_meets(move column, .Equal, move value) },
+    }
+}
+
+priv fn column_meets(move column: str, comparison: plasma.formats.parquet.Comparison, move value: Operand) -> Option<plasma.formats.parquet.Condition> {
+    match move value {
+        .Null => .Some(never()),
+        .Value(v) => .Some(.Compare { column, comparison, value: move v }),
+    }
+}
+
+priv fn swapped(c: plasma.plan.Comparison) -> plasma.plan.Comparison {
+    match c {
+        .Lt => .Gt,
+        .LtEq => .GtEq,
+        .Gt => .Lt,
+        .GtEq => .LtEq,
+        _ => c,
+    }
+}
+
+// True where `c` is false.
+priv fn opposite(c: plasma.plan.Comparison) -> plasma.plan.Comparison {
+    match c {
+        .Eq => .NotEq,
+        .NotEq => .Eq,
+        .Lt => .GtEq,
+        .LtEq => .Gt,
+        .Gt => .LtEq,
+        .GtEq => .Lt,
+        .IsDistinctFrom => .IsNotDistinctFrom,
+        .IsNotDistinctFrom => .IsDistinctFrom,
+    }
+}
+
+// The name of the column that `e` has the values of, if the file stores it in the type of the table.
+priv fn stored_column(e: plasma.plan.BoundExpr, file: [StoredColumn]) -> Option<str> {
+    let found: Option<str> = .None
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Cast { target, or_null: false } && keeps_values(n.args()[0].data_type(), target) { return .Continue }
+        if n.op() is .Column(c) {
+            if c.index < file.len() && file[c.index].data_type is .Some(t) && t == c.data_type { found = .Some(file[c.index].name.clone()) }
+        }
+        .Stop
+    }
+    found
+}
+
+// Whether a cast gives every value the same place among the values of the new type, or fails.
+priv fn keeps_values(from: plasma.types.SqlType, to: plasma.types.SqlType) -> bool {
+    match (from, to) {
+        (.Real, .Double) => true,
+        (.Decimal { spec: a }, .Decimal { spec: b }) => a.scale() <= b.scale(),
+        (.Time { .. }, .Time { .. }) => plasma.types.cast_context(from, to) == .Some(.Implicit),
+        (.Timestamp { timezone: a, .. }, .Timestamp { timezone: b, .. }) => a.is_some() == b.is_some() && plasma.types.cast_context(from, to) == .Some(.Implicit),
+        _ => from.is_integer() && (to.is_integer() || to is .Decimal { .. }),
+    }
+}
+
+priv fn operand(e: plasma.plan.BoundExpr) -> Option<Operand> {
+    let .Literal(l) = e.op() else { return .None }
+    let value: plasma.formats.parquet.Literal = match l.value() {
+        .Null => return .Some(.Null),
+        .Boolean(v) => .Boolean(v),
+        .Exact(v) => .Exact { unscaled: v, scale: if l.data_type() is .Decimal { spec } { spec.scale().to_u8() } else { 0 } },
+        .Real(v) => .Double(v.to_f64()),
+        .Double(v) => .Double(v),
+        .Text(v) => .Text(v.clone()),
+        .Bytea(v) => .Binary(v.clone()),
+        .Date(v) => .Date(v),
+        .Time(v) => if l.data_type() is .Time { unit } { .Time { value: v, unit } } else { return .None },
+        .Timestamp(v) => if l.data_type() is .Timestamp { unit, timezone } { .Timestamp { value: v, unit, utc: timezone.is_some() } } else { return .None },
+        .Interval(_) => return .None,
+    }
+    .Some(.Value(move value))
+}
