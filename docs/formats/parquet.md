@@ -92,6 +92,19 @@ A damaged index or Bloom filter is ignored if the damage shows. A page that does
 index gives it is an error. Otherwise the reader has to believe what the file says about its data, and it
 does not check data that it skips.
 
+## Table statistics
+
+`table_statistics(file, metadata)` returns what is known about a table without reading its rows, for the
+optimizer: the number of rows, and for each column
+its nulls, its lowest and highest number, and how many different values it has. Dates and times count as numbers.
+
+The number of different values comes from the statistics of a column chunk, or from the size of its
+dictionary if every page uses that. Few writers fill in the first, and a chunk with many different values often has
+no complete dictionary. With several row groups the number is an estimate. If their ranges do not
+overlap, their numbers add up. Otherwise the row group with the most different values counts as a random sample of the column.
+
+Anything that some row group does not say, or that skipping would not trust, is unknown. Nested columns are left out.
+
 ## Types
 
 | Parquet | Arrow |

@@ -1,0 +1,94 @@
+namespace plasma.formats.parquet
+
+priv fn described(c: plasma.types.ColumnStatistics) -> str {
+    let nulls = if c.nulls is .Some(n) { "$n" } else { "?" }
+    let low = if c.low is .Some(v) { "$v" } else { "?" }
+    let high = if c.high is .Some(v) { "$v" } else { "?" }
+    let distinct = if c.distinct is .Some(n) { "$n" } else { "?" }
+    "nulls $nulls, $low to $high, distinct $distinct"
+}
+
+priv fn known_about(file: [u8]) -> str fails { Error } {
+    let s = table_statistics(file, read_metadata(file, DEFAULT_MAX_MEMORY)?)
+    "${s.rows} rows, ${described(s.columns[0])}"
+}
+
+priv fn about_numbers(values: [i64], nulls: bool, options: WriteOptions) -> str fails { Error, plasma.columnar.InvalidBatch, plasma.columnar.InvalidArray } {
+    known_about(written(one_column(field("x", .Int64, true), .I64(numbers(.Int64, values, nulls)?))?, options)?)?
+}
+
+priv fn repeated(values: [i64], times: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for _ in 0..times { for v in values { out.push(v) } }
+    out
+}
+
+test "a file says how many rows, nulls and different values it has" {
+    assert about_numbers(repeated([4, -2, 9], 100), false, .{})? == "300 rows, nulls 0, -2.0 to 9.0, distinct 3"
+    assert about_numbers(repeated([4, 1000, 9], 100), true, .{})? == "300 rows, nulls 100, 4.0 to 9.0, distinct 2"
+}
+
+test "what the file does not say is unknown" {
+    assert about_numbers([1, 2, 3], false, WriteOptions { statistics: false, dictionary_bytes: 0 })? == "3 rows, nulls ?, ? to ?, distinct ?"
+    assert about_numbers([1, 2, 3], false, WriteOptions { dictionary_bytes: 0 })? == "3 rows, nulls 0, 1.0 to 3.0, distinct ?"
+}
+
+test "a file without rows or values" {
+    let nothing: [i64; 0] = []
+    assert about_numbers(nothing, false, .{})? == "0 rows, nulls 0, ? to ?, distinct 0"
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(2)
+    b.push_null()
+    b.push_null()
+    let column = b.finish(.Int64)?
+    assert known_about(written(one_column(field("x", .Int64, true), .I64(column))?, .{})?)? == "2 rows, nulls 2, ? to ?, distinct 0"
+}
+
+test "row groups with separate ranges add up" {
+    let values = repeated([1, 2], 50)
+    values.append_move(repeated([7, 8, 9, 7], 25))
+    assert about_numbers(values, false, WriteOptions { row_group_rows: 100 })? == "200 rows, nulls 0, 1.0 to 9.0, distinct 5"
+}
+
+test "row groups that hold the same values do not add up" {
+    assert about_numbers(repeated([1, 2, 3, 4], 100), false, WriteOptions { row_group_rows: 100 })? == "400 rows, nulls 0, 1.0 to 4.0, distinct 4"
+}
+
+test "a row group with few repeats is a sample of a column with more values" {
+    // 1000 draws from 1000 values have about 632 different ones.
+    std.test.assert_eq("a sample", from_sample(632.12, 1000.0, 5000.0).round(), 1000.0)
+    std.test.assert_eq("all different", from_sample(1000.0, 1000.0, 5000.0).round(), 5000.0)
+    std.test.assert_eq("many repeats", from_sample(10.0, 1000.0, 50.0).round(), 10.0)
+}
+
+test "numbers follow the type of the column" {
+    let decimals = numbers(.Decimal128 { precision: 10, scale: 2 }, [plasma.columnar.Int128.from_i64(-150), plasma.columnar.Int128.from_i64(275)], false)?
+    assert known_about(written(one_column(field("x", .Decimal128 { precision: 10, scale: 2 }, true), .I128(decimals))?, WriteOptions { dictionary_bytes: 0 })?)? == "2 rows, nulls 0, -1.5 to 2.75, distinct ?"
+    let times = numbers(.Timestamp { unit: .Millisecond, timezone: .None }, [1500i64, 2000], false)?
+    assert known_about(written(one_column(field("x", .Timestamp { unit: .Millisecond, timezone: .None }, true), .I64(times))?, WriteOptions { dictionary_bytes: 0 })?)? == "2 rows, nulls 0, 1.5 to 2.0, distinct ?"
+    let words = texts<i32>(.Utf8, ["b", "a", "b", "b", "a", "b", "a", "b", "a", "b"], false)?
+    assert known_about(written(one_column(field("x", .Utf8, true), .Offsets32(words))?, .{})?)? == "10 rows, nulls 0, ? to ?, distinct 2"
+}
+
+test "files from other writers" {
+    provide { std.sys.Host } {
+        let nation = std.sys.Fs.read("pkg/formats/parquet/testdata/nation.dict-malformed.parquet")?
+        assert known_about(nation)?.starts_with("25 rows, ")
+    }
+}
+
+test "damaged statistics never stop a query" {
+    let good = written(one_column(field("x", .Int64, true), .I64(numbers(.Int64, repeated([4, -2, 9], 100), true)?))?, WriteOptions { row_group_rows: 90 })?
+    for i in 0..good.len() {
+        for value in [0u8, 1, 0x7f, 0x80, 0xff] {
+            let bad = good.clone()
+            bad[i] = value
+            let metadata = read_metadata(bad, DEFAULT_MAX_MEMORY) catch { Error { .. } => continue }
+            let s = table_statistics(bad, metadata)
+            std.test.assert_eq("rows", s.rows, metadata.rows)
+            for c in s.columns {
+                if c.distinct is .Some(n) { std.test.assert_eq("distinct", n <= s.rows, true) }
+                if c.nulls is .Some(n) { std.test.assert_eq("nulls", n <= s.rows, true) }
+            }
+        }
+    }
+}
