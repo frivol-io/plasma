@@ -270,8 +270,10 @@ a file twice reads it twice. A scan without columns, as in `count(*)`, takes the
 A file with at least two row groups per worker streams: a unit of the scan's pipeline is one row group, and the
 worker that takes it decodes it and pushes its batches through the pipeline before it takes the next. Workers
 can't do I/O (traits are pure), so the pipeline runs in rounds: before each round the driver thread reads the
-bytes of the next two row groups per worker from disk ([`group_span`](../formats/parquet.md#parts-of-a-file)),
-and drops those of the round before. The workers keep their state from round to round
+next two row groups per worker from disk, and drops those of the round before. Of each row group it reads only the
+range that holds the chunks of the scan's columns, and nothing of a row group that the statistics rule out for
+the scan's condition ([`needed_span`](../formats/parquet.md#parts-of-a-file)); the reader skips that row group by
+the same check, so the counts do not change. The workers keep their state from round to round
 (`plasma.exec.scheduler.run_on`), so an aggregate or sort goes on where it was. Only one round of row groups is in
 memory at any time, and counts against `memory_limit`; a `LIMIT` stops reading once it has its rows.
 
