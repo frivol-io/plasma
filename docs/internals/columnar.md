@@ -90,3 +90,11 @@ there is one column per field, that all columns have the same length, that each 
 matches its field, and that non-nullable columns have no nulls. `RecordBatch.with_rows` also takes the
 number of rows, so a batch without columns can still have rows. `RecordBatch.project` moves the
 chosen columns into a new batch without copying them.
+
+## Spilling batches
+
+`spill_batch` appends the buffers of a batch to bytes: the row count, then for each array its buffers in
+field order, each as a length and its little-endian values, and its bitmaps as a bit count, a byte count
+and the bytes. `read_spilled` takes a batch back given its schema, which decides which array each column
+becomes. Reading checks every length against the bytes left and fails with `InvalidArray` on a cut-off
+file. `plasma.memory.SpillFile` writes these to temporary files.

@@ -1,0 +1,97 @@
+namespace plasma.columnar
+
+priv fn spilled_primitive<T: Native + Copy>(values: [Option<T>], move t: DataType) -> PrimitiveArray<T> fails { InvalidArray } {
+    let b = PrimitiveBuilder.with_capacity<T>(values.len())
+    for v in values { b.push_option(v) }
+    b.finish(t)?
+}
+
+priv fn spilled_texts(values: [Option<str>]) -> (Array, Array) fails { InvalidArray } {
+    let offsets = VarBinaryBuilder.with_capacity<i32>(values.len())
+    let views = ViewBuilder.with_capacity(values.len())
+    for v in values {
+        if v is .Some(s) {
+            offsets.push(s)?
+            views.push(std.bytes.of_str(s).view_of())
+        } else {
+            offsets.push_null()
+            views.push_null()
+        }
+    }
+    (.Offsets32(offsets.finish(.Utf8)?), .Views(views.finish(.Utf8View)?))
+}
+
+// Five rows of every kind of array, with nulls, negative numbers and strings longer than a view's inline part.
+priv fn every_kind() -> RecordBatch fails { InvalidArray, InvalidBatch } {
+    let (utf8, view) = spilled_texts([.Some("a"), .None, .Some(""), .Some("a string longer than twelve bytes"), .Some("zz")])?
+    let flags = BooleanBuilder.with_capacity(5)
+    for v in [Option.Some(true), .None, .Some(false), .Some(true), .Some(false)] { flags.push_option(v) }
+    let list_values = longs([.Some(1), .Some(2), .None, .Some(4), .Some(5)])?
+    let lists = ListArray.new(DataType.list(.Int64), offsets32([0, 2, 2, 2, 4, 5]), move list_values, .Some(bits([true, true, false, true, true])))?
+    let struct_type: DataType = .Struct { fields: [Field { name: "x", data_type: .Int64 }] }
+    let struct_children: Vec<Array> = [longs([.Some(7), .None, .Some(9), .Some(10), .Some(11)])?]
+    let structs = StructArray.new(struct_type.clone(), 5, move struct_children, .Some(bits([true, true, false, true, true])))?
+    let (dict_values, _) = spilled_texts([.Some("x"), .Some("y")])?
+    let dictionary = DictionaryArray.new(longs([.Some(0), .Some(1), .None, .Some(0), .Some(1)])?, move dict_values)?
+    let stamp: DataType = .Timestamp { unit: .Microsecond, timezone: .Some("Europe/Amsterdam") }
+    let decimal: DataType = .Decimal128 { precision: 20, scale: 2 }
+    let columns: Vec<Array> = [
+        .I8(spilled_primitive<i8>([.Some(-128), .Some(-1), .None, .Some(0), .Some(127)], .Int8)?),
+        .I16(spilled_primitive<i16>([.Some(-32768), .Some(-2), .Some(0), .None, .Some(32767)], .Int16)?),
+        .I32(spilled_primitive<i32>([.Some(-1), .Some(0), .Some(19000), .None, .Some(1)], .Date32)?),
+        .I64(spilled_primitive<i64>([.Some(std.i64.MIN), .Some(-1), .None, .Some(0), .Some(std.i64.MAX)], stamp.clone())?),
+        .U8(spilled_primitive<u8>([.Some(0), .Some(255), .None, .Some(1), .Some(2)], .UInt8)?),
+        .U64(spilled_primitive<u64>([.Some(0), .Some(std.u64.MAX), .None, .Some(1), .Some(2)], .UInt64)?),
+        .F32(spilled_primitive<f32>([.Some(-0.5), .Some(1.5), .None, .Some(0.0), .Some(3.25)], .Float32)?),
+        .F64(spilled_primitive<f64>([.Some(-1.0e300), .Some(2.5), .None, .Some(0.0), .Some(1.0e-300)], .Float64)?),
+        .I128(spilled_primitive<Int128>([.Some(Int128.from_i64(-12345)), .None, .Some(Int128 { lo: 1, hi: std.i64.MAX }), .Some(Int128.from_i64(0)), .Some(Int128.from_i64(99))], decimal.clone())?),
+        .Boolean(flags.finish()),
+        utf8,
+        view,
+        .List(lists),
+        .Struct(structs),
+        .Dictionary(dictionary),
+    ]
+    let fields = Vec.with_capacity<Field>(columns.len())
+    for i in 0..columns.len() { fields.push(Field { name: "c$i", data_type: columns[i].data_type() }) }
+    RecordBatch.new(Schema { fields }, move columns)?
+}
+
+test "a spilled batch of every kind of array reads back with the same buffers" {
+    let (batch, empty) = try { (every_kind()?, RecordBatch.with_rows(Schema { fields: Vec.new<Field>() }, Vec.new<Array>(), 3)?) } catch {
+        InvalidArray { message } => { std.test.assert_eq("build", message, ""); return },
+        InvalidBatch { message } => { std.test.assert_eq("build", message, ""); return },
+    }
+    let first = std.bytes.Bytes.new()
+    spill_batch(batch, mut first)
+    spill_batch(empty, mut first)
+    let pos: u64 = 0
+    let (back, back_empty) = try { (read_spilled(first.view_of(), mut pos, batch.schema())?, read_spilled(first.view_of(), mut pos, empty.schema())?) } catch {
+        InvalidArray { message } => { std.test.assert_eq("read", message, ""); return },
+        InvalidBatch { message } => { std.test.assert_eq("read", message, ""); return },
+    }
+    assert pos == first.len()
+    assert back.rows() == 5 && back_empty.rows() == 3 && back_empty.column_count() == 0
+    for i in 0..batch.column_count() { assert back.schema().fields[i] == batch.schema().fields[i] }
+    let again = std.bytes.Bytes.new()
+    spill_batch(back, mut again)
+    spill_batch(back_empty, mut again)
+    assert again.view_of() == first.view_of()
+}
+
+test "a cut-off spill file is an error, not a crash" {
+    let batch = try { every_kind()? } catch {
+        InvalidArray { .. } => return assert false,
+        InvalidBatch { .. } => return assert false,
+    }
+    let bytes = std.bytes.Bytes.new()
+    spill_batch(batch, mut bytes)
+    for cut in [0u64, 7, 8, 30, bytes.len() / 2, bytes.len() - 1] {
+        let pos: u64 = 0
+        let message = try { read_spilled(bytes.view_of()[0..cut], mut pos, batch.schema())?; "read" } catch {
+            InvalidArray { message } => message,
+            InvalidBatch { message } => message,
+        }
+        std.test.assert_eq("cut at $cut", message, "a spill file ends early or is damaged; the disk may be full or the file changed while the query ran")
+    }
+}
