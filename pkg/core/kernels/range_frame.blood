@@ -1,0 +1,171 @@
+namespace plasma.kernels
+
+/// One end of a `RANGE` frame whose offset is a distance between keys.
+@derive(Copy)
+pub struct RangeEdge {
+    pub preceding: bool,
+    /// Look for the end of the frame, the first row after it.
+    pub end: bool,
+    pub descending: bool,
+}
+
+@derive(Copy)
+pub struct RangeSearch {
+    priv edge: RangeEdge,
+    priv reach: Reach,
+}
+
+@derive(Copy)
+priv enum Reach {
+    // In units of the key. An offset such as half a day lies between two dates, `floor` and `ceil`.
+    Exact { floor: std.u64.Wide, ceil: std.u64.Wide },
+    Float(f64),
+}
+
+priv const FARTHEST: std.u64.Wide = .{ hi: std.u64.MAX, lo: std.u64.MAX }
+
+/// `offset` has its value in `row`: an integer for integer keys, a decimal for decimals, a double for floats, and
+/// a duration for dates and times.
+pub fn RangeSearch.new(key: plasma.columnar.DataType, offset: plasma.columnar.Array, row: u64, edge: RangeEdge) -> RangeSearch fails { SortError } {
+    if offset is .F64(x) {
+        let by = x.view().get(row) ?? fail null_offset()
+        if std.f64.is_nan(by) || by < 0.0 { fail negative_offset() }
+        return RangeSearch { edge, reach: .Float(by) }
+    }
+    if !offset.is_valid(row) { fail null_offset() }
+    let value = exact_at(offset, row) ?? fail no_range(key, offset.data_type())
+    if value.hi < 0 { fail negative_offset() }
+    let size = magnitude(value)
+    let (times, by) = key_units(key, offset.data_type()) ?? fail no_range(key, offset.data_type())
+    let reach: Reach = if by == 0 {
+        let scaled = scaled_wide(size, times) ?? FARTHEST
+        .Exact { floor: scaled, ceil: scaled }
+    } else {
+        let divided = divide([size.lo, size.hi, 0, 0], if times == 0 { .{ hi: 0, lo: by } } else { scaled_wide(.{ hi: 0, lo: by }, times) ?? FARTHEST })
+        let floor = std.u64.Wide { hi: divided.quotient[1], lo: divided.quotient[0] }
+        let whole = divided.remainder.hi == 0 && divided.remainder.lo == 0
+        let (lo, carry) = std.u64.carrying_add(floor.lo, if whole { 0 } else { 1 }, false)
+        .Exact { floor, ceil: .{ hi: floor.hi + if carry { 1 } else { 0 }, lo } }
+    }
+    RangeSearch { edge, reach }
+}
+
+// How to turn an offset into units of the key: multiply by ten to the first number if the second is 0, and
+// otherwise divide by the second times ten to the first.
+priv fn key_units(key: plasma.columnar.DataType, offset: plasma.columnar.DataType) -> Option<(u64, u64)> {
+    let digits = match key {
+        .Decimal128 { scale, .. } => scale.to_i64(),
+        .Date32 => 0,
+        .Time32 { unit } | .Time64 { unit } | .Timestamp { unit, .. } | .Duration { unit } => second_digits(unit),
+        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => 0,
+        _ => return .None,
+    }
+    let from = match offset {
+        .Decimal128 { scale, .. } if key is .Decimal128 { .. } => scale.to_i64(),
+        .Duration { unit } if !(key is .Decimal128 { .. } | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64) => second_digits(unit),
+        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 if key is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => 0,
+        _ => return .None,
+    }
+    if key is .Date32 { return .Some((from.to_u64(), 86400)) }
+    .Some(if digits >= from { ((digits - from).to_u64(), 0) } else { ((from - digits).to_u64(), 1) })
+}
+
+priv fn second_digits(unit: plasma.columnar.TimeUnit) -> i64 {
+    match unit {
+        .Second => 0,
+        .Millisecond => 3,
+        .Microsecond => 6,
+        .Nanosecond => 9,
+    }
+}
+
+priv fn null_offset() -> SortError {
+    SortError { message: "the offset of a RANGE frame is null; use a value that is not" }
+}
+
+priv fn negative_offset() -> SortError {
+    SortError { message: "the offset of a RANGE frame must be 0 or more; use PRECEDING and FOLLOWING to choose the direction" }
+}
+
+priv fn no_range(key: plasma.columnar.DataType, offset: plasma.columnar.DataType) -> SortError {
+    SortError { message: "a RANGE frame cannot measure ${type_label(key)} keys with an offset of type ${type_label(offset)}; use ROWS or GROUPS" }
+}
+
+/// The end of the frame of row `current` that this search is for. The rows from `from` to `to` have keys in
+/// order without nulls, `current` is one of them, and the result is not before `from`.
+pub fn RangeSearch.find(s: RangeSearch, keys: plasma.columnar.Array, current: u64, from: u64, to: u64) -> u64 requires to <= keys.len() && current < keys.len() {
+    // The frames of rows after each other end close together, so look near `from` first.
+    let (low, step) = (from, 1u64)
+    let high = from
+    while high < to && !s.reached(keys, high, current) {
+        low = high + 1
+        high = std.num.min(to, high + step)
+        step *= 2
+    }
+    while low < high {
+        let mid = low + (high - low) / 2
+        if s.reached(keys, mid, current) { high = mid } else { low = mid + 1 }
+    }
+    low
+}
+
+@inline
+priv fn RangeSearch.reached(s: RangeSearch, keys: plasma.columnar.Array, row: u64, current: u64) -> bool {
+    match s.reach {
+        .Float(by) => s.float_within(float_at(keys, row), float_at(keys, current), by) != s.edge.end,
+        .Exact { floor, ceil } => {
+            let zero = plasma.columnar.Int128 { lo: 0, hi: 0 }
+            let (x, y) = (exact_at(keys, row) ?? zero, exact_at(keys, current) ?? zero)
+            let (below, above) = (SqlOrd.sql_lt(x, y), SqlOrd.sql_lt(y, x))
+            let gap = if below { distance(x, y) } else { distance(y, x) }
+            // Whether the row comes before the current one, or after it if this looks for the end.
+            let beyond = if s.edge.descending != s.edge.end { above } else { below }
+            // The offset goes to the side where the frame starts, or ends.
+            let within = if s.edge.preceding != s.edge.end { !beyond || !less(floor, gap) } else { !beyond && !less(gap, ceil) }
+            within != s.edge.end
+        },
+    }
+}
+
+// The same rules for NaN and infinity as `in_range` in PostgreSQL. NaN is above every number, and an infinite
+// distance from an infinite key takes in everything.
+priv fn RangeSearch.float_within(s: RangeSearch, x: f64, y: f64, by: f64) -> bool {
+    let (subtract, below) = (s.edge.preceding != s.edge.descending, s.edge.end != s.edge.descending)
+    if std.f64.is_nan(x) { return std.f64.is_nan(y) || !below }
+    if std.f64.is_nan(y) { return below }
+    let infinite = by > std.f64.MAX && (y > std.f64.MAX || y < -std.f64.MAX)
+    if infinite && (y > 0.0) == subtract { return true }
+    let limit = if subtract { y - by } else { y + by }
+    if below { x <= limit } else { x >= limit }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn distance(low: plasma.columnar.Int128, high: plasma.columnar.Int128) -> std.u64.Wide {
+    .{ hi: (high.hi - low.hi).to_u64() - if high.lo < low.lo { 1 } else { 0 }, lo: high.lo - low.lo }
+}
+
+@inline
+priv fn exact_at(a: plasma.columnar.Array, row: u64) -> Option<plasma.columnar.Int128> {
+    .Some(match a {
+        .I8(x) => plasma.columnar.Int128.from_i64(x.values()[row].to_i64()),
+        .I16(x) => plasma.columnar.Int128.from_i64(x.values()[row].to_i64()),
+        .I32(x) => plasma.columnar.Int128.from_i64(x.values()[row].to_i64()),
+        .I64(x) => plasma.columnar.Int128.from_i64(x.values()[row]),
+        .U8(x) => plasma.columnar.Int128 { lo: x.values()[row].to_u64(), hi: 0 },
+        .U16(x) => plasma.columnar.Int128 { lo: x.values()[row].to_u64(), hi: 0 },
+        .U32(x) => plasma.columnar.Int128 { lo: x.values()[row].to_u64(), hi: 0 },
+        .U64(x) => plasma.columnar.Int128 { lo: x.values()[row], hi: 0 },
+        .I128(x) => x.values()[row],
+        _ => return .None,
+    })
+}
+
+@inline
+priv fn float_at(a: plasma.columnar.Array, row: u64) -> f64 {
+    match a {
+        .F32(x) => x.values()[row].to_f64(),
+        .F64(x) => x.values()[row],
+        _ => 0.0,
+    }
+}
