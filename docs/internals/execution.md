@@ -135,7 +135,7 @@ the unit through the pipeline's operators:
   because the loop cuts them again by the number of pairs.
 - **Values** evaluates each row into a one-row batch. **Union** passes on the batches of its inputs.
 - **Filter** evaluates its condition and keeps the rows where it is true; null drops the row.
-- **Project** evaluates each expression into a new column.
+- **Project** evaluates each expression into a new column. A column that passes through unchanged moves out of the input batch instead of being copied; a column used twice is copied once.
 
 A batch without columns still has a row count, so `SELECT 1` and `count(*)` need no dummy column.
 
