@@ -7,6 +7,7 @@ pub struct GroupError {
 pub struct GroupTable {
     priv types: Vec<plasma.columnar.DataType>,
     priv slots: Vec<u64>,
+    priv width: u64,
     priv hashes: Vec<u64>,
     priv rows: Vec<u8>,
     priv starts: Vec<u64>,
@@ -17,6 +18,7 @@ pub struct GroupTable {
 priv const FIXED_WIDTH: u64 = 9
 priv const DECIMAL_WIDTH: u64 = 17
 priv const INITIAL_SLOTS: u64 = 1024
+priv const VARIABLE: u64 = 0xffffffffffffffff
 
 pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable fails { GroupError } {
     for t in types {
@@ -26,9 +28,14 @@ pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable f
     }
     let starts = Vec.new<u64>()
     starts.push(0)
+    let width: u64 = 0
+    for t in types {
+        width = if is_bytes(t) || width == VARIABLE { VARIABLE } else { width + type_width(t) }
+    }
     GroupTable {
         types,
         slots: Vec.filled<u64>(INITIAL_SLOTS, 0),
+        width: if width == VARIABLE { 0 } else { width },
         hashes: Vec.new<u64>(),
         rows: Vec.new<u8>(),
         starts,
@@ -173,7 +180,7 @@ priv fn find_or_add(mut t: GroupTable, key: [u8], h: u64) -> u64 {
             break
         }
         let g = entry - 1
-        if t.hashes[g] == h && std.bytes.eq(t.rows[t.starts[g]..t.starts[g + 1]], key) {
+        if t.hashes[g] == h && std.bytes.eq(stored_key(t, g), key) {
             return g
         }
         slot = (slot + 1) & mask
@@ -198,10 +205,27 @@ priv fn find_group(t: GroupTable, key: [u8], h: u64) -> Option<u64> {
             return .None
         }
         let g = entry - 1
-        if t.hashes[g] == h && std.bytes.eq(t.rows[t.starts[g]..t.starts[g + 1]], key) {
+        if t.hashes[g] == h && std.bytes.eq(stored_key(t, g), key) {
             return .Some(g)
         }
         slot = (slot + 1) & mask
+    }
+}
+
+@inline(always)
+priv fn stored_key(t: GroupTable, g: u64) -> [u8] {
+    if t.width > 0 { t.rows[g * t.width..(g + 1) * t.width] } else { t.rows[t.starts[g]..t.starts[g + 1]] }
+}
+
+priv fn type_width(t: plasma.columnar.DataType) -> u64 {
+    if t is .Decimal128 { .. } { DECIMAL_WIDTH } else { FIXED_WIDTH }
+}
+
+priv fn array_width(a: plasma.columnar.Array) -> u64 {
+    match a {
+        .Offsets32(_) | .Offsets64(_) | .Views(_) => VARIABLE,
+        .I128(_) => DECIMAL_WIDTH,
+        _ => FIXED_WIDTH,
     }
 }
 
@@ -220,6 +244,15 @@ priv fn grow(mut t: GroupTable) {
 }
 
 priv fn encode(keys: [plasma.columnar.Array], n: u64, mut offsets: Vec<u64>, mut out: Vec<u8>) {
+    let width: u64 = 0
+    for k in keys {
+        let w = array_width(k)
+        width = if w == VARIABLE || width == VARIABLE { VARIABLE } else { width + w }
+    }
+    if width != VARIABLE {
+        encode_fixed(keys, n, width, mut offsets, mut out)
+        return
+    }
     offsets.clear()
     for _ in 0..n + 1 {
         offsets.push(0)
@@ -242,6 +275,68 @@ priv fn encode(keys: [plasma.columnar.Array], n: u64, mut offsets: Vec<u64>, mut
     for k in keys {
         write_column(k, mut at, mut out)
     }
+}
+
+priv fn encode_fixed(keys: [plasma.columnar.Array], n: u64, width: u64, mut offsets: Vec<u64>, mut out: Vec<u8>) {
+    offsets.clear()
+    offsets.reserve(n + 1)
+    for r in 0..n + 1 {
+        offsets.push(r * width)
+    }
+    out.clear()
+    std.Vec.resize_u8(mut out, n * width, 0)
+    let start: u64 = 0
+    for k in keys {
+        match k {
+            .Boolean(x) => {
+                let v = x.view()
+                for r in 0..v.len() {
+                    let b = v.get(r)
+                    put_fixed_at(mut out, start + r * width, b is .Some(_), if b == .Some(true) { 1 } else { 0 })
+                }
+            },
+            .I8(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .I16(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .I32(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .I64(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .U8(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .U16(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .U32(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .U64(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .F32(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .F64(x) => write_fixed_strided(x.view(), start, width, mut out),
+            .I128(x) => {
+                let v = x.view()
+                for r in 0..v.len() {
+                    put_decimal_at(mut out, start + r * width, v, r)
+                }
+            },
+            _ => {},
+        }
+        start += array_width(k)
+    }
+}
+
+priv fn write_fixed_strided<T: HashKey + Copy>(v: plasma.columnar.PrimitiveView<T>, start: u64, stride: u64, mut out: Vec<u8>) {
+    for r in 0..v.len() {
+        let valid = v.is_valid(r)
+        put_fixed_at(mut out, start + r * stride, valid, if valid { HashKey.key_bits<T>(v.values[r]) } else { 0 })
+    }
+}
+
+@inline(always)
+priv fn put_fixed_at(mut out: Vec<u8>, p: u64, valid: bool, bits: u64) {
+    out[p] = if valid { 1 } else { 0 }
+    out.put_u64_le(p + 1, bits)
+}
+
+@inline(always)
+priv fn put_decimal_at(mut out: Vec<u8>, p: u64, v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, r: u64) {
+    let valid = v.is_valid(r)
+    let x = if valid { v.values[r] } else { plasma.columnar.Int128 { lo: 0, hi: 0 } }
+    out[p] = if valid { 1 } else { 0 }
+    out.put_u64_le(p + 1, x.lo)
+    out.put_u64_le(p + 9, x.hi.to_u64())
 }
 
 priv fn add_widths(a: plasma.columnar.Array, mut widths: Vec<u64>) {
@@ -301,21 +396,14 @@ priv fn write_fixed<T: HashKey + Copy>(v: plasma.columnar.PrimitiveView<T>, mut 
 
 priv fn write_decimals(v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, mut at: Vec<u64>, mut out: Vec<u8>) {
     for r in 0..v.len() {
-        let valid = v.is_valid(r)
-        let x = if valid { v.values[r] } else { plasma.columnar.Int128 { lo: 0, hi: 0 } }
-        let p = at[r]
-        out[p] = if valid { 1 } else { 0 }
-        out.put_u64_le(p + 1, x.lo)
-        out.put_u64_le(p + 9, x.hi.to_u64())
-        at[r] = p + DECIMAL_WIDTH
+        put_decimal_at(mut out, at[r], v, r)
+        at[r] = at[r] + DECIMAL_WIDTH
     }
 }
 
 priv fn put_fixed(mut out: Vec<u8>, mut at: Vec<u64>, r: u64, valid: bool, bits: u64) {
-    let p = at[r]
-    out[p] = if valid { 1 } else { 0 }
-    out.put_u64_le(p + 1, bits)
-    at[r] = p + FIXED_WIDTH
+    put_fixed_at(mut out, at[r], valid, bits)
+    at[r] = at[r] + FIXED_WIDTH
 }
 
 priv fn write_bytes(n: u64, mut at: Vec<u64>, mut out: Vec<u8>, value: u64 -> Option<[u8]>) {
