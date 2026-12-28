@@ -1,0 +1,368 @@
+namespace plasma.plan
+
+@derive(Copy, Eq, Show)
+pub enum FrameUnits {
+    Rows,
+    /// Offsets are distances between values of the only `ORDER BY` key.
+    Range,
+    /// Offsets count groups of rows that `ORDER BY` puts in the same place.
+    Groups,
+}
+
+/// `Preceding` and `Following` have an offset, which is an argument of the call.
+@derive(Copy, Eq, Show)
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding,
+    CurrentRow,
+    Following,
+    UnboundedFollowing,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameExclusion {
+    Nothing,
+    CurrentRow,
+    /// The current row and the rows in the same place of the order.
+    Group,
+    /// The rows in the same place of the order, but not the current row.
+    Ties,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowFrame {
+    pub units: FrameUnits,
+    pub start: FrameBound,
+    pub end: FrameBound,
+    pub exclude: FrameExclusion,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowOrder {
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// How the arguments of a window call are laid out: its inputs, the filter, the `PARTITION BY` keys, the
+/// `ORDER BY` keys, and the offsets of the frame's start and end if they have one.
+@derive(Eq)
+pub struct WindowShape {
+    pub inputs: u64,
+    pub has_filter: bool,
+    pub partitions: u64,
+    pub orders: Vec<WindowOrder>,
+    pub frame: WindowFrame,
+}
+
+/// From the first row of the partition to the last one in the same place as the current row.
+pub fn WindowFrame.standard() -> WindowFrame {
+    WindowFrame { units: .Range, start: .UnboundedPreceding, end: .CurrentRow, exclude: .Nothing }
+}
+
+priv fn FrameBound.has_offset(b: FrameBound) -> bool {
+    b is .Preceding | .Following
+}
+
+priv fn FrameUnits.name(u: FrameUnits) -> str {
+    match u {
+        .Rows => "ROWS",
+        .Range => "RANGE",
+        .Groups => "GROUPS",
+    }
+}
+
+/// Where the `PARTITION BY` keys start and end in the arguments.
+pub fn WindowShape.partition_range(s: WindowShape) -> (u64, u64) {
+    let from = s.inputs + if s.has_filter { 1 } else { 0 }
+    (from, from + s.partitions)
+}
+
+/// Where the `ORDER BY` keys start and end in the arguments.
+pub fn WindowShape.order_range(s: WindowShape) -> (u64, u64) {
+    let (_, from) = s.partition_range()
+    (from, from + s.orders.len())
+}
+
+/// The position of the start offset in the arguments.
+pub fn WindowShape.start_offset(s: WindowShape) -> Option<u64> {
+    if s.frame.start.has_offset() { .Some(s.order_range().1) } else { .None }
+}
+
+/// The position of the end offset in the arguments.
+pub fn WindowShape.end_offset(s: WindowShape) -> Option<u64> {
+    if !s.frame.end.has_offset() { return .None }
+    .Some(s.order_range().1 + if s.frame.start.has_offset() { 1 } else { 0 })
+}
+
+pub fn WindowShape.arguments(s: WindowShape) -> u64 {
+    let offsets = [b for b in [s.frame.start, s.frame.end] if b.has_offset()]
+    s.order_range().1 + offsets.len()
+}
+
+/// Whether the result of this window function depends on the frame.
+priv fn uses_frame(name: str) -> bool {
+    !(name is "row_number" | "rank" | "dense_rank" | "ntile" | "lag" | "lead")
+}
+
+/// Picks the function for these arguments, which are laid out as `shape` says, and converts them to the
+/// types it needs.
+pub fn bind_window(name: str, move shape: WindowShape, move args: Vec<BoundExpr>) -> BoundExpr fails { NameError, plasma.types.TypeError } {
+    let known = known_function(name)?
+    if known.kind == .Scalar {
+        fail plasma.types.TypeError { message: "$name is not a window function or an aggregate, so it cannot have OVER; remove the OVER clause" }
+    }
+    if known.kind == .Window && shape.has_filter {
+        fail plasma.types.TypeError { message: "FILTER only works with aggregates such as count or sum, not with $name; remove it" }
+    }
+    check_shape(shape, args)?
+    if !uses_frame(name) {
+        args.truncate(shape.order_range().1)
+        shape.frame = WindowFrame.standard()
+    }
+    let (inputs, rest) = split_at(move args, shape.inputs)
+    let (function, params) = window_signature(known, inputs)?
+    let all = converted(move inputs, params)?
+    all.append_move(move rest)
+    BoundExpr.window(move function, move shape, move all)?
+}
+
+priv fn split_at(move args: Vec<BoundExpr>, at: u64) -> (Vec<BoundExpr>, Vec<BoundExpr>) {
+    let (before, after): (Vec<BoundExpr>, Vec<BoundExpr>) = ([], [])
+    for arg in move args { if before.len() < at { before.push(move arg) } else { after.push(move arg) } }
+    (before, after)
+}
+
+priv fn window_signature(known: KnownFunction, args: [BoundExpr]) -> (BoundFunction, Vec<plasma.types.SqlType>) fails { plasma.types.TypeError } {
+    if known.kind == .Aggregate {
+        let (function, params) = signature(known, args)?
+        // A frame can be empty.
+        if function.nulls != .Never { function.nulls = .Possible }
+        return (function, params)
+    }
+    let types = [known_type(a.data_type) for a in args]
+    let count = types.len()
+    let found: Option<(plasma.types.SqlType, NullRule)> = match known.name {
+        "row_number" | "rank" | "dense_rank" if count == 0 => .Some((.BigInt, .Never)),
+        "ntile" if count == 1 && takes_integer(args[0]) => {
+            types = [.Integer]
+            .Some((.Integer, .AnyArgument))
+        },
+        "first_value" | "last_value" if count == 1 => .Some((types[0].clone(), .Possible)),
+        "nth_value" if count == 2 && takes_integer(args[1]) => {
+            types[1] = .Integer
+            .Some((types[0].clone(), .Possible))
+        },
+        "lag" | "lead" if (count >= 1 && count <= 3) && (count == 1 || takes_integer(args[1])) => {
+            if count > 1 { types[1] = .Integer }
+            if count == 3 {
+                let common = known_type(plasma.types.common_type([args[0].data_type.clone(), args[2].data_type.clone()])?)
+                types[0] = common.clone()
+                types[2] = move common
+            }
+            .Some((types[0].clone(), .Possible))
+        },
+        _ => .None,
+    }
+    let .Some(result) = move found else { fail no_match(known, [a.data_type.clone() for a in args]) }
+    let (returns, nulls) = move result
+    (BoundFunction { name: known.name.clone(), returns, nulls }, move types)
+}
+
+priv fn takes_integer(e: BoundExpr) -> bool {
+    e.data_type is .Unknown || plasma.types.cast_context(e.data_type, .Integer) is .Some(.Implicit)
+}
+
+priv fn check_shape(shape: WindowShape, args: [BoundExpr]) fails { plasma.types.TypeError } {
+    if args.len() != shape.arguments() {
+        fail plasma.types.TypeError { message: "a window call has ${args.len()} arguments but needs ${shape.arguments()}; give it all that its window needs" }
+    }
+    let WindowFrame { units, start, end, .. } = shape.frame
+    if start == .UnboundedFollowing { fail plasma.types.TypeError { message: "a window frame cannot start at UNBOUNDED FOLLOWING; start it earlier" } }
+    if end == .UnboundedPreceding { fail plasma.types.TypeError { message: "a window frame cannot end at UNBOUNDED PRECEDING; end it later" } }
+    if start == .CurrentRow && end == .Preceding || start == .Following && end is .Preceding | .CurrentRow {
+        fail plasma.types.TypeError { message: "this window frame ends before it starts; write the earlier bound first" }
+    }
+    if units == .Groups && shape.orders.is_empty() {
+        fail plasma.types.TypeError { message: "GROUPS counts groups of rows that ORDER BY puts in the same place; add ORDER BY to the window, or use ROWS" }
+    }
+    if units == .Range && (start.has_offset() || end.has_offset()) && shape.orders.len() != 1 {
+        fail plasma.types.TypeError { message: "RANGE with an offset needs exactly one ORDER BY key, not ${shape.orders.len()}; change ORDER BY, or use ROWS or GROUPS" }
+    }
+}
+
+/// The caller resolves the function and passes inputs that already have its parameter types. The other
+/// arguments get theirs here.
+pub fn BoundExpr.window(move function: BoundFunction, move shape: WindowShape, move args: Vec<BoundExpr>) -> BoundExpr fails { plasma.types.TypeError } {
+    check_shape(shape, args)?
+    let key_type: Option<plasma.types.SqlType> = .None
+    let (first, last) = shape.partition_range()
+    let (_, keys_end) = shape.order_range()
+    if keys_end > last { key_type = .Some(known_type(args[last].data_type)) }
+    let checked = Vec.with_capacity<BoundExpr>(args.len())
+    for arg in move args {
+        let i = checked.len()
+        refuse_alias(arg)?
+        refuse_window(function.name, arg, i >= first)?
+        checked.push(if i < shape.inputs {
+            move arg
+        } else if i < first {
+            condition(move arg, "FILTER")?
+        } else if i < keys_end {
+            if arg.data_type is .Unknown { implicit(move arg, .Text)? } else { move arg }
+        } else {
+            offset_of(move arg, shape.frame.units, key_type)?
+        })
+    }
+    let data_type = function.returns.clone()
+    node(.Window { function: move function, shape: move shape }, move checked, move data_type)
+}
+
+priv fn offset_of(move e: BoundExpr, units: FrameUnits, key: Option<plasma.types.SqlType>) -> BoundExpr fails { plasma.types.TypeError } {
+    if contains(e, { n => n.op is .Column(c) && !c.outer || n.op is .Aggregate { .. } }) {
+        fail plasma.types.TypeError { message: "the offset of a ${units.name()} frame must be the same for every row; use a constant instead of a column or aggregate" }
+    }
+    if units != .Range { return BoundExpr.coerce(move e, .BigInt, .Assignment)? }
+    let .Some(ordered) = key else { return e }
+    let own = e.data_type.clone()
+    let wanted: Option<plasma.types.SqlType> = match ordered {
+        .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger | .UBigInt => if own.is_integer() { .Some(own.clone()) } else if own is .Unknown { .Some(.BigInt) } else { .None },
+        .Real | .Double => if own.is_numeric() || own is .Unknown { .Some(.Double) } else { .None },
+        .Decimal { .. } => match own {
+            .Decimal { .. } => .Some(own.clone()),
+            .Unknown => .Some(ordered.clone()),
+            _ => if own.is_integer() { .Some(plasma.types.SqlType.decimal(20, 0)?) } else { .None },
+        },
+        .Date | .Time { .. } | .Timestamp { .. } | .Interval { .. } => match own {
+            .Interval { .. } => .Some(own.clone()),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    let .Some(target) = move wanted else {
+        let hint = if ordered is .Date | .Time { .. } | .Timestamp { .. } | .Interval { .. } { "write an interval such as INTERVAL '1' DAY" } else { "use ROWS or GROUPS, or cast one of them" }
+        fail plasma.types.TypeError { message: "RANGE with an offset of type ${own.name()} does not work for ORDER BY on ${ordered.name()}; $hint" }
+    }
+    implicit(move e, target)?
+}
+
+priv fn refuse_window(name: str, e: BoundExpr, in_definition: bool) fails { plasma.types.TypeError } {
+    if !has_window(e) { return }
+    let place = if in_definition { "a window definition" } else { "the arguments of $name(...)" }
+    fail plasma.types.TypeError { message: "window functions are not allowed in $place; compute the inner one in a subquery in FROM first" }
+}
+
+/// Whether an expression has a window call in it.
+pub fn has_window(e: BoundExpr) -> bool {
+    contains(e, { n => n.op is .Window { .. } })
+}
+
+/// Whether two window calls have the same partitions and order, so that one `Window` can compute both.
+pub fn same_window(a: BoundExpr, b: BoundExpr) -> bool {
+    let .Window { shape: x, .. } = a.op else { return false }
+    let .Window { shape: y, .. } = b.op else { return false }
+    let ((from, _), (_, to)) = (x.partition_range(), x.order_range())
+    let ((other_from, _), (_, other_to)) = (y.partition_range(), y.order_range())
+    x.partitions == y.partitions && x.orders == y.orders && a.args[from..to] == b.args[other_from..other_to]
+}
+
+/// The `ORDER BY` keys of a window call.
+pub fn BoundExpr.window_order(e: BoundExpr) -> Vec<SortKey> {
+    let .Window { shape, .. } = e.op else { return [] }
+    let (from, _) = shape.order_range()
+    [SortKey { expr: e.args[from + i].clone(), descending: shape.orders[i].descending, nulls_first: shape.orders[i].nulls_first } for i in 0..shape.orders.len()]
+}
+
+/// The `PARTITION BY` keys of a window call.
+pub fn BoundExpr.window_partition(e: BoundExpr) -> Vec<BoundExpr> {
+    let .Window { shape, .. } = e.op else { return [] }
+    let (from, to) = shape.partition_range()
+    [a.clone() for a in e.args[from..to]]
+}
+
+/// The same call with these keys after its own `PARTITION BY` keys.
+pub fn BoundExpr.with_partition(move e: BoundExpr, keys: [BoundExpr]) -> BoundExpr fails { plasma.types.TypeError } {
+    let BoundExpr { op, args, .. } = move e
+    let .Window { function, shape } = move op else {
+        fail plasma.types.TypeError { message: "only a window call has partitions; pass one" }
+    }
+    let (_, at) = shape.partition_range()
+    let (all, rest) = split_at(move args, at)
+    for k in keys { all.push(k.clone()) }
+    all.append_move(move rest)
+    shape.partitions += keys.len()
+    BoundExpr.window(move function, move shape, move all)?
+}
+
+/// Adds the results of window calls after the columns of the input. The calls share their partitions and order.
+pub fn Plan.window(move input: Plan, move calls: Vec<BoundExpr>) -> Plan fails { plasma.types.TypeError } {
+    let items = named(move calls, input.schema.fields)
+    Plan.from_parts(.Window { calls: move items }, [move input])?
+}
+
+priv fn window_node(move calls: Vec<NamedExpr>, move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
+    if calls.is_empty() { fail plasma.types.TypeError { message: "a window node needs at least one call; leave it out instead" } }
+    let checked = Vec.with_capacity<NamedExpr>(calls.len())
+    for item in move calls {
+        let NamedExpr { expr, name } = move item
+        if !(expr.op is .Window { .. }) {
+            fail plasma.types.TypeError { message: "${name.to_sql()} is not a window call; compute it in a projection above or below the window" }
+        }
+        checked.push(NamedExpr { expr: fitted(move expr, inputs[0].schema.fields)?, name })
+        if !same_window(checked[0].expr, checked[checked.len() - 1].expr) {
+            fail plasma.types.TypeError { message: "the calls of a window node need the same partitions and order; use one node for each" }
+        }
+    }
+    let fields = inputs[0].schema.fields.clone()
+    fields.append_move(item_fields(checked))
+    plan_node(.Window { calls: move checked }, move inputs, move fields)
+}
+
+priv fn push_window(mut out: Vec<Piece>, function: str, shape: WindowShape) {
+    push_text(mut out, "${function_name(function)}(")
+    if shape.inputs == 0 && function == "count" { push_text(mut out, "*") }
+    push_list(mut out, 0, shape.inputs)
+    push_text(mut out, ")")
+    if shape.has_filter {
+        push_text(mut out, " FILTER (WHERE ")
+        push_arg(mut out, shape.inputs, OR)
+        push_text(mut out, ")")
+    }
+    push_text(mut out, " OVER (")
+    let gap = ""
+    let (first, last) = shape.partition_range()
+    if last > first {
+        push_text(mut out, "PARTITION BY ")
+        push_list(mut out, first, last)
+        gap = " "
+    }
+    for i in 0..shape.orders.len() {
+        push_text(mut out, if i == 0 { "${gap}ORDER BY " } else { ", " })
+        push_arg(mut out, last + i, OR)
+        push_text(mut out, order_text(shape.orders[i].descending, shape.orders[i].nulls_first))
+        gap = " "
+    }
+    if shape.frame != WindowFrame.standard() {
+        push_text(mut out, "$gap${shape.frame.units.name()} BETWEEN ")
+        push_bound(mut out, shape.frame.start, shape.start_offset())
+        push_text(mut out, " AND ")
+        push_bound(mut out, shape.frame.end, shape.end_offset())
+        push_text(mut out, match shape.frame.exclude {
+            .Nothing => "",
+            .CurrentRow => " EXCLUDE CURRENT ROW",
+            .Group => " EXCLUDE GROUP",
+            .Ties => " EXCLUDE TIES",
+        })
+    }
+    push_text(mut out, ")")
+}
+
+priv fn push_bound(mut out: Vec<Piece>, bound: FrameBound, offset: Option<u64>) {
+    if offset is .Some(at) { push_arg(mut out, at, OR) }
+    push_text(mut out, match bound {
+        .UnboundedPreceding => "UNBOUNDED PRECEDING",
+        .Preceding => " PRECEDING",
+        .CurrentRow => "CURRENT ROW",
+        .Following => " FOLLOWING",
+        .UnboundedFollowing => "UNBOUNDED FOLLOWING",
+    })
+}

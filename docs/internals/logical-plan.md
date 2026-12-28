@@ -16,6 +16,7 @@ columns, each with a name, a type and whether it can be null.
 | `Filter`, `Sort`, `Limit` | 1 | those of the input |
 | `Project` | 1 | one per expression |
 | `Aggregate` | 1 | the groups, then the aggregates |
+| `Window` | 1 | those of the input, then the calls |
 | `Join` | 2 | left, then right; only left for `Semi` and `Anti` |
 | `Apply` | 2 | as the `Join` of its kind |
 | `Union` | 1 or more | names from the first input, at the common type of all inputs |
@@ -30,6 +31,9 @@ position in `table`, not in `columns`. The optimizer [fills it in](optimizer.md#
 `Union` keeps duplicates. `Intersect` and `Except` return a row once if `distinct` is set. Otherwise they
 return `min(m, n)` and `max(m - n, 0)` copies of a row that is `m` times in the first input and `n` times in
 the second. Rows are equal if `GROUP BY` puts them in one group, so nulls equal each other.
+
+All calls of a `Window` have the same partition keys and order. Their frames can differ. Calls with another window need a
+`Window` node of their own.
 
 Other SQL constructs are combinations of these nodes:
 

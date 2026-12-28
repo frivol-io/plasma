@@ -48,6 +48,7 @@ condition. So `WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x)` is a semi join on
 - Without `GROUP BY`, an aggregate returns a row even for no input. For a left row without a group the count is 0 and
   other aggregates are null, so a `Project` puts `coalesce(count, 0)` above the join. What the subquery does above
   the aggregate moves above the join too.
+- A `Window` also partitions by those columns, because a left row must only see its own rows. Its calls stay below the join.
 - Some conditions cannot move, such as `b.x < a.x` below an aggregate, an outer column in a select list, or a
   condition below one branch of a `UNION`, `INTERSECT` or `EXCEPT`. Then `asked_for` joins the subquery's rows to
   the distinct values of the left rows, which makes them ordinary columns. The left input is then in the plan twice.
@@ -63,8 +64,8 @@ These are refused with an error:
 
 - `LIMIT` and `OFFSET` in a subquery with outer columns.
 - `FULL JOIN` in or above the part of a subquery that uses outer columns.
-- Plans that need the left input twice if that has a `LIMIT` or adds up floating-point numbers, because the two
-  copies could give different rows.
+- Plans that need the left input twice if that has a `LIMIT`, adds up floating-point numbers or has a window function
+  whose result depends on the order of ties, because the two copies could give different rows.
 - Plans with more than 20,000 copied nodes. Subqueries in a row could otherwise double the plan each time.
 
 ## Simplifying expressions
@@ -113,10 +114,11 @@ and becomes null. Add an operation to `evaluate.blood` once it has a kernel.
 | `Intersect`, `Except` | parts that cannot raise. They move into both inputs |
 | `Filter` | parts that cannot raise. If neither filter can raise, they become one |
 | `Aggregate` | parts that read only the groups |
+| `Window` | parts that read only partition keys that are plain columns |
 | `Join` | see below |
 | `Limit` | nothing, because it would pick other rows |
 
-Below an `Aggregate`, `Intersect` or `Except`, a `real` or `double precision` column only moves as a direct
+Below an `Aggregate`, `Window`, `Intersect` or `Except`, a `real` or `double precision` column only moves as a direct
 operand of a comparison, `BETWEEN`, `IN` or `IS NULL`. `0.0` and `-0.0` are one group, but `CAST(x AS text)` tells them apart.
 
 For a join it depends on the kind. "Left" means parts that read only the left input:
@@ -173,8 +175,9 @@ without the others:
 - A `Scan` lists only the columns that are read. `count(*)` needs none.
 - A `Project`, `Values` or `Aggregate` loses the results nobody uses. An error in one of those does not
   appear any more. An `Aggregate` keeps all its groups, because they decide which rows there are.
+- A `Window` loses the calls nobody uses, and goes away without any.
 - `Intersect` and `Except` need every column of their inputs, because they compare whole rows.
-- `Join`, `Sort` and `Union` hold or combine whole rows. If a node below one returns a column that only its own
+- `Join`, `Sort`, `Window` and `Union` hold or combine whole rows. If a node below one returns a column that only its own
   condition needed, a `Project` drops it first.
 
 Any node except an `Aggregate` can end up without columns, for example below `count(*)`. Its rows still count,
@@ -215,6 +218,7 @@ compare plans anyway must choose what an unknown means.
 | `Join` of kind `Single` | the rows of the left input |
 | `Intersect` | only a limit: the input with fewer rows |
 | `Except` | only a limit: the first input |
+| `Window` | the rows of its input |
 | `Aggregate` | the product of the different values of its groups, at most its input. Unknown for a group that is an expression |
 
 A column keeps its number of different values when another column is filtered, because the rows that are left
@@ -223,7 +227,7 @@ largest number of different values there can be, and the estimate if nothing bet
 values that are far apart.
 
 The largest errors come from columns that are not independent, and from values that are much more common than others.
-Results of expressions, aggregates, `Union`, `Intersect` and `Except` have no column estimates.
+Results of expressions, aggregates, window functions, `Union`, `Intersect` and `Except` have no column estimates.
 
 ## Ordering joins
 

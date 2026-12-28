@@ -1,0 +1,123 @@
+namespace plasma.optimizer
+
+priv fn over(name: str, move args: Vec<plasma.plan.BoundExpr>, partition: [plasma.plan.BoundExpr], order: [plasma.plan.BoundExpr]) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let shape = plasma.plan.WindowShape {
+        inputs: args.len(),
+        has_filter: false,
+        partitions: partition.len(),
+        orders: [plasma.plan.WindowOrder { descending: false, nulls_first: false } for _ in order],
+        frame: plasma.plan.WindowFrame.standard(),
+    }
+    for e in partition { args.push(e.clone()) }
+    for e in order { args.push(e.clone()) }
+    plasma.plan.bind_window(name, move shape, move args) catch {
+        plasma.plan.NameError { message, .. } => fail plasma.types.TypeError { message },
+        _ => ?,
+    }
+}
+
+// Only calls that give the same results in whatever order equal rows come.
+priv fn random_windows(mut r: Random, move input: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let fields = input.schema().fields.clone()
+    let partition = [if draw(mut r, 4) == 0 { random_item(mut r, fields)? } else { column_at(fields, draw(mut r, fields.len())) } for _ in 0..draw(mut r, 3)]
+    let order = [random_item(mut r, fields)? for _ in 0..draw(mut r, 2)]
+    let calls: Vec<plasma.plan.BoundExpr> = []
+    for _ in 0..std.num.max(draw(mut r, 4), 1) {
+        let args: Vec<plasma.plan.BoundExpr> = if draw(mut r, 2) == 0 { [random_item(mut r, fields)?] } else { [] }
+        calls.push(over(if args.is_empty() && draw(mut r, 2) == 0 { "rank" } else { "count" }, move args, partition, order)?)
+    }
+    plasma.plan.Plan.window(move input, move calls)?
+}
+
+priv fn windowed_rows(rows: Vec<Vec<plasma.plan.Literal>>, calls: [plasma.plan.NamedExpr], how: How) -> Vec<Vec<plasma.plan.Literal>> fails { Raise, plasma.types.TypeError } {
+    let keys = calls[0].expr.window_order()
+    let partitions = [[run(e, row, how)? for e in calls[0].expr.window_partition()] for row in rows]
+    let orders = [[run(k.expr, row, how)? for k in keys] for row in rows]
+    let filled = [[c.expr.args().len() == 0 || !(run(c.expr.args()[0], row, how)?.value() is .Null) for c in calls] for row in rows]
+    let out: Vec<Vec<plasma.plan.Literal>> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        for c in 0..calls.len() {
+            let .Window { function, shape } = calls[c].expr.op() else { fail Raise.Raise }
+            let count: i64 = if function.name == "rank" { 1 } else { 0 }
+            for k in 0..rows.len() {
+                if !same_rows(partitions[i], partitions[k])? { continue }
+                let counts = if function.name == "rank" { sorts_before(orders[k], orders[i], keys)? } else { (shape.inputs == 0 || filled[k][c]) && !sorts_before(orders[i], orders[k], keys)? }
+                if counts { count += 1 }
+            }
+            row.push(plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(count), .BigInt)?)
+        }
+        out.push(move row)
+    }
+    out
+}
+
+test "only filters on partition keys move below a window" {
+    let a = part("a")?
+    let calls: Vec<plasma.plan.BoundExpr> = [over("rank", [], [col(a, "a.n")?, col(a, "a.price")?], [col(a, "a.id")?])?]
+    let p = plasma.plan.Plan.window(a.clone(), calls.clone())?
+    let window = "Window rank() OVER (PARTITION BY a.n, a.price ORDER BY a.id) AS rank"
+    assert plan_text(where_all(p.clone(), [is_number(a, "a.n", "1")?])?)? == "$window\n  Filter a.n = 1\n    Scan a (id, n, price, note), may skip unless a.n = 1"
+    assert plan_text(where_all(p.clone(), [is_number(a, "a.id", "1")?])?)? == "Filter a.id = 1\n  $window\n    Scan a (id, n, price, note)"
+    assert plan_text(where_all(p.clone(), [comparing(.Eq, col(p, "rank")?, number("1")?)?])?)? == "Filter rank = CAST(1 AS bigint)\n  $window\n    Scan a (id, n, price, note)"
+    // 0.0 and -0.0 are in one partition, but their text differs.
+    let text = plasma.plan.BoundExpr.cast(col(a, "a.price")?, .Text, false)?
+    let shown = comparing(.Eq, move text, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("0")))?
+    assert plan_text(where_all(p.clone(), [move shown])?)?.starts_with("Filter CAST(a.price AS text) = '0'\n  Window")
+}
+
+test "a window keeps the columns it needs and drops the calls nobody uses" {
+    let a = part("a")?
+    let calls: Vec<plasma.plan.BoundExpr> = [over("rank", [], [col(a, "a.n")?], [col(a, "a.id")?])?, over("count", [col(a, "a.note")?], [col(a, "a.n")?], [col(a, "a.id")?])?]
+    let p = plasma.plan.Plan.window(a.clone(), move calls)?
+    let kept = "Window rank() OVER (PARTITION BY a.n ORDER BY a.id) AS rank\n    Scan a (id, n)"
+    assert plan_text(select_columns(p, ["a.id", "rank"])?)? == "Project a.id, rank\n  $kept"
+    assert plan_text(select_columns(p, ["a.price"])?)? == "Scan a (price)"
+}
+
+test "a limit stays above a window" {
+    let a = part("a")?
+    let p = plasma.plan.Plan.window(move a, [over("rank", [], [], [])?])?
+    assert plan_text(plasma.plan.Plan.limit(move p, .Some(2), 0)?)? == "Limit 2\n  Window rank() OVER () AS rank\n    Scan a (id, n, price, note)"
+}
+
+test "a window in a correlated subquery sees only the rows of its left row" (seed: u64) {
+    let r = Random { state: seed + 300 }
+    let (compared_plans, refused) = (0u64, 0u64)
+    for _ in 0..200 {
+        let tables = [random_table(mut r, "a")?, random_table(mut r, "b")?]
+        let left = plasma.plan.Plan.scan("0", tables[0].fields.clone(), [0, 1, 2])?
+        let right = plasma.plan.Plan.scan("1", tables[1].fields.clone(), [0, 1, 2])?
+        let at = draw(mut r, 3)
+        let value = left.schema().column(at)?
+        let outer = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: 7, name: plasma.plan.ColumnName.new("outer"), data_type: value.data_type().to_owned(), nullable: value.nullable(), outer: true })
+        let ops: [plasma.plan.Comparison; 4] = [.Eq, .Eq, .Lt, .IsNotDistinctFrom]
+        right = plasma.plan.Plan.filter(move right, comparing(ops[draw(mut r, 4)], column_at(tables[1].fields, at), move outer)?)?
+        right = random_windows(mut r, move right)?
+        let fields = right.schema().fields.clone()
+        let limit = plasma.plan.BoundExpr.literal(plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(1 + draw(mut r, 2).to_i64()), .BigInt)?)
+        right = plasma.plan.Plan.filter(move right, comparing(.Eq, column_at(fields, 3), move limit)?)?
+        let kind: plasma.plan.JoinKind = if draw(mut r, 3) == 0 { .Semi } else { .Single }
+        if kind == .Single { right = plasma.plan.Plan.aggregate(move right, [], [count_rows()?])? }
+        let p = plasma.plan.Plan.apply(move left, move right, kind, [plasma.plan.ApplyParam { id: 7, value }], .None)?
+        let copied: u64 = 0
+        let joins = decorrelate(p.clone(), mut copied) catch {
+            Refused { .. } => {
+                refused += 1
+                continue
+            },
+            plasma.types.TypeError { message } => return std.test.fail_msg("${p.outline(99)}\n$message"),
+        }
+        let .Some(rows) = rows_of(p, tables, .Eager)? else { continue }
+        compared_plans += 1
+        if rows_of(joins, tables, .Keyed)? != .Some(rows) { return std.test.fail_msg("${p.outline(99)}\nbecame\n${joins.outline(99)}") }
+    }
+    assert compared_plans > 120 && refused == 0
+}
+
+test "a window has the rows of its input and keeps what is known about its columns" {
+    let a = part("a")?
+    let w = plasma.plan.Plan.window(a.clone(), [over("rank", [], [], [col(a, "a.id")?])?])?
+    assert estimated(w) == "1000 rows"
+    assert estimated(where_all(w.clone(), [op(w, "a.id", .LtEq, "250")?])?) == estimated(where_all(a.clone(), [op(a, "a.id", .LtEq, "250")?])?)
+}
