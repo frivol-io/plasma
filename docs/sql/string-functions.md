@@ -16,7 +16,7 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
 | `substring(s FROM start FOR count)` | `count` characters from `start`; without `FOR`, the rest; without `FROM`, from the first; also written `substring(s, start, count)` |
 | `trim([LEADING \| TRAILING \| BOTH] chars FROM s)` | `s` without the leading or trailing characters that occur in `chars` |
 | `a \|\| b` | `a` followed by `b` |
-| `concat(a, b, ...)` | all arguments joined; a null counts as an empty string |
+| `concat(a, b, ...)` | all arguments joined; a null counts as an empty string, and a boolean is written as `t` or `f` |
 | `strpos(s, part)` | where `part` first starts in `s`, counted from 1; 0 if it does not occur |
 | `repeat(s, n)` | `s` `n` times; a negative `n` gives an empty string |
 | `reverse(s)` | `s` backwards, character by character |
@@ -39,6 +39,10 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
   cannot pad, so `lpad('hi', 5, '')` is `'hi'`; PostgreSQL pads with spaces there.
 - `replace` does not overlap: `replace('aaa', 'aa', 'b')` is `'ba'`. `split_part('a,b,c', ',', -1)` is
   `'c'` and `split_part('abc', '', 1)` is `'abc'`; position 0 is an error.
+
+The texts that `concat`, `repeat`, `lpad`, `rpad` or `replace` returns for a batch of rows can have 256 MiB
+together. More is an error, so that a call such as `repeat(s, 1000000000)` does not use up the memory.
+PostgreSQL limits each value to 1 GB instead.
 
 ## LIKE and ILIKE
 
