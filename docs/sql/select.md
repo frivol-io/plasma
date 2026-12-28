@@ -62,6 +62,8 @@ An item of `GROUP BY` is one of these:
 - an expression over the columns of `FROM`
 - the position of a column in the select list, such as `1`
 - a label from the select list, alone. If `FROM` has a column with that name, the column is used.
+- `ALL`, which groups by every select item that is not an aggregate or window call, as in PostgreSQL;
+  `DISTINCT` after `BY` is accepted and changes nothing, because every item already groups once
 
 Outside aggregates, the select list, `HAVING` and `ORDER BY` can use only grouped expressions, on their own or
 inside bigger ones:
