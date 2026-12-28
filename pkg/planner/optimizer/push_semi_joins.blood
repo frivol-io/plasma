@@ -1,0 +1,68 @@
+namespace plasma.optimizer
+
+priv fn push_semi_joins() -> Rule {
+    Rule.node("push_semi_joins", { move p => try push_semi_join(move p) })
+}
+
+// A semi or anti join above an inner join moves below it when its condition reads only one side of that
+// join: a row of the other side never changes whether a row has a match, and the join returns only the
+// columns of its left side either way.
+priv fn push_semi_join(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let .Join { kind, condition: .Some(condition) } = p.op() else { return .Unchanged(move p) }
+    if !(kind is .Semi | .Anti) { return .Unchanged(move p) }
+    let kept: plasma.plan.JoinKind = kind
+    let condition = condition.clone()
+    let left = p.inputs()[0].clone()
+    let .Join { kind: .Inner, condition: inner } = left.op() else { return .Unchanged(move p) }
+    let inner_condition = inner.clone()
+    let first_width = left.inputs()[0].schema().len()
+    let left_width = left.schema().len()
+    let side = inner_side(condition, first_width, left_width)
+    // A condition that can raise must stay above the inner join: below it, rows the join would drop could raise.
+    if side is .Both | .Nothing || may_fail(condition) { return .Unchanged(move p) }
+    let (_, inputs) = p.into_parts()
+    let right = taken(mut inputs, 1)?
+    let left = taken(mut inputs, 0)?
+    let left_schema = [left.schema().fields[i].clone() for i in 0..left.schema().len()]
+    let (_, sides) = left.into_parts()
+    let second = taken(mut sides, 1)?
+    let first = taken(mut sides, 0)?
+    let right_schema = [right.schema().fields[i].clone() for i in 0..right.schema().len()]
+    let (floor, drop): (u64, u64) = if side is .Left { (first_width, left_width - first_width) } else { (0, first_width) }
+    let shifted = reindexed(condition, left_schema, right_schema, floor, drop)?
+    let out = if side is .Left {
+        plasma.plan.Plan.join(plasma.plan.Plan.join(move first, move right, kept, .Some(move shifted))?, move second, .Inner, move inner_condition)?
+    } else {
+        plasma.plan.Plan.join(move first, plasma.plan.Plan.join(move second, move right, kept, .Some(move shifted))?, .Inner, move inner_condition)?
+    }
+    .Changed(move out)
+}
+
+// Which side of the inner join the condition reads, ignoring the columns of the semi join's own right
+// input, which sit above `left_width`.
+priv fn inner_side(e: plasma.plan.BoundExpr, first_width: u64, left_width: u64) -> Reads {
+    let (first, second) = (false, false)
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Column(c) {
+            if c.index < first_width { first = true } else if c.index < left_width { second = true }
+        }
+        if first && second { .Stop } else { .Continue }
+    }
+    match (first, second) {
+        (true, true) => .Both,
+        (true, false) => .Left,
+        (false, true) => .Right,
+        (false, false) => .Nothing,
+    }
+}
+
+// The condition of the pushed semi join: columns of the side it moves to keep their positions relative to
+// that side, and the columns of the semi join's right input move up by the width of the other side.
+priv fn reindexed(move condition: plasma.plan.BoundExpr, left: Vec<plasma.plan.Field>, right: Vec<plasma.plan.Field>, floor: u64, drop: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let left_width = left.len()
+    substituted(move condition) { i =>
+        let field = if i < left_width { left[i].clone() } else { right[i - left_width].clone() }
+        let at = if i < floor { i } else { i - drop }
+        plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: at, name: field.name.clone(), data_type: field.data_type.clone(), nullable: true })
+    }?
+}

@@ -141,6 +141,10 @@ join that has both sides. These rules do not change the order of the
 tables. `FROM a, b, c WHERE a.x = c.x AND b.y = c.y` still joins `a` and `b` without a condition until the joins
 are [ordered](#ordering-joins).
 
+`push_semi_joins` does change the order of joins: a semi or anti join above an inner join moves below it when
+its condition reads only one side of that join and cannot raise an error, so the side it filters shrinks before
+the join runs. Q18's `IN (subquery)` then applies to `orders` before the other joins.
+
 ### Conditions that can raise an error
 
 A moved condition must not see rows it did not see before, or `WHERE a.n <> 0 AND 1 / a.n > 0` could fail
