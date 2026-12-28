@@ -19,6 +19,7 @@ explain
 functions
 joins
 lexical-structure
+math-functions
 select
 set-operations
 string-functions
