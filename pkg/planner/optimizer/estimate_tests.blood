@@ -1,0 +1,210 @@
+namespace plasma.optimizer
+
+priv fn known(name: str, nulls: Option<u64>, range: Option<(f64, f64)>, distinct: Option<u64>) -> plasma.types.ColumnStatistics {
+    let (low, high): (Option<f64>, Option<f64>) = if range is .Some(r) { (.Some(r.0), .Some(r.1)) } else { (.None, .None) }
+    plasma.types.ColumnStatistics { name: name.clone(), nulls, low, high, distinct }
+}
+
+// Tables with the columns of `part`: a has 1000 rows, b 100, keys has a key of two columns, and none is empty.
+priv fn facts_about_tables() -> Statistics {
+    let s = Statistics.new()
+    s.add("a", .{ rows: 1000, columns: [
+        known("id", .Some(0), .Some((1.0, 1000.0)), .None),
+        known("n", .Some(200), .Some((0.0, 9.0)), .None),
+        known("price", .Some(0), .Some((0.0, 200.0)), .Some(400)),
+        known("note", .Some(500), .None, .Some(4)),
+    ] })
+    s.add("b", .{ rows: 100, columns: [known("id", .Some(0), .Some((1.0, 100.0)), .Some(100)), known("n", .Some(0), .Some((0.0, 4.0)), .Some(5))] })
+    s.add("keys", .{ rows: 5000, columns: [known("id", .Some(0), .Some((1.0, 1000.0)), .Some(1000)), known("n", .Some(0), .Some((1.0, 500.0)), .Some(500))] })
+    s.add("uses", .{ rows: 20000, columns: [known("id", .Some(0), .Some((1.0, 1000.0)), .Some(1000)), known("n", .Some(0), .Some((1.0, 500.0)), .Some(500))] })
+    s.add("none", .{ rows: 0, columns: [known("id", .Some(0), .None, .Some(0))] })
+    s.add("odd", .{ rows: 10, columns: [
+        known("id", .Some(99), .Some((5.0, 1.0)), .Some(1000)),
+        known("n", .None, .Some((std.f64.NAN, std.f64.INFINITY)), .None),
+        known("price", .Some(0), .Some((3.0, 3.0)), .None),
+    ] })
+    s
+}
+
+priv fn estimated(p: plasma.plan.Plan) -> str {
+    let e = estimate(p, facts_about_tables())
+    if e[0] is .Some(rows) { rows.to_text() } else { "unknown" }
+}
+
+priv fn op(p: plasma.plan.Plan, column: str, c: plasma.plan.Comparison, value: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    comparing(c, col(p, column)?, number(value)?)?
+}
+
+priv fn rows_with(move parts: Vec<plasma.plan.BoundExpr>) -> str fails { plasma.types.TypeError } {
+    estimated(where_all(part("a")?, move parts)?)
+}
+
+test "a scan has the rows of its table" {
+    assert estimated(part("a")?) == "1000 rows"
+    assert estimated(part("none")?) == "0 rows"
+    assert estimated(part("nobody_knows")?) == "unknown"
+}
+
+test "ranges" {
+    let a = part("a")?
+    let cases: Vec<(str, plasma.plan.Comparison, str, str)> = [
+        ("a.id", .LtEq, "100", "about 100 rows"),
+        ("a.id", .Lt, "100", "about 99 rows"),
+        ("a.id", .Gt, "900", "about 100 rows"),
+        ("a.id", .GtEq, "900", "about 101 rows"),
+        ("a.id", .Gt, "1000", "about 0 rows"),
+        ("a.id", .Lt, "5000", "about 1000 rows"),
+        ("a.id", .LtEq, "-7", "about 0 rows"),
+        ("a.price", .Lt, "50", "about 250 rows"),
+        ("a.price", .GtEq, "50", "about 750 rows"),
+        ("a.price", .LtEq, "0", "about 3 rows"),
+        ("a.price", .Lt, "0", "about 0 rows"),
+        ("a.n", .Lt, "5", "about 400 rows"),
+    ]
+    for (column, c, value, want) in cases { std.test.assert_eq("$column $c $value", rows_with([op(a, column, c, value)?])?, want) }
+}
+
+test "both ends of a range on one column count together" {
+    let a = part("a")?
+    assert rows_with([op(a, "a.id", .Gt, "100")?, op(a, "a.id", .LtEq, "200")?])? == "about 100 rows"
+    assert rows_with([op(a, "a.id", .LtEq, "200")?, op(a, "a.id", .Gt, "100")?])? == "about 100 rows"
+    assert rows_with([op(a, "a.id", .Gt, "200")?, op(a, "a.id", .Lt, "100")?])? == "about 0 rows"
+    assert rows_with([plasma.plan.BoundExpr.between(col(a, "a.id")?, number("101")?, number("200")?, false)?])? == "about 100 rows"
+    assert rows_with([plasma.plan.BoundExpr.between(col(a, "a.id")?, number("101")?, number("200")?, true)?])? == "about 900 rows"
+    assert rows_with([op(a, "a.id", .LtEq, "100")?, op(a, "a.price", .Lt, "100")?])? == "about 50 rows"
+}
+
+test "equality" {
+    let a = part("a")?
+    assert rows_with([op(a, "a.n", .Eq, "3")?])? == "about 80 rows"
+    assert rows_with([op(a, "a.n", .NotEq, "3")?])? == "about 720 rows"
+    assert rows_with([op(a, "a.n", .Eq, "77")?])? == "about 0 rows"
+    assert rows_with([op(a, "a.n", .NotEq, "77")?])? == "about 800 rows"
+    assert rows_with([op(a, "a.n", .Eq, "3")?, op(a, "a.n", .Eq, "4")?])? == "about 0 rows"
+    assert rows_with([comparing(.Gt, number("5")?, col(a, "a.n")?)?])? == "about 400 rows"
+    let word = plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("x"))
+    assert rows_with([comparing(.Eq, col(a, "a.note")?, move word)?])? == "about 125 rows"
+}
+
+test "lists, OR and nulls" {
+    let a = part("a")?
+    let list: Vec<plasma.plan.BoundExpr> = [number("1")?, number("2")?, number("77")?]
+    assert rows_with([plasma.plan.BoundExpr.in_list(col(a, "a.n")?, list.clone(), false)?])? == "about 160 rows"
+    assert rows_with([plasma.plan.BoundExpr.in_list(col(a, "a.n")?, list, true)?])? == "about 640 rows"
+    assert rows_with([either_of([op(a, "a.id", .LtEq, "100")?], [op(a, "a.price", .Lt, "100")?])?])? == "about 550 rows"
+    assert rows_with([plasma.plan.BoundExpr.is_null(col(a, "a.n")?, false)?])? == "about 200 rows"
+    assert rows_with([plasma.plan.BoundExpr.is_null(col(a, "a.n")?, true)?, op(a, "a.n", .Lt, "5")?])? == "about 400 rows"
+    assert rows_with([comparing(.Eq, col(a, "a.n")?, null_of(.Integer))?])? == "0 rows"
+}
+
+test "a condition nothing is known about gives a limit, not a guess" {
+    let a = part("a")?
+    let pattern = plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("a%"))
+    let like = plasma.plan.BoundExpr.like(col(a, "a.note")?, pattern, .None, false)?
+    assert rows_with([like.clone()])? == "at most 1000 rows"
+    assert rows_with([like.clone(), op(a, "a.id", .LtEq, "100")?])? == "at most about 100 rows"
+    assert rows_with([either_of([like], [op(a, "a.id", .LtEq, "100")?])?])? == "at most 1000 rows"
+    assert rows_with([comparing(.Lt, col(a, "a.id")?, col(a, "a.n")?)?])? == "at most 1000 rows"
+    assert rows_with([risky(a, "a.n")?])? == "at most 1000 rows"
+    assert estimated(where_all(part("nobody_knows")?, [op(part("nobody_knows")?, "nobody_knows.id", .Eq, "1")?])?) == "unknown"
+}
+
+test "statistics that make no sense are ignored" {
+    let odd = part("odd")?
+    assert estimated(odd) == "10 rows"
+    assert estimated(where_all(odd.clone(), [op(odd, "odd.n", .Gt, "1")?])?) == "at most 10 rows"
+    assert estimated(where_all(odd.clone(), [op(odd, "odd.id", .Lt, "3")?])?) == "at most about 0 rows"
+    assert estimated(where_all(odd.clone(), [op(odd, "odd.price", .LtEq, "3")?])?) == "about 10 rows"
+    assert estimated(where_all(odd.clone(), [op(odd, "odd.price", .Lt, "3")?])?) == "about 0 rows"
+}
+
+priv fn join_text(left: str, right: str, kind: plasma.plan.JoinKind, columns: [str]) -> str fails { plasma.types.TypeError } {
+    let both = crossed([left.clone(), right.clone()])?
+    let parts: Vec<plasma.plan.BoundExpr> = []
+    for c in columns { parts.push(same(both, "$left.$c", "$right.$c")?) }
+    estimated(plasma.plan.Plan.join(part(left)?, part(right)?, kind, all_of(move parts)?)?)
+}
+
+test "joins" {
+    let cases: Vec<(str, str, plasma.plan.JoinKind, Vec<str>, str)> = [
+        ("a", "b", .Inner, ["id"], "about 100 rows"),
+        ("a", "b", .Left, ["id"], "about 1000 rows"),
+        ("a", "b", .Right, ["id"], "about 100 rows"),
+        ("a", "b", .Full, ["id"], "about 1000 rows"),
+        ("a", "b", .Inner, ["n"], "about 8000 rows"),
+        ("a", "b", .Inner, [], "100000 rows"),
+        ("a", "b", .Semi, ["id"], "about 100 rows"),
+        ("a", "b", .Anti, ["id"], "at most 1000 rows"),
+        ("b", "a", .Semi, ["id"], "about 100 rows"),
+        ("a", "none", .Inner, ["id"], "about 0 rows"),
+        ("a", "none", .Left, ["id"], "about 1000 rows"),
+        ("a", "nobody_knows", .Inner, ["id"], "unknown"),
+        ("a", "nobody_knows", .Semi, ["id"], "at most 1000 rows"),
+        ("a", "b", .Inner, ["note"], "at most about 12500 rows"),
+        ("keys", "uses", .Inner, ["id", "n"], "about 20000 rows"),
+        ("uses", "keys", .Inner, ["id", "n"], "about 20000 rows"),
+    ]
+    for (left, right, kind, columns, want) in cases {
+        std.test.assert_eq("$left ${kind.name()} $right", join_text(left, right, kind, columns)?, want)
+    }
+}
+
+test "a filter on another column keeps the same part of the matches" {
+    let a = part("a")?
+    let cheap = where_all(a.clone(), [op(a, "a.price", .Lt, "50")?])?
+    let both = crossed(["a", "b"])?
+    assert estimated(plasma.plan.Plan.join(move cheap, part("b")?, .Inner, .Some(same(both, "a.id", "b.id")?))?) == "about 25 rows"
+}
+
+test "aggregates" {
+    let a = part("a")?
+    let by_n = plasma.plan.Plan.aggregate(a.clone(), [col(a, "a.n")?], [])?
+    assert estimated(by_n) == "about 11 rows"
+    assert estimated(plasma.plan.Plan.aggregate(a.clone(), [col(a, "a.n")?, col(a, "a.id")?], [])?) == "about 1000 rows"
+    assert estimated(plasma.plan.Plan.aggregate(a.clone(), [math(.Add, col(a, "a.n")?, number("1")?)?], [])?) == "at most 1000 rows"
+    assert estimated(plasma.plan.Plan.distinct(part("none")?)?) == "0 rows"
+    assert estimated(plasma.plan.Plan.distinct(part("nobody_knows")?)?) == "unknown"
+    let few = where_all(a.clone(), [op(a, "a.n", .Lt, "3")?])?
+    assert estimated(plasma.plan.Plan.aggregate(few, [col(a, "a.n")?], [])?) == "about 3 rows"
+}
+
+test "limits, unions and values" {
+    let a = part("a")?
+    assert estimated(plasma.plan.Plan.limit(a.clone(), .Some(5), 0)?) == "5 rows"
+    assert estimated(plasma.plan.Plan.limit(a.clone(), .Some(5), 998)?) == "2 rows"
+    assert estimated(plasma.plan.Plan.limit(a.clone(), .None, 5000)?) == "0 rows"
+    assert estimated(plasma.plan.Plan.limit(part("nobody_knows")?, .Some(5), 0)?) == "at most 5 rows"
+    assert estimated(plasma.plan.Plan.limit(part("nobody_knows")?, .None, 3)?) == "unknown"
+    assert estimated(sorted(a.clone())?) == "1000 rows"
+    assert estimated(plasma.plan.Plan.union([a.clone(), part("b")?])?) == "1100 rows"
+    assert estimated(plasma.plan.Plan.union([a, part("nobody_knows")?])?) == "unknown"
+    assert estimated(plasma.plan.Plan.values([[number("1")?], [number("2")?]])?) == "2 rows"
+}
+
+test "estimates come in the order of the outline" {
+    let both = plasma.plan.Plan.join(plasma.plan.Plan.limit(part("a")?, .Some(7), 0)?, part("b")?, .Inner, .None)?
+    let got = [if e is .Some(r) { r.to_text() } else { "unknown" } for e in estimate(both, facts_about_tables())]
+    assert got == ["700 rows", "7 rows", "1000 rows", "100 rows"]
+}
+
+test "huge joins stay finite" {
+    let p = part("a")?
+    for _ in 0..200 { p = plasma.plan.Plan.join(move p, part("a")?, .Inner, .None)? }
+    let e = estimate(p, facts_about_tables())
+    let .Some(most) = e[0] else { fail plasma.types.TypeError { message: "no estimate" } }
+    assert most.rows.is_finite() && !most.exact
+    assert most.to_text().starts_with("about 1")
+}
+
+test "deep plans and long conditions" {
+    let p = part("a")?
+    for _ in 0..DEEP { p = plasma.plan.Plan.limit(move p, .Some(5), 0)? }
+    assert estimated(p) == "5 rows"
+    let a = part("a")?
+    let long = op(a, "a.id", .Eq, "0")?
+    for i in 1..5000u64 {
+        let next = op(a, "a.id", .Eq, "$i")?
+        long = plasma.plan.BoundExpr.binary(if i % 2 == 0 { .Or } else { .And }, move long, move next)?
+    }
+    assert rows_with([long])?.ends_with(" rows")
+}

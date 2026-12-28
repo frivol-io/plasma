@@ -1,0 +1,80 @@
+namespace plasma.optimizer
+
+priv fn joined_rows(move left: Relation, move right: Relation, kind: plasma.plan.JoinKind, condition: Option<plasma.plan.BoundExpr>) -> Relation {
+    let width = left.columns.len()
+    let both = left.columns.clone()
+    both.append_move(right.columns.clone())
+    let changed = Map.new<u64, ColumnEstimate>()
+    let part = Share {}
+    let pairs: Vec<(u64, u64)> = []
+    let others = false
+    if condition is .Some(on) {
+        each_conjunct(on) { c =>
+            if equal_sides(c, width) is .Some(pair) { pairs.push(pair) } else { others = true }
+        }
+        part = share_of_all(on, both, mut changed, 0)
+        if pairs.len() > 1 && part.of > 0.0 { part.of = std.num.min(part.of * key_correction(pairs, both), 1.0) }
+    }
+    if kind is .Semi | .Anti { return Relation { rows: semi_rows(left, right, kind, pairs, others), columns: move left.columns } }
+    let rows: Option<RowEstimate> = .None
+    if left.rows is .Some(l) && right.rows is .Some(r) {
+        let product = std.num.min(l.rows * r.rows, MOST_ROWS)
+        let pairs_of_rows = RowEstimate { rows: product, exact: l.exact && r.exact && product <= MOST_EXACT_ROWS, at_most: l.at_most || r.at_most }
+        let inner = reduced(pairs_of_rows, part)
+        // Rows without a match return once.
+        let extra: f64 = 0.0
+        if kind is .Left | .Full { extra += std.num.max(l.rows - inner.rows, 0.0) }
+        if kind is .Right | .Full { extra += std.num.max(r.rows - inner.rows, 0.0) }
+        rows = .Some(RowEstimate { rows: inner.rows + extra, exact: inner.exact && kind is .Inner, at_most: inner.at_most })
+    }
+    let narrowed = both.clone()
+    changed.for_each { i, c => narrowed[i] = c }
+    for i in 0..both.len() {
+        let returned_always = if i < width { kind is .Left | .Full } else { kind is .Right | .Full }
+        let filled = if i < width { kind is .Right | .Full } else { kind is .Left | .Full }
+        if returned_always { narrowed[i] = both[i] }
+        if filled { narrowed[i].nulls = .None }
+    }
+    Relation { rows, columns: narrowed }
+}
+
+// The columns of an equality between the two inputs.
+priv fn equal_sides(e: plasma.plan.BoundExpr, width: u64) -> Option<(u64, u64)> {
+    if !(e.op() is .Binary(.Comparison(.Eq))) { return .None }
+    let a = column_in(e.args()[0]) ?? return .None
+    let b = column_in(e.args()[1]) ?? return .None
+    if a < width && b >= width { .Some((a, b)) } else if b < width && a >= width { .Some((b, a)) } else { .None }
+}
+
+// Columns that are a key together, such as an order and a line number, are not independent, but each pair is
+// counted as if they were. If the columns of each side come from one table, there are at most as many
+// combinations as the smaller table has rows, and this undoes what goes beyond that.
+priv fn key_correction(pairs: [(u64, u64)], columns: [ColumnEstimate]) -> f64 {
+    let a = rows_of_origin([columns[p.0].clone() for p in pairs]) ?? return 1.0
+    let b = rows_of_origin([columns[p.1].clone() for p in pairs]) ?? return 1.0
+    let combined: f64 = 1.0
+    let largest: f64 = 1.0
+    for (l, r) in pairs {
+        let d = std.num.max(columns[l].distinct ?? 1.0, columns[r].distinct ?? 1.0)
+        combined = std.num.min(combined * std.num.max(d, 1.0), MOST_ROWS)
+        largest = std.num.max(largest, d)
+    }
+    combined / std.num.min(combined, std.num.max(std.num.min(a, b), largest))
+}
+
+priv fn rows_of_origin(columns: [ColumnEstimate]) -> Option<f64> {
+    for c in columns { if c.origin == 0 || c.origin != columns[0].origin { return .None } }
+    .Some(columns[0].origin_rows)
+}
+
+priv fn semi_rows(left: Relation, right: Relation, kind: plasma.plan.JoinKind, pairs: [(u64, u64)], others: bool) -> Option<RowEstimate> {
+    let l = left.rows ?? return .None
+    let any = RowEstimate { at_most: l.at_most || l.rows > 0.0, ..l }
+    if kind is .Anti || others || pairs.len() != 1 { return .Some(any) }
+    let r = right.rows ?? return .Some(any)
+    let a = left.columns[pairs[0].0]
+    let b = right.columns[pairs[0].1 - left.columns.len()]
+    let (.Some(nulls), .Some(here), .Some(there)) = (a.nulls, a.distinct, b.distinct) else { return .Some(any) }
+    let found = std.num.min(std.num.min(there, r.rows) / std.num.max(here, 1.0), 1.0)
+    .Some(RowEstimate { rows: l.rows * (1.0 - nulls) * found, exact: false, at_most: l.at_most || r.at_most })
+}
