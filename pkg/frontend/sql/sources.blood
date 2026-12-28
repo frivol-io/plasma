@@ -6,8 +6,15 @@ priv const MAX_JOINED_COLUMNS: u64 = 2000000
 
 // What lowering carries from one part of a statement to the next.
 priv struct Lowering {
-    // Matches `Ast.tables`. Only a named table has one.
+    // Matches `Ast.tables`. Only a named table has one; a common table expression has `.None` here
+    // and resolves through `ctes` instead.
     tables: Vec<Option<plasma.plan.Table>>,
+    // The error for a named table the catalog does not have, if any; reported when it is used.
+    table_errors: Vec<Option<str>>,
+    // The common table expressions visible at the query being lowered: their tables for name
+    // resolution, their plans to inline at each reference.
+    ctes: Vec<(str, plasma.plan.Table)>,
+    cte_plans: Vec<(str, plasma.plan.Plan)>,
     // The last id given to a subquery or to an outer column.
     next: u64,
     // The subqueries in the expressions bound last, in the order in which they must run.
@@ -27,13 +34,44 @@ priv struct Source {
 }
 
 priv fn start_lowering<C: plasma.plan.Catalog>(ast: Ast, catalog: C) -> Lowering fails { BindError } {
+    let cte_names = collect_cte_names(ast)
     let tables = Vec.with_capacity<Option<plasma.plan.Table>>(ast.tables.len())
+    let table_errors = Vec.with_capacity<Option<str>>(ast.tables.len())
     for t in ast.tables {
         let found: Option<plasma.plan.Table> = .None
-        if t.kind is .Named(name) { found = .Some(with_span(try plasma.plan.require_table(catalog, texts(name)), whole(name))?) }
+        let error: Option<str> = .None
+        if t.kind is .Named(name) {
+            if name.len() == 1 && cte_names.contains(name[0].text) {
+                table_errors.push(.Some("a common table expression can only refer to the ones defined before it, and WITH RECURSIVE is not supported yet"))
+                tables.push(.None)
+                continue
+            }
+            found = .Some(with_span(try plasma.plan.require_table(catalog, texts(name)), whole(name))?)
+        }
         tables.push(move found)
+        table_errors.push(move error)
     }
-    Lowering { tables, next: 0, found: [], outer: [], used: std.Set.new(), guard_nodes: 0, joined_columns: 0 }
+    Lowering { tables, table_errors, ctes: [], cte_plans: [], next: 0, found: [], outer: [], used: std.Set.new(), guard_nodes: 0, joined_columns: 0 }
+}
+
+// The names of every common table expression in the statement, at any nesting level.
+priv fn collect_cte_names(ast: Ast) -> Vec<str> {
+    collect_query_ctes(ast, ast.query, [])
+}
+
+priv fn collect_query_ctes(ast: Ast, query: Query, move out: Vec<str>) -> Vec<str> {
+    for i in 0..query.ctes.len() {
+        let cte = query.ctes[i].clone()
+        out.push(cte.name.text.clone())
+        out = collect_query_ctes(ast, cte.query, move out)
+    }
+    let first = query.first.clone()
+    if first is .Query(id) { out = collect_query_ctes(ast, ast.subquery(id).clone(), move out) }
+    for i in 0..query.set_ops.len() {
+        let operand = query.set_ops[i].1.clone()
+        if operand is .Query(id) { out = collect_query_ctes(ast, ast.subquery(id).clone(), move out) }
+    }
+    out
 }
 
 priv fn from_clause(ast: Ast, from: [TableId], span: Span, outer: [view plasma.plan.Scope], mut state: Lowering) -> Source fails { BindError } {
@@ -93,7 +131,27 @@ priv fn used_twice(t: TableRef) -> BindError {
 }
 
 priv fn named_source(ast: Ast, id: TableId, name: [Name], alias: Option<TableAlias>, state: Lowering) -> Source fails { BindError } {
-    let .Some(table) = state.tables[id.index] else { fail used_twice(ast.table(id)) }
+    if name.len() == 1 {
+        for e in state.cte_plans {
+            if e.0 == name[0].text {
+                let plan = e.1.clone()
+                let table: Option<plasma.plan.Table> = .None
+                for e2 in state.ctes {
+                    if e2.0 == name[0].text { table = .Some(e2.1.clone()) }
+                }
+                let table = table ?? fail used_twice(ast.table(id))
+                let scope = match alias {
+                    .None => with_span(try plasma.plan.Scope.table(table, .None, []), whole(name))?,
+                    .Some(a) => aliased(table, a)?,
+                }
+                return Source { scope: move scope, plan: move plan }
+            }
+        }
+    }
+    let .Some(table) = state.tables[id.index] else {
+        if state.table_errors[id.index] is .Some(message) { fail BindError { message: message.clone(), span: whole(name) } }
+        fail used_twice(ast.table(id))
+    }
     let scope = match alias {
         .None => with_span(try plasma.plan.Scope.table(table, .None, []), whole(name))?,
         .Some(a) => aliased(table, a)?,
