@@ -51,6 +51,27 @@ when there are no rows. An optional `"memory_limit"` in the request caps the byt
 `Settings.memory_limit` does; `PLASMA_MEMORY_LIMIT` overrides it. The call returns 0, or the length of the message it wrote into `error` for a
 syntax error, an unknown table, an unreadable file or a malformed request.
 
+## Results that stay in the engine
+
+`plasma_sql_open` takes the same request and inputs as `plasma_sql`, and writes a handle into `handle` instead
+of copying the rows out. The handle is a `std.hot` box that holds the result's batches, as the query made
+them, until `plasma_result_close` frees it:
+
+| Call | Does |
+|---|---|
+| `plasma_result_schema(handle, out_schema, ...)` | Exports the schema of the result |
+| `plasma_result_rows(handle, &rows, ...)` | Writes the number of rows |
+| `plasma_result_next(handle, out_array, ..., &more, ...)` | Moves the next batch out and exports it; `more` is false after the last one |
+| `plasma_result_close(handle)` | Frees the result; closing twice does nothing |
+
+A result without rows has one batch without rows. A request may also name results as tables:
+`"results": [{"name": "totals", "handle": 7}]`. The engine copies their batches, so the result stays readable,
+and it refuses a result that has handed out batches. A closed or unknown handle is an error that says so.
+
+The Python `Result` holds a handle. `to_reader()` wraps `plasma_result_next` in a
+`pyarrow.RecordBatchReader`, which also gives `__arrow_c_stream__`. The query still runs to the end before
+the first batch; a result that runs its last pipeline as batches are taken comes next.
+
 ## ABI version
 
 `plasma_abi_version()` returns the version of the C API. The Python package refuses to load a
@@ -74,10 +95,9 @@ ctypes releases the GIL during every call, so Python threads can run engine call
 ## Limits
 
 Data is copied in both directions, because Blood can't yet hand its own memory to C
-([#179](https://github.com/frivol-io/plasma/issues/179), anomalyco/blood#9104). Every C API call is
-self-contained, because a Blood library can't keep values between calls
-([#222](https://github.com/frivol-io/plasma/issues/222), anomalyco/blood#9228). For the same reason
-there is no `ArrowArrayStream` yet: a stream needs state that lives across `get_next` calls.
+([#179](https://github.com/frivol-io/plasma/issues/179), anomalyco/blood#9104). State that lives
+across calls, such as an open result, sits in a `std.hot` box behind a `u64` handle. The C API has no
+`ArrowArrayStream` of its own: the Python package builds one with pyarrow from `plasma_result_next`.
 
 `plasma_arrow_roundtrip` imports a value and exports it again. The pytest suite uses it to check
 every type against pyarrow, and to check that repeated round trips don't leak.
