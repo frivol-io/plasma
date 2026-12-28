@@ -18,6 +18,8 @@ in `file_tests.blood` are the rows in that script, which DuckDB reads the same w
 `written_by_plasma.parquet` is written by Plasma. A test in `writer_tests.blood` compares it with what
 the writer gives now, and `uv run check_written.py` checks it with pyarrow and DuckDB. When the writer
 changes on purpose, write the new bytes from that test to the file and run the script again.
+`nested_by_plasma.parquet` and `maps_by_plasma.parquet` are what Plasma writes for the rows of
+`nested_v10.parquet` and `maps_v10.parquet`; the test is in `nested_write_tests.blood`.
 
 The other files are copied unchanged from
 [apache/parquet-testing](https://github.com/apache/parquet-testing/tree/dd09f3582a7aa86ad6cc6d8445972c845b7b9698/data)

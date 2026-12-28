@@ -7,7 +7,7 @@ Status: design only, except for the formats with a page of their own below.
 | Format | Read | Write |
 |---|---|---|
 | CSV | [Blood API only](csv.md) | [Blood API only](csv.md#writing) |
-| Parquet | [flat columns, Blood API only](parquet.md) | [flat columns, Blood API only](parquet.md#writing-a-file) |
+| Parquet | [Blood API only](parquet.md) | [Blood API only](parquet.md#writing-a-file) |
 | JSON / NDJSON | [NDJSON read, Blood API only](json.md) | [NDJSON and array write, Blood API only](json.md#writing) |
 | Delta Lake | [newest version, Blood API only](delta.md) | planned (M7) |
 | Apache Iceberg | planned (M8) | planned (M8) |

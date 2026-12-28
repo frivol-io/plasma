@@ -1,0 +1,110 @@
+namespace plasma.formats.parquet
+
+priv fn rewritten(file: [u8], options: WriteOptions) -> Vec<u8> fails { Error } {
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    let r = Reader.new(file, metadata, ReadOptions {})?
+    let w = Writer.new(r.schema().to_owned(), options)?
+    let out: Vec<u8> = []
+    while r.next_batch()? is .Some(batch) {
+        w.write(batch)?
+        out.push_bytes(w.take_output())
+    }
+    out.push_bytes(w.finish()?)
+    out
+}
+
+/// The rows of each column, wherever the row groups end.
+priv fn columns_of(file: [u8]) -> Vec<str> fails { Error } {
+    let names = [c.name.clone() for c in read_metadata(file, DEFAULT_MAX_MEMORY)?.columns]
+    [render(file, just(name))?.replace("; ", " ") for name in names]
+}
+
+test "nested columns that pyarrow wrote read the same after Plasma writes them" {
+    provide { std.sys.Host } {
+        for name in ["nested_v10", "maps_v10", "nested_batches"] {
+            let file = fixture(name)?
+            let want = columns_of(file)?
+            for (page_rows, page_bytes, dictionary_bytes, row_group_rows) in [
+                (20_480u64, 1u64 << 20, 1u64 << 20, 1u64 << 20),
+                (20_480, 1 << 20, 0, 1 << 20),
+                (1, 1, 30, 1 << 20),
+                (7, 1 << 20, 40, 1 << 20),
+                (1000, 9, 1 << 20, 1 << 20),
+            ] {
+                let again = rewritten(file, WriteOptions { page_rows, page_bytes, dictionary_bytes, row_group_rows })?
+                assert columns_of(again)? == want
+            }
+        }
+        let small = rewritten(fixture("maps_v10")?, WriteOptions { row_group_rows: 2 })?
+        assert read_metadata(small, DEFAULT_MAX_MEMORY)?.row_groups.len() == 3
+    }
+}
+
+test "the writer still gives the nested files that pyarrow and DuckDB checked" {
+    provide { std.sys.Host } {
+        for (from, to) in [("nested_v10", "nested_by_plasma"), ("maps_v10", "maps_by_plasma")] {
+            assert rewritten(fixture(from)?, WriteOptions { compression: .Uncompressed })? == fixture(to)?
+        }
+    }
+}
+
+priv fn items_from(values: [i32], nullable: bool) -> (plasma.columnar.Field, plasma.columnar.Array) fails { plasma.columnar.InvalidArray } {
+    (field("item", .Int32, nullable), .I32(numbers(.Int32, values, nullable)?))
+}
+
+test "lists of a fixed size and lists with 64-bit offsets" {
+    let (item, values) = items_from([1, 2, 3, 4, 5, 6], true)?
+    let t: plasma.columnar.DataType = .FixedSizeList { field: Box.new(item.clone()), size: 2 }
+    let bits = plasma.columnar.BitmapBuilder.with_capacity(3)
+    for b in [true, false, true] { bits.push(b) }
+    let pairs = plasma.columnar.FixedSizeListArray.new(t.clone(), 3, values, .Some(bits.finish()))?
+    assert render(written(one_column(field("x", t, true), .FixedSizeList(pairs))?, WriteOptions {})?, ReadOptions {})? == "[1, null] null [null, 6]"
+    let (inner, more) = items_from([1, 2, 3, 4], false)?
+    let long: plasma.columnar.DataType = .LargeList { field: Box.new(inner) }
+    let offsets: Vec<i64> = [1, 1, 3, 4]
+    let lists = plasma.columnar.ListArray.new(long.clone(), plasma.columnar.Buffer.from_vec(offsets), more, .None)?
+    assert render(written(one_column(field("x", long, false), .LargeList(lists))?, WriteOptions {})?, ReadOptions {})? == "[] [2, 3] [4]"
+}
+
+test "nulls below a list or struct are only allowed where the schema says so" {
+    let nothing: Option<plasma.columnar.Bitmap> = .None
+    let strict = field("x", .Int32, false)
+    let t: plasma.columnar.DataType = .Struct { fields: [strict] }
+    let holes: plasma.columnar.Array = .I32(numbers(.Int32, [1i32, 2, 3], true)?)
+    let bad = plasma.columnar.StructArray.new(t.clone(), 3, [holes.clone()], move nothing)?
+    assert refusal(one_column(field("s", t.clone(), true), .Struct(bad))?) == "InvalidRequest: column `s`: `x` has a null but the schema of the file does not allow it"
+    let bits = plasma.columnar.BitmapBuilder.with_capacity(3)
+    for b in [true, false, true] { bits.push(b) }
+    let hidden = plasma.columnar.StructArray.new(t.clone(), 3, [holes], .Some(bits.finish()))?
+    assert render(written(one_column(field("s", t, true), .Struct(hidden))?, WriteOptions {})?, ReadOptions {})? == "{1} null {3}"
+}
+
+test "nested columns that the format cannot hold are refused" {
+    let empty = plasma.columnar.Schema { fields: [field("s", .Struct { fields: [] }, true)] }
+    assert (try Writer.new(move empty, WriteOptions {})) is .Err(a) && a.message == "the struct `s` has no fields; Parquet cannot store it"
+    let twice = plasma.columnar.Schema { fields: [field("s", .Struct { fields: [field("x", .Int32, true), field("x", .Int64, true)] }, true)] }
+    assert (try Writer.new(move twice, WriteOptions {})) is .Err(b) && b.message.starts_with("two fields of `s` are called `x`")
+    let t: plasma.columnar.DataType = .Int32
+    for _ in 0..60 { t = .List { field: Box.new(field("item", t.clone(), true)) } }
+    let deep = plasma.columnar.Schema { fields: [field("s", t, true)] }
+    assert (try Writer.new(move deep, WriteOptions {})) is .Err(c) && c.message.contains("more than 100 levels deep")
+}
+
+test "field IDs below a list are kept" {
+    let id = plasma.columnar.Field { name: "x", data_type: .Int32, metadata: [("PARQUET:field_id", "5")] }
+    let item = plasma.columnar.Field { name: "item", data_type: .Struct { fields: [id] }, metadata: [("PARQUET:field_id", "4")] }
+    let w = Writer.new(plasma.columnar.Schema { fields: [field("s", .List { field: Box.new(item) }, true)] }, WriteOptions {})?
+    let metadata = read_metadata(w.finish()?, DEFAULT_MAX_MEMORY)?
+    assert metadata.columns[0].children == [FieldId { id: .Some(4), children: [FieldId { id: .Some(5), children: [] }] }]
+}
+
+test "the size of what is in memory" {
+    let w = Writer.new(plasma.columnar.Schema { fields: [field("x", .Int64, false)] }, WriteOptions { dictionary_bytes: 0 })?
+    let batch = one_column(field("x", .Int64, false), .I64(numbers(.Int64, [i.to_i64() for i in 0..1000u64], false)?))?
+    let empty = w.buffered_bytes()
+    w.write(batch)?
+    assert w.buffered_bytes() >= empty + 8000
+    w.flush()?
+    let _ = w.take_output()
+    assert w.buffered_bytes() == 0
+}
