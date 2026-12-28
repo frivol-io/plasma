@@ -58,6 +58,15 @@ A condition such as `extract(year FROM day) = 2024` is checked on every row. To
 The field must be a word or a string, in upper or lower case, fixed when the query is written. Fields that
 measure rather than cut, such as `epoch` and `dow`, are refused.
 
+## make_date
+
+`make_date(year, month, day)` is the `date` with these integers. It is null if one of them is. A negative year is
+BC. A date that does not exist, such as February 30, is an error.
+
+| Function | Result | Example | Gives |
+|---|---|---|---|
+| `make_date(year, month, day)` | the `date` with these numbers | `make_date(2024, 2, 29)` | `2024-02-29` |
+
 ## Differences from PostgreSQL
 
 The values are those of PostgreSQL 16. The differences are:
