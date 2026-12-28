@@ -12,7 +12,6 @@ _SCHEMA_NAME = 1
 _SCHEMA_CHILD_COUNT = 4
 _SCHEMA_CHILDREN = 5
 _SCHEMA_RELEASE = 7
-_ARRAY_LENGTH = 0
 _ARRAY_RELEASE = 8
 _RELEASE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 _ERROR_BYTES = 4096
@@ -37,8 +36,10 @@ class SqlError(ValueError):
 class Result:
     """The rows of a query, as returned by :func:`sql`.
 
-    Convert them with :meth:`to_arrow` or :meth:`to_pandas`, or pass the result to another
-    :func:`sql` call as a table.
+    Convert them with :meth:`to_arrow` or :meth:`to_pandas`, read them one batch at a time with
+    :meth:`to_reader`, or pass the result to another :func:`sql` call as a table. Plasma hands out
+    each batch once: after :meth:`to_reader` or ``__arrow_c_stream__`` the rows are gone from the
+    result, while :meth:`to_arrow` keeps them.
 
     >>> import plasma as pm
     >>> r = pm.sql("SELECT 1 AS one, 'a' AS letter")
@@ -46,16 +47,16 @@ class Result:
     (1, ['one', 'letter'])
     """
 
-    def __init__(self, schema, array):
-        """Take ownership of an exported Arrow schema and array; :func:`sql` makes these.
+    def __init__(self, handle: int):
+        """Take ownership of a result handle from ``plasma_sql_open``; :func:`sql` makes these.
 
         >>> import plasma as pm
         >>> isinstance(pm.sql("SELECT 1"), pm.Result)
         True
         """
-        self._schema = schema
-        self._array = array
+        self._handle = handle
         self._table = None
+        self._read = False
 
     @property
     def num_rows(self) -> int:
@@ -67,7 +68,9 @@ class Result:
         """
         if self._table is not None:
             return self._table.num_rows
-        return self._array[_ARRAY_LENGTH]
+        rows = ctypes.c_uint64()
+        _engine("plasma_result_rows", self._handle, ctypes.byref(rows))
+        return rows.value
 
     @property
     def columns(self) -> list[str]:
@@ -79,12 +82,16 @@ class Result:
         """
         if self._table is not None:
             return self._table.column_names
-        children = ctypes.cast(self._schema[_SCHEMA_CHILDREN], ctypes.POINTER(ctypes.c_uint64))
-        names = []
-        for i in range(self._schema[_SCHEMA_CHILD_COUNT]):
-            child = ctypes.cast(children[i], ctypes.POINTER(ctypes.c_uint64))
-            names.append(ctypes.string_at(child[_SCHEMA_NAME]).decode())
-        return names
+        schema = self._export_schema()
+        try:
+            children = ctypes.cast(schema[_SCHEMA_CHILDREN], ctypes.POINTER(ctypes.c_uint64))
+            names = []
+            for i in range(schema[_SCHEMA_CHILD_COUNT]):
+                child = ctypes.cast(children[i], ctypes.POINTER(ctypes.c_uint64))
+                names.append(ctypes.string_at(child[_SCHEMA_NAME]).decode())
+            return names
+        finally:
+            _release(schema, _SCHEMA_RELEASE)
 
     def to_arrow(self):
         """The rows as a ``pyarrow.Table``. Needs pyarrow.
@@ -94,10 +101,38 @@ class Result:
         {'one': [1]}
         """
         if self._table is None:
-            pa = _pyarrow("to_arrow()")
-            batch = pa.RecordBatch._import_from_c(ctypes.addressof(self._array), ctypes.addressof(self._schema))
-            self._table = pa.Table.from_batches([batch])
+            self._table = self.to_reader().read_all()
+            self._close()
         return self._table
+
+    def to_reader(self):
+        """The rows as a ``pyarrow.RecordBatchReader`` that takes one batch at a time from Plasma.
+        Needs pyarrow. The rows can be read once.
+
+        >>> import plasma as pm
+        >>> reader = pm.sql("SELECT 1 AS one").to_reader()
+        >>> [b.num_rows for b in reader]
+        [1]
+        """
+        pa = _pyarrow("to_reader()")
+        if self._table is not None:
+            return pa.RecordBatchReader.from_batches(self._table.schema, self._table.to_batches())
+        if self._read:
+            raise SqlError("the rows of this result have been read already; call to_arrow() first to keep them")
+        self._read = True
+        exported = self._export_schema()
+        schema = pa.Schema._import_from_c(ctypes.addressof(exported))
+        return pa.RecordBatchReader.from_batches(schema, self._batches(pa, schema))
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        """Export the rows through the Arrow PyCapsule interface, one batch at a time. Needs pyarrow.
+
+        >>> import plasma as pm
+        >>> import pyarrow as pa
+        >>> pa.table(pm.sql("SELECT 1 AS one")).to_pydict()
+        {'one': [1]}
+        """
+        return self.to_reader().__arrow_c_stream__(requested_schema)
 
     def to_pandas(self):
         """The rows as a ``pandas.DataFrame``. Needs pyarrow and pandas.
@@ -118,10 +153,42 @@ class Result:
         rows = self.num_rows
         return f"<plasma.Result: {rows} row{'' if rows == 1 else 's'}, columns {', '.join(self.columns)}>"
 
+    def _export_schema(self):
+        lib = _native.library()
+        schema = (ctypes.c_uint64 * _SCHEMA_SLOTS)()
+        _engine(
+            "plasma_result_schema",
+            self._handle,
+            ctypes.addressof(schema),
+            _address(lib.plasma_arrow_release_schema),
+            _address(lib.plasma_arrow_release_array),
+        )
+        return schema
+
+    def _batches(self, pa, schema):
+        lib = _native.library()
+        more = ctypes.c_bool()
+        while True:
+            array = (ctypes.c_uint64 * _ARRAY_SLOTS)()
+            _engine(
+                "plasma_result_next",
+                self._handle,
+                ctypes.addressof(array),
+                _address(lib.plasma_arrow_release_schema),
+                _address(lib.plasma_arrow_release_array),
+                ctypes.byref(more),
+            )
+            if not more.value:
+                return
+            yield pa.RecordBatch._import_from_c(ctypes.addressof(array), schema)
+
+    def _close(self):
+        if self._handle:
+            _native.call("plasma_result_close", self._handle)
+            self._handle = 0
+
     def __del__(self):
-        if self._table is None:
-            _release(self._array, _ARRAY_RELEASE)
-            _release(self._schema, _SCHEMA_RELEASE)
+        self._close()
 
 
 def sql(query: str, /, **tables) -> Result:
@@ -184,14 +251,14 @@ def _is_table(value) -> bool:
 def _run(query: str, tables: dict) -> Result:
     files = []
     names = []
+    results = []
     exported = []
     try:
         for name, value in tables.items():
             if isinstance(value, (str, os.PathLike)):
                 files.append({"name": name, "path": os.fspath(value)})
             elif isinstance(value, Result) and value._table is None:
-                names.append(name)
-                exported.append((value._schema, value._array, False))
+                results.append({"name": name, "handle": value._handle})
             elif _is_table(value):
                 for schema, array in _export(value):
                     names.append(name)
@@ -201,7 +268,7 @@ def _run(query: str, tables: dict) -> Result:
                     f"table `{name}` is a {type(value).__name__}; pass a pyarrow Table or RecordBatch, a pandas "
                     "DataFrame, a plasma Result, an object with __arrow_c_stream__, or a file path"
                 )
-        return _call(query, files, names, exported)
+        return _call(query, files, names, results, exported)
     finally:
         for schema, array, owned in exported:
             if owned:
@@ -209,33 +276,21 @@ def _run(query: str, tables: dict) -> Result:
                 _release(schema, _SCHEMA_RELEASE)
 
 
-def _call(query, files, names, exported) -> Result:
-    lib = _native.library()
-    request = json.dumps({"query": query, "files": files, "tables": names}).encode()
+def _call(query, files, names, results, exported) -> Result:
+    request = json.dumps({"query": query, "files": files, "tables": names, "results": results}).encode()
     count = len(exported)
     schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _, _ in exported])
     arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a, _ in exported])
-    out_schema = (ctypes.c_uint64 * _SCHEMA_SLOTS)()
-    out_array = (ctypes.c_uint64 * _ARRAY_SLOTS)()
+    handle = ctypes.c_uint64()
+    _engine("plasma_sql_open", request, len(request), schemas, count, arrays, count, ctypes.byref(handle))
+    return Result(handle.value)
+
+
+def _engine(name: str, *args) -> None:
     error = ctypes.create_string_buffer(_ERROR_BYTES)
-    failed = _native.call(
-        "plasma_sql",
-        request,
-        len(request),
-        schemas,
-        count,
-        arrays,
-        count,
-        ctypes.addressof(out_schema),
-        ctypes.addressof(out_array),
-        _address(lib.plasma_arrow_release_schema),
-        _address(lib.plasma_arrow_release_array),
-        error,
-        len(error),
-    )
+    failed = _native.call(name, *args, error, len(error))
     if failed:
         raise SqlError(error.raw[:failed].decode(errors="replace"))
-    return Result(out_schema, out_array)
 
 
 def _export(value):

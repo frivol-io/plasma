@@ -93,3 +93,44 @@ def test_a_wrong_argument_type_is_refused():
 def test_engine_errors_are_sql_errors():
     with pytest.raises(pm.SqlError, match="syntax error"):
         pm.sql("SELEC 1")
+
+
+def test_a_result_hands_out_its_batches_one_at_a_time():
+    data = pa.Table.from_batches([pa.record_batch({"x": list(range(i * 3, i * 3 + 3))}) for i in range(4)])
+    result = pm.sql("SELECT x FROM data", data=data)
+    assert result.num_rows == 12 and result.columns == ["x"]
+    reader = result.to_reader()
+    batches = list(reader)
+    assert [b.num_rows for b in batches] == [3, 3, 3, 3]
+    assert sorted(v for b in batches for v in b.column(0).to_pylist()) == list(range(12))
+    with pytest.raises(pm.SqlError, match="have been read already"):
+        result.to_reader()
+    with pytest.raises(pm.SqlError, match="have been read already"):
+        result.to_arrow()
+
+
+def test_a_result_is_an_arrow_stream():
+    result = pm.sql("SELECT 1 AS one, 'a' AS letter")
+    assert pa.table(result).to_pydict() == {"one": [1], "letter": ["a"]}
+
+
+def test_a_kept_result_can_be_read_and_used_again():
+    result = pm.sql("SELECT 2 AS n")
+    assert result.to_arrow().to_pydict() == {"n": [2]}
+    assert result.to_arrow().to_pydict() == {"n": [2]}
+    assert [b.num_rows for b in result.to_reader()] == [1]
+    assert pm.sql("SELECT n * 10 AS m FROM r", r=result).to_arrow().to_pydict() == {"m": [20]}
+
+
+def test_a_result_used_as_a_table_is_still_readable():
+    first = pm.sql("SELECT 3 AS n")
+    second = pm.sql("SELECT n + 1 AS m FROM first")
+    assert second.to_arrow().to_pydict() == {"m": [4]}
+    assert first.to_arrow().to_pydict() == {"n": [3]}
+
+
+def test_a_read_result_is_not_a_table():
+    first = pm.sql("SELECT 3 AS n")
+    list(first.to_reader())
+    with pytest.raises(pm.SqlError, match="has been read already"):
+        pm.sql("SELECT n FROM first")

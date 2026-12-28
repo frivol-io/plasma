@@ -50,17 +50,26 @@ plasma._sql.SqlError: table shipments does not exist, ... Plasma looked for `shi
 
 ## Results
 
-A `Result` holds the rows until you convert them:
+A `Result` holds the rows in the engine, in the batches the query made, until you take them:
 
-- `num_rows` and `columns` describe it without converting;
-- `to_arrow()` returns a `pyarrow.Table`;
+- `num_rows` and `columns` describe it without taking the rows;
+- `to_arrow()` returns a `pyarrow.Table` and keeps it, so you can call it again;
 - `to_pandas()` returns a `pandas.DataFrame`;
-- passing it to another `pm.sql` call uses it as a table.
+- `to_reader()` returns a `pyarrow.RecordBatchReader` that takes one batch at a time from the engine,
+  which frees each batch as you take it. Any library that reads the Arrow PyCapsule interface
+  (`__arrow_c_stream__`) reads the result the same way, for example `pyarrow.table(result)`;
+- passing it to another `pm.sql` call uses it as a table, without going through pyarrow.
 
 ```{doctest}
 >>> pm.sql("SELECT city FROM totals WHERE total > 4").num_rows
 2
+>>> sum(batch.num_rows for batch in pm.sql("SELECT city FROM orders").to_reader())
+3
 ```
+
+The batches of a reader or a stream can be taken once. After that the result has no rows left:
+`to_arrow()`, `to_reader()` and using it as a table raise `SqlError`. Call `to_arrow()` first to keep
+the rows.
 
 Converting needs pyarrow; queries over files return a `Result` without it. Every query reads its
 inputs again, and in-memory tables are copied into the engine and the result is copied out (see
