@@ -1,0 +1,130 @@
+namespace plasma.formats.delta
+
+priv const ROW_COLUMNS: str = r#"{"type": "struct", "fields": [
+    {"name": "letter", "type": "string", "nullable": true}, {"name": "id", "type": "long", "nullable": true},
+    {"name": "stamp", "type": "timestamp", "nullable": true}, {"name": "unmarked", "type": "string", "nullable": true},
+    {"name": "pair", "type": {"type": "struct", "fields": [{"name": "b", "type": "string", "nullable": true}, {"name": "later", "type": {"type": "array", "elementType": "long", "containsNull": true}, "nullable": true}, {"name": "a", "type": "integer", "nullable": true}]}, "nullable": true},
+    {"name": "items", "type": {"type": "array", "elementType": {"type": "struct", "fields": [{"name": "a", "type": "integer", "nullable": true}]}, "containsNull": true}, "nullable": true},
+    {"name": "words", "type": {"type": "map", "keyType": "string", "valueType": "integer", "valueContainsNull": true}, "nullable": true},
+    {"name": "new_map", "type": {"type": "map", "keyType": "string", "valueType": "integer", "valueContainsNull": true}, "nullable": true},
+    {"name": "new_struct", "type": {"type": "struct", "fields": [{"name": "d", "type": "decimal(9,2)", "nullable": true}]}, "nullable": true},
+    {"name": "nothing", "type": "void", "nullable": true}
+]}"#
+
+priv fn cell_text(a: plasma.columnar.Array, i: u64) -> str {
+    if !a.is_valid(i) { return "-" }
+    match a {
+        .Struct(x) => "{${std.text.join([cell_text(x.child(k), i) for k in 0..x.child_count()], " ")}}",
+        .List(x) | .Map(x) => {
+            let (from, to) = x.value_range(i)
+            "[${std.text.join([cell_text(x.values(), k) for k in from..to], " ")}]"
+        },
+        _ => match value_at(a, i) {
+            .Some(.Integer(v)) => "$v",
+            .Some(.Timestamp(v)) => "$v",
+            .Some(.Text(v)) => v.clone(),
+            .Some(v) => "$v",
+            .None => "?",
+        },
+    }
+}
+
+priv fn row_text(batches: [plasma.columnar.RecordBatch]) -> str {
+    let rows: Vec<str> = []
+    for b in batches {
+        for i in 0..b.rows() { rows.push(std.text.join([cell_text(b.column(c), i) for c in 0..b.column_count()], " ")) }
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn table_of(schema: str, partition_columns: [str], values: [Value]) -> Snapshot fails { Error } {
+    let protocol = Protocol { reader_version: 1, writer_version: 2, reader_features: [], writer_features: [] }
+    let file = DataFile { path: "f.parquet", partition_values: values.to_vec(), size: 1, modified: 0, statistics: .Missing }
+    Snapshot {
+        version: 0, protocol, id: "t", name: .None, description: .None, schema: parse_schema(schema)?,
+        partition_columns: partition_columns.to_vec(), configuration: [], created: .None, files: [file], table: "",
+    }
+}
+
+priv fn rows_error(schema: str, data: [u8]) -> str {
+    try {
+        let s = table_of(schema, [], [])?
+        let _ = file_rows(s, s.files[0], data)?
+        "no error"
+    } catch { Error { message, .. } => message }
+}
+
+priv fn columns_text(fields: str) -> str {
+    "{\"type\": \"struct\", \"fields\": [$fields]}"
+}
+
+test "rows get the columns of the table" {
+    provide { std.sys.Host } {
+        let s = table_of(ROW_COLUMNS, ["letter"], [.Text("q")])?
+        let batches = file_rows(s, s.files[0], fixture("rows")?)?
+        assert batches.len() == 1 && batches[0].schema().fields == s.schema.fields
+        std.test.assert_eq("rows", row_text(batches), std.text.join([
+            "q 1 1577880000123456 one {x - 1} [{1} -] [{k 1}] - - -",
+            "q - - - - [] - - - -",
+            "q 3 -1 drei \u{2603} {z - -} - [{m -} {n 2}] - - -",
+        ], "\n"))
+    }
+}
+
+test "files without any column of the table still have rows" {
+    provide { std.sys.Host } {
+        let data = fixture("rows")?
+        let partition = columns_text("{\"name\": \"p\", \"type\": \"date\", \"nullable\": true}, {\"name\": \"new\", \"type\": \"long\", \"nullable\": true}")
+        let s = table_of(partition, ["p"], [.Date(3)])?
+        let batches = file_rows(s, s.files[0], data)?
+        assert batches.len() == 1 && batches[0].rows() == 3
+        assert batches[0].column(0) is .I32(x) && x.values() == [3, 3, 3] && x.null_count() == 0
+        assert batches[0].column(1).null_count() == 3
+    }
+}
+
+test "partition values of every type" {
+    let cases: Vec<(str, Value)> = [
+        ("byte", .Integer(-1)), ("short", .Integer(2)), ("integer", .Integer(3)), ("long", .Integer(4)), ("boolean", .Boolean(true)),
+        ("boolean", .Boolean(false)), ("float", .Float(1.5)), ("double", .Double(2.5)), ("date", .Date(5)), ("timestamp", .Timestamp(6)),
+        ("timestamp_ntz", .Timestamp(7)), ("string", .Text("x")), ("binary", .Binary([1, 2])),
+        ("decimal(9,2)", .Decimal(plasma.columnar.Int128 { lo: 9, hi: 0 })),
+    ]
+    for (name, v) in cases {
+        let t = parse_schema(columns_text("{\"name\": \"c\", \"type\": \"$name\"}"))?.fields[0].data_type.clone()
+        let a = constant(v, t, 2)?
+        assert a.len() == 2 && a.null_count() == 0 && a.data_type() == t && value_at(a, 1) == .Some(v.clone())
+        let none = constant(.Null, t, 3)?
+        assert none.len() == 3 && none.null_count() == 3 && none.data_type() == t
+        assert constant(.Null, t, 0)?.len() == 0
+    }
+}
+
+test "files that do not fit the table" {
+    provide { std.sys.Host } {
+        let data = fixture("rows")?
+        assert rows_error(columns_text("{\"name\": \"id\", \"type\": \"integer\"}"), data).contains("the column `id` is ")
+        assert rows_error(columns_text("{\"name\": \"ID\", \"type\": \"long\"}"), data).contains("has a column `id`, but the table schema calls it `ID`")
+        assert rows_error(columns_text("{\"name\": \"pair\", \"type\": {\"type\": \"struct\", \"fields\": [{\"name\": \"B\", \"type\": \"string\"}]}}"), data).contains("calls it `B`")
+        assert rows_error(columns_text("{\"name\": \"x\", \"type\": \"long\", \"nullable\": false}"), data).contains("has no column `x`, which cannot be null")
+        assert rows_error(columns_text("{\"name\": \"id\", \"type\": \"long\", \"nullable\": false}"), data).contains("not nullable")
+        assert rows_error(columns_text("{\"name\": \"stamp\", \"type\": \"long\"}"), data).contains("the table schema says")
+        assert rows_error(columns_text("{\"name\": \"id\", \"type\": \"long\"}"), data[..100]).starts_with("f.parquet: ")
+        assert rows_error(columns_text("{\"name\": \"id\", \"type\": \"long\"}"), []).starts_with("f.parquet: ")
+    }
+}
+
+test "a data file is read from the table folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        let data = fixture("rows")?
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            store("t/_delta_log/${commit_name(0)}", "$PROTOCOL${metadata_line("")}${add_line("letter=%2525/a%20b.parquet")}${add_line("gone.parquet")}")?
+            store("t/letter=%25/a b.parquet", data)?
+            let s = Snapshot.open("t")?
+            assert row_text(s.read_file(0)?) == "1 a\n- a\n3 a"
+            assert (try s.read_file(1)).err() is .Some(e) && e.kind is .Storage && e.message.contains("t/gone.parquet")
+        }
+    }
+}

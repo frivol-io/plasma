@@ -1,0 +1,206 @@
+namespace plasma.formats.delta
+
+priv const MAX_DATA_FILE: u64 = 1 << 32
+
+/// The rows of `files[i]`, with the columns of the table schema. A column that the file does not have is null.
+pub fn Snapshot.read_file(s: Snapshot, i: u64) -> Vec<plasma.columnar.RecordBatch> needs { objstore.ObjectStore } fails { Error } requires i < s.files.len() {
+    let key = in_folder(s.table, s.files[i].path)
+    let data = objstore.ObjectStore.get(key, MAX_DATA_FILE) catch { e => fail storage_error(e) }
+    file_rows(s, s.files[i], data)?
+}
+
+priv fn file_rows(s: Snapshot, f: DataFile, data: [u8]) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    let metadata = plasma.formats.parquet.read_metadata(data, plasma.formats.parquet.DEFAULT_MAX_MEMORY) catch { e => fail parquet_error(f.path, e) }
+    let sources = Vec.with_capacity<Source>(s.schema.fields.len())
+    let stored: Vec<str> = []
+    for field in s.schema.fields {
+        if s.partition_columns.find_index({ name => name == field.name }) is .Some(k) {
+            sources.push(.Partition(k))
+            continue
+        }
+        if !has_name([c.name.clone() for c in metadata.columns], field.name, f.path)? {
+            sources.push(.Missing)
+            continue
+        }
+        sources.push(.Stored(stored.len()))
+        stored.push(field.name.clone())
+    }
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    if stored.is_empty() {
+        if metadata.rows > 0 { out.push(table_batch(s, f, sources, [], metadata.rows)?) }
+        return out
+    }
+    let options = plasma.formats.parquet.ReadOptions { columns: .Some(stored), wide_timestamp_unit: .Some(.Microsecond) }
+    let r = plasma.formats.parquet.Reader.new(data, metadata, options) catch { e => fail parquet_error(f.path, e) }
+    while (r.next_batch() catch { e => fail parquet_error(f.path, e) }) is .Some(batch) {
+        let rows = batch.rows()
+        out.push(table_batch(s, f, sources, batch.into_columns(), rows)?)
+    }
+    out
+}
+
+@derive(Copy)
+priv enum Source {
+    Partition(u64),
+    Stored(u64),
+    Missing,
+}
+
+priv fn table_batch(s: Snapshot, f: DataFile, sources: [Source], move stored: Vec<plasma.columnar.Array>, rows: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let given: Vec<Option<plasma.columnar.Array>> = []
+    for a in move stored { given.push(.Some(move a)) }
+    let columns = Vec.with_capacity<plasma.columnar.Array>(sources.len())
+    for i in 0..sources.len() {
+        let field = s.schema.fields[i]
+        match sources[i] {
+            .Partition(k) => columns.push(constant(f.partition_values[k], field.data_type, rows)?),
+            .Missing => {
+                if !field.nullable { fail damaged("${f.path} has no column `${field.name}`, which cannot be null") }
+                columns.push(constant(.Null, field.data_type, rows)?)
+            },
+            .Stored(k) => {
+                let a = std.mem.replace(mut given[k], .None) ?? fail damaged("${f.path}: the column `${field.name}` is read twice")
+                columns.push(conform(move a, field.data_type, "${f.path}: the column `${field.name}`")?)
+            },
+        }
+    }
+    plasma.columnar.RecordBatch.with_rows(s.schema.clone(), columns, rows) catch { e => fail damaged("${f.path}: ${e.message}") }
+}
+
+// Whether `names` has `name`. Another spelling of it is an error: it would read as null otherwise.
+priv fn has_name(names: [str], name: str, place: str) -> bool fails { Error } {
+    let other: Option<str> = .None
+    for n in names {
+        if n == name { return true }
+        if n.lower() == name.lower() { other = .Some(n.clone()) }
+    }
+    if other is .Some(n) { fail damaged("$place has a column `$n`, but the table schema calls it `$name`") }
+    false
+}
+
+priv fn array_error(e: plasma.columnar.InvalidArray) -> Error {
+    damaged(e.message.clone())
+}
+
+priv fn constant(v: Value, t: plasma.columnar.DataType, rows: u64) -> plasma.columnar.Array fails { Error } {
+    let none: Option<plasma.columnar.Bitmap> = if v is .Null { .Some(plasma.columnar.Bitmap.filled(rows, false)) } else { .None }
+    try {
+        match t {
+            .Boolean => .Boolean(plasma.columnar.BooleanArray.new(plasma.columnar.Bitmap.filled(rows, v is .Boolean(true)), move none)?),
+            .Int8 => .I8(repeated(integer_of(v).to_i8(), t, rows, move none)?),
+            .Int16 => .I16(repeated(integer_of(v).to_i16(), t, rows, move none)?),
+            .Int32 | .Date32 => .I32(repeated(integer_of(v).to_i32(), t, rows, move none)?),
+            .Int64 | .Timestamp { .. } => .I64(repeated(integer_of(v), t, rows, move none)?),
+            .Float32 => .F32(repeated(if v is .Float(x) { x } else { 0.0 }, t, rows, move none)?),
+            .Float64 => .F64(repeated(if v is .Double(x) { x } else { 0.0 }, t, rows, move none)?),
+            .Decimal128 { .. } => .I128(repeated(if v is .Decimal(x) { x } else { plasma.columnar.Int128 { lo: 0, hi: 0 } }, t, rows, move none)?),
+            .Utf8 | .Binary => {
+                let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(rows)
+                for _ in 0..rows {
+                    match v {
+                        .Text(x) => b.push(x)?,
+                        .Binary(x) => b.push(x)?,
+                        _ => b.push_null(),
+                    }
+                }
+                .Offsets32(b.finish(t.clone())?)
+            },
+            .List { field } => .List(empty_lists(field.view().data_type, t, rows, move none)?),
+            .Map { field, .. } => .Map(empty_lists(field.view().data_type, t, rows, move none)?),
+            .Struct { fields } => {
+                let children = Vec.with_capacity<plasma.columnar.Array>(fields.len())
+                for f in fields { children.push(constant(.Null, f.data_type, rows)?) }
+                .Struct(plasma.columnar.StructArray.new(t.clone(), rows, children, move none)?)
+            },
+            _ => fail unsupported("Plasma cannot make a column of type $t"),
+        }
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail damaged(message),
+        Error { kind, message } => fail Error { kind, message },
+    }
+}
+
+priv fn integer_of(v: Value) -> i64 {
+    match v {
+        .Integer(x) | .Timestamp(x) => x,
+        .Date(x) => x.to_i64(),
+        _ => 0,
+    }
+}
+
+priv fn repeated<T: plasma.columnar.Native + Copy>(v: T, t: plasma.columnar.DataType, rows: u64, move validity: Option<plasma.columnar.Bitmap>) -> plasma.columnar.PrimitiveArray<T> fails { plasma.columnar.InvalidArray } {
+    plasma.columnar.PrimitiveArray.new(t.clone(), plasma.columnar.Buffer.from_vec([v.clone() for _ in 0..rows]), move validity)?
+}
+
+priv fn empty_lists(item: plasma.columnar.DataType, t: plasma.columnar.DataType, rows: u64, move validity: Option<plasma.columnar.Bitmap>) -> plasma.columnar.ListArray<i32> fails { plasma.columnar.InvalidArray, Error } {
+    let offsets: Vec<i32> = [0 for _ in 0..rows + 1]
+    plasma.columnar.ListArray.new(t.clone(), plasma.columnar.Buffer.from_vec(offsets), constant(.Null, item, 0)?, move validity)?
+}
+
+// Gives a column of a file the type `want` of the table. It never changes a value.
+priv fn conform(move a: plasma.columnar.Array, want: plasma.columnar.DataType, place: str) -> plasma.columnar.Array fails { Error } {
+    let have = a.data_type()
+    if have == want { return a }
+    match (move a, want) {
+        (.Struct(x), .Struct { fields }) => {
+            let names = if have is .Struct { fields: stored } { [f.name.clone() for f in stored] } else { [] }
+            let children = Vec.with_capacity<plasma.columnar.Array>(fields.len())
+            for f in fields {
+                let below = "$place, field `${f.name}`"
+                if !has_name(names, f.name, place)? {
+                    if !f.nullable { fail damaged("$below is missing and cannot be null") }
+                    children.push(constant(.Null, f.data_type, x.len())?)
+                    continue
+                }
+                let i = names.find_index({ n => n == f.name }) ?? 0
+                children.push(conform(x.child(i).to_owned(), f.data_type, below)?)
+            }
+            let bits = validity_of(x.validity())
+            .Struct(plasma.columnar.StructArray.new(want.clone(), x.len(), children, move bits) catch { e => fail array_error(e) })
+        },
+        (.List(x), .List { field }) => .List(conform_list(x, conform(x.values().to_owned(), field.view().data_type, "the items of $place")?, want)?),
+        (.Map(x), .Map { field, .. }) => .Map(conform_list(x, conform_entries(x.values(), field.view().data_type, place)?, want)?),
+        (.I64(x), .Timestamp { timezone, .. }) => {
+            let .Timestamp { unit, timezone: stored } = have else { fail mismatch(place, have, want) }
+            // The table says that the column holds UTC. INT96 has no place for a time zone.
+            if stored.is_some() && timezone.is_none() { fail mismatch(place, have, want) }
+            let values = Vec.with_capacity<i64>(x.len())
+            let v = x.view()
+            for i in 0..x.len() {
+                values.push(if v.get(i) is .Some(t) { micros_of(t, unit) ?? fail damaged("$place has a timestamp that does not fit in 64 bits of microseconds") } else { 0 })
+            }
+            let bits = validity_of(x.validity())
+            .I64(plasma.columnar.PrimitiveArray.new(want.clone(), plasma.columnar.Buffer.from_vec(values), move bits) catch { e => fail array_error(e) })
+        },
+        (.Offsets32(x), .Utf8) => {
+            if have != .Binary { fail mismatch(place, have, want) }
+            // Some writers do not mark text as text.
+            let bits = validity_of(x.validity())
+            .Offsets32(plasma.columnar.VarBinaryArray.new(.Utf8, plasma.columnar.Buffer.from_vec(x.offsets().to_vec()), plasma.columnar.Buffer.from_vec(x.data().to_vec()), move bits) catch { e => fail array_error(e) })
+        },
+        _ => fail mismatch(place, have, want),
+    }
+}
+
+priv fn mismatch(place: str, have: plasma.columnar.DataType, want: plasma.columnar.DataType) -> Error {
+    damaged("$place is $have, but the table schema says $want")
+}
+
+priv fn conform_list(x: plasma.columnar.ListArray<i32>, move values: plasma.columnar.Array, want: plasma.columnar.DataType) -> plasma.columnar.ListArray<i32> fails { Error } {
+    let bits = validity_of(x.validity())
+    plasma.columnar.ListArray.new(want.clone(), plasma.columnar.Buffer.from_vec(x.offsets().to_vec()), move values, move bits) catch { e => fail array_error(e) }
+}
+
+// Key and value go by position, because writers give them different names.
+priv fn conform_entries(entries: plasma.columnar.Array, want: plasma.columnar.DataType, place: str) -> plasma.columnar.Array fails { Error } {
+    let .Struct(x) = entries else { fail mismatch(place, entries.data_type(), want) }
+    let .Struct { fields } = want else { fail mismatch(place, entries.data_type(), want) }
+    if x.child_count() != 2 || fields.len() != 2 { fail mismatch(place, entries.data_type(), want) }
+    let keys = conform(x.child(0).to_owned(), fields[0].data_type, "the keys of $place")?
+    let values = conform(x.child(1).to_owned(), fields[1].data_type, "the values of $place")?
+    .Struct(plasma.columnar.StructArray.new(want.clone(), x.len(), [move keys, move values], .None) catch { e => fail array_error(e) })
+}
+
+priv fn validity_of(bits: Option<plasma.columnar.BitmapView>) -> Option<plasma.columnar.Bitmap> {
+    if bits is .Some(v) { .Some(v.to_bitmap()) } else { .None }
+}
