@@ -172,8 +172,8 @@ A **Window** sink collects its rows and [computes the calls](#window-functions).
 result on.
 
 A **HashTable** sink collects the build side's batches in unit order. A second scheduler run gives
-each worker some of those batches: it evaluates the join keys and inserts them into its own
-`JoinBuilder`, numbering the rows by their position in the build side. A third run builds partition
+each worker some of those batches: it evaluates the join keys and files them by hash partition in
+its own `JoinBuilder`, numbering the rows by their position in the build side. A third run builds partition
 `p` of the hash table on worker `p` with `JoinTable.build`, as many partitions as there were
 builders. The batches are then concatenated with one worker per column, so a build row number is a row of one
 batch. A hash
@@ -309,8 +309,9 @@ own state while the morsels stream through, and the states are merged at the end
   partitions (`GroupTable.scatter`), and the merge of partition `p` aggregates the rows scattered to
   `p` (`GroupTable.insert_rows`, `Accumulator.update`). Most keys are then inserted once. A worker
   that runs alone never scatters. Scattered rows stay in memory until the merge.
-- **Hash join build.** Each worker inserts some of the build side's batches into its own
-  `JoinBuilder`. Worker `p` then builds partition `p` of the hash table with `JoinTable.build`.
+- **Hash join build.** Each worker files the keys of some of the build side's batches by hash
+  partition in its own `JoinBuilder`. Worker `p` then builds partition `p` of the hash table with
+  `JoinTable.build`, the only hash table insert of each build row.
   Probing is a streaming step: every worker probes its morsels against all partitions, read-only.
 - **Sort.** Workers sort each morsel into a `SortedRun`. The runs are cut into key ranges, and
   each worker merges whole ranges of all runs, ordered by morsel index. Equal keys are never split
