@@ -67,7 +67,7 @@ pub fn format_of(t: plasma.columnar.DataType) -> str fails { CDataError } {
         .LargeBinary => "Z",
         .Utf8View => "vu",
         .BinaryView => "vz",
-        .Decimal128 { .. } => fail CDataError { message: "exporting Decimal128 is not supported yet" },
+        .Decimal128 { precision, scale } => "d:$precision,$scale",
         .List { .. } => "+l",
         .LargeList { .. } => "+L",
         .FixedSizeList { size, .. } => "+w:$size",
@@ -130,8 +130,22 @@ pub fn type_of(format: str) -> plasma.columnar.DataType fails { CDataError } {
         "Z" => .LargeBinary,
         "vu" => .Utf8View,
         "vz" => .BinaryView,
-        _ => timestamp_of(format)?,
+        _ => if format.starts_with("d:") { decimal_of(format)? } else { timestamp_of(format)? },
     }
+}
+
+// Arrow writes a 128-bit decimal as "d:precision,scale" with an optional ",128".
+priv fn decimal_of(format: str) -> plasma.columnar.DataType fails { CDataError } {
+    let parts = text_range(format, 2, format.len()).split(",")
+    if parts.len() < 2 || parts.len() > 3 || (parts.len() == 3 && parts[2] != "128") {
+        fail unsupported_format(format)
+    }
+    let precision = std.num.parse_u64(parts[0]) catch { _ => fail unsupported_format(format) }
+    let scale = std.num.parse_i64(parts[1]) catch { _ => fail unsupported_format(format) }
+    if precision == 0 || precision > 38 || scale < -128 || scale > 127 {
+        fail unsupported_format(format)
+    }
+    .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }
 }
 
 priv fn timestamp_of(format: str) -> plasma.columnar.DataType fails { CDataError } {
@@ -314,7 +328,11 @@ priv fn write_array_of(a: plasma.columnar.Array, out: u64, cb: Callbacks) needs 
         .U64(x) => primitive_out(x, 8, mut buffers),
         .F32(x) => primitive_out(x, 4, mut buffers),
         .F64(x) => primitive_out(x, 8, mut buffers),
-        .I128(_) | .Dictionary(_) => {},
+        .I128(x) => {
+            buffers.push(validity_out(x.validity(), x.len()))
+            buffers.push(decimals_out(x.values()))
+        },
+        .Dictionary(_) => {},
         .Offsets32(x) => {
             buffers.push(validity_out(x.validity(), x.len()))
             buffers.push(copy_values_out(x.offsets(), 4))
@@ -401,6 +419,17 @@ priv fn write_array(out: u64, length: u64, null_count: u64, buffers: [u64], n_ch
     put(out, A_DICTIONARY, 0)
     put(out, A_RELEASE, cb.release_array)
     put(out, A_PRIVATE, 0)
+}
+
+// Each value is written as its low then its high 64 bits, little-endian, as Arrow lays out Decimal128.
+priv fn decimals_out(values: [plasma.columnar.Int128]) -> u64 needs { std.Unsafe, Heap } {
+    let p = alloc(16 * values.len())
+    let out = std.ffi.MutPtr.from_raw<u64>(p)
+    for i in 0..values.len() {
+        out.write_at(2 * i, values[i].lo)
+        out.write_at(2 * i + 1, values[i].hi.to_u64())
+    }
+    p
 }
 
 priv fn primitive_out<T: plasma.columnar.Native + Copy>(a: plasma.columnar.PrimitiveArray<T>, width: u64, mut buffers: Vec<u64>) needs { std.Unsafe, Heap } {
@@ -586,7 +615,7 @@ priv fn import_slice(t: plasma.columnar.DataType, a: u64, offset: u64, length: u
             .Utf8 | .Binary => .Offsets32(offsets_in<i32>(t, data, get(buffers, 2), offset, length, move validity)?),
             .LargeUtf8 | .LargeBinary => .Offsets64(offsets_in<i64>(t, data, get(buffers, 2), offset, length, move validity)?),
             .Utf8View | .BinaryView => .Views(views_in(t, a, offset, length, move validity)?),
-            .Decimal128 { .. } => fail CDataError { message: "importing Decimal128 is not supported yet" },
+            .Decimal128 { .. } => .I128(decimals_in(t, data, offset, length, move validity)?),
             .Dictionary { .. } => fail CDataError { message: "dictionary-encoded arrays are not supported yet; decode them first" },
             .List { .. } => .List(list_in<i32>(t, a, offset, length, move validity)?),
             .LargeList { .. } => .LargeList(list_in<i64>(t, a, offset, length, move validity)?),
@@ -629,6 +658,16 @@ priv fn values_in<T: plasma.columnar.Native + Copy>(t: plasma.columnar.DataType,
     let values = Vec.with_capacity<T>(length)
     for i in 0..length {
         values.push(src.read_at(offset + i))
+    }
+    plasma.columnar.PrimitiveArray.new(t.clone(), plasma.columnar.Buffer.from_vec(move values), move validity)?
+}
+
+priv fn decimals_in(t: plasma.columnar.DataType, addr: u64, offset: u64, length: u64, move validity: Option<plasma.columnar.Bitmap>) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> needs { std.Unsafe } fails { plasma.columnar.InvalidArray } {
+    let src = std.ffi.Ptr.from_raw<u64>(addr)
+    let values = Vec.with_capacity<plasma.columnar.Int128>(length)
+    for i in 0..length {
+        let at = 2 * (offset + i)
+        values.push(plasma.columnar.Int128 { lo: src.read_at(at), hi: src.read_at(at + 1).to_i64() })
     }
     plasma.columnar.PrimitiveArray.new(t.clone(), plasma.columnar.Buffer.from_vec(move values), move validity)?
 }

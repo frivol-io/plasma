@@ -1,5 +1,6 @@
 import ctypes
 import datetime
+import decimal
 import resource
 import sys
 
@@ -78,6 +79,8 @@ CASES = [
     pa.array([datetime.datetime(2024, 3, 1), None], pa.timestamp("ns", tz="UTC")),
     pa.array([1, None], pa.duration("ms")),
     pa.array([], pa.int64()),
+    pa.array([decimal.Decimal("1.25"), None, decimal.Decimal("-99999999999999999.99")], pa.decimal128(19, 2)),
+    pa.array([decimal.Decimal("12345678901234567890123456789012345678"), decimal.Decimal(-1)], pa.decimal128(38, 0)),
 ]
 
 
@@ -134,8 +137,8 @@ def test_nested_slices_round_trip(lib):
 
 
 def test_unsupported_types_raise_a_clear_error(lib):
-    with pytest.raises(ValueError, match="Arrow format 'd:5,2' is not supported yet"):
-        roundtrip(lib, pa.array([1], pa.decimal128(5, 2)))
+    with pytest.raises(ValueError, match="Arrow format 'd:40,2,256' is not supported yet"):
+        roundtrip(lib, pa.array([1], pa.decimal256(40, 2)))
     with pytest.raises(ValueError, match="dictionary-encoded arrays are not supported yet"):
         roundtrip(lib, pa.array(["a", "b", "a"]).dictionary_encode())
 
