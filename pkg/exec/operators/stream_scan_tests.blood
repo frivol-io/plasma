@@ -1,0 +1,67 @@
+namespace plasma.exec.operators
+
+// 200 rows, `id` 0 to 199 and `grp` the id modulo 3, in row groups of 10 rows.
+priv fn write_grouped(path: str) needs { std.sys.Fs } fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error, std.sys.IoError } {
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(200)
+    let groups = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(200)
+    for i in 0..200i64 {
+        ids.push(i)
+        groups.push(i % 3)
+    }
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "id", data_type: .Int64 }, plasma.columnar.Field { name: "grp", data_type: .Int64 }]
+    let columns: Vec<plasma.columnar.Array> = [.I64(ids.finish(.Int64)?), .I64(groups.finish(.Int64)?)]
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: 10 })?
+    w.write(batch)?
+    std.sys.Fs.write(path, w.finish()?)?
+}
+
+priv fn grouped_counts(path: str, source: str) -> plasma.formats.parquet.ReadCounts needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, plasma.types.TypeError, plasma.sql.BindError, plasma.sql.SyntaxError, plasma.plan.NameError } {
+    let catalog = plasma.plan.MemoryCatalog.new()
+    catalog.add(file_table("t", path)?)?
+    let tables = Tables.new()
+    tables.add_file("t", path)?
+    let logical = plasma.sql.plan_query(source, catalog)?
+    let optimized = plasma.optimizer.optimize_with(move logical, plasma.optimizer.Statistics.new(), false) catch { plasma.optimizer.Error { message } => fail Error { message } }
+    let plasma.optimizer.Optimized { plan, .. } = move optimized
+    let done = execute_with_counts(plan_pipelines(move plan)?, tables, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4 })?
+    if done.scans.len() != 1 {
+        fail Error { message: "expected one scan, got ${done.scans.len()}" }
+    }
+    done.scans[0].counts
+}
+
+test "a file has to have two row groups for each worker to stream" {
+    assert streams(20, 2)
+    assert streams(4, 2)
+    assert !streams(3, 2)
+    assert !streams(1, 1)
+}
+
+test "streamed row groups give the same answers as a whole read" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-stream")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        assert run_file_query(path, "SELECT count(*), sum(id) FROM t") == "200,19900"
+        assert run_file_query(path, "SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp") == "0,67;1,67;2,66"
+        assert run_file_query(path, "SELECT id FROM t WHERE grp = 1 AND id > 180 ORDER BY id") == "181,184,187,190,193,196,199".replace(",", ";")
+        assert run_file_query(path, "SELECT id FROM t ORDER BY id DESC LIMIT 3") == "199;198;197"
+        assert run_file_query(path, "SELECT id FROM t LIMIT 5").split(";").len() == 5
+        assert run_file_query(path, "SELECT id FROM t LIMIT 3 OFFSET 197").split(";").len() == 3
+    }
+}
+
+test "a streamed scan skips row groups by their statistics and counts them" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-stream")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        assert run_file_query(path, "SELECT sum(id) FROM t WHERE id >= 150") == "8725"
+        let counts = grouped_counts(path, "SELECT sum(id) FROM t WHERE id >= 150")?
+        assert counts.row_groups_read == 5
+        assert counts.row_groups_skipped_by_statistics == 15
+    }
+}
