@@ -174,13 +174,59 @@ level. A chain such as `a + b + c + ...` or `a OR b OR ...` does not count, so i
 
 `WITH name [(column, ...)] AS (query), ...` before a query defines a named subquery that the query can
 use like a table. Each reference inlines the query, so use it for clarity, not to avoid work.
-A common table expression can refer to the ones defined before it, but not to itself:
-`WITH RECURSIVE` is not supported yet.
+A common table expression can refer to the ones defined before it. With `WITH RECURSIVE` it can also refer to
+later ones, and to [itself](#recursive-queries). The list can name fewer columns than the query has; the others keep
+their names.
 
 ```sql
 WITH big AS (SELECT a, b FROM t WHERE a > 1), pair(a, b) AS (SELECT big.a, big.b FROM big JOIN u ON big.a = u.id)
 SELECT a FROM pair ORDER BY a LIMIT 10
 ```
+
+(recursive-queries)=
+### Recursive queries
+
+A query in a `WITH RECURSIVE` list that reads itself has the form *first* `UNION [ALL]` *step*:
+
+```sql
+WITH RECURSIVE below(id, name, level) AS (
+    SELECT id, name, 0 FROM staff WHERE boss IS NULL
+    UNION ALL
+    SELECT staff.id, staff.name, below.level + 1 FROM staff JOIN below ON staff.boss = below.id
+)
+SELECT name, level FROM below ORDER BY level, name
+```
+
+*first* runs once. Then *step* runs in rounds. In *step*, the name of the query stands for the rows that the round
+before returned, not for all rows so far. The query ends after a round without rows. With `UNION`, a round only keeps
+rows that are not in the result yet, and nulls are equal. So a query that follows the edges of a graph also ends
+if the graph has cycles.
+
+The rules for *step* are those of PostgreSQL:
+
+- It reads the query once, in `FROM`. To use the rows of the last round twice, read them in a `WITH` list inside
+  *step*, and use that twice: `UNION ALL (WITH last AS (SELECT n FROM t) SELECT ... FROM last a JOIN last b ...)`.
+- It cannot read the query in a subquery in an expression, on the optional side of an outer join, on the right side of
+  `EXCEPT`, in `EXCEPT ALL` or in `INTERSECT ALL`.
+- The `SELECT` that reads the query cannot use aggregate functions.
+- `ORDER BY`, `LIMIT` and `OFFSET` cannot follow *step*, unless it is in parentheses.
+- *first* decides the types of the columns. If *step* needs a wider type, cast the column in *first*.
+
+A `LIMIT` in the query that reads the recursive one stops it once there are enough rows, so this ends:
+
+```sql
+WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t LIMIT 5
+```
+
+This only works if nothing but a select list is between them. With a `WHERE`, `ORDER BY`, join or aggregate the recursive
+query has to end by itself. Any other query without an end stops with an error:
+
+- after 1,000,000 rounds, or
+- when the rows and what a round holds need more memory than the [limit](../user-guide/memory.md). Without a limit,
+  recursive queries get 1 GiB.
+
+Add a condition to *step*, such as `WHERE n < 100`. If the query does end but needs more memory, set
+`PLASMA_MEMORY_LIMIT`.
 
 ## VALUES and TABLE
 
@@ -195,7 +241,8 @@ in `FROM`.
 
 ## Not supported yet
 
-These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
+These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); recursive queries that
+use columns of an outer query or refer to each other; `SEARCH` and `CYCLE`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words.
 
@@ -205,6 +252,8 @@ These give an error that names the feature: some [subqueries](subqueries.md#not-
 - `t.*` must be a whole item in the select list, without a label. PostgreSQL also accepts it inside
   an expression, such as `count(t.*)`.
 - `LIMIT` and `OFFSET` cannot be calculations, such as `LIMIT 5 + 5`, or fractions. PostgreSQL rounds them.
+- A `LIMIT` stops a [recursive query](#recursive-queries) only from directly above it. PostgreSQL also stops it through a
+  `WHERE` or a join.
 - The size or precision of a type must be a whole number, not an expression.
 - The type of a constant such as `DATE '2024-01-31'` can have a size only if it is a built-in type, as
   in `NUMERIC(10, 2) '1.5'`.

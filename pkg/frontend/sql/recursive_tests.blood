@@ -1,0 +1,89 @@
+namespace plasma.sql
+
+test "a recursive query becomes one node with its two parts" {
+    assert plan_lines("WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT n + 1 FROM t WHERE n < 5) SELECT n FROM t")? == "Project t.n <- Project n AS t.n <- Recursive t <- Project \"?column?\" AS t.n <- Project 1 AS \"?column?\" <- Values, 1 rows <- Project t.n + 1 AS \"?column?\" <- Filter t.n < 5 <- Project t.n <- Last round of t (n)"
+    assert result_columns("WITH RECURSIVE t(n) AS (SELECT 1, 'a' AS s, NULL AS z UNION ALL SELECT n, NULL, 'b' FROM t) SELECT * FROM t")? == "n integer, s text, z text"
+    assert result_columns("WITH RECURSIVE t(n) AS (SELECT CAST(1 AS bigint) UNION ALL SELECT 2 FROM t) SELECT * FROM t")? == "n bigint"
+    assert result_columns("WITH RECURSIVE t(n) AS (SELECT NULL UNION ALL SELECT NULL FROM t) SELECT * FROM t")? == "n text"
+}
+
+test "RECURSIVE changes nothing for a query that does not read itself" {
+    for query in ["t AS (SELECT id FROM a) SELECT * FROM t", "t AS (SELECT 1 AS k UNION SELECT 2 ORDER BY 1 LIMIT 1) SELECT * FROM t"] {
+        assert plan_lines("WITH RECURSIVE $query")? == plan_lines("WITH $query")?
+    }
+    assert plan_lines("WITH RECURSIVE t AS (SELECT * FROM u), u AS (SELECT id FROM a) SELECT * FROM t")? == plan_lines("WITH u AS (SELECT id FROM a), t AS (SELECT * FROM u) SELECT * FROM t")?
+}
+
+test "recursive queries that PostgreSQL refuses" {
+    let optional = "on the optional side of an outer join; put it on the side that keeps all its rows, or use an inner join"
+    let in_expression = "in a subquery in an expression; join with it in FROM instead"
+    let after_except = "on the right side of EXCEPT; join with it in FROM instead"
+    let places: Vec<(str, str)> = [
+        ("SELECT 2 FROM a WHERE id IN (SELECT n FROM t)", in_expression.clone()),
+        ("SELECT (SELECT n FROM t)", in_expression.clone()),
+        ("VALUES ((SELECT n FROM t))", in_expression.clone()),
+        ("SELECT 2 FROM a JOIN b ON a.id = (SELECT n FROM t)", in_expression.clone()),
+        ("SELECT 2 FROM (SELECT 1 AS k ORDER BY (SELECT n FROM t)) s", in_expression.clone()),
+        ("SELECT t.n FROM a LEFT JOIN t ON true", optional.clone()),
+        ("SELECT t.n FROM t RIGHT JOIN a ON true", optional.clone()),
+        ("SELECT t.n FROM t FULL JOIN a ON a.id = t.n", optional.clone()),
+        ("SELECT t.n FROM a FULL JOIN t ON a.id = t.n", optional.clone()),
+        ("SELECT s.n FROM a LEFT JOIN (SELECT n FROM t) s ON true", optional.clone()),
+        ("SELECT s.n FROM a LEFT JOIN (t CROSS JOIN b) AS s(n) ON true", optional.clone()),
+        ("SELECT s.n FROM (t RIGHT JOIN a ON true) AS s(n) LEFT JOIN b ON true", optional.clone()),
+        ("(SELECT n FROM t INTERSECT ALL SELECT 1)", "in INTERSECT ALL; use INTERSECT"),
+        ("SELECT 1 INTERSECT ALL SELECT n FROM t", "in INTERSECT ALL; use INTERSECT"),
+        ("SELECT n FROM t INTERSECT SELECT 1 INTERSECT ALL SELECT 1", "in INTERSECT ALL; use INTERSECT"),
+        ("(SELECT n FROM t EXCEPT ALL SELECT 1)", "in EXCEPT ALL; use EXCEPT"),
+        ("(SELECT n FROM t UNION ALL SELECT 1 EXCEPT ALL SELECT 2)", "in EXCEPT ALL; use EXCEPT"),
+        ("(SELECT 1 EXCEPT SELECT n FROM t)", after_except.clone()),
+        ("(SELECT 1 EXCEPT SELECT 2 INTERSECT SELECT n FROM t)", after_except.clone()),
+        ("(WITH u AS (SELECT 1 EXCEPT SELECT n FROM t) SELECT * FROM u)", after_except.clone()),
+    ]
+    for (rounds, place) in places {
+        let got = plan_lines("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL $rounds) SELECT * FROM t")?
+        assert got.starts_with("`t")
+        std.test.assert_eq(rounds, got.contains("`: the recursive query t cannot read itself $place"), true)
+    }
+
+    let whole = "ORDER BY, LIMIT and OFFSET cannot apply to the whole recursive query t; write them in the query that reads t"
+    let aggregate = "`t`: a query that reads the last round of a recursive query cannot use aggregate functions; aggregate in the query that reads the whole recursive query"
+    let early = "`t`: the recursive query t reads itself before its last UNION; only the part after that can do this"
+    let cases: Vec<(str, str)> = [
+        ("SELECT 1 INTERSECT SELECT n FROM t", "`SELECT 1 INTERSECT SELECT n FROM t`: the recursive query t must have the form: first query UNION [ALL] a query that reads t"),
+        ("SELECT n FROM t", "`SELECT n FROM t`: the recursive query t must have the form: first query UNION [ALL] a query that reads t"),
+        ("SELECT 1 UNION SELECT n FROM t EXCEPT SELECT 4", "`SELECT 1 UNION SELECT n FROM t EXCEPT SELECT 4`: the recursive query t must have the form: first query UNION [ALL] a query that reads t"),
+        ("SELECT 1 UNION SELECT n FROM t ORDER BY 1", "`SELECT 1 UNION SELECT n FROM t ORDER BY 1`: $whole"),
+        ("SELECT 1 UNION SELECT n FROM t LIMIT 5", "`SELECT 1 UNION SELECT n FROM t LIMIT 5`: $whole"),
+        ("SELECT n FROM t UNION SELECT 1", early.clone()),
+        ("SELECT 1 UNION SELECT n FROM t UNION SELECT 2", early.clone()),
+        ("SELECT 1 UNION SELECT x.n FROM t AS x, t AS y", "`t AS y`: the recursive query t can read itself only once; read it in a WITH query inside the recursive part, and use that twice"),
+        ("WITH s AS (SELECT n FROM t) SELECT 1 UNION SELECT n FROM s", "`t`: the recursive query t cannot read itself in the WITH list in front of its first part; write (WITH ... SELECT ...) after the UNION"),
+        ("SELECT 1 UNION SELECT max(n) FROM t", aggregate.clone()),
+        ("SELECT 1 UNION SELECT n FROM t GROUP BY n HAVING count(*) > 0", aggregate.clone()),
+        ("SELECT 1 UNION SELECT c FROM (SELECT min(n) AS c FROM a CROSS JOIN t) s", aggregate.clone()),
+        ("SELECT 1 UNION SELECT n + 1.5 FROM t", "`SELECT n + 1.5 FROM t`: column 1 of the recursive query is integer before the UNION but decimal(12, 1) in the recursive part; cast one of them, so that the recursive part does not need a wider type"),
+        ("SELECT 1 UNION SELECT n, n FROM t", "`SELECT n, n FROM t`: the two sides of UNION in a recursive query have 1 and 2 columns; select the same number of columns in each"),
+    ]
+    for (query, want) in cases { std.test.assert_eq(query, plan_lines("WITH RECURSIVE t(n) AS ($query) SELECT * FROM t")?, want) }
+    assert plan_lines("WITH RECURSIVE t(n, m) AS (SELECT 1 UNION SELECT n FROM t) SELECT * FROM t")?.starts_with("`m`: the common table expression t lists 2 column names, ")
+}
+
+test "WITH queries that refer to each other are refused" {
+    assert plan_lines("WITH RECURSIVE t AS (SELECT 1 AS n UNION SELECT n FROM u), u AS (SELECT n FROM t) SELECT * FROM t")? == "`t`: the queries t and u in this WITH list refer to each other, which is not supported; combine them into one recursive query"
+    let list = ["t$i AS (SELECT * FROM t${(i + 1) % 3000})" for i in 0..3000]
+    assert plan_lines("WITH RECURSIVE ${std.text.join(list, ", ")} SELECT 1")?.contains(" refer to each other, ")
+}
+
+test "recursive queries nest as deep as the parser allows" {
+    let query = "SELECT 1 AS k"
+    for i in 0..MAX_QUERY_NESTING / 2 { query = "WITH RECURSIVE t$i AS (($query) UNION SELECT k + 1 FROM t$i) SELECT k FROM t$i" }
+    assert result_columns(query)? == "k integer"
+}
+
+test "SEARCH and CYCLE are refused by name" {
+    for clause in ["SEARCH DEPTH FIRST BY n SET o", "CYCLE n SET c USING p"] {
+        let got = plan_lines("WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT n FROM t) $clause SELECT * FROM t")?
+        assert got.contains("SEARCH and CYCLE are not supported yet; ")
+    }
+}
