@@ -5,6 +5,8 @@ priv struct Task {
     node: plasma.plan.Plan,
     pipeline: u64,
     first: Option<u64>,
+    // Whether it is part of the rounds of a recursion.
+    repeated: bool = false,
 }
 
 /// Chooses an operator for every node of the plan and cuts it into pipelines.
@@ -20,9 +22,12 @@ pub fn plan_pipelines(move plan: plasma.plan.Plan) -> PhysicalPlan fails { Error
 priv fn draft_pipelines(move plan: plasma.plan.Plan) -> Vec<Pipeline> fails { plasma.types.TypeError } {
     let drafts: Vec<Pipeline> = []
     let root = open_pipeline(mut drafts, .Result)
+    // Which pipeline returns the rows of a recursion. A plan can hold copies of a recursion, but not inside each other,
+    // and the loop is done with one before it starts another.
+    let recursions = std.BTreeMap.new<u64, u64>()
     let tasks: Vec<Task> = [Task { node: move plan, pipeline: root, first: .None }]
     while !tasks.is_empty() {
-        let Task { node, pipeline: at, first } = tasks.pop() catch { NotFound => break }
+        let Task { node, pipeline: at, first, repeated } = tasks.pop() catch { NotFound => break }
         let schema = node.schema().to_owned()
         let (op, inputs) = node.into_parts()
         let below = at
@@ -60,13 +65,27 @@ priv fn draft_pipelines(move plan: plasma.plan.Plan) -> Vec<Pipeline> fails { pl
                 read_from(mut drafts[at], .Windowed { of: below }, move schema, below)
             },
             .Apply { .. } => fail plasma.types.TypeError { message: "the plan still has a subquery that depends on its row; run optimize with default_rules first, which turns it into a join" },
-            .Recursive { .. } | .LastRound { .. } => fail plasma.types.TypeError { message: "recursive queries can't run yet" },
+            .Recursive { id, name, distinct } => {
+                let rounds = inputs.pop() catch { NotFound => break }
+                let start = inputs.pop() catch { NotFound => break }
+                recursions.insert(id, at)
+                let (from, step) = (open_pipeline(mut drafts, .Round { into: at }), open_pipeline(mut drafts, .Round { into: at }))
+                drafts[at].source = .Recursion(Recursion { first: from, rounds: step, again: [], name, distinct, limit: first })
+                drafts[at].input = move schema
+                tasks.push(Task { node: move rounds, pipeline: step, first: .None, repeated: true })
+                tasks.push(Task { node: move start, pipeline: from, first: .None, repeated })
+            },
+            .LastRound { id, name, .. } => {
+                let of = recursions.get_cloned(id) ?? fail plasma.types.TypeError { message: "the plan reads the last round of the recursive query ${plasma.plan.quote_identifier(name)} outside of it; put it into the second input of that recursion" }
+                drafts[at].source = .LastRound { of }
+                drafts[at].input = move schema
+            },
             .Union => {
                 if inputs.len() > 1 {
                     let ids = [open_pipeline(mut drafts, .Union { into: at }) for _ in 0..inputs.len()]
                     for i in ids {
                         let input = inputs.pop() catch { NotFound => break }
-                        tasks.push(Task { node: move input, pipeline: i, first: .None })
+                        tasks.push(Task { node: move input, pipeline: i, first: .None, repeated })
                     }
                     ids.reverse()
                     drafts[at].source = .Union { inputs: move ids }
@@ -77,15 +96,19 @@ priv fn draft_pipelines(move plan: plasma.plan.Plan) -> Vec<Pipeline> fails { pl
                 let right = inputs.pop() catch { NotFound => break }
                 let left = inputs.pop() catch { NotFound => break }
                 drafts[at].operators.push(.Copies { except, distinct, output: schema.clone() })
-                tasks.push(Task { node: counted_rows(move left, move right)?, pipeline: at, first: .None })
+                tasks.push(Task { node: counted_rows(move left, move right)?, pipeline: at, first: .None, repeated })
             },
             .Join { kind, condition } => {
                 let right = inputs.pop() catch { NotFound => break }
                 let left = inputs.pop() catch { NotFound => break }
-                add_join(mut drafts, mut tasks, at, kind, move condition, move left, move right, move schema)?
+                if repeated && kind == .Inner && reads_round(right) && !reads_round(left) {
+                    tasks.push(Task { node: with_sides_swapped(move left, move right, move condition)?, pipeline: at, first, repeated })
+                    continue
+                }
+                add_join(mut drafts, mut tasks, at, kind, move condition, move left, move right, move schema, repeated)?
             },
         }
-        for input in move inputs { tasks.push(Task { node: move input, pipeline: below, first: wanted }) }
+        for input in move inputs { tasks.push(Task { node: move input, pipeline: below, first: wanted, repeated }) }
     }
     drafts
 }
@@ -116,10 +139,10 @@ priv fn marked(move input: plasma.plan.Plan, left: bool) -> plasma.plan.Plan fai
     plasma.plan.Plan.from_parts(.Project { exprs }, [move input])?
 }
 
-priv fn add_join(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, move left: plasma.plan.Plan, move right: plasma.plan.Plan, move output: plasma.plan.Schema) fails { plasma.types.TypeError } {
+priv fn add_join(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, move left: plasma.plan.Plan, move right: plasma.plan.Plan, move output: plasma.plan.Schema, repeated: bool) fails { plasma.types.TypeError } {
     let JoinCondition { left: left_keys, right: right_keys, leftover } = split_condition(move condition, left.schema().len())?
     if left_keys.is_empty() {
-        add_nested_loop(mut drafts, mut tasks, at, kind, move leftover, move left, move right, move output)?
+        add_nested_loop(mut drafts, mut tasks, at, kind, move leftover, move left, move right, move output, repeated)?
         return
     }
     let build_left = kind == .Right
@@ -137,13 +160,13 @@ priv fn add_join(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind:
     }
     drafts[probe].operators.push(.HashProbe(Probe { build, kind, keys: move probe_keys, leftover, output }))
     drafts[probe].depends_on.push(build)
-    tasks.push(Task { node: move build_side, pipeline: build, first: .None })
-    tasks.push(Task { node: move probe_side, pipeline: probe, first: .None })
+    tasks.push(Task { node: move build_side, pipeline: build, first: .None, repeated })
+    tasks.push(Task { node: move probe_side, pipeline: probe, first: .None, repeated })
 }
 
 // Unlike a full hash join, this needs no pipeline for the kept rows without a match: the driver sends them
 // through the operators above once every row has been compared.
-priv fn add_nested_loop(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, move left: plasma.plan.Plan, move right: plasma.plan.Plan, move output: plasma.plan.Schema) fails { plasma.types.TypeError } {
+priv fn add_nested_loop(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, move left: plasma.plan.Plan, move right: plasma.plan.Plan, move output: plasma.plan.Schema, repeated: bool) fails { plasma.types.TypeError } {
     let width = left.schema().len()
     let build_left = kind == .Right
     let (row_condition, rest) = split_row_condition(move condition, width, build_left)?
@@ -151,8 +174,43 @@ priv fn add_nested_loop(mut drafts: Vec<Pipeline>, mut tasks: Vec<Task>, at: u64
     let build = open_pipeline(mut drafts, .KeepRows)
     drafts[at].operators.push(.NestedLoop(NestedLoop { build, kind, row_condition, condition: rest, output }))
     drafts[at].depends_on.push(build)
-    tasks.push(Task { node: move build_side, pipeline: build, first: .None })
-    tasks.push(Task { node: move probe_side, pipeline: at, first: .None })
+    tasks.push(Task { node: move build_side, pipeline: build, first: .None, repeated })
+    tasks.push(Task { node: move probe_side, pipeline: at, first: .None, repeated })
+}
+
+// Whether the rows change from round to round, because of a recursion that is not itself part of the plan.
+priv fn reads_round(p: plasma.plan.Plan) -> bool {
+    let own: Vec<u64> = []
+    let found: Vec<u64> = []
+    plasma.plan.walk(p) { n =>
+        match n.op() {
+            .Recursive { id, .. } => own.push(id),
+            .LastRound { id, .. } => found.push(id),
+            _ => {},
+        }
+        .Continue
+    }
+    found.any({ id => !own.contains(id) })
+}
+
+// An inner join keeps its right input in memory. In a round that has to be the one that stays the same, so that
+// it is read and hashed only once.
+priv fn with_sides_swapped(move left: plasma.plan.Plan, move right: plasma.plan.Plan, move condition: Option<plasma.plan.BoundExpr>) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let (a, b) = (left.schema().len(), right.schema().len())
+    let on: Option<plasma.plan.BoundExpr> = .None
+    if move condition is .Some(c) {
+        on = .Some(plasma.plan.rewrite(move c) { move e =>
+            if e.op() is .Column(at) && !at.outer {
+                plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: if at.index < a { at.index + b } else { at.index - a }, name: at.name.clone(), data_type: at.data_type.clone(), nullable: at.nullable })
+            } else {
+                move e
+            }
+        }?)
+    }
+    let joined = plasma.plan.Plan.join(move right, move left, .Inner, move on)?
+    let back: Vec<plasma.plan.BoundExpr> = []
+    for i in 0..a + b { back.push(joined.schema().column(if i < a { i + b } else { i - a })?) }
+    plasma.plan.Plan.project(move joined, move back)?
 }
 
 priv fn open_pipeline(mut drafts: Vec<Pipeline>, move sink: Sink) -> u64 {
@@ -183,8 +241,16 @@ priv fn in_run_order(move drafts: Vec<Pipeline>) -> PhysicalPlan {
             continue
         }
         stack.push((id, true))
-        if drafts[id].source is .Union { inputs } {
-            for i in 0..inputs.len() { stack.push((inputs[inputs.len() - 1 - i], false)) }
+        match drafts[id].source {
+            .Union { inputs } => {
+                for i in 0..inputs.len() { stack.push((inputs[inputs.len() - 1 - i], false)) }
+            },
+            // The pipelines between these two are those that the rounds need.
+            .Recursion(spec) => {
+                stack.push((spec.rounds, false))
+                stack.push((spec.first, false))
+            },
+            _ => {},
         }
         for d in drafts[id].depends_on { stack.push((d, false)) }
     }
@@ -194,6 +260,7 @@ priv fn in_run_order(move drafts: Vec<Pipeline>) -> PhysicalPlan {
     for id in order {
         if std.mem.take(mut slots[id]) is .Some(p) { pipelines.push(renumbered(move p, positions)) }
     }
+    plan_rounds(mut pipelines)
     PhysicalPlan { pipelines }
 }
 
@@ -205,10 +272,16 @@ priv fn renumbered(move p: Pipeline, positions: [u64]) -> Pipeline {
         .Sorted { of } => .Sorted { of: positions[of] },
         .Windowed { of } => .Windowed { of: positions[of] },
         .Unmatched { build } => .Unmatched { build: positions[build] },
+        .Recursion(spec) => {
+            let Recursion { first, rounds, again, name, distinct, limit } = move spec
+            Source.Recursion(Recursion { first: positions[first], rounds: positions[rounds], again, name, distinct, limit })
+        },
+        .LastRound { of } => .LastRound { of: positions[of] },
         other => move other,
     }
     let new_sink: Sink = match move sink {
         .Union { into } => .Union { into: positions[into] },
+        .Round { into } => .Round { into: positions[into] },
         other => move other,
     }
     let steps = Vec.with_capacity<Operator>(operators.len())

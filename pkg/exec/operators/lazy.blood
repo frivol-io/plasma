@@ -6,7 +6,7 @@ pub struct Running {
     priv plan: PhysicalPlan,
     priv tables: Tables,
     priv settings: plasma.exec.scheduler.Settings,
-    priv memory: plasma.memory.Manager,
+    priv memory: QueryMemory,
     priv done: Progress,
     priv names: Vec<plasma.plan.Field>,
     priv tail: Option<Tail>,
@@ -41,17 +41,15 @@ priv const TAIL_UNITS_PER_WORKER: u64 = 4
 /// result: a `LIMIT` or a nested loop join in it, or a sort, aggregate or window above it, makes it run whole.
 pub fn start_query(move plan: PhysicalPlan, move tables: Tables, settings: plasma.exec.scheduler.Settings) -> Running needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let names = result_names(plan) ?? fail Error { message: "the plan has no pipeline that returns its result" }
-    let memory = query_memory(plan, settings)?
-    let done = new_progress(plan)
+    let memory = query_memory(plan, settings, RECURSION_LIMITS)?
+    let done = new_progress(plan, RECURSION_LIMITS)
     let last = plan.pipelines.len() - 1
-    for i in 0..last {
-        run_pipeline_at(plan, i, tables, settings, memory, mut done)?
-    }
+    run_pipelines(plan, last, tables, settings, memory, mut done)?
     let tail: Option<Tail> = .None
     if streams_result(plan.pipelines[last]) {
         tail = .Some(start_tail(plan, last, tables, settings, memory, mut done)?)
     } else {
-        run_pipeline_at(plan, last, tables, settings, memory, mut done)?
+        run_pipelines(plan, last + 1, tables, settings, memory, mut done)?
     }
     let ready = Vec.new<plasma.columnar.RecordBatch>()
     for b in move std.mem.take(mut done.result) {
@@ -79,7 +77,7 @@ pub fn Running.next(mut r: Running) -> Option<plasma.columnar.RecordBatch> needs
         }
         let tail = std.mem.take(mut r.tail) ?? fail Error { message: "the last pipeline is missing" }
         let joins = std.mem.take(mut r.done.joins)
-        let made = try { run_tail_round(r.plan, r.tables, r.memory, r.settings, mut tail, mut joins)? } catch {
+        let made = try { run_tail_round(r.plan, r.tables, r.memory.whole, r.settings, mut tail, mut joins)? } catch {
             Error { message } => {
                 r.done.joins = move joins
                 fail Error { message }
@@ -102,9 +100,9 @@ priv fn streams_result(p: Pipeline) -> bool {
     true
 }
 
-priv fn start_tail(plan: PhysicalPlan, last: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager, mut done: Progress) -> Tail needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn start_tail(plan: PhysicalPlan, last: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, memory: QueryMemory, mut done: Progress) -> Tail needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let p = plan.pipelines[last]
-    let read = eager_scan(p, last, tables, settings, memory, mut done)?
+    let read = eager_scan(plan, last, tables, settings, memory, mut done)?
     let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
     if read.is_empty() && p.source is .Scan { source, table, columns, filter } && find_table(tables, source) is .Some(t) && tables.files[t] is .Some(file) {
         if group_source(file, table, columns, filter, settings)? is .Some(src) {
@@ -119,7 +117,7 @@ priv fn start_tail(plan: PhysicalPlan, last: u64, tables: Tables, settings: plas
         let count = scan_source(tables, read, source, table, columns, settings)?.slices.len()
         return Tail { pipeline: last, input: .Scan, read, units: [], next: 0, count, round: TAIL_UNITS_PER_WORKER * workers }
     }
-    let units = cut_for_pairs(source_units(p, tables, read, mut done.outputs, done.joins, settings)?, p.operators, done.joins)?
+    let units = cut_for_pairs(source_units(p, last, tables, read, mut done.outputs, mut done.recursions, done.joins, settings)?, p.operators, done.joins)?
     let count = units.len()
     Tail { pipeline: last, input: .Batches, read: [], units, next: 0, count, round: TAIL_UNITS_PER_WORKER * workers }
 }
@@ -129,7 +127,7 @@ priv fn run_tail_round(plan: PhysicalPlan, tables: Tables, memory: plasma.memory
     let p = plan.pipelines[tail.pipeline]
     let from = tail.next
     let to = std.num.min(tail.count, from + std.num.max(tail.round, 1))
-    let job = PhaseJob { units: std.mem.take(mut tail.units), scan: .None, groups: .None, chunks: .None, first_operator: 0, first_index: 0, operators: clone_operators(p.operators), morsel_rows: settings.morsel_rows, needed: std.u64.MAX, emitted: std.sync.Atomic.new(0u64), sink: .Collect, joins: std.mem.take(mut joins), agg_partitions: 1, memory, start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: from, range_to: to }
+    let job = PhaseJob { units: std.mem.take(mut tail.units), scan: .None, groups: .None, chunks: .None, first_operator: 0, first_index: 0, operators: clone_operators(p.operators), morsel_rows: settings.morsel_rows, needed: std.u64.MAX, emitted: std.sync.Atomic.new(0u64), sink: .Collect, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: memory_advice(plan, .None), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: from, range_to: to }
     if p.source is .Scan { source, table, columns, filter } {
         match tail.input {
             .Groups => {

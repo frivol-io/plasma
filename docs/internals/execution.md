@@ -8,7 +8,8 @@ rows and no driver that runs a pipeline.
 
 `plan_pipelines(plan)` (`pkg/exec/operators`) returns a `PhysicalPlan`. Each `Pipeline` has a source, a list of
 operators and a sink, and rows go through it without waiting for the rest. A sink that needs all rows
-before another pipeline can go on is a breaker: a hash table, kept rows, an aggregate, a sort or a window.
+before another pipeline can go on is a breaker: a hash table, kept rows, an aggregate, a sort, a window or a round of a
+recursion.
 
 | Logical node | Physical plan |
 |---|---|
@@ -19,6 +20,8 @@ before another pipeline can go on is a breaker: a hash table, kept rows, an aggr
 | `Window` | a `Window` sink, and a `Windowed` source in the next pipeline |
 | `Union` | a pipeline per input, which pass their rows to one with a `Union` source |
 | `Intersect`, `Except` | an `Aggregate` over both inputs that counts each row, and a `Copies` operator |
+| `Recursive` | a pipeline with a `Round` sink per input, and a `Recursion` source in the next pipeline |
+| `LastRound` | a source |
 | `Join` | a `HashTable` sink for one side and a `HashProbe` operator for the other, or without an equality `KeepRows` and `NestedLoop` |
 
 - **Limit.** The operator stops its pipeline once it has enough rows. That includes the inputs of a union
@@ -65,6 +68,28 @@ other side with all of it. The parts at the start of the condition that do not r
 `ON FALSE` costs no comparisons. Later parts stay in `condition`, because an earlier part can guard them against
 an error.
 
+### Recursion
+
+`first` returns the rows that a recursive query starts with. Then the pipelines in `again` run in rounds, and the last
+one of them is `rounds`. Its `Round` sink keeps the rows. They are what the `LastRound` sources return in
+the next round. After a round without new rows the pipeline with the `Recursion` source returns all rows.
+
+- **What runs again.** `again` leaves out hash tables and kept rows that are the same in every round, and what only
+  they need. A table of which a full join marks the matched rows is always built again. An inner join
+  whose right input reads the last round and whose left input does not swaps them, so that a table is only
+  read and hashed once.
+- **Repeated rows.** With `distinct`, a table of all rows so far finds those that are new. One thread does this, in
+  the order of the rows.
+- **Limit.** A limit above the recursion, with at most projections between them, sets `limit`. No other round
+  starts once there are that many rows. A filter or a sort in between needs all rows.
+- **No end.** A recursion stops with an error after 1,000,000 rounds.
+- **Memory.** The rounds of a recursion count against `memory_limit`: the rows of all rounds, the table of
+  rows so far, and what the pipelines of a round read and collect. The latter is given back
+  after the round. A query without a limit gets one of 1 GiB for its rounds, so that a recursion that doubles
+  its rows each round does not fill the memory.
+
+Rounds are often tiny. Batches of fewer than 1,024 rows are put together before they are kept.
+
 ### Run order
 
 `pipelines` is in an order in which they can run one by one; the last one returns the result.
@@ -103,7 +128,7 @@ explicit worker counts included, and an invalid value makes `run` fail with `Set
 `settings.memory_limit` is the byte budget of a query, 0 for none; `memory_limit(settings)` lets
 `PLASMA_MEMORY_LIMIT` override it. `execute` makes one `plasma.memory.Manager` for the query and reserves the
 size of every batch that a sink collects or sorts and of every batch of an eagerly decoded Parquet file. Nothing
-is released before the query ends.
+is released before the query ends, except between the rounds of a [recursion](#recursion).
 Each worker takes the next morsel from a shared atomic cursor, so fast workers simply take more
 morsels and no worker idles while work is left.
 
