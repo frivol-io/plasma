@@ -170,9 +170,80 @@ test "arbitrary clauses give a plan or an error inside the text, never a trap" (
 test "UNION ALL concatenates the branches and UNION removes duplicates" {
     assert plan_lines("SELECT x FROM a UNION ALL SELECT id FROM b")? == "Union <- Project a.x <- Scan a (id, x) <- Project b.id <- Scan b (id, y)"
     assert plan_lines("SELECT x FROM a UNION SELECT id FROM b")? == "Aggregate by x <- Union <- Project a.x <- Scan a (id, x) <- Project b.id <- Scan b (id, y)"
-    assert plan_lines("SELECT x FROM a UNION ALL SELECT id FROM b UNION ALL SELECT z FROM c ORDER BY 1 LIMIT 2")? == "Limit 2 <- Sort a.x <- Union <- Union <- Project a.x <- Scan a (id, x) <- Project b.id <- Scan b (id, y) <- Project c.z <- Scan c (id, z)"
+    assert plan_lines("SELECT x FROM a UNION ALL SELECT id FROM b UNION ALL SELECT z FROM c ORDER BY 1 LIMIT 2")? == "Limit 2 <- Sort x <- Union <- Union <- Project a.x <- Scan a (id, x) <- Project b.id <- Scan b (id, y) <- Project c.z <- Scan c (id, z)"
     assert result_columns("SELECT x FROM a UNION ALL SELECT id FROM b")? == "x integer not null"
     assert result_columns("SELECT y FROM b UNION ALL SELECT y FROM b AS y2")? == "y text not null"
+}
+
+test "INTERSECT binds tighter, and otherwise set operations group from the left" {
+    let cases = [
+        ("SELECT 1 UNION ALL SELECT 2 INTERSECT SELECT 3", "(1 UNION ALL (2 INTERSECT 3))"),
+        ("SELECT 1 INTERSECT ALL SELECT 2 UNION ALL SELECT 3", "((1 INTERSECT ALL 2) UNION ALL 3)"),
+        ("SELECT 1 EXCEPT SELECT 2 UNION ALL SELECT 3", "((1 EXCEPT 2) UNION ALL 3)"),
+        ("SELECT 1 EXCEPT ALL SELECT 2 INTERSECT SELECT 3 INTERSECT SELECT 4 EXCEPT SELECT 5", "((1 EXCEPT ALL ((2 INTERSECT 3) INTERSECT 4)) EXCEPT 5)"),
+        ("SELECT 1 EXCEPT (SELECT 2 UNION ALL SELECT 3)", "(1 EXCEPT (2 UNION ALL 3))"),
+        ("(SELECT 1 UNION ALL SELECT 2) INTERSECT SELECT 3", "((1 UNION ALL 2) INTERSECT 3)"),
+    ]
+    for (query, want) in cases { std.test.assert_eq(query, planned(query, sample_catalog()?, { p => grouped_text(p) }), want) }
+}
+
+priv fn grouped_text(p: plasma.plan.Plan) -> str {
+    let name = match p.op() {
+        .Union => "UNION ALL",
+        .Intersect { distinct } => if distinct { "INTERSECT" } else { "INTERSECT ALL" },
+        .Except { distinct } => if distinct { "EXCEPT" } else { "EXCEPT ALL" },
+        .Project { exprs } => return exprs[0].expr.to_sql(),
+        _ => return "?",
+    }
+    "(${grouped_text(p.inputs()[0])} $name ${grouped_text(p.inputs()[1])})"
+}
+
+test "long chains and deep parentheses of set operations do not overflow the stack" {
+    let chain = "SELECT 1"
+    for op in ["UNION ALL", "INTERSECT", "EXCEPT ALL"] { chain.push(repeated(" $op SELECT 1", 3000)) }
+    assert planned(chain, sample_catalog()?, { p => p.outline(3) }).starts_with("Except all\n")
+    let nested = "${repeated("(SELECT 1 UNION ALL ", 50)}SELECT 1${repeated(" LIMIT 9)", 50)}"
+    assert planned(nested, sample_catalog()?, { p => p.outline(3) }).starts_with("Limit 9\n  Union\n")
+}
+
+test "ORDER BY after a set operation uses the columns of the result" {
+    let both = "SELECT id AS k, x AS v FROM a UNION ALL SELECT id, 2.5 FROM b"
+    assert plan_lines("$both ORDER BY v DESC, 1, k")?.starts_with("Sort v DESC, k <- Union")
+    let refused = [
+        ("$both ORDER BY x", "after UNION, INTERSECT or EXCEPT, ORDER BY can only use the name or position"),
+        ("$both ORDER BY v + 1", "after UNION, INTERSECT or EXCEPT, ORDER BY can only use the name or position"),
+        ("$both ORDER BY 1 + 1", "after UNION, INTERSECT or EXCEPT, ORDER BY can only use the name or position"),
+        ("$both ORDER BY 3", "2 columns"),
+        ("$both ORDER BY a.id", "after UNION, INTERSECT or EXCEPT, ORDER BY can only use the name or position"),
+        ("SELECT id, x AS id FROM a EXCEPT SELECT 1, 2 ORDER BY id", "is ambiguous"),
+        ("SELECT 1 AS k, 1 AS k UNION SELECT 1, 2 ORDER BY k", "is ambiguous"),
+    ]
+    for (query, want) in refused {
+        let got = planned(query, sample_catalog()?, { _p => "ok" })
+        if !got.contains(want) { return std.test.fail_msg("$query: $got") }
+    }
+}
+
+test "untyped values take their type from the other side of a set operation" {
+    assert result_columns("SELECT NULL AS n UNION SELECT 1")? == "n integer"
+    assert result_columns("SELECT 1 AS n INTERSECT SELECT '2'")? == "n integer not null"
+    assert result_columns("(SELECT NULL AS n LIMIT 1) EXCEPT SELECT DATE '2024-01-01'")? == "n date"
+    assert result_columns("SELECT NULL AS n UNION SELECT 'a'")? == "n text"
+    for query in ["SELECT NULL UNION SELECT NULL UNION SELECT 1", "SELECT DISTINCT NULL UNION SELECT 1", "SELECT NULL GROUP BY 1 UNION SELECT 1", "(SELECT NULL AS a ORDER BY a) UNION SELECT 1"] {
+        assert planned(query, sample_catalog()?, { _p => "ok" }).contains("no common type")
+    }
+}
+
+test "an error in a later SELECT points at that SELECT" {
+    let source = "SELECT count(*) FROM a HAVING true UNION SELECT 1 FROM a HAVING x > 1"
+    let _ = plan_query(source, sample_catalog()?) catch {
+        BindError { span, .. } => {
+            assert source[span.start..span.end] == "x"
+            return
+        },
+        _ => ?,
+    }
+    assert false
 }
 
 test "branches of a set operation type-check against the first" {
@@ -199,7 +270,7 @@ test "names in a subquery in FROM" {
 }
 
 test "subqueries nest as deep as the parser allows" {
-    let n = MAX_SUBQUERY_NESTING
+    let n = MAX_QUERY_NESTING
     let source = "SELECT * FROM ${std.text.repeat("(SELECT * FROM ", n)}a${std.text.repeat(") AS t", n)}"
     assert result_columns(source)? == "id integer not null, x integer not null"
 }

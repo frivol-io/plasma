@@ -19,8 +19,8 @@ WHERE o.total > 100 AND c.country = 'NL'
 
 Both tables are filtered before the join, so the join has fewer rows to match.
 
-- Filters move through subqueries, joins, sorts and `UNION ALL`. A filter in `HAVING` on a `GROUP BY` column runs
-  before the grouping.
+- Filters move through subqueries, joins, sorts, `UNION ALL`, `INTERSECT` and `EXCEPT`. A filter in `HAVING` on a
+  `GROUP BY` column runs before the grouping.
 - `FROM a, b WHERE a.id = b.id` runs as a join on `a.id = b.id`.
 - A filter does not move past a `LIMIT`, or to the optional side of an outer join. That would change the
   result.

@@ -5,7 +5,8 @@ Status: Plasma parses, checks and plans subqueries but cannot run SQL yet.
 :::
 
 A subquery is a `SELECT` in parentheses inside another statement. It can have every clause that
-[SELECT](select.md) describes, including `UNION`, `ORDER BY` and `LIMIT`. Subqueries can nest 50 levels deep.
+[SELECT](select.md) describes, and [set operations](set-operations.md). Subqueries can nest 50 levels deep; other
+parentheses around a query count too.
 
 ## In FROM
 
@@ -83,7 +84,8 @@ no row needs its value.
 
 ## Not supported yet
 
-- A subquery in the `ON` condition of a `LEFT`, `RIGHT` or `FULL JOIN`, or in `ORDER BY` after `UNION`
+- A subquery in the `ON` condition of a `LEFT`, `RIGHT` or `FULL JOIN`, or in `ORDER BY` after a
+  [set operation](set-operations.md#order-by-and-limit)
 - `LIMIT` and `OFFSET` in a subquery that uses columns of the outer query, and `FULL JOIN` of the rows that depend on
   them
 - An aggregate in a subquery that only uses columns of the outer query, such as `(SELECT max(o.x) FROM t)`

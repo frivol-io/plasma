@@ -2,8 +2,9 @@ namespace plasma.sql
 
 priv const MAX_NESTING: u64 = 250
 
-// Lowering recurses into subqueries, and each level takes much more of the stack than one of an expression.
-priv const MAX_SUBQUERY_NESTING: u64 = 50
+// Lowering recurses into queries in parentheses, and each level takes much more of the stack than one of an
+// expression.
+priv const MAX_QUERY_NESTING: u64 = 50
 
 priv const MAX_SHOWN_BYTES: u64 = 40
 
@@ -13,6 +14,7 @@ priv struct Parser {
     at: u64,
     depth: u64,
     query_depth: u64,
+    closing: Vec<u64>,
     exprs: Vec<Expr>,
     tables: Vec<TableRef>,
     queries: Vec<Query>,
@@ -31,7 +33,8 @@ pub fn parse(source: str) -> Ast fails { SyntaxError } {
 
 pub fn parse_statement(source: str) -> Statement fails { SyntaxError } {
     let tokens = tokenize(source)?
-    let p = Parser { source, tokens: move tokens, at: 0, depth: 0, query_depth: 0, exprs: [], tables: [], queries: [] }
+    let closing = closing_parentheses(tokens)
+    let p = Parser { source, tokens: move tokens, at: 0, depth: 0, query_depth: 0, closing, exprs: [], tables: [], queries: [] }
     skip_semicolons(mut p)
     if kind(p) == .End {
         fail SyntaxError { message: "SQL text has no statement; write one, such as SELECT 1", span: here(p) }
@@ -130,7 +133,10 @@ priv fn unsupported(p: Parser, message: str) -> SyntaxError {
 
 priv fn trailing_token(p: Parser) -> SyntaxError {
     match kind(p) {
-        .Keyword(.Union | .Intersect | .Except) => unsupported(p, "UNION, INTERSECT and EXCEPT are not supported yet; run each SELECT separately"),
+        .Keyword(.Union | .Intersect | .Except) => {
+            let found = found_text(p)
+            SyntaxError { message: "$found cannot follow ORDER BY, LIMIT or OFFSET; put them at the end if they are for the whole result, or put this SELECT in parentheses", span: here(p) }
+        }
         .Keyword(.Window) => unsupported(p, "window functions are not supported yet; remove the WINDOW clause"),
         .Keyword(.Into) => unsupported(p, "SELECT INTO is not supported; remove the INTO clause"),
         .Keyword(.For) => unsupported(p, "FOR UPDATE and other locking clauses are not supported; remove the clause"),
@@ -194,51 +200,115 @@ priv fn parse_dotted(mut p: Parser, move first: Name) -> Vec<Name> fails { Synta
 
 priv fn parse_query(mut p: Parser) -> Query fails { SyntaxError } {
     let start = here(p).start
+    let first = parse_set_operand(mut p)?
+    let set_ops: Vec<(SetOp, SetOperand)> = []
+    while kind(p) is .Keyword(.Union | .Intersect | .Except) {
+        let operation = kind(p)
+        advance(mut p)
+        let distinct = !eat_keyword(mut p, .All)
+        if distinct { let _ = eat_keyword(mut p, .Distinct) }
+        let op: SetOp = match operation {
+            .Keyword(.Intersect) => .Intersect { distinct },
+            .Keyword(.Except) => .Except { distinct },
+            _ => .Union { distinct },
+        }
+        set_ops.push((op, parse_set_operand(mut p)?))
+    }
+    if set_ops.is_empty() && first is .Query(_) {
+        return with_clauses(mut p, start, p.queries.pop() catch { std.NotFound { .. } => fail unexpected(p, "a query") })?
+    }
+    let order_by = parse_order_by(mut p)?
+    let (limit, offset) = parse_limit(mut p)?
+    Query { first, set_ops, order_by, limit, offset, span: since(p, start) }
+}
+
+// Reads what follows the parentheses around a whole query.
+priv fn with_clauses(mut p: Parser, start: u64, move query: Query) -> Query fails { SyntaxError } {
+    let at = here(p)
+    let order_by = parse_order_by(mut p)?
+    let (limit, offset) = parse_limit(mut p)?
+    query.span = since(p, start)
+    if order_by.is_empty() && limit.is_none() && offset.is_none() { return query }
+    let limited = query.limit.is_some() || query.offset.is_some()
+    if limited || !(order_by.is_empty() || query.order_by.is_empty()) {
+        let inside = if limited { "LIMIT or OFFSET" } else { "ORDER BY" }
+        fail SyntaxError { message: "the query in parentheses already has $inside, so clauses after it are not clear; write them all inside the parentheses", span: at }
+    }
+    if !order_by.is_empty() { query.order_by = move order_by }
+    query.limit = limit
+    query.offset = offset
+    query
+}
+
+priv fn parse_set_operand(mut p: Parser) -> SetOperand fails { SyntaxError } {
     match kind(p) {
-        .Keyword(.Select) => {}
+        .Keyword(.Select) => return .Select(parse_select(mut p)?),
+        .LeftParen => {},
         .Keyword(.With) => fail unsupported(p, "WITH is not supported yet; write the query without common table expressions"),
         .Keyword(.Values) => fail unsupported(p, "VALUES is not supported yet; use SELECT with a list of expressions"),
         .Keyword(.Table) => fail unsupported(p, "TABLE is not supported yet; use SELECT * FROM the table"),
-        .LeftParen => fail unsupported(p, "a query in parentheses is not supported yet; remove the parentheses"),
         _ => {
             let found = found_text(p)
             fail SyntaxError { message: "expected SELECT, but found $found; only SELECT and EXPLAIN SELECT are supported so far", span: here(p) }
         }
     }
-    let select = parse_select(mut p)?
-    let set_ops: Vec<(SetOp, Select)> = []
-    while kind(p) is .Keyword(.Union) {
-        advance(mut p)
-        let distinct = if eat_keyword(mut p, .All) { false } else { let _ = eat_keyword(mut p, .Distinct); true }
-        let next = parse_select(mut p)?
-        set_ops.push((.Union { distinct }, move next))
-    }
-    let order_by = parse_order_by(mut p)?
-    let (limit, offset) = parse_limit(mut p)?
-    Query { select, set_ops, order_by, limit, offset, span: since(p, start) }
+    let query = parse_nested(mut p)?
+    let plain = query.set_ops.is_empty() && query.order_by.is_empty() && query.limit.is_none() && query.offset.is_none()
+    if plain { return query.first }
+    p.queries.push(move query)
+    .Query(QueryId { index: p.queries.len() - 1 })
 }
 
-priv fn starts_subquery(p: Parser) -> bool {
-    if kind(p) != .LeftParen { return false }
-    match kind_after(p, 1) {
-        .Keyword(.Select | .With | .Table) => true,
-        .Keyword(.Values) => kind_after(p, 2) == .LeftParen,
-        _ => false,
+// Reads a query with the parentheses around it.
+priv fn parse_nested(mut p: Parser) -> Query fails { SyntaxError } {
+    if p.query_depth == MAX_QUERY_NESTING {
+        fail SyntaxError { message: "queries are nested more than $MAX_QUERY_NESTING levels deep; join some of them instead, or remove parentheses that change nothing", span: here(p) }
     }
-}
-
-priv fn parse_subquery(mut p: Parser) -> QueryId fails { SyntaxError } {
-    expect(mut p, .LeftParen, "`(` and a subquery")?
-    if p.query_depth == MAX_SUBQUERY_NESTING {
-        fail SyntaxError { message: "subqueries are nested more than $MAX_SUBQUERY_NESTING levels deep; join some of them instead", span: here(p) }
-    }
+    advance(mut p)
     p.query_depth += 1
     let query = parse_query(mut p)?
     p.query_depth -= 1
     if kind(p) != .RightParen {
-        fail if kind(p) is .Keyword(_) { trailing_token(p) } else { unexpected(p, "an operator, a clause such as WHERE, or `)` at the end of the subquery") }
+        fail if kind(p) is .Keyword(_) { trailing_token(p) } else { unexpected(p, "an operator, a clause such as WHERE, or `)` at the end of the query") }
     }
     advance(mut p)
+    query
+}
+
+// Whether the next parentheses hold a query. For `((SELECT 1) ...` that depends on what follows the inner ones: with
+// `+ 2` this is an expression, and with `UNION` a query.
+priv fn starts_subquery(p: Parser) -> bool {
+    let first = p.at
+    while p.tokens.items[first].kind == .LeftParen { first += 1 }
+    if first == p.at { return false }
+    let query = match p.tokens.items[first].kind {
+        .Keyword(.Select | .With | .Table) => true,
+        .Keyword(.Values) => p.tokens.items[first + 1].kind == .LeftParen,
+        _ => false,
+    }
+    if !query { return false }
+    for open in p.at + 1..first {
+        let after = p.tokens.items[std.num.min(p.closing[open] + 1, p.tokens.len() - 1)].kind
+        if !(after is .RightParen | .End | .Keyword(.Union | .Intersect | .Except | .Order | .Limit | .Offset | .Fetch)) { return false }
+    }
+    true
+}
+
+// For each `(` the position of its `)`, or of the end if it has none.
+priv fn closing_parentheses(tokens: Tokens) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(tokens.len(), tokens.len() - 1)
+    let open: Vec<u64> = []
+    for i in 0..tokens.len() {
+        if tokens.items[i].kind == .LeftParen { open.push(i) }
+        if tokens.items[i].kind != .RightParen { continue }
+        let at = open.pop() catch { std.NotFound { .. } => continue }
+        out[at] = i
+    }
+    out
+}
+
+priv fn parse_subquery(mut p: Parser) -> QueryId fails { SyntaxError } {
+    let query = parse_nested(mut p)?
     p.queries.push(move query)
     QueryId { index: p.queries.len() - 1 }
 }

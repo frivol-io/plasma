@@ -42,13 +42,13 @@ test "subqueries that are refused" {
     assert plan_lines("SELECT x FROM a LEFT JOIN c ON EXISTS (SELECT 1)")?.starts_with("`EXISTS (SELECT 1)`: a subquery in the ON condition of a LEFT, RIGHT or FULL JOIN is not supported yet")
     assert plan_lines("SELECT x FROM a WHERE x = (SELECT * FROM c)")? == "`(SELECT * FROM c)`: a subquery used as a value must return one column, not 2; select only the column that you need"
     assert plan_lines("SELECT x FROM a WHERE x = (SELECT max(a.id) FROM c)")?.starts_with("`max(a.id)`: this max only uses columns of the outer query")
-    assert plan_lines("SELECT x FROM a UNION SELECT z FROM c ORDER BY (SELECT 1)")?.starts_with("`(SELECT 1)`: ORDER BY after UNION cannot use a subquery")
+    assert plan_lines("SELECT x FROM a UNION SELECT z FROM c ORDER BY (SELECT 1)")?.starts_with("`(SELECT 1)`: after UNION, INTERSECT or EXCEPT, ORDER BY can only use the name or position")
     assert plan_lines("SELECT x FROM a WHERE x IN (SELECT y FROM b)")?.starts_with("`x IN (SELECT y FROM b)`: integer and text have no common type")
     assert plan_lines("SELECT x FROM a LIMIT (SELECT 1)")?.starts_with("`(SELECT 1)`: LIMIT must be a number")
 }
 
 test "subqueries in expressions nest as deep as the parser allows" {
-    let n = MAX_SUBQUERY_NESTING
+    let n = MAX_QUERY_NESTING
     for part in ["a.x IN ", "EXISTS ", "a.x > ALL ", "1 = 1 OR a.x = "] {
         let source = "SELECT x FROM a WHERE ${std.text.repeat("$part(SELECT x FROM a AS b WHERE ", n)}x = 1${std.text.repeat(")", n)}"
         assert result_columns(source)? == "x integer not null"
@@ -67,4 +67,48 @@ test "subqueries in expressions parse and survive printing" {
     assert survives("select a between (select 1) and (select 2) and (a < all (select 3)) between b and c")
     assert rejects("select exists (a)", "exists (a)", "EXISTS needs a subquery")
     assert rejects("select a + any (select 1)", "any", "only supported after")
+}
+
+test "what follows the inner parentheses decides whether the outer ones hold a query" {
+    let cases = [
+        ("select ((select 1))", "SELECT (SELECT 1)"),
+        ("select ((select 1) + 2)", "SELECT (SELECT 1) + 2"),
+        ("select (((select 1) + 2) * 3)", "SELECT ((SELECT 1) + 2) * 3"),
+        ("select ((select 1) union select 2) + 3", "SELECT (SELECT 1 UNION SELECT 2) + 3"),
+        ("select ((((select 1) except (select 2)) limit 1) - 1)", "SELECT (SELECT 1 EXCEPT SELECT 2 LIMIT 1) - 1"),
+        ("select a in ((select 1), 2)", "SELECT a IN ((SELECT 1), 2)"),
+        ("select a in (((select 1)))", "SELECT a IN (SELECT 1)"),
+        ("select a not in ((select 1 limit 1) intersect all select 2)", "SELECT a NOT IN ((SELECT 1 LIMIT 1) INTERSECT ALL SELECT 2)"),
+        ("select a < all ((select 1) union select 2), exists (((select 1) offset 1))", "SELECT a < ALL (SELECT 1 UNION SELECT 2), EXISTS (SELECT 1 OFFSET 1)"),
+        ("select ((select ((select 1) union select 2)) except select ((3)))", "SELECT (SELECT (SELECT 1 UNION SELECT 2) EXCEPT SELECT 3)"),
+        ("select * from ((select 1) union all select 2) as t", "SELECT * FROM (SELECT 1 UNION ALL SELECT 2) AS t"),
+        ("select * from ((select 1) as t cross join ((select 2)) as u)", "SELECT * FROM (SELECT 1) AS t CROSS JOIN (SELECT 2) AS u"),
+    ]
+    for (source, want) in cases {
+        std.test.assert_eq(source, printed(source), want)
+        assert survives(source)
+    }
+    assert rejects("select ((select 1) union select 2", "", "`)` at the end of the query")
+    assert rejects("select ((select 1)", "", "`)` at the end of the query")
+    assert rejects("select ((select 1) union 2)", "2", "expected SELECT")
+}
+
+test "parentheses and subqueries share one limit" {
+    let part = "SELECT 1 WHERE 1 IN ((SELECT 1 LIMIT 1) UNION "
+    let half = MAX_QUERY_NESTING / 2
+    let deep = "${std.text.repeat("$part(", half)}SELECT 1${std.text.repeat("))", half)}"
+    assert result_columns(deep)? == "?column? integer not null"
+    assert plan_lines("SELECT 1 WHERE EXISTS ($deep)")?.contains("queries are nested more than 50 levels deep")
+    assert printed("select ${std.text.repeat("(", 100000)}select 1").contains("queries are nested more than 50 levels deep")
+    assert printed("select ${std.text.repeat("(", 100000)}select 1${std.text.repeat(")", 100000)} + 1").contains("levels deep")
+}
+
+test "set operations in subqueries" {
+    assert plan_lines("SELECT x FROM a WHERE EXISTS (SELECT id FROM b EXCEPT SELECT z FROM c WHERE c.id = a.id)")? == "Project a.x <- Apply semi with a.id <- Scan a (id, x) <- Except <- Project b.id <- Scan b (id, y) <- Project c.z <- Filter c.id = a.id <- Scan c (id, z)"
+    assert plan_lines("SELECT k FROM (SELECT id FROM b INTERSECT ALL SELECT x FROM a) AS t (k)")? == "Project t.k <- Project id AS t.k <- Intersect all <- Project b.id <- Scan b (id, y) <- Project a.x <- Scan a (id, x)"
+    assert plan_lines("SELECT x FROM a WHERE x > 1 UNION ALL SELECT (SELECT max(z) FROM c WHERE c.id = b.id) FROM b")? == "Union <- Project a.x <- Filter a.x > 1 <- Scan a (id, x) <- Project max <- Apply single with b.id <- Scan b (id, y) <- Project max <- Aggregate max(c.z) AS max <- Filter c.id = b.id <- Scan c (id, z)"
+    assert result_columns("SELECT ((SELECT x AS k FROM a LIMIT 1) UNION SELECT 1), (SELECT NULL EXCEPT SELECT 1), EXISTS (SELECT 1 INTERSECT SELECT 2) FROM b")? == "k integer, ?column? integer, exists boolean"
+    assert plan_lines("SELECT x FROM a WHERE x = (SELECT 1, 2 UNION SELECT 3, 4)")?.contains("must return one column, not 2")
+    assert plan_lines("SELECT x FROM a WHERE x IN (SELECT 1 UNION SELECT 2, 3)")?.contains("columns")
+    assert plan_lines("SELECT x FROM a WHERE x IN (SELECT 1 UNION SELECT 2 ORDER BY a.x)")?.contains("ORDER BY can only use the name or position")
 }

@@ -79,8 +79,8 @@ Every constructor goes through `Plan.from_parts`, which works out the schema and
 - aggregate calls outside `Aggregate`, and anything but an aggregate call as an aggregate
 - inputs or rows with different numbers of columns, or without a common type
 
-`Union`, `Intersect`, `Except` and `Values` cast to the common type, so the executor always sees equal types. References take
-their nullability from the input.
+`Union`, `Intersect`, `Except` and `Values` cast to the common type, so the executor always sees equal types.
+References take their nullability from the input.
 
 A column can have the type `unknown`, as in `SELECT NULL`. `Union`, `Intersect` and `Except` give it a type from
 the other inputs.
