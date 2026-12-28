@@ -1,0 +1,1 @@
+EXPLAIN SELECT x, sum(id) OVER w, rank() OVER w, lag(name) OVER (ORDER BY id), sum(sum_id) OVER (PARTITION BY x ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM (SELECT x, id, name, id * 2 AS sum_id, count(*) OVER () AS unused FROM t) AS t WHERE id > 0 WINDOW w AS (PARTITION BY x ORDER BY id) ORDER BY x LIMIT 5;

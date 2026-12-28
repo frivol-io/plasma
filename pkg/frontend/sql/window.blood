@@ -1,0 +1,242 @@
+namespace plasma.sql
+
+/// What follows `OVER`.
+@derive(Eq, Show)
+pub enum OverClause {
+    /// `OVER w`: the window that the `WINDOW` clause calls `w`.
+    Named(Name),
+    /// `OVER (...)`
+    Inline(WindowSpec),
+}
+
+@derive(Eq, Show)
+pub struct WindowSpec {
+    /// The named window that this one adds to, as in `OVER (w ORDER BY a)`.
+    pub base: Option<Name>,
+    pub partition_by: Vec<ExprId>,
+    pub order_by: Vec<OrderItem>,
+    pub frame: Option<FrameClause>,
+    pub span: Span,
+}
+
+@derive(Eq, Show)
+pub struct NamedWindow {
+    pub name: Name,
+    pub spec: WindowSpec,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameClause {
+    pub units: FrameUnits,
+    pub start: FrameBound,
+    /// Without one the frame ends at the current row.
+    pub end: Option<FrameBound>,
+    pub exclude: Option<FrameExclusion>,
+    pub span: Span,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameUnits {
+    Rows,
+    Range,
+    Groups,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(ExprId),
+    CurrentRow,
+    Following(ExprId),
+    UnboundedFollowing,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameExclusion {
+    CurrentRow,
+    Group,
+    Ties,
+    NoOthers,
+}
+
+// Reads what follows a call: `OVER` and a window.
+priv fn parse_over(mut p: Parser, start: u64, call: ExprId) -> ExprId fails { SyntaxError } {
+    if kind(p) is .Keyword(.Ignore | .Respect) {
+        fail unsupported(p, "IGNORE NULLS and RESPECT NULLS are not supported yet; remove them, which keeps nulls")
+    }
+    if !eat_keyword(mut p, .Over) { return call }
+    let window: OverClause = if kind(p) == .LeftParen {
+        .Inline(parse_window(mut p)?)
+    } else if takes_name(kind(p)) {
+        .Named(take_name(mut p))
+    } else {
+        fail unexpected(p, "`(` or the name of a window after OVER")
+    }
+    push_expr(mut p, start, .Over { call, window })
+}
+
+priv fn parse_window(mut p: Parser) -> WindowSpec fails { SyntaxError } {
+    let start = here(p).start
+    expect(mut p, .LeftParen, "`(` at the start of the window")?
+    let base: Option<Name> = .None
+    if takes_name(kind(p)) && !(kind(p) is .Keyword(.Partition | .Rows | .Range | .Groups)) { base = .Some(take_name(mut p)) }
+    let partition_by: Vec<ExprId> = []
+    if eat_keyword(mut p, .Partition) {
+        expect(mut p, .Keyword(.By), "BY after PARTITION")?
+        partition_by.push(parse_expr(mut p, 0, .Anywhere)?)
+        while eat(mut p, .Comma) { partition_by.push(parse_expr(mut p, 0, .Anywhere)?) }
+    }
+    let order_by = parse_order_by(mut p)?
+    let frame = parse_frame(mut p)?
+    expect(mut p, .RightParen, "PARTITION BY, ORDER BY, a frame such as ROWS BETWEEN, or `)` at the end of the window")?
+    WindowSpec { base, partition_by, order_by, frame, span: since(p, start) }
+}
+
+priv fn parse_frame(mut p: Parser) -> Option<FrameClause> fails { SyntaxError } {
+    let start = here(p).start
+    let units: FrameUnits = match kind(p) {
+        .Keyword(.Rows) => .Rows,
+        .Keyword(.Range) => .Range,
+        .Keyword(.Groups) => .Groups,
+        _ => return .None,
+    }
+    advance(mut p)
+    let between = eat_keyword(mut p, .Between)
+    let first = parse_bound(mut p)?
+    let end: Option<FrameBound> = .None
+    if between {
+        expect(mut p, .Keyword(.And), "AND and the end of the frame")?
+        end = .Some(parse_bound(mut p)?)
+    }
+    let exclude: Option<FrameExclusion> = .None
+    if eat_keyword(mut p, .Exclude) {
+        exclude = .Some(if eat_keyword(mut p, .Current) {
+            expect(mut p, .Keyword(.Row), "ROW after EXCLUDE CURRENT")?
+            FrameExclusion.CurrentRow
+        } else if eat_keyword(mut p, .Group) {
+            FrameExclusion.Group
+        } else if eat_keyword(mut p, .Ties) {
+            FrameExclusion.Ties
+        } else if eat_keyword(mut p, .No) {
+            expect(mut p, .Keyword(.Others), "OTHERS after EXCLUDE NO")?
+            FrameExclusion.NoOthers
+        } else {
+            fail unexpected(p, "CURRENT ROW, GROUP, TIES or NO OTHERS after EXCLUDE")
+        })
+    }
+    .Some(FrameClause { units, start: first, end, exclude, span: since(p, start) })
+}
+
+priv fn parse_bound(mut p: Parser) -> FrameBound fails { SyntaxError } {
+    if kind(p) == .Keyword(.Unbounded) && kind_after(p, 1) is .Keyword(.Preceding | .Following) {
+        advance(mut p)
+        let before = eat_keyword(mut p, .Preceding)
+        if !before { advance(mut p) }
+        return if before { .UnboundedPreceding } else { .UnboundedFollowing }
+    }
+    if kind(p) == .Keyword(.Current) && kind_after(p, 1) == .Keyword(.Row) {
+        advance(mut p)
+        advance(mut p)
+        return .CurrentRow
+    }
+    let offset = parse_expr(mut p, 0, .Anywhere)?
+    if eat_keyword(mut p, .Preceding) { return .Preceding(offset) }
+    expect(mut p, .Keyword(.Following), "PRECEDING or FOLLOWING after the offset of a window frame")?
+    .Following(offset)
+}
+
+priv fn parse_windows(mut p: Parser) -> Vec<NamedWindow> fails { SyntaxError } {
+    let out: Vec<NamedWindow> = []
+    if !eat_keyword(mut p, .Window) { return out }
+    while true {
+        let name = expect_name(mut p, "the name of a window")?
+        expect(mut p, .Keyword(.As), "AS and a window in parentheses")?
+        out.push(NamedWindow { name, spec: parse_window(mut p)? })
+        if !eat(mut p, .Comma) { break }
+    }
+    out
+}
+
+priv fn expand_over(mut w: Printer, call: ExprId, window: OverClause) {
+    w.steps.push(.Expr(call))
+    text(mut w, " OVER ")
+    match window {
+        .Named(name) => {
+            let shown = ""
+            push_name(mut shown, name.text)
+            text(mut w, shown)
+        },
+        .Inline(spec) => expand_window(mut w, spec),
+    }
+}
+
+priv fn expand_windows(mut w: Printer, windows: [NamedWindow]) {
+    for i in 0..windows.len() {
+        let shown = if i == 0 { " WINDOW " } else { ", " }
+        push_name(mut shown, windows[i].name.text)
+        text(mut w, "$shown AS ")
+        expand_window(mut w, windows[i].spec)
+    }
+}
+
+priv fn expand_window(mut w: Printer, spec: WindowSpec) {
+    text(mut w, "(")
+    let gap = ""
+    if spec.base is .Some(name) {
+        let shown = ""
+        // These words would start the next part of the window.
+        if name.text is "partition" | "rows" | "range" | "groups" { shown = "\"${name.text}\"" } else { push_name(mut shown, name.text) }
+        text(mut w, shown)
+        gap = " "
+    }
+    if !spec.partition_by.is_empty() {
+        text(mut w, "${gap}PARTITION BY ")
+        expand_list(mut w, spec.partition_by)
+        gap = " "
+    }
+    if !spec.order_by.is_empty() {
+        expand_order_by(mut w, "${gap}ORDER BY ", spec.order_by)
+        gap = " "
+    }
+    if spec.frame is .Some(frame) {
+        text(mut w, gap)
+        text(mut w, match frame.units {
+            .Rows => "ROWS ",
+            .Range => "RANGE ",
+            .Groups => "GROUPS ",
+        })
+        if frame.end is .Some(end) {
+            text(mut w, "BETWEEN ")
+            expand_bound(mut w, frame.start)
+            text(mut w, " AND ")
+            expand_bound(mut w, end)
+        } else {
+            expand_bound(mut w, frame.start)
+        }
+        if frame.exclude is .Some(rows) {
+            text(mut w, match rows {
+                .CurrentRow => " EXCLUDE CURRENT ROW",
+                .Group => " EXCLUDE GROUP",
+                .Ties => " EXCLUDE TIES",
+                .NoOthers => " EXCLUDE NO OTHERS",
+            })
+        }
+    }
+    text(mut w, ")")
+}
+
+priv fn expand_bound(mut w: Printer, bound: FrameBound) {
+    match bound {
+        .UnboundedPreceding => text(mut w, "UNBOUNDED PRECEDING"),
+        .UnboundedFollowing => text(mut w, "UNBOUNDED FOLLOWING"),
+        .CurrentRow => text(mut w, "CURRENT ROW"),
+        .Preceding(offset) => {
+            operand(mut w, offset, true)
+            text(mut w, " PRECEDING")
+        },
+        .Following(offset) => {
+            operand(mut w, offset, true)
+            text(mut w, " FOLLOWING")
+        },
+    }
+}

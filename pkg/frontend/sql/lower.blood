@@ -165,7 +165,7 @@ priv fn grouping_sets_query(ast: Ast, select: Select, order_by: [OrderItem], lim
     for set in sets {
         // Every group expression of every set is a candidate NULL; `collect` checks the branch's own
         // set first, so only the expressions of the other sets become NULL.
-        let branch = Select { distinct: select.distinct, items: select.items.clone(), from: select.from.clone(), filter: select.filter, group_by: [GroupItem.Expr(e) for e in set], having: select.having, span: select.span }
+        let branch = Select { distinct: select.distinct, items: select.items.clone(), from: select.from.clone(), filter: select.filter, group_by: [GroupItem.Expr(e) for e in set], having: select.having, windows: select.windows.clone(), span: select.span }
         branches.push(select_plain(ast, branch, [], .None, .None, true, union.view_of(), true, outer, mut state)?)
     }
     let plan = if branches.len() == 1 { branches[0].clone() } else { with_type_span(try plasma.plan.Plan.union(move branches), select.span)? }
@@ -174,6 +174,10 @@ priv fn grouping_sets_query(ast: Ast, select: Select, order_by: [OrderItem], lim
     let plan = if !keys.is_empty() { with_type_span(try plasma.plan.Plan.sort(move plan, move keys), select.span)? } else { plan }
     if count.is_some() || skip > 0 { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, skip), select.span)? }
     plan
+}
+
+priv fn windows_over_sets(span: Span) -> BindError {
+    BindError { message: "window functions in a query with GROUPING SETS, ROLLUP or CUBE are not supported yet; group in a subquery in FROM and use the window function on its result", span }
 }
 
 priv fn contains_expr(exprs: [ExprId], e: ExprId) -> bool {
@@ -195,6 +199,7 @@ priv fn has_grouping_set(items: [GroupItem]) -> bool {
 // become NULL where they are used.
 priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, in_set: bool, null_groups: [ExprId], grouping_sets: bool, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
     let (items, distinct, span) = (select.items.view_of(), select.distinct, select.span)
+    let around = std.mem.replace(mut state.windows, named_windows(select.windows)?)
     let Source { scope, plan } = from_clause(ast, select.from, span, outer, mut state)?
     if select.filter is .Some(e) {
         let condition = bind_labelled(ast, items, e, scope, .Where, true, outer, mut state)?
@@ -230,6 +235,8 @@ priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Opt
         keys.push(sort_key(outputs, at, item))
     }
     let (count, skip) = limits(ast, limit, offset)?
+    check_windows(ast, scope, outer, mut state)?
+    state.windows = move around
 
     let outs = outputs.items.clone()
     let found = std.mem.take(mut state.found)
@@ -257,7 +264,17 @@ priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Opt
     }
     let grouped = !groups.is_empty() || having.is_some() || !nulls.is_empty() || grouping_sets
     for item in outs { grouped = grouped || has_aggregate(item.expr) }
+    if grouping_sets {
+        // Each set has a query of its own, but a window has to see the rows of all sets.
+        for item in outs {
+            if plasma.plan.has_window(item.expr) { fail windows_over_sets(item.span) }
+        }
+        for r in requests {
+            if uses_window(r, std.Set.new()) { fail windows_over_sets(r.span) }
+        }
+    }
     if grouped { plan = with_groups(ast, select, scope, move plan, move groups, nulls.view_of(), move having, mut outs, mut requests, mut state)? }
+    plan = with_windows(move plan, span, mut outs, mut requests, mut state)?
     if !requests.is_empty() {
         let placed = Known { values: std.BTreeMap.new() }
         plan = with_requests(move plan, move requests, mut placed, mut state)?
@@ -367,6 +384,9 @@ priv fn group_expr(ast: Ast, items: [SelectItem], id: ExprId, scope: plasma.plan
     if has_aggregate(output.expr) {
         fail BindError { message: "aggregate functions are not allowed in GROUP BY, and this stands for one in the select list; ${aggregate_hint(.GroupBy)}", span: e.span }
     }
+    if plasma.plan.has_window(output.expr) {
+        fail BindError { message: "window functions are not allowed in GROUP BY, and this stands for one in the select list; compute it in a subquery in FROM and group by the result", span: e.span }
+    }
     .Some(output.expr.clone())
 }
 
@@ -456,6 +476,7 @@ priv fn has_aggregate(e: plasma.plan.BoundExpr) -> bool {
 // HAVING.
 priv fn with_groups(ast: Ast, select: Select, scope: plasma.plan.Scope, move input: plasma.plan.Plan, move groups: Vec<plasma.plan.BoundExpr>, nulls: [plasma.plan.BoundExpr], move having: Option<plasma.plan.BoundExpr>, mut items: Vec<Output>, mut requests: Vec<Request>, mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
     let span = select.span
+    let windows = named_windows(select.windows)?
     let below = move input
     if !requests.is_empty() {
         let inside = groups.clone()
@@ -485,7 +506,7 @@ priv fn with_groups(ast: Ast, select: Select, scope: plasma.plan.Scope, move inp
     let parts: Vec<plasma.plan.GroupedExpr> = []
     for item in items {
         parts.push(grouping.collect(item.expr.clone()) catch {
-            plasma.plan.UngroupedColumn { column, occurrence } => fail ungrouped(ast, scope, item.written, item.span, column, occurrence, no_groups),
+            plasma.plan.UngroupedColumn { column, occurrence } => fail ungrouped(ast, scope, windows, item.written, item.span, column, occurrence, no_groups),
         })
     }
     let kept: Option<plasma.plan.GroupedExpr> = .None
@@ -494,7 +515,7 @@ priv fn with_groups(ast: Ast, select: Select, scope: plasma.plan.Scope, move inp
         let id = select.having
         let where_written = if id is .Some(e) { ast.expr(e).span } else { span }
         kept = .Some(grouping.collect(move condition) catch {
-            plasma.plan.UngroupedColumn { column, occurrence } => fail ungrouped(ast, scope, id, where_written, column, occurrence, no_groups),
+            plasma.plan.UngroupedColumn { column, occurrence } => fail ungrouped(ast, scope, windows, id, where_written, column, occurrence, no_groups),
         })
     }
     let early = collected(move first, mut grouping)?
@@ -573,7 +594,7 @@ priv fn above_groups(move parts: Vec<Collected>, grouping: plasma.plan.Grouping,
 }
 
 // Finds the text of the reference: the one after `occurrence` others to the same input column.
-priv fn ungrouped(ast: Ast, scope: plasma.plan.Scope, written: Option<ExprId>, span: Span, column: plasma.plan.BoundColumn, occurrence: u64, no_groups: bool) -> BindError {
+priv fn ungrouped(ast: Ast, scope: plasma.plan.Scope, windows: [NamedWindow], written: Option<ExprId>, span: Span, column: plasma.plan.BoundColumn, occurrence: u64, no_groups: bool) -> BindError {
     let name = column.name.to_sql()
     let hint = if no_groups {
         "with an aggregate or HAVING but no GROUP BY the query returns one row; add GROUP BY $name, or use an aggregate such as max($name)"
@@ -596,7 +617,7 @@ priv fn ungrouped(ast: Ast, scope: plasma.plan.Scope, written: Option<ExprId>, s
             continue
         }
         let operands: Vec<ExprId> = []
-        push_operands(e.kind, mut operands)
+        operands_of(ast, e.kind, windows, mut operands) catch { BindError { .. } => break }
         operands.reverse()
         pending.append_move(move operands)
     }
@@ -661,6 +682,7 @@ priv fn output_name(ast: Ast, id: ExprId, alias: Option<Name>, expr: plasma.plan
     while true {
         let inside: ExprId = match e.kind {
             .Column(names) => return plasma.plan.ColumnName.new(names[names.len() - 1].text),
+            .Over { call, .. } => call,
             .Call { name, .. } => {
                 let called = name[name.len() - 1].text
                 return plasma.plan.ColumnName.new(if called == "trim" { "btrim" } else { called.clone() })

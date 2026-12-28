@@ -91,7 +91,8 @@ no row needs its value.
 - An aggregate in a subquery that only uses columns of the outer query, such as `(SELECT max(o.x) FROM t)`
 - `ANY` and `ALL` with an array, or after `LIKE`; comparing several columns at once, as in `(a, b) IN (...)`
 - Some subqueries need the rows of the outer query twice. They give an error if its tables come from a subquery with
-  `LIMIT`, or with a sum or average of `real` or `double precision`
+  `LIMIT`, with a sum or average of `real` or `double precision`, or with a window function such as `row_number` whose
+  result depends on the order of ties
 
 ## Differences from PostgreSQL
 

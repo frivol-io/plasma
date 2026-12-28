@@ -52,7 +52,7 @@ priv fn bind_expr(ast: Ast, id: ExprId, scope: plasma.plan.Scope, clause: Clause
     while !pending.is_empty() {
         let next = pending.pop() catch { NotFound => break }
         order.push(next)
-        push_operands(ast.expr(next).kind, mut pending)
+        operands_of(ast, ast.expr(next).kind, state.windows, mut pending)?
     }
     order.reverse()
     let done: Vec<plasma.plan.BoundExpr> = []
@@ -60,7 +60,7 @@ priv fn bind_expr(ast: Ast, id: ExprId, scope: plasma.plan.Scope, clause: Clause
     for next in order {
         let e = ast.expr(next)
         operands.clear()
-        push_operands(e.kind, mut operands)
+        operands_of(ast, e.kind, state.windows, mut operands)?
         let args = Vec.with_capacity<plasma.plan.BoundExpr>(operands.len())
         for _ in operands { args.push(done.pop() catch { NotFound => break }) }
         args.reverse()
@@ -80,7 +80,7 @@ pub fn bind_wildcard(qualifier: [Name], scope: plasma.plan.Scope, span: Span) ->
 // The operands of a node in the order that `plasma.plan.Op` lists its arguments.
 priv fn push_operands(kind: ExprKind, mut out: Vec<ExprId>) {
     match kind {
-        .Null | .Boolean(_) | .Integer { .. } | .Decimal(_) | .String(_) | .BitString { .. } | .TypedLiteral { .. } | .Parameter(_) | .Column(_) | .Subquery(_) | .Exists(_) => {},
+        .Null | .Boolean(_) | .Integer { .. } | .Decimal(_) | .String(_) | .BitString { .. } | .TypedLiteral { .. } | .Parameter(_) | .Column(_) | .Subquery(_) | .Exists(_) | .Over { .. } => {},
         .Unary { operand, .. } | .Is { operand, .. } | .Cast { operand, .. } | .InSubquery { operand, .. } | .Quantified { operand, .. } => out.push(operand),
         .Binary { left, right, .. } | .IsDistinctFrom { left, right, .. } => {
             out.push(left)
@@ -121,6 +121,7 @@ priv fn bind_node(ast: Ast, e: Expr, move args: Vec<plasma.plan.BoundExpr>, scop
     match e.kind {
         .Column(name) => bind_column(ast, name, scope, clause, outer, mut state)?,
         .Subquery(_) | .Exists(_) | .InSubquery { .. } | .Quantified { .. } => bind_subquery(ast, e, move args, scope, outer, mut state)?,
+        .Over { call, window } => bind_over(ast, call, window, move args, scope, clause, state, e.span)?,
         .Call { name, args: written, filter } => bind_call(name, written, filter.is_some(), move args, scope, clause, state, e.span)?,
         .Is { value, negated, .. } if value != .Null => with_type_span(try truth_test(move args, value, negated), e.span)?,
         .TypedLiteral { ty, text } => typed_literal(ty, text, e.span)?,
@@ -172,7 +173,7 @@ priv fn plan_op(e: Expr) -> plasma.plan.Op<plasma.plan.ColumnName, str> fails { 
         .Cast { ty, .. } => .Cast { target: bind_type(ty)?, or_null: false },
         .BitString { .. } => fail unsupported_at("bit strings are not supported yet; use an integer such as 0b101, or a bytea", e.span),
         .Parameter(n) => fail unsupported_at("parameter $$$n has no value, because parameters are not supported yet; write the value in the query", e.span),
-        .TypedLiteral { .. } | .Column(_) | .Call { .. } | .Subquery(_) | .Exists(_) | .InSubquery { .. } | .Quantified { .. } => fail unsupported_at("this expression is not supported here; simplify it", e.span),
+        .TypedLiteral { .. } | .Column(_) | .Call { .. } | .Over { .. } | .Subquery(_) | .Exists(_) | .InSubquery { .. } | .Quantified { .. } => fail unsupported_at("this expression is not supported here; simplify it", e.span),
     }
 }
 
@@ -240,9 +241,7 @@ priv fn names_table(ast: Ast, qualifier: [str]) -> bool {
 }
 
 priv fn bind_call(name: [Name], written: CallArgs, has_filter: bool, move args: Vec<plasma.plan.BoundExpr>, scope: plasma.plan.Scope, clause: Clause, state: Lowering, span: Span) -> plasma.plan.BoundExpr fails { BindError } {
-    if name.len() > 1 {
-        fail BindError { message: "functions have no schema; write ${plasma.plan.ColumnName.new(name[name.len() - 1].text).to_sql()}(...)", span: whole(name) }
-    }
+    if name.len() > 1 { fail no_schema(name) }
     let function = name[0].text.clone()
     // GROUPING(...) is not a function that runs: lowering replaces it with the bitmask of the grouping
     // columns that the current set does not have. Bind it as an aggregate so the clause checks apply.
@@ -266,15 +265,21 @@ priv fn bind_call(name: [Name], written: CallArgs, has_filter: bool, move args: 
         fail BindError { message: "this $function only uses columns of the outer query, so in SQL it belongs to that query, which is not supported yet; compute it in the outer query, for example in a subquery in FROM", span }
     }
     let distinct = written is .List { distinct: true, .. }
-    if written is .List { exprs, .. } && exprs.is_empty() && kind == .Aggregate {
-        fail BindError { message: "$function needs an argument; ${if function == "count" { "write count(*) to count rows" } else { "name a column" }}", span }
-    }
+    if written is .List { exprs, .. } && exprs.is_empty() && kind == .Aggregate { fail no_argument(function, span) }
     let plain = written is .List { .. } && !distinct && !has_filter
     let op: plasma.plan.Op<plasma.plan.ColumnName, str> = if plain { .Function(function) } else { .Aggregate { function, distinct, has_filter } }
     plasma.plan.bind_op(move op, move args, scope) catch {
         plasma.types.TypeError { message } => fail BindError { message, span },
         plasma.plan.NameError { message, .. } => fail BindError { message, span },
     }
+}
+
+priv fn no_schema(name: [Name]) -> BindError {
+    BindError { message: "functions have no schema; write ${plasma.plan.ColumnName.new(name[name.len() - 1].text).to_sql()}(...)", span: whole(name) }
+}
+
+priv fn no_argument(function: str, span: Span) -> BindError {
+    BindError { message: "$function needs an argument; ${if function == "count" { "write count(*) to count rows" } else { "name a column" }}", span }
 }
 
 priv fn reads_only_outer(args: [plasma.plan.BoundExpr], state: Lowering) -> bool {
