@@ -1,0 +1,170 @@
+namespace plasma.kernels
+
+/// Each word with its first letter in upper case and the others in lower case.
+pub fn initcap(a: plasma.columnar.Array) -> plasma.columnar.Array fails { StringError } {
+    check_text(a)?
+    let out = TextOut.with_capacity(a.len())
+    each_text(a) { _, row =>
+        if row is .Some(text) {
+            push_initcap(mut out.data, text)
+            out.end()
+        } else {
+            out.push_null()
+        }
+    }
+    out.finish(a.data_type())?
+}
+
+// A word is a run of letters and digits.
+priv fn push_initcap(mut out: Vec<u8>, s: [u8]) {
+    let inside = false
+    let at: u64 = 0
+    while at < s.len() {
+        if s[at] < 128 {
+            let b = s[at]
+            let letter = (b | 32) >= 97 && (b | 32) <= 122
+            out.push(if !letter { b } else if inside { b | 32 } else { b & 0xdf })
+            inside = letter || is_digit(b)
+            at += 1
+            continue
+        }
+        let c = std.text.Char(code_point(s, at))
+        at += std.text.scalar_len(s[at])
+        let changed = if inside { std.text.lower_char(c) } else { std.text.upper_char(c) }
+        let _ = out.push_scalar(changed)
+        inside = std.text.is_alphanumeric(changed)
+    }
+}
+
+/// The number of bytes in each string.
+pub fn octet_length(a: plasma.columnar.Array) -> plasma.columnar.PrimitiveArray<i32> fails { StringError } {
+    check_text(a)?
+    let out = Vec.with_capacity<i32>(a.len())
+    let validity = plasma.columnar.BitmapBuilder.with_capacity(a.len())
+    let nulls = false
+    each_text(a) { _, row =>
+        validity.push(row.is_some())
+        nulls = nulls || row is .None
+        out.push(if row is .Some(text) { to_integer(text.len())? } else { 0 })
+    }?
+    counts(move out, move validity, nulls)?
+}
+
+priv const KEEP_CHAR: u32 = 0xffffffff
+
+priv const DROP_CHAR: u32 = 0xfffffffe
+
+// What `translate` puts in the place of each character.
+priv struct CharMap {
+    ascii: [u32; 128] = [0xffffffff; 128],
+    others: Vec<(u32, u32)> = [],
+}
+
+priv fn CharMap.set(mut m: CharMap, from: [u8], to: [u8]) {
+    m.ascii = [KEEP_CHAR; 128]
+    m.others.clear()
+    let (at, target): (u64, u64) = (0, 0)
+    while at < from.len() {
+        let c = code_point(from, at)
+        at += std.text.scalar_len(from[at])
+        let new = DROP_CHAR
+        if target < to.len() {
+            new = code_point(to, target)
+            target += std.text.scalar_len(to[target])
+        }
+        // The first of two equal characters counts.
+        if c >= 128 {
+            m.others.push((c, new))
+        } else if m.ascii[c.to_u64()] == KEEP_CHAR {
+            m.ascii[c.to_u64()] = new
+        }
+    }
+}
+
+priv fn CharMap.target(m: CharMap, c: u32) -> u32 {
+    if c < 128 { return m.ascii[c.to_u64()] }
+    for (from, new) in m.others {
+        if from == c { return new }
+    }
+    KEEP_CHAR
+}
+
+/// Each string with the characters of `from` replaced by those at the same place in `to`, or left out if there is
+/// none.
+pub fn translate(a: plasma.columnar.Array, from: plasma.columnar.Array, to: plasma.columnar.Array) -> plasma.columnar.Array fails { StringError } requires a.len() == from.len() && a.len() == to.len() {
+    check_text(a)?
+    let (froms, tos) = (readable(from)?, readable(to)?)
+    let out = TextOut.with_capacity(a.len())
+    let map = CharMap {}
+    let set: Option<u64> = .None
+    each_text(a) { i, row =>
+        if row is .Some(text) && froms.get(i) is .Some(f) && tos.get(i) is .Some(t) {
+            if !(set is .Some(last) && froms.get(last) == .Some(f) && tos.get(last) == .Some(t)) { map.set(f, t) }
+            set = .Some(i)
+            let at: u64 = 0
+            while at < text.len() {
+                let size = std.text.scalar_len(text[at])
+                let new = map.target(code_point(text, at))
+                if new == KEEP_CHAR { out.data.push_bytes(text[at..at + size]) } else if new != DROP_CHAR { let _ = out.data.push_scalar(new) }
+                at += size
+            }
+            check_room(out.data, 0)?
+            out.end()
+        } else {
+            out.push_null()
+        }
+    }?
+    out.finish(a.data_type())?
+}
+
+// A string column whose rows can be read next to those of another column.
+@derive(Copy)
+priv enum TextColumn {
+    Offsets32(view plasma.columnar.VarBinaryArray<i32>),
+    Offsets64(view plasma.columnar.VarBinaryArray<i64>),
+    Views(view plasma.columnar.ViewArray),
+}
+
+priv fn readable(a: plasma.columnar.Array) -> TextColumn fails { StringError } {
+    check_text(a)?
+    match a {
+        .Offsets32(x) => .Offsets32(x),
+        .Offsets64(x) => .Offsets64(x),
+        .Views(x) => .Views(x),
+        _ => fail not_text(a.data_type()),
+    }
+}
+
+@inline(always)
+priv fn TextColumn.get(c: TextColumn, i: u64) -> Option<[u8]> {
+    match c {
+        .Offsets32(x) => x.get(i),
+        .Offsets64(x) => x.get(i),
+        .Views(x) => x.get(i),
+    }
+}
+
+/// The strings of `columns` that are not null with the separator between them. A null separator gives null.
+pub fn concat_with_separator(separators: plasma.columnar.Array, columns: [plasma.columnar.Array]) -> plasma.columnar.Array fails { StringError } {
+    check_text(separators)?
+    for c in columns {
+        check_text(c)?
+        if c.len() != separators.len() { fail StringError { message: "concat_ws got a column of ${c.len()} rows; the separators have ${separators.len()}" } }
+    }
+    let out = TextOut.with_capacity(separators.len())
+    each_text(separators) { i, row =>
+        if row is .Some(separator) {
+            let first = true
+            for c in columns {
+                let before = out.data.len()
+                if !first { out.data.push_bytes(separator) }
+                if push_row(mut out.data, c, i) { first = false } else { out.data.truncate(before) }
+                check_room(out.data, 0)?
+            }
+            out.end()
+        } else {
+            out.push_null()
+        }
+    }?
+    out.finish(.Utf8View)?
+}
