@@ -1,0 +1,189 @@
+namespace plasma.formats.delta
+
+// The rows 3, 4, 7, 11, 18 and 29.
+priv const INLINE_VECTOR: str = "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L"
+// The same rows in the example of the protocol, which uses an older format than the one it describes.
+priv const OLD_VECTOR: str = "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L"
+
+priv fn little(values: [u64], width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values {
+        for k in 0..width { out.push(((v >> 8 * k) & 255).to_u8()) }
+    }
+    out
+}
+
+priv fn joined(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { for b in p { out.push(b) } }
+    out
+}
+
+priv fn vector_of(buckets: [(u64, Vec<u8>)]) -> Vec<u8> {
+    let out = joined([little([1681511377], 4), little([buckets.len()], 8)])
+    for (key, bitmap) in buckets { out = joined([out, little([key], 4), bitmap.clone()]) }
+    out
+}
+
+// One array part in the form without runs.
+priv fn array_bitmap(key: u64, rows: [u64]) -> Vec<u8> {
+    joined([little([12346, 1], 4), little([key, rows.len() - 1], 2), little([16], 4), little(rows, 2)])
+}
+
+priv fn vector_failure(data: [u8], rows: i64) -> str {
+    if (try parse_vector(data.to_vec(), rows, "v")).err() is .Some(e) { e.message.clone() } else { "no error" }
+}
+
+priv fn deleted_in(d: DeletedRows, from: u64, rows: u64) -> Vec<u64> {
+    let block: u64 = 0
+    let kept = Set.new<u32>()
+    for k in kept_rows(d, from, rows, mut block) { kept.insert(k) }
+    [from + k for k in 0..rows if !kept.contains(k.to_u32())]
+}
+
+test "inline vectors" {
+    let source = VectorSource { storage: "i", place: INLINE_VECTOR, offset: .None, size: 44, rows: 6 }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let d = read_vector(source, "", "f")?
+            assert deleted_in(d, 0, 40) == [3, 4, 7, 11, 18, 29] && d.last == .Some(29)
+            assert deleted_in(d, 4, 8) == [4, 7, 11]
+            source.rows = 5
+            assert (try read_vector(source, "", "f")).err() is .Some(e) && e.message.contains("has 6 rows, but the log says 5")
+            source.size = 45
+            assert (try read_vector(source, "", "f")).err() is .Some(e) && e.message.contains("has 44 bytes, but the log says 45")
+            source.size = 40
+            assert (try read_vector(source, "", "f")).err() is .Some(e) && e.message.contains("has 44 bytes, but the log says 40")
+            source.place = OLD_VECTOR
+            assert (try read_vector(source, "", "f")).err() is .Some(e) && e.kind is .Unsupported
+            source.place = "abc"
+            assert (try read_vector(source, "", "f")).err() is .Some(e) && e.message.contains("not valid Base85")
+        }
+    }
+}
+
+test "names of vector files" {
+    assert vector_path("ab^-aqEH.-t@S}K{vb[*k^") == .Some("ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin")
+    assert vector_path("^-aqEH.-t@S}K{vb[*k^") == .Some("deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin")
+    for bad in ["", "^-aqEH.-t@S}K{vb[*k", "#####^-aqEH.-t@S}K{vb", "\u{2603}^-aqEH.-t@S}K{vb[*k^", "^-aqEH.-t@S}K{vb[*k~"] { assert vector_path(bad) is .None }
+}
+
+test "Base85 text" {
+    assert z85_decoded("HelloWorld") == .Some([0x86, 0x4F, 0xD2, 0x6F, 0xB5, 0x59, 0xF7, 0x5B])
+    assert z85_decoded("") == .Some([])
+    for bad in ["a", "#####", "Hello Worl", "Hell\""] { assert z85_decoded(bad) is .None }
+}
+
+test "every kind of part, in more than one 32-bit range" {
+    // Without runs: an array, then a bitset with every even row.
+    let evens = Vec.filled<u8>(8192, 0x55)
+    let plain = joined([little([12346, 2], 4), little([0, 1, 2, 32767], 2), little([24, 28], 4), little([5, 65535], 2), evens])
+    // With runs and no offsets: a run part, then an array.
+    let runs = joined([little([12347 + 65536], 4), [1u8], little([0, 5, 7, 0], 2), little([2, 10, 3, 20, 1], 2), little([9], 2)])
+    // Four parts have offsets again.
+    let four = joined([little([12347 + 3 * 65536], 4), [2u8], little([0, 0, 1, 65535, 2, 0, 3, 0], 2), little([37, 39, 45, 47], 4), little([1], 2), little([1, 0, 65535], 2), little([2], 2), little([3], 2)])
+    let range: u64 = 1 << 32
+    let d = parse_vector(vector_of([(0, plain), (1, runs), (7, four)]), 2 + 32768 + 7 + 65539, "v")?
+    assert d.last == .Some(7 * range + 3 * 65536 + 3)
+    assert deleted_in(d, 0, 65536) == [5, 65535]
+    assert deleted_in(d, 65535, 65539) == [65535, 131072]
+    assert deleted_in(d, 131071, 6) == [131072, 131074, 131076]
+    assert deleted_in(d, 131072, 65536).len() == 32768
+    assert deleted_in(d, range - 3, 20) == [range + 10, range + 11, range + 12, range + 13]
+    assert deleted_in(d, range + 12, 10) == [range + 12, range + 13, range + 20, range + 21]
+    assert deleted_in(d, range + 7 * 65536, 100) == [range + 7 * 65536 + 9]
+    assert deleted_in(d, 7 * range, 3 * 65536 + 10).len() == 65539
+    assert deleted_in(d, 8 * range, 10).is_empty()
+}
+
+test "parts are skipped once their rows are past" {
+    let many = joined([little([12346, 3], 4), little([0, 0, 1, 0, 2, 0], 2), little([32, 34, 36], 4), little([1, 2, 3], 2)])
+    let d = parse_vector(vector_of([(0, many)]), 3, "v")?
+    let block: u64 = 0
+    let kept: u64 = 0
+    for i in 0..20u64 { kept += kept_rows(d, i * 10000, 10000, mut block).len() }
+    assert kept == 200000 - 3 && block == 2
+}
+
+test "a vector without rows" {
+    let d = parse_vector(vector_of([]), 0, "v")?
+    assert d.last == .None && deleted_in(d, 0, 9).is_empty()
+    assert parse_vector(vector_of([(0, little([12346, 0], 4))]), 0, "v")?.last == .None
+    assert vector_failure(vector_of([]), 1).contains("has 0 rows, but the log says 1")
+}
+
+test "damaged vectors" {
+    let good = vector_of([(0, array_bitmap(0, [1, 2]))])
+    assert vector_failure(good, 2) == "no error"
+    for n in 0..good.len() { assert vector_failure(good[..n], 2).contains("ends too early") }
+    assert vector_failure(joined([good, [0u8]]), 2).contains("1 bytes too many")
+    assert vector_failure(joined([little([1681511378], 4), little([0], 8)]), 0).contains("only reads the format")
+    assert vector_failure(joined([little([1681511377], 4), little([std.u64.MAX], 8)]), 0).contains("ends too early")
+    let one = array_bitmap(0, [1])
+    for keys in [[1u64, 1], [2, 1]] { assert vector_failure(vector_of([(keys[0], one.clone()), (keys[1], one.clone())]), 2).contains("wrong order") }
+    assert vector_failure(vector_of([(1 << 31, one)]), 1).contains("wrong order")
+    let bad: Vec<(Vec<u8>, str)> = [
+        (array_bitmap(0, [2, 1]), "rows in the wrong order"),
+        (array_bitmap(0, [2, 2]), "rows in the wrong order"),
+        (little([12345, 1], 4), "unknown header"),
+        (little([12346 + 65536, 1], 4), "unknown header"),
+        (little([12346, 65537], 4), "65536 is the most"),
+        (joined([little([12346, 1], 4), little([0, 0], 2), little([15], 4), little([1], 2)]), "wrong position"),
+        (joined([little([12346, 2], 4), little([1, 0, 1, 0], 2), little([24, 26], 4), little([1, 1], 2)]), "parts in the wrong order"),
+        (joined([little([12346, 1], 4), little([0, 5000], 2), little([16], 4), Vec.filled<u8>(8192, 0)]), "has a part with 0 rows that says it has 5001"),
+        (joined([little([12347], 4), [1u8], little([0, 3], 2), little([1, 10, 4], 2)]), "has a part with 5 rows that says it has 4"),
+        (joined([little([12347], 4), [1u8], little([0, 0], 2), little([0], 2)]), "has a part with 0 rows that says it has 1"),
+        (joined([little([12347], 4), [1u8], little([0, 1], 2), little([1, 65535, 1], 2)]), "rows in the wrong order"),
+        (joined([little([12347], 4), [1u8], little([0, 5], 2), little([2, 10, 3, 13, 1], 2)]), "rows in the wrong order"),
+    ]
+    for (bitmap, want) in bad {
+        let got = vector_failure(vector_of([(0, bitmap.clone())]), 1)
+        if !got.contains(want) { std.test.assert_eq("error", got, want) }
+    }
+}
+
+priv fn vector_file(data: [u8], size: u64, checksum: u64) -> Vec<u8> {
+    let b = joined([little([size], 4), little([checksum], 4)])
+    joined([[1u8, 0xff, 0xff], [b[3], b[2], b[1], b[0]], data.to_vec(), [b[7], b[6], b[5], b[4]]])
+}
+
+test "vector files" {
+    let data = vector_of([(0, array_bitmap(0, [1, 2]))])
+    let checksum = std.hash.crc32(data).to_u64()
+    let key = "t/ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin"
+    let source = VectorSource { storage: "u", place: "ab^-aqEH.-t@S}K{vb[*k^", offset: .Some(3), size: data.len().to_i64(), rows: 2 }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            assert (try read_vector(source, "t", "f")).err() is .Some(e) && e.kind is .Storage
+            objstore.ObjectStore.put(key, vector_file(data, data.len(), checksum), .Overwrite)?
+            assert deleted_in(read_vector(source, "t", "f")?, 0, 5) == [1, 2]
+            objstore.ObjectStore.put(key, vector_file(data, data.len(), checksum ^ 1), .Overwrite)?
+            assert (try read_vector(source, "t", "f")).err() is .Some(e) && e.message.contains("checksum")
+            objstore.ObjectStore.put(key, vector_file(data, data.len() + 1, checksum), .Overwrite)?
+            assert (try read_vector(source, "t", "f")).err() is .Some(e) && e.message.contains("but the log says ${data.len()}")
+            source.size += 100
+            assert (try read_vector(source, "t", "f")).err() is .Some(e) && e.kind is .Storage
+            objstore.ObjectStore.put(key, [2u8, 0, 0], .Overwrite)?
+            assert (try read_vector(source, "t", "f")).err() is .Some(e) && e.kind is .Unsupported && e.message.contains("format version 2")
+            source.place = "../^-aqEH.-t@S}K{vb[*k^"
+            assert (try read_vector(source, "t", "f")).err() is .Some(e) && e.message.contains("`..` part")
+        }
+    }
+}
+
+test "descriptions of vectors that Plasma refuses" {
+    let good = VectorSource { storage: "u", place: "x", offset: .Some(1), size: 40, rows: 1 }
+    check_vector(good, "f")?
+    let cases: Vec<(str, Option<i64>, i64, i64, str)> = [
+        ("p", .None, 40, 1, "absolute path"), ("x", .None, 40, 1, "unknown storage type `x`"), ("u", .Some(-1), 40, 1, "at offset -1"),
+        ("u", .None, -1, 1, "in -1 bytes"), ("i", .None, 40, -1, "has -1 rows"), ("u", .None, 1 << 28 | 1, 1, "Plasma reads up to 268435456 bytes"),
+    ]
+    for (storage, offset, size, rows, want) in cases {
+        let v = VectorSource { storage: storage.clone(), place: "x", offset, size, rows }
+        assert (try check_vector(v, "f")).err() is .Some(e) && e.message.contains(want)
+    }
+}

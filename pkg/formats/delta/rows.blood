@@ -2,15 +2,20 @@ namespace plasma.formats.delta
 
 priv const MAX_DATA_FILE: u64 = 1 << 32
 
-/// The rows of `files[i]`, with the columns of the table schema. A column that the file does not have is null.
+/// The rows of `files[i]` that are not deleted, with the columns of the table schema. A column that the file does not have is null.
 pub fn Snapshot.read_file(s: Snapshot, i: u64) -> Vec<plasma.columnar.RecordBatch> needs { objstore.ObjectStore } fails { Error } requires i < s.files.len() {
-    let key = in_folder(s.table, s.files[i].path)
+    let f = s.files[i]
+    let deleted: Option<DeletedRows> = if f.deletion_vector is .Some(v) { .Some(read_vector(v, s.table, f.path)?) } else { .None }
+    let key = in_folder(s.table, f.path)
     let data = objstore.ObjectStore.get(key, MAX_DATA_FILE) catch { e => fail storage_error(e) }
-    file_rows(s, s.files[i], data)?
+    file_rows(s, f, data, deleted)?
 }
 
-priv fn file_rows(s: Snapshot, f: DataFile, data: [u8]) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+priv fn file_rows(s: Snapshot, f: DataFile, data: [u8], deleted: Option<DeletedRows>) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
     let metadata = plasma.formats.parquet.read_metadata(data, plasma.formats.parquet.DEFAULT_MAX_MEMORY) catch { e => fail parquet_error(f.path, e) }
+    if deleted is .Some(d) && d.last is .Some(last) && last >= metadata.rows {
+        fail damaged("the deletion vector of `${f.path}` deletes row $last, but the file has ${metadata.rows} rows")
+    }
     let sources = Vec.with_capacity<Source>(s.schema.fields.len())
     let stored: Vec<str> = []
     for field in s.schema.fields {
@@ -27,16 +32,32 @@ priv fn file_rows(s: Snapshot, f: DataFile, data: [u8]) -> Vec<plasma.columnar.R
     }
     let out: Vec<plasma.columnar.RecordBatch> = []
     if stored.is_empty() {
-        if metadata.rows > 0 { out.push(table_batch(s, f, sources, [], metadata.rows)?) }
+        let rows = metadata.rows - f.deleted_rows
+        if rows > 0 { out.push(table_batch(s, f, sources, [], rows)?) }
         return out
     }
     let options = plasma.formats.parquet.ReadOptions { columns: .Some(stored), wide_timestamp_unit: .Some(.Microsecond) }
     let r = plasma.formats.parquet.Reader.new(data, metadata, options) catch { e => fail parquet_error(f.path, e) }
+    let done: u64 = 0
+    let block: u64 = 0
     while (r.next_batch() catch { e => fail parquet_error(f.path, e) }) is .Some(batch) {
         let rows = batch.rows()
-        out.push(table_batch(s, f, sources, batch.into_columns(), rows)?)
+        let part = table_batch(s, f, sources, batch.into_columns(), rows)?
+        if deleted is .Some(d) {
+            let kept = kept_rows(d, done, rows, mut block)
+            if kept.len() < rows { part = taken(part, kept, f.path)? }
+        }
+        done += rows
+        if part.rows() > 0 { out.push(move part) }
     }
     out
+}
+
+priv fn taken(b: plasma.columnar.RecordBatch, rows: [u32], place: str) -> plasma.columnar.RecordBatch fails { Error } {
+    plasma.kernels.take_batch(b, rows) catch {
+        plasma.columnar.InvalidArray { message } => fail damaged("$place: $message"),
+        plasma.columnar.InvalidBatch { message } => fail damaged("$place: $message"),
+    }
 }
 
 @derive(Copy)
