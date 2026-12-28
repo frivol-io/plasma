@@ -1,0 +1,117 @@
+namespace plasma.exec.operators
+
+/// Reads a whole file into record batches with its format reader: `.parquet` goes to the Parquet
+/// reader, anything else is read as CSV with an inferred schema.
+pub fn read_file(path: str) -> Vec<plasma.columnar.RecordBatch> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let batches = if path.ends_with(".parquet") {
+        read_parquet(path)?
+    } else {
+        read_csv(path)?
+    }
+    let batches = batches.clone()
+    // The engine's text and bytea are view arrays; file readers give offset arrays. Convert, so scans
+    // need no cast.
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(batches.len())
+    for b in move batches {
+        out.push(view_strings(move b) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        })
+    }
+    out
+}
+
+priv fn view_strings(move b: plasma.columnar.RecordBatch) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(b.column_count())
+    let columns = Vec.with_capacity<plasma.columnar.Array>(b.column_count())
+    for c in 0..b.column_count() {
+        let a = b.column(c)
+        match a {
+            .Offsets32(x) => {
+                let view = x.to_view()?
+                let dt = view.data_type().to_owned()
+                fields.push(plasma.columnar.Field { name: b.schema().fields[c].name.clone(), data_type: move dt, nullable: b.schema().fields[c].nullable })
+                columns.push(plasma.columnar.Array.Views(view))
+            },
+            .Offsets64(x) => {
+                let view = x.to_view()?
+                let dt = view.data_type().to_owned()
+                fields.push(plasma.columnar.Field { name: b.schema().fields[c].name.clone(), data_type: move dt, nullable: b.schema().fields[c].nullable })
+                columns.push(plasma.columnar.Array.Views(view))
+            },
+            _ => {
+                fields.push(b.schema().fields[c].clone())
+                columns.push(a.to_owned())
+            },
+        }
+    }
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+/// The catalog table of a file: its name, its source and the columns its reader infers.
+pub fn file_table(move name: str, path: str) -> plasma.plan.Table needs { std.sys.Fs } fails { Error, std.sys.IoError, plasma.types.TypeError } {
+    let fields = file_schema(path)?
+    let columns = Vec.with_capacity<plasma.plan.TableColumn>(fields.len())
+    for f in fields {
+        columns.push(plasma.plan.TableColumn { name: f.name.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable })
+    }
+    plasma.plan.Table { name: ["public", name.clone()], source: name, columns }
+}
+
+priv fn file_schema(path: str) -> Vec<plasma.plan.Field> needs { std.sys.Fs } fails { Error, std.sys.IoError, plasma.types.TypeError } {
+    if path.ends_with(".parquet") {
+        let bytes = std.sys.Fs.read(path)?
+        let metadata = plasma.formats.parquet.read_metadata(bytes, plasma.formats.parquet.DEFAULT_MAX_MEMORY) catch {
+            plasma.formats.parquet.Error { kind, message } => fail Error { message: "${kind}: $message" }
+        }
+        let r = plasma.formats.parquet.Reader.new(bytes, metadata, plasma.formats.parquet.ReadOptions {}) catch {
+            plasma.formats.parquet.Error { kind, message } => fail Error { message: "${kind}: $message" }
+        }
+        let fields = Vec.with_capacity<plasma.plan.Field>(r.schema().fields.len())
+        for f in r.schema().fields {
+            fields.push(plasma.plan.Field { name: plasma.plan.ColumnName.new(f.name), data_type: plasma.types.SqlType.from_arrow(f.data_type)? , nullable: f.nullable })
+        }
+        fields
+    } else {
+        let r = plasma.formats.csv.Reader.open(path, .None, plasma.formats.csv.ReadOptions {}) catch {
+            plasma.formats.csv.InvalidOptions { message } => fail Error { message: message.clone() },
+            plasma.formats.csv.Error { source, line, column, message } => fail Error { message: "$source:$line:$column: $message" },
+            _ => ?,
+        }
+        let fields = Vec.with_capacity<plasma.plan.Field>(r.schema().fields.len())
+        for f in r.schema().fields {
+            fields.push(plasma.plan.Field { name: plasma.plan.ColumnName.new(f.name), data_type: plasma.types.SqlType.from_arrow(f.data_type)?, nullable: f.nullable })
+        }
+        fields
+    }
+}
+
+priv fn read_parquet(path: str) -> Vec<plasma.columnar.RecordBatch> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let metadata = plasma.formats.parquet.read_metadata(bytes, plasma.formats.parquet.DEFAULT_MAX_MEMORY) catch {
+        plasma.formats.parquet.Error { kind, message } => fail Error { message: "${kind}: $message" }
+    }
+    let r = plasma.formats.parquet.Reader.new(bytes, metadata, plasma.formats.parquet.ReadOptions {}) catch {
+        plasma.formats.parquet.Error { kind, message } => fail Error { message: "${kind}: $message" }
+    }
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    while true {
+        let next = r.next_batch() catch { plasma.formats.parquet.Error { kind, message } => fail Error { message: "${kind}: $message" } }
+        if next is .Some(batch) { out.push(move batch) } else { break }
+    }
+    out
+}
+
+priv fn read_csv(path: str) -> Vec<plasma.columnar.RecordBatch> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let r = plasma.formats.csv.Reader.open(path, .None, plasma.formats.csv.ReadOptions {}) catch {
+        plasma.formats.csv.InvalidOptions { message } => fail Error { message: message.clone() },
+        plasma.formats.csv.Error { source, line, column, message } => fail Error { message: "$source:$line:$column: $message" },
+        _ => ?,
+    }
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    while true {
+        let next = r.next_batch() catch { plasma.formats.csv.Error { source, line, column, message } => fail Error { message: "$source:$line:$column: $message" } }
+        if next is .Some(batch) { out.push(move batch) } else { break }
+    }
+    out
+}
