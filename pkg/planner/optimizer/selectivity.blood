@@ -1,0 +1,314 @@
+namespace plasma.optimizer
+
+// How deep ANDs and ORs may alternate. What is below that counts as unknown.
+priv const MAX_ALTERNATIONS: u64 = 16
+
+// What is known about a column in the rows of a relation.
+priv struct ColumnEstimate {
+    // Part of the rows that are null, from 0 to 1.
+    nulls: Option<f64> = .None,
+    low: Option<f64> = .None,
+    high: Option<f64> = .None,
+    // Different values, without null. Conditions on other columns do not change it, so it can be more than there
+    // are rows: the values that are left are still spread over as many.
+    distinct: Option<f64> = .None,
+    // Whether the values are whole numbers.
+    whole: bool = false,
+    // The node of the plan that the column comes from, and the rows of that node. 0 is unknown.
+    origin: u64 = 0,
+    origin_rows: f64 = 0.0,
+}
+
+// The part of the rows that a condition keeps.
+@derive(Copy)
+priv struct Share {
+    of: f64 = 1.0,
+    // False if the condition has a part that nothing is known about, which counts as keeping every row.
+    complete: bool = true,
+    // Whether `of` rests on statistics and is not the plain truth.
+    estimated: bool = false,
+}
+
+priv fn unknown_share() -> Share {
+    Share { complete: false }
+}
+
+priv fn share(of: f64) -> Share {
+    Share { of: std.num.clamp(of, 0.0, 1.0), estimated: true }
+}
+
+priv fn both_shares(a: Share, b: Share) -> Share {
+    Share { of: a.of * b.of, complete: a.complete && b.complete, estimated: a.estimated || b.estimated }
+}
+
+// The share of a condition whose parts are joined by AND. `changed` gets the columns about which the condition
+// says something, so that later parts see what earlier ones left: `x >= 5 AND x < 9` is one range.
+priv fn share_of_all(condition: plasma.plan.BoundExpr, columns: [ColumnEstimate], mut changed: Map<u64, ColumnEstimate>, depth: u64) -> Share {
+    let out = Share {}
+    each_conjunct(condition) { c => out = both_shares(out, share_of(c, columns, mut changed, depth)) }
+    out
+}
+
+priv fn share_of(e: plasma.plan.BoundExpr, columns: [ColumnEstimate], mut changed: Map<u64, ColumnEstimate>, depth: u64) -> Share {
+    let args = e.args()
+    match e.op() {
+        .Literal(l) => match l.value() {
+            .Boolean(v) => Share { of: if v { 1.0 } else { 0.0 } },
+            .Null => Share { of: 0.0 },
+            _ => unknown_share(),
+        },
+        .Binary(.Or) => share_of_any(e, columns, depth),
+        .Binary(.Comparison(c)) => compared_share(c, args[0], args[1], columns, mut changed),
+        .IsNull { negated } => {
+            let i = column_in(args[0]) ?? return unknown_share()
+            let c = current(i, columns, changed)
+            let nulls = c.nulls ?? return unknown_share()
+            c.nulls = .Some(if negated { 0.0 } else { 1.0 })
+            changed.insert(i, c)
+            if negated && nulls == 0.0 { Share {} } else { share(if negated { 1.0 - nulls } else { nulls }) }
+        },
+        .Between { negated } => {
+            let inside = Map.new<u64, ColumnEstimate>()
+            if column_in(args[0]) is .Some(i) { inside.insert(i, current(i, columns, changed)) }
+            let present = present_share(args[0], columns, mut inside)
+            let range = both_shares(
+                compared_share(.GtEq, args[0], args[1], columns, mut inside),
+                compared_share(.LtEq, args[0], args[2], columns, mut inside),
+            )
+            if !negated {
+                if column_in(args[0]) is .Some(i) && inside.lookup(i) is .Some(c) { changed.insert(i, c) }
+                return both_shares(present, range)
+            }
+            if !range.complete { return unknown_share() }
+            let _ = present_share(args[0], columns, mut changed)
+            both_shares(present, share(1.0 - range.of))
+        },
+        .InList { negated } => listed_share(args, negated, columns, mut changed),
+        _ => unknown_share(),
+    }
+}
+
+// Treats the parts as independent of each other.
+priv fn share_of_any(e: plasma.plan.BoundExpr, columns: [ColumnEstimate], depth: u64) -> Share {
+    if depth == MAX_ALTERNATIONS { return unknown_share() }
+    let none: f64 = 1.0
+    let complete = true
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Binary(.Or) { return .Continue }
+        let changed = Map.new<u64, ColumnEstimate>()
+        let part = share_of_all(n, columns, mut changed, depth + 1)
+        none *= 1.0 - part.of
+        complete = complete && part.complete
+        .SkipArgs
+    }
+    if complete { share(1.0 - none) } else { unknown_share() }
+}
+
+priv fn compared_share(op: plasma.plan.Comparison, left: plasma.plan.BoundExpr, right: plasma.plan.BoundExpr, columns: [ColumnEstimate], mut changed: Map<u64, ColumnEstimate>) -> Share {
+    if op is .IsDistinctFrom | .IsNotDistinctFrom { return unknown_share() }
+    if is_null_in(left) || is_null_in(right) { return Share { of: 0.0 } }
+    match (column_in(left), column_in(right)) {
+        (.Some(a), .Some(b)) => if op is .Eq { equal_columns(a, b, columns, mut changed) } else { unknown_share() },
+        (.Some(i), .None) => compared_to_literal(op, i, right, columns, mut changed),
+        (.None, .Some(i)) => compared_to_literal(turned(op), i, left, columns, mut changed),
+        (.None, .None) => unknown_share(),
+    }
+}
+
+// The operator after its sides change places.
+priv fn turned(op: plasma.plan.Comparison) -> plasma.plan.Comparison {
+    match op {
+        .Lt => .Gt,
+        .LtEq => .GtEq,
+        .Gt => .Lt,
+        .GtEq => .LtEq,
+        _ => op,
+    }
+}
+
+priv fn compared_to_literal(op: plasma.plan.Comparison, i: u64, e: plasma.plan.BoundExpr, columns: [ColumnEstimate], mut changed: Map<u64, ColumnEstimate>) -> Share {
+    let .Some(l) = literal_in(e) else { return unknown_share() }
+    let present = present_column(i, columns, mut changed)
+    let c = current(i, columns, changed)
+    let v = number_of(l)
+    let part = match op {
+        .Eq => equal_share(c, v),
+        .NotEq => different_share(c, v),
+        _ => if v is .Some(x) { range_share(op, c, x) } else { unknown_share() },
+    }
+    changed.insert(i, narrowed(op, c, v, part))
+    both_shares(present, part)
+}
+
+priv fn equal_share(c: ColumnEstimate, v: Option<f64>) -> Share {
+    if v is .Some(x) && is_outside(c, x) { return share(0.0) }
+    let distinct = c.distinct ?? return unknown_share()
+    share(if distinct > 0.0 { 1.0 / std.num.max(distinct, 1.0) } else { 0.0 })
+}
+
+priv fn different_share(c: ColumnEstimate, v: Option<f64>) -> Share {
+    if v is .Some(x) && is_outside(c, x) { return share(1.0) }
+    let distinct = c.distinct ?? return unknown_share()
+    if distinct == 0.0 { return share(0.0) }
+    // The one value there is may or may not be this one.
+    if distinct < 2.0 && !(v.is_some() && c.low == v && c.high == v) { return unknown_share() }
+    share(1.0 - 1.0 / std.num.max(distinct, 1.0))
+}
+
+priv fn is_outside(c: ColumnEstimate, v: f64) -> bool {
+    c.low is .Some(low) && v < low || c.high is .Some(high) && v > high
+}
+
+// Treats the values as spread evenly between the bounds.
+priv fn range_share(op: plasma.plan.Comparison, c: ColumnEstimate, v: f64) -> Share {
+    let (.Some(low), .Some(high)) = (c.low, c.high) else { return unknown_share() }
+    let of = match op {
+        .Lt => below(c, low, high, v, false),
+        .LtEq => below(c, low, high, v, true),
+        .Gt => 1.0 - below(c, low, high, v, true),
+        _ => 1.0 - below(c, low, high, v, false),
+    }
+    // The bound itself is in the column.
+    if of <= 0.0 && (op is .LtEq && v == low || op is .GtEq && v == high) { return equal_share(c, .Some(v)) }
+    share(of)
+}
+
+priv fn below(c: ColumnEstimate, low: f64, high: f64, v: f64, inclusive: bool) -> f64 {
+    if c.whole {
+        let count = if inclusive { v.floor() - low + 1.0 } else { v.ceil() - low }
+        return std.num.clamp(count / (high - low + 1.0), 0.0, 1.0)
+    }
+    if v > high || inclusive && v == high { return 1.0 }
+    if v <= low { return 0.0 }
+    (v - low) / (high - low)
+}
+
+// The column in the rows that meet the comparison, of which it keeps `part`.
+priv fn narrowed(op: plasma.plan.Comparison, c: ColumnEstimate, v: Option<f64>, part: Share) -> ColumnEstimate {
+    if op is .Eq { return ColumnEstimate { low: v, high: v, distinct: .Some(1.0), ..c } }
+    let out = c
+    if part.complete && c.distinct is .Some(d) {
+        out.distinct = .Some(if op is .NotEq { std.num.max(d - 1.0, 0.0) } else { d * part.of })
+    }
+    let x = v ?? return out
+    let (last, next) = if c.whole { (x.ceil() - 1.0, x.floor() + 1.0) } else { (x, x) }
+    match op {
+        .Lt => out.high = at_most(c.high, last),
+        .LtEq => out.high = at_most(c.high, x),
+        .Gt => out.low = at_least(c.low, next),
+        .GtEq => out.low = at_least(c.low, x),
+        _ => {},
+    }
+    out
+}
+
+priv fn at_most(bound: Option<f64>, v: f64) -> Option<f64> {
+    .Some(if bound is .Some(b) { std.num.min(b, v) } else { v })
+}
+
+priv fn at_least(bound: Option<f64>, v: f64) -> Option<f64> {
+    .Some(if bound is .Some(b) { std.num.max(b, v) } else { v })
+}
+
+priv fn listed_share(args: [plasma.plan.BoundExpr], negated: bool, columns: [ColumnEstimate], mut changed: Map<u64, ColumnEstimate>) -> Share {
+    let i = column_in(args[0]) ?? return unknown_share()
+    let c = current(i, columns, changed)
+    let found: f64 = 0.0
+    let complete = true
+    for item in args[1..] {
+        let .Some(l) = literal_in(item) else { return unknown_share() }
+        if l.value() is .Null {
+            if negated { return Share { of: 0.0 } }
+            continue
+        }
+        let part = equal_share(c, number_of(l))
+        found += part.of
+        complete = complete && part.complete
+    }
+    let present = present_column(i, columns, mut changed)
+    if !complete { return both_shares(present, unknown_share()) }
+    found = std.num.min(found, 1.0)
+    let of = if negated { 1.0 - found } else { found }
+    if c.distinct is .Some(d) { changed.insert(i, ColumnEstimate { nulls: .Some(0.0), distinct: .Some(d * of), ..c }) }
+    both_shares(present, share(of))
+}
+
+// Every value of the side with fewer different values is taken to occur on the other side.
+priv fn equal_columns(a: u64, b: u64, columns: [ColumnEstimate], mut changed: Map<u64, ColumnEstimate>) -> Share {
+    let present = present_column(a, columns, mut changed)
+    if a == b { return present }
+    present = both_shares(present, present_column(b, columns, mut changed))
+    let x = current(a, columns, changed)
+    let y = current(b, columns, changed)
+    let low = if x.low is .Some(v) { at_least(y.low, v) } else { y.low }
+    let high = if x.high is .Some(v) { at_most(y.high, v) } else { y.high }
+    let distinct = if x.distinct is .Some(v) { at_most(y.distinct, v) } else { y.distinct }
+    changed.insert(a, ColumnEstimate { low, high, distinct, ..x })
+    changed.insert(b, ColumnEstimate { low, high, distinct, ..y })
+    if low is .Some(l) && high is .Some(h) && l > h { return both_shares(present, share(0.0)) }
+    let most = std.num.max(x.distinct ?? 1.0, y.distinct ?? 1.0)
+    let part = share(1.0 / std.num.max(most, 1.0))
+    part.complete = x.distinct.is_some() && y.distinct.is_some()
+    part.estimated = x.distinct.is_some() || y.distinct.is_some()
+    both_shares(present, part)
+}
+
+// The rows in which the column has a value. After this it has no nulls.
+priv fn present_column(i: u64, columns: [ColumnEstimate], mut changed: Map<u64, ColumnEstimate>) -> Share {
+    let c = current(i, columns, changed)
+    let nulls = c.nulls
+    c.nulls = .Some(0.0)
+    changed.insert(i, c)
+    let n = nulls ?? return unknown_share()
+    if n == 0.0 { Share {} } else { share(1.0 - n) }
+}
+
+priv fn present_share(e: plasma.plan.BoundExpr, columns: [ColumnEstimate], mut changed: Map<u64, ColumnEstimate>) -> Share {
+    if column_in(e) is .Some(i) { present_column(i, columns, mut changed) } else { unknown_share() }
+}
+
+priv fn current(i: u64, columns: [ColumnEstimate], changed: Map<u64, ColumnEstimate>) -> ColumnEstimate {
+    changed.lookup(i) ?? columns[i]
+}
+
+// The column that `e` reads, also through a cast between number types.
+priv fn column_in(e: plasma.plan.BoundExpr) -> Option<u64> {
+    if e.op() is .Column(c) { return .Some(c.index) }
+    if casts_number(e) && e.args()[0].op() is .Column(c) { .Some(c.index) } else { .None }
+}
+
+priv fn literal_in(e: plasma.plan.BoundExpr) -> Option<plasma.plan.Literal> {
+    if e.op() is .Literal(l) { return .Some(l.clone()) }
+    if casts_number(e) && e.args()[0].op() is .Literal(l) { .Some(l.clone()) } else { .None }
+}
+
+priv fn casts_number(e: plasma.plan.BoundExpr) -> bool {
+    e.op() is .Cast { target, .. } && target.is_numeric() && e.args()[0].data_type().is_numeric()
+}
+
+priv fn is_null_in(e: plasma.plan.BoundExpr) -> bool {
+    literal_in(e) is .Some(l) && l.value() is .Null
+}
+
+// The number that `plasma.types.ColumnStatistics` would have for this value.
+priv fn number_of(l: plasma.plan.Literal) -> Option<f64> {
+    let v = match l.value() {
+        .Exact(x) => x.to_f64() / std.f64.pow(10.0, if l.data_type() is .Decimal { spec } { spec.scale().to_f64() } else { 0.0 }),
+        .Real(x) => x.to_f64(),
+        .Double(x) => x,
+        .Date(days) => days.to_f64(),
+        .Time(x) => if l.data_type() is .Time { unit } { x.to_f64() / units_per_second(unit) } else { return .None },
+        .Timestamp(x) => if l.data_type() is .Timestamp { unit, .. } { x.to_f64() / units_per_second(unit) } else { return .None },
+        _ => return .None,
+    }
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+priv fn units_per_second(unit: plasma.columnar.TimeUnit) -> f64 {
+    match unit {
+        .Second => 1.0,
+        .Millisecond => 1e3,
+        .Microsecond => 1e6,
+        .Nanosecond => 1e9,
+    }
+}

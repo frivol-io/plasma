@@ -137,6 +137,47 @@ Any node except an `Aggregate` can end up without columns, for example below `co
 because a [batch](columnar.md) knows its number of rows. An `Aggregate` without groups always returns one row,
 so it keeps one aggregate even if nobody uses it: a plan cannot have an `Aggregate` with nothing to compute.
 
+## Estimating rows
+
+`estimate(plan, statistics)` returns how many rows each node of a plan returns. `Statistics` holds what the caller
+knows about the tables, under the `source` of their scans. `plasma.formats.parquet.table_statistics` makes
+that for a [Parquet file](../formats/parquet.md#table-statistics). No rule uses estimates yet. They may only
+decide between plans that return the same rows, because they can be far off.
+
+A `RowEstimate` says what its number is worth:
+
+| Text | `exact` | `at_most` | Meaning |
+|---|---|---|---|
+| `1000 rows` | yes | no | Counted, for example by the file |
+| `about 250 rows` | no | no | Computed from statistics |
+| `at most 1000 rows` | yes | yes | A limit. Nothing is known about some condition, so it counts as keeping every row |
+| `at most about 250 rows` | no | yes | Both: an estimate for the conditions that are known, and nothing for others |
+
+If a table has no statistics there is no estimate at all, except below a `LIMIT` or for an aggregate without
+groups. There are no default guesses, such as a third of the rows for every condition. Code that has to
+compare plans anyway must choose what an unknown means.
+
+| Condition or node | Estimate |
+|---|---|
+| `x < 5`, `BETWEEN` | the part of the range between the lowest and highest value, as if values are spread evenly. Two conditions on one column narrow its range together. Not for text |
+| `x = 5`, `IN` | one part per different value, as if all are equally common. Nothing for a number outside the range |
+| `x IS NULL` | the counted nulls. All other conditions leave those out |
+| `AND`, `OR` | the parts as if they are independent |
+| `LIKE`, functions, `x < y`, `NOT (...)`, a boolean column | unknown |
+| `Join` on `a.x = b.y` | all pairs, divided by the larger number of different values. The value with fewer is taken to be in the other table too |
+| `Join` on several columns | the same for each, but no more combinations than the smaller table has rows if each side comes from one table. A key of two columns needs this |
+| `Join` of kind `Semi` | the different values on the right, divided by those on the left. With more than one condition only a limit |
+| `Join` of kind `Anti` | only a limit |
+| `Aggregate` | the product of the different values of its groups, at most its input. Unknown for a group that is an expression |
+
+A column keeps its number of different values when another column is filtered, because the rows that are left
+are still spread over as many values. For a column of whole numbers or dates the size of its range is the
+largest number of different values there can be, and the estimate if nothing better is known. That is far too many for a column with few
+values that are far apart.
+
+The largest errors come from columns that are not independent, and from values that are much more common than others.
+Results of expressions, aggregates and `Union` have no column estimates.
+
 ## Order
 
 Inputs come before the nodes above them, and a node's expressions before the node itself. At each node the

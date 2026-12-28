@@ -1,0 +1,220 @@
+namespace plasma.optimizer
+
+priv const MOST_ROWS: f64 = 1e300
+
+// Whole numbers up to this have an exact `f64`.
+priv const MOST_EXACT_ROWS: f64 = 9007199254740992.0
+
+/// What the caller knows about the tables of a plan, under the `source` that their scans have.
+pub struct Statistics {
+    priv tables: Map<str, plasma.types.TableStatistics>,
+}
+
+pub fn Statistics.new() -> Statistics {
+    Statistics { tables: Map.new<str, plasma.types.TableStatistics>() }
+}
+
+/// Replaces what was known about this source.
+pub fn Statistics.add(mut s: Statistics, source: str, move table: plasma.types.TableStatistics) {
+    s.tables.insert(source.clone(), move table)
+}
+
+pub fn Statistics.is_empty(s: Statistics) -> bool {
+    s.tables.is_empty()
+}
+
+/// How many rows a node of a plan returns.
+@derive(Copy, Eq, Show)
+pub struct RowEstimate {
+    pub rows: f64,
+    /// `rows` was counted, not estimated.
+    pub exact: bool,
+    /// There can be fewer rows, because nothing is known about some condition or group.
+    pub at_most: bool,
+}
+
+/// For example `5 rows`, `about 5 rows` or `at most 5 rows`.
+pub fn RowEstimate.to_text(e: RowEstimate) -> str {
+    let count = if e.rows > 0.0 && e.rows < 1.0 { 1.0 } else { e.rows.round() }
+    let number = if count < 1e15 { "${count.to_u64()}" } else { "$count" }
+    let unit = if count == 1.0 { "row" } else { "rows" }
+    "${if e.at_most { "at most " } else { "" }}${if e.exact { "" } else { "about " }}$number $unit"
+}
+
+priv struct Relation {
+    rows: Option<RowEstimate>,
+    columns: Vec<ColumnEstimate>,
+}
+
+/// The rows of each node, in the order in which `Plan.outline` prints them. `.None` is unknown.
+pub fn estimate(plan: plasma.plan.Plan, statistics: Statistics) -> Vec<Option<RowEstimate>> {
+    let nodes: Vec<view plasma.plan.Plan> = []
+    let stack: Vec<view plasma.plan.Plan> = [plan]
+    while !stack.is_empty() {
+        let n = stack.pop() catch { NotFound => break }
+        nodes.push(n)
+        let inputs = n.inputs()
+        for i in 0..inputs.len() {
+            let input: view plasma.plan.Plan = inputs[inputs.len() - 1 - i]
+            stack.push(input)
+        }
+    }
+    let out: Vec<Option<RowEstimate>> = Vec.filled(nodes.len(), .None)
+    // From the last node to the first, so that inputs come before the node above them.
+    let done: Vec<Relation> = []
+    let i = nodes.len()
+    while i > 0 {
+        i -= 1
+        let r = relation_of(nodes[i], mut done, statistics, i + 1)
+        out[i] = r.rows
+        done.push(move r)
+    }
+    out
+}
+
+// Takes the inputs from the end of `done`, the first input last. `id` tells this node apart from the others
+// in the plan.
+priv fn relation_of(p: plasma.plan.Plan, mut done: Vec<Relation>, statistics: Statistics, id: u64) -> Relation {
+    match p.op() {
+        .Scan { source, table, columns } => scanned(source, table, columns, statistics, id),
+        .Values { fields, rows } => Relation { rows: counted(rows.len().to_f64()), columns: Vec.filled(fields.len(), ColumnEstimate {}) },
+        .Filter { condition } => kept(next_input(mut done), condition),
+        .Project { exprs } => {
+            let input = next_input(mut done)
+            Relation { rows: input.rows, columns: [projected(e.expr, input) for e in exprs] }
+        },
+        .Aggregate { groups, .. } => grouped_rows(next_input(mut done), groups, p.schema().len(), id),
+        .Join { kind, condition } => {
+            let left = next_input(mut done)
+            joined_rows(move left, next_input(mut done), kind, condition)
+        },
+        .Sort { .. } => next_input(mut done),
+        .Limit { count, offset } => limited_rows(next_input(mut done), count, offset),
+        .Union => {
+            let rows = counted(0.0)
+            for _ in 0..p.inputs().len() {
+                rows = if next_input(mut done).rows is .Some(b) && rows is .Some(a) { .Some(added(a, b)) } else { .None }
+            }
+            Relation { rows, columns: Vec.filled(p.schema().len(), ColumnEstimate {}) }
+        },
+    }
+}
+
+priv fn next_input(mut done: Vec<Relation>) -> Relation {
+    done.pop() catch { NotFound => Relation { rows: .None, columns: [] } }
+}
+
+priv fn counted(rows: f64) -> Option<RowEstimate> {
+    .Some(RowEstimate { rows, exact: rows <= MOST_EXACT_ROWS, at_most: false })
+}
+
+priv fn added(a: RowEstimate, b: RowEstimate) -> RowEstimate {
+    RowEstimate { rows: std.num.min(a.rows + b.rows, MOST_ROWS), exact: a.exact && b.exact, at_most: a.at_most || b.at_most }
+}
+
+priv fn scanned(source: str, table: [plasma.plan.Field], columns: [u64], statistics: Statistics, id: u64) -> Relation {
+    let .Some(known) = statistics.tables.get_view(source) else { return Relation { rows: .None, columns: Vec.filled(columns.len(), ColumnEstimate {}) } }
+    let by_name = Map.new<str, u64>()
+    for i in 0..known.columns.len() { by_name.insert(known.columns[i].name.clone(), i) }
+    let rows = known.rows.to_f64()
+    let out: Vec<ColumnEstimate> = []
+    for c in columns {
+        let field = table[c]
+        let .Some(at) = by_name.lookup(field.name.name) else {
+            out.push(ColumnEstimate { nulls: if field.nullable { .None } else { .Some(0.0) }, origin: id, origin_rows: rows })
+            continue
+        }
+        out.push(stored(known.columns[at], field, rows, id))
+    }
+    Relation { rows: counted(rows), columns: out }
+}
+
+priv fn stored(s: plasma.types.ColumnStatistics, field: plasma.plan.Field, rows: f64, id: u64) -> ColumnEstimate {
+    let out = ColumnEstimate { origin: id, origin_rows: rows, whole: field.data_type.is_integer() || field.data_type is .Date }
+    let values = rows
+    if !field.nullable {
+        out.nulls = .Some(0.0)
+    } else if s.nulls is .Some(n) {
+        let nulls = std.num.min(n.to_f64(), rows)
+        out.nulls = .Some(if rows > 0.0 { nulls / rows } else { 0.0 })
+        values = rows - nulls
+    }
+    if s.low is .Some(low) && s.high is .Some(high) && low <= high && low.is_finite() && high.is_finite() {
+        out.low = .Some(low)
+        out.high = .Some(high)
+    }
+    if s.distinct is .Some(n) { out.distinct = .Some(std.num.min(n.to_f64(), values)) }
+    if out.whole && out.low is .Some(low) && out.high is .Some(high) {
+        // Without a better number, every whole number in the range counts as used.
+        out.distinct = at_most(out.distinct, std.num.min(high - low + 1.0, values))
+    }
+    out
+}
+
+priv fn kept(move input: Relation, condition: plasma.plan.BoundExpr) -> Relation {
+    let changed = Map.new<u64, ColumnEstimate>()
+    let part = share_of_all(condition, input.columns, mut changed, 0)
+    let Relation { rows, columns } = move input
+    changed.for_each { i, c => columns[i] = c }
+    Relation { rows: if rows is .Some(r) { .Some(reduced(r, part)) } else { .None }, columns }
+}
+
+priv fn reduced(r: RowEstimate, part: Share) -> RowEstimate {
+    RowEstimate { rows: r.rows * part.of, exact: r.exact && !part.estimated, at_most: r.at_most || !part.complete }
+}
+
+priv fn projected(e: plasma.plan.BoundExpr, input: Relation) -> ColumnEstimate {
+    match e.op() {
+        .Column(c) => input.columns[c.index],
+        .Literal(l) => {
+            if l.value() is .Null { return ColumnEstimate { nulls: .Some(1.0), distinct: .Some(0.0) } }
+            let v = number_of(l)
+            ColumnEstimate { nulls: .Some(0.0), low: v, high: v, distinct: .Some(1.0) }
+        },
+        _ => ColumnEstimate { nulls: if e.nullable() { .None } else { .Some(0.0) } },
+    }
+}
+
+priv fn grouped_rows(move input: Relation, groups: [plasma.plan.NamedExpr], width: u64, id: u64) -> Relation {
+    if groups.is_empty() { return Relation { rows: counted(1.0), columns: Vec.filled(width, ColumnEstimate {}) } }
+    let columns: Vec<ColumnEstimate> = [projected(g.expr, input) for g in groups]
+    let count: f64 = 1.0
+    let complete = true
+    for c in columns {
+        if c.distinct is .Some(d) {
+            count = std.num.min(count * (d + if c.nulls == .Some(0.0) { 0.0 } else { 1.0 }), MOST_ROWS)
+        } else {
+            complete = false
+        }
+    }
+    let rows: Option<RowEstimate> = .None
+    if input.rows is .Some(r) {
+        rows = if r.rows == 0.0 || !complete {
+            .Some(RowEstimate { at_most: r.at_most || r.rows > 0.0, ..r })
+        } else {
+            .Some(RowEstimate { rows: std.num.min(count, r.rows), exact: false, at_most: r.at_most })
+        }
+    }
+    for i in 0..columns.len() {
+        if columns[i].nulls != .Some(0.0) { columns[i].nulls = .None }
+        columns[i].origin = if rows.is_some() { id } else { 0 }
+        columns[i].origin_rows = if rows is .Some(r) { r.rows } else { 0.0 }
+    }
+    columns.append_move(Vec.filled(width - groups.len(), ColumnEstimate {}))
+    Relation { rows, columns }
+}
+
+priv fn limited_rows(move input: Relation, count: Option<u64>, offset: u64) -> Relation {
+    let Relation { rows, columns } = move input
+    let most: Option<f64> = if count is .Some(n) { .Some(n.to_f64()) } else { .None }
+    let out: Option<RowEstimate> = .None
+    if rows is .Some(r) {
+        let left = std.num.max(r.rows - offset.to_f64(), 0.0)
+        let cut = most is .Some(n) && n <= left
+        // Nothing can exceed the count, so where fewer rows are possible anyway, "at most" is exact.
+        out = .Some(RowEstimate { rows: if cut { most ?? left } else { left }, exact: r.exact || cut && r.at_most, at_most: r.at_most })
+    } else if most is .Some(n) {
+        out = .Some(RowEstimate { rows: n, exact: n <= MOST_EXACT_ROWS, at_most: true })
+    }
+    Relation { rows: out, columns }
+}
