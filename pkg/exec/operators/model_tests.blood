@@ -162,7 +162,40 @@ priv fn with_partner(left: [Row], right: [Row], wanted: bool, distinct: bool) ->
     out
 }
 
+// The rows of `rows` that have to be added to `all`.
+priv fn added(rows: [Row], all: [Row], distinct: bool) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for r in rows { if !distinct || !(all.any({ x => x == r }) || out.contains(r)) { out.push(r.clone()) } }
+    out
+}
+
+priv fn recursive_rows(first: plasma.plan.Plan, rounds: plasma.plan.Plan, id: u64, distinct: bool) -> Vec<Row> {
+    let last = added(logical_rows(first), [], distinct)
+    let all = last.clone()
+    loop {
+        let step = plasma.plan.rewrite(rounds.clone()) { move n =>
+            if n.op() is .LastRound { id: own, fields } && own == id {
+                let cells = [[plasma.plan.BoundExpr.literal(literal_of(c)) for c in r.cells] for r in last]
+                plasma.plan.Plan.from_parts(.Values { fields: fields.clone(), rows: move cells }, [])?
+            } else {
+                move n
+            }
+        } catch { plasma.types.TypeError { .. } => return [] }
+        last = added(logical_rows(step), all, distinct)
+        if last.is_empty() { return all }
+        all.append_move(last.clone())
+    }
+}
+
+priv fn literal_of(c: Option<i64>) -> plasma.plan.Literal {
+    match c {
+        .Some(n) => plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(n), .Integer) catch { plasma.types.TypeError { .. } => plasma.plan.Literal.null(.Integer) },
+        .None => plasma.plan.Literal.null(.Integer),
+    }
+}
+
 priv fn logical_rows(p: plasma.plan.Plan) -> Vec<Row> {
+    if p.op() is .Recursive { id, distinct, .. } { return recursive_rows(p.inputs()[0], p.inputs()[1], id, distinct) }
     let below = [logical_rows(i) for i in p.inputs()]
     match p.op() {
         .Scan { source, columns, .. } => [Row { cells: [r.cells[c] for c in columns] } for r in table_rows(source)],
@@ -219,6 +252,8 @@ priv fn keys_match(a: Row, a_keys: [JoinKey], b: Row, b_keys: [JoinKey]) -> bool
 
 priv struct Model {
     kept: Vec<Vec<Row>>,
+    // By the pipeline of the recursion.
+    last: Vec<Vec<Row>>,
     matched: Vec<Vec<bool>>,
 }
 
@@ -276,15 +311,25 @@ priv fn compared(rows: [Row], spec: NestedLoop, plan: PhysicalPlan, mut m: Model
 }
 
 priv fn physical_rows(plan: PhysicalPlan) -> Vec<Row> {
-    let m = Model { kept: Vec.filled(plan.pipelines.len(), []), matched: Vec.filled(plan.pipelines.len(), []) }
+    let m = Model { kept: Vec.filled(plan.pipelines.len(), []), matched: Vec.filled(plan.pipelines.len(), []), last: Vec.filled(plan.pipelines.len(), []) }
     let result: Vec<Row> = []
-    for at in 0..plan.pipelines.len() {
+    let has_run: Vec<bool> = Vec.filled(plan.pipelines.len(), false)
+    let wanted: Vec<bool> = Vec.filled(plan.pipelines.len(), true)
+    let next: u64 = 0
+    while next < plan.pipelines.len() {
+        let at = next
+        next += 1
+        if !wanted[at] && has_run[at] { continue }
+        has_run[at] = true
+        wanted[at] = false
         let p = plan.pipelines[at]
         let rows = match p.source {
             .Scan { source, columns, .. } => [Row { cells: [r.cells[c] for c in columns] } for r in table_rows(source)],
             .Values { rows: given } => [Row { cells: [cell(e, row([])) for e in r] } for r in given],
-            .Union { .. } => m.kept[at].clone(),
-            .Aggregated { of } | .Sorted { of } | .Windowed { of } => m.kept[of].clone(),
+            .Union { .. } => std.mem.take(mut m.kept[at]),
+            .Recursion(_) => m.kept[at].clone(),
+            .LastRound { of } => m.last[of].clone(),
+            .Aggregated { of } | .Sorted { of } | .Windowed { of } => std.mem.take(mut m.kept[of]),
             .Unmatched { build } => {
                 let padding = nulls(p.input.len() - plan.pipelines[build].output().len())
                 [joined(padding, m.kept[build][i]) for i in 0..m.kept[build].len() if !m.matched[build][i]]
@@ -318,6 +363,16 @@ priv fn physical_rows(plan: PhysicalPlan) -> Vec<Row> {
             .HashTable { .. } | .KeepRows => {
                 m.matched[at] = Vec.filled(rows.len(), false)
                 m.kept[at] = move rows
+            },
+            .Round { into } => {
+                let .Recursion(spec) = plan.pipelines[into].source else { return [] }
+                if at == spec.first { m.kept[into] = [] }
+                m.last[into] = added(rows, m.kept[into], spec.distinct)
+                m.kept[into].append_move(m.last[into].clone())
+                if at == spec.rounds && !m.last[into].is_empty() {
+                    for a in spec.again { wanted[a] = true }
+                    next = spec.first + 1
+                }
             },
         }
     }
@@ -370,6 +425,16 @@ priv fn check_order(plan: PhysicalPlan) {
                 assert p.depends_on.contains(of) && plan.pipelines[of].sink is .Window { .. }
                 readers[of] += 1
             },
+            .Recursion(spec) => {
+                assert spec.first < spec.rounds && spec.rounds < at
+                for i in [spec.first, spec.rounds] {
+                    assert plan.pipelines[i].sink is .Round { into } && into == at
+                    readers[i] += 1
+                }
+                assert spec.again[spec.again.len() - 1] == spec.rounds
+                for i in spec.again { assert i > spec.first }
+            },
+            .LastRound { of } => assert plan.pipelines[of].source is .Recursion(spec) && spec.first < at && at <= spec.rounds,
             .Unmatched { build } => assert p.depends_on.contains(build) && p.depends_on.len() == 2,
         }
         assert (p.sink is .Result) == (at == plan.pipelines.len() - 1)
