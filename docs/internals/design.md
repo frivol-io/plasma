@@ -68,7 +68,11 @@ can fetch byte ranges. A memory manager (`pkg/core/memory`) enforces a budget pe
 or `PLASMA_MEMORY_LIMIT`). The default will be 80% of RAM; until Blood can report the machine's memory
 ([anomalyco/blood#10990](https://github.com/anomalyco/blood/issues/10990)) there is no limit unless one is set.
 Hash join, hash aggregate, sort and window reserve memory from it and spill partitions to
-local disk as Arrow IPC files when the budget runs out. Every one of these operators has tests that
+temporary files on local disk when the budget runs out. A spill file holds the Arrow buffers of each batch as
+they are in memory, and its schema stays in memory, so writing and reading need no conversion. Spill files
+never leave the process, so they need no standard format; Arrow IPC can come with an Exchange that crosses
+machines. Each file is a linear `SpillFile`: the compiler rejects code that could leave one behind, and
+reading it back removes it. Every one of these operators has tests that
 force spilling with a tiny budget. Today the rows that sinks collect and the columns of eagerly decoded Parquet
 files are counted, and a query over its budget fails with an error instead of spilling.
 
@@ -126,8 +130,8 @@ and a profiler can be added later without changing operators.
 ## Distributed execution later
 
 Multi-node execution is out of scope for now, but nothing blocks it: physical plans split into
-serializable fragments, the executor has an Exchange (repartition) operator, and spill files are
-Arrow IPC, which can travel over a network.
+serializable fragments, and the executor has an Exchange (repartition) operator. Batches would cross the
+network as Arrow IPC.
 
 (design-ai)=
 ## Agents
