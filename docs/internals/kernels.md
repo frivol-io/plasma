@@ -140,6 +140,9 @@ build its own table and the results are merged at the end. `partition_groups(par
 table's groups by the partition their hash falls in, in one pass. `merge_groups(other, groups, ids)`
 then adds only the listed groups of another table, so merging partition `p` costs only the groups in
 `p`. Partitions use the high 32 bits of the hash, and the table's slots use the low bits.
+`scatter(keys, parts, rows)` encodes and hashes a batch's keys without adding groups. It appends each
+key to the `KeyRows` of its partition and its row number to that partition's row list.
+`insert_rows(keys, ids)` adds `KeyRows` to a table without encoding or hashing them again.
 
 ## Hash join
 

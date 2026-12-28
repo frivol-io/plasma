@@ -229,6 +229,14 @@ own state while the morsels stream through, and the states are merged at the end
   `Accumulator.merge_groups`, so the merge runs on all cores, no group is merged twice, and no worker
   walks the other partitions' groups. With one worker table there is nothing to merge, and its groups
   are the result. The output is the partitions one after another.
+
+  Pre-aggregating pays off only when it shrinks the input. With many distinct keys, every worker's
+  table ends up with nearly all of them, and the merge inserts them all again. So after two morsels'
+  worth of rows, a worker whose table holds more than half as many groups as rows it has seen stops
+  adding groups. From then on it scatters each batch's encoded keys and argument values into the hash
+  partitions (`GroupTable.scatter`), and the merge of partition `p` aggregates the rows scattered to
+  `p` (`GroupTable.insert_rows`, `Accumulator.update`). Most keys are then inserted once. A worker
+  that runs alone never scatters. Scattered rows stay in memory until the merge.
 - **Hash join build.** Each worker inserts some of the build side's batches into its own
   `JoinBuilder`. Worker `p` then builds partition `p` of the hash table with `JoinTable.build`.
   Probing is a streaming step: every worker probes its morsels against all partitions, read-only.

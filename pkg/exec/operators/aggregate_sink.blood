@@ -18,6 +18,16 @@ priv struct WorkerAgg {
     table: Option<plasma.kernels.GroupTable>,
     accs: Vec<plasma.kernels.Accumulator>,
     ids: Vec<u64>,
+    partitions: u64,
+    seen: u64,
+    scatter_after: u64,
+    // Empty while the worker pre-aggregates; one list of chunks per partition once it scatters.
+    scattered: Vec<Vec<Scattered>>,
+}
+
+priv struct Scattered {
+    keys: plasma.kernels.KeyRows,
+    values: Vec<Option<plasma.columnar.Array>>,
 }
 
 priv struct MergeState {
@@ -106,7 +116,7 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
         }
         .Some(plasma.kernels.GroupTable.new(move types) catch { plasma.kernels.GroupError { message } => fail Error { message } })
     }
-    WorkerAgg { table, accs, ids: Vec.new<u64>() }
+    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>() }
 }
 
 priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.RecordBatch) fails { Error } {
@@ -117,8 +127,19 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
         for g in plan.groups {
             keys.push(evaluate(g.expr, batch)?)
         }
+        if w.scattered.len() > 0 {
+            scatter_batch(mut w, mut t, keys.view_of(), plan, batch)?
+            w.table = .Some(t)
+            return
+        }
         t.insert(keys.view_of(), mut w.ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
         group_count = t.len()
+        w.seen = w.seen + n
+        if w.partitions > 1 && w.seen >= w.scatter_after && 2 * group_count > w.seen {
+            for _ in 0..w.partitions {
+                w.scattered.push(Vec.new<Scattered>())
+            }
+        }
         w.table = .Some(t)
     } else {
         w.ids.clear()
@@ -176,6 +197,36 @@ impl plasma.exec.scheduler.MorselWork<SplitState> for SplitJob {
     }
 }
 
+priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: [plasma.columnar.Array], plan: AggPlan, batch: plasma.columnar.RecordBatch) fails { Error } {
+    let parts = Vec.with_capacity<plasma.kernels.KeyRows>(w.partitions)
+    let rows = Vec.with_capacity<Vec<u32>>(w.partitions)
+    for _ in 0..w.partitions {
+        parts.push(plasma.kernels.KeyRows.new())
+        rows.push(Vec.new<u32>())
+    }
+    t.scatter(keys, mut parts, mut rows) catch { plasma.kernels.GroupError { message } => fail Error { message } }
+    let values = Vec.with_capacity<Option<plasma.columnar.Array>>(plan.specs.len())
+    for s in plan.specs {
+        values.push(if s.arg is .Some(arg) { .Some(evaluate(arg, batch)?) } else { .None })
+    }
+    while parts.len() > 0 {
+        let k = parts.pop() catch { std.NotFound { .. } => break }
+        let p = parts.len()
+        if rows[p].len() == 0 {
+            continue
+        }
+        let taken = Vec.with_capacity<Option<plasma.columnar.Array>>(values.len())
+        for v in values {
+            taken.push(if v is .Some(a) {
+                .Some(plasma.kernels.take(a, rows[p].view_of()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+            } else {
+                .None
+            })
+        }
+        w.scattered[p].push(Scattered { keys: k, values: taken })
+    }
+}
+
 priv fn merge_partition(workers: [WorkerAgg], parts: [Vec<Vec<u64>>], plan: AggPlan, p: u64) -> plasma.columnar.RecordBatch fails { Error } {
     let merged = new_worker_agg(plan)?
     let ids = Vec.new<u64>()
@@ -187,6 +238,18 @@ priv fn merge_partition(workers: [WorkerAgg], parts: [Vec<Vec<u64>>], plan: AggP
             for k in 0..merged.accs.len() {
                 merged.accs[k].merge_groups(workers[w].accs[k], groups.view_of(), ids.view_of(), t.len()) catch {
                     plasma.kernels.AggregateError { message } => fail Error { message },
+                }
+            }
+        }
+        if p < workers[w].scattered.len() {
+            for chunk in workers[w].scattered[p] {
+                t.insert_rows(chunk.keys, mut ids)
+                for k in 0..merged.accs.len() {
+                    if chunk.values[k] is .Some(v) {
+                        merged.accs[k].update(ids.view_of(), t.len(), v) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
+                    } else {
+                        merged.accs[k].update_rows(ids.view_of(), t.len())
+                    }
                 }
             }
         }
@@ -238,7 +301,7 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
         let out: Vec<plasma.columnar.RecordBatch> = [merge_totals(workers.view_of(), plan)?]
         return out
     }
-    if workers.len() == 1 {
+    if workers.len() == 1 && workers[0].scattered.len() == 0 {
         let group_count = if workers[0].table is .Some(t) { t.len() } else { 0 }
         let batch = finish_groups(mut workers[0], plan, group_count)?
         let out: Vec<plasma.columnar.RecordBatch> = []
@@ -247,7 +310,7 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
         }
         return out
     }
-    let partitions = if workers.len() == 0 { 1 } else { workers.len() }
+    let partitions = scattered_partitions(workers) ?? std.num.max(1, workers.len())
     let parts = split_groups(workers, partitions, settings)?
     let job = MergeJob { workers, parts, plan: clone_plan(plan), partitions }
     let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, partitions) catch {
@@ -277,6 +340,15 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
         }
     }
     out
+}
+
+priv fn scattered_partitions(workers: [WorkerAgg]) -> Option<u64> {
+    for w in workers {
+        if w.scattered.len() > 0 {
+            return .Some(w.scattered.len())
+        }
+    }
+    .None
 }
 
 priv fn split_groups(workers: view Vec<WorkerAgg>, partitions: u64, settings: plasma.exec.scheduler.Settings) -> Vec<Vec<Vec<u64>>> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
