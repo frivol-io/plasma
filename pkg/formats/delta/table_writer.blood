@@ -1,0 +1,282 @@
+namespace plasma.formats.delta
+
+@derive(Copy, Eq, Show)
+pub enum WriteMode {
+    /// Adds rows to the table.
+    Append,
+    /// Replaces all rows of the version that the writer was given.
+    Overwrite,
+}
+
+@derive(Copy)
+pub struct WriteOptions {
+    pub mode: WriteMode = .Append,
+    /// Ends a data file when it has this many bytes. A file can be larger by one batch.
+    pub file_bytes: u64 = 134_217_728,
+    /// Ends the largest data file when the open ones have more bytes than this together.
+    pub memory_bytes: u64 = 536_870_912,
+}
+
+/// Writes rows to a table as one commit. Until `commit` the table does not change.
+pub struct TableWriter {
+    priv base: Snapshot,
+    priv rules: WriteRules,
+    priv options: WriteOptions,
+    // Which columns of the schema are partition columns, in the order of the log, and which are in the files.
+    priv partitions: Vec<u64>,
+    priv stored: Vec<u64>,
+    // Gives rows with the same partition values the same number, which is a position in `places`.
+    priv groups: Option<plasma.kernels.GroupTable>,
+    priv places: Vec<Place>,
+    priv added: str,
+    priv totals: Totals,
+    priv failed: bool,
+}
+
+@derive(Copy)
+priv struct Totals {
+    files: u64 = 0,
+    rows: u64 = 0,
+    bytes: u64 = 0,
+}
+
+// The files with one set of partition values.
+priv struct Place {
+    values: Vec<(str, Option<str>)>,
+    file: Option<OpenFile>,
+}
+
+priv struct OpenFile {
+    writer: plasma.formats.parquet.Writer,
+    // The row groups that are done.
+    ready: Vec<u8>,
+    facts: Gathered,
+}
+
+/// Starts a write to `table`, which should be the newest version. It is an error if the table asks for
+/// something that Plasma cannot write.
+pub fn TableWriter.new(move table: Snapshot, options: WriteOptions) -> TableWriter fails { Error } {
+    let place = table_name(table.table)
+    check_writable(table.protocol, table.configuration, table.mapping, table.schema_text, place)?
+    let rules = write_rules(table.protocol, table.configuration)?
+    if rules.append_only && options.mode == .Overwrite {
+        fail invalid_request("$place only allows appends (`delta.appendOnly`), so its rows cannot be replaced")
+    }
+    if options.file_bytes == 0 { fail invalid_request("file_bytes is 0; it must be at least 1") }
+    let partitions: Vec<u64> = []
+    let types: Vec<plasma.columnar.DataType> = []
+    for name in table.partition_columns {
+        let i = table.schema.index_of(name) ?? fail damaged("the partition column `$name` is not in the table schema")
+        partitions.push(i)
+        types.push(table.schema.fields[i].data_type.clone())
+    }
+    let stored = [i for i in 0..table.schema.fields.len() if !partitions.contains(i)]
+    if stored.is_empty() { fail cannot_write(place, "only partition columns") }
+    let groups: Option<plasma.kernels.GroupTable> = if types.is_empty() { .None } else { .Some(plasma.kernels.GroupTable.new(types) catch { plasma.kernels.GroupError { message } => fail unsupported(message) }) }
+    let places: Vec<Place> = if groups.is_none() { [Place { values: [], file: .None }] } else { [] }
+    TableWriter { base: table, rules, options, partitions, stored, groups, places, added: "", totals: Totals {}, failed: false }
+}
+
+/// Adds rows. The batch needs all columns of the table, in the same order. Data files that are full go to the store.
+/// After an error, the writer cannot commit.
+pub fn TableWriter.add(mut w: TableWriter, batch: plasma.columnar.RecordBatch) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    w.check_usable()?
+    w.failed = true
+    let columns = w.table_columns(batch)?
+    if batch.rows() > 0 {
+        let stored = [columns[i].clone() for i in w.stored]
+        if w.partitions.is_empty() {
+            w.add_rows(0, stored, batch.rows())?
+        } else {
+            w.split([columns[i].clone() for i in w.partitions], stored, batch.rows())?
+        }
+        w.save_memory()?
+    }
+    w.failed = false
+}
+
+/// Writes the rest of the data files and then the commit. If another commit was made in the meantime, an append
+/// goes after it. An overwrite is an error of kind `Conflict` if that commit changed the files of the table, and
+/// so is every write if it changed the schema, the properties or the protocol.
+pub fn TableWriter.commit(move w: TableWriter) -> Commit needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    w.check_usable()?
+    for i in 0..w.places.len() { w.end_file(i)? }
+    let replaces = w.options.mode == .Overwrite
+    let c = PreparedCommit {
+        folder: w.base.table.clone(),
+        base: w.base.version,
+        replaces,
+        transaction: new_uuid()?,
+        info: commit_info(w.base, replaces, w.totals),
+        actions: "",
+        has_clock: w.rules.commit_clock.is_some(),
+    }
+    if replaces {
+        let now = now_milliseconds()
+        for f in w.base.files { push_removed(mut c.actions, f, now) }
+    }
+    c.actions.push(w.added)
+    let version = commit(c)?
+    let failure: Option<Error> = .None
+    if version % w.rules.checkpoint_interval == 0 {
+        write_checkpoint(w.base.table, version, w.rules) catch { Error { kind, message } => failure = .Some(Error { kind, message }) }
+    }
+    Commit { version, checkpoint_error: failure }
+}
+
+priv fn commit_info(s: Snapshot, replaces: bool, t: Totals) -> str {
+    let mode = if replaces { "Overwrite" } else { "Append" }
+    let removed = if replaces { ",\"numRemovedFiles\":\"${s.files.len()}\"" } else { "" }
+    "\"operation\":\"WRITE\",\"operationParameters\":{\"mode\":\"$mode\",\"partitionBy\":${quoted(texts_text(s.partition_columns))}},\"readVersion\":${s.version},\"isBlindAppend\":${!replaces},\"operationMetrics\":{\"numFiles\":\"${t.files}\",\"numOutputRows\":\"${t.rows}\",\"numOutputBytes\":\"${t.bytes}\"$removed}"
+}
+
+priv fn TableWriter.check_usable(w: TableWriter) fails { Error } {
+    if w.failed { fail invalid_request("an earlier part of this write failed; start a new one") }
+}
+
+// The columns of a batch with the types of the table, once they fit its schema.
+priv fn TableWriter.table_columns(w: TableWriter, batch: plasma.columnar.RecordBatch) -> Vec<plasma.columnar.Array> fails { Error } {
+    let given = batch.schema().fields
+    let fields = w.base.schema.fields
+    let place = table_name(w.base.table)
+    let columns = Vec.with_capacity<plasma.columnar.Array>(fields.len())
+    for i in 0..std.num.max(given.len(), fields.len()) {
+        if i >= given.len() { fail invalid_request("the rows have no column `${fields[i].name}`, which $place has") }
+        if i >= fields.len() { fail invalid_request("the rows have a column `${given[i].name}`, which $place does not have") }
+        let have = given[i]
+        let want = fields[i]
+        if have.name != want.name { fail invalid_request("column ${i + 1} of the rows is `${have.name}`, but it is `${want.name}` in $place") }
+        if !fits(have.data_type, want.data_type) {
+            fail invalid_request("the column `${want.name}` of the rows is ${have.data_type}, but it is ${want.data_type} in $place; cast it first")
+        }
+        if !want.nullable && batch.column(i).null_count() > 0 { fail invalid_request("the column `${want.name}` of $place cannot be null, but a row has a null in it") }
+        columns.push(conform(batch.column(i).to_owned(), want.data_type, .None, w.base.stored[i].children, [], "the column `${want.name}`")?)
+    }
+    columns
+}
+
+// Whether the types only differ in the names of list items and map entries, in what may be null, and in the
+// name of a time zone. Nulls are checked with the values.
+priv fn fits(have: plasma.columnar.DataType, want: plasma.columnar.DataType) -> bool {
+    match (have, want) {
+        (.Struct { fields: a }, .Struct { fields: b }) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() { if a[i].name != b[i].name || !fits(a[i].data_type, b[i].data_type) { return false } }
+            true
+        },
+        (.List { field: a }, .List { field: b }) => fits(a.view().data_type, b.view().data_type),
+        (.Map { field: a, .. }, .Map { field: b, .. }) => {
+            let .Struct { fields: x } = a.view().data_type else { return false }
+            let .Struct { fields: y } = b.view().data_type else { return false }
+            fits(x[0].data_type, y[0].data_type) && fits(x[1].data_type, y[1].data_type)
+        },
+        (.Timestamp { unit: a, timezone: x }, .Timestamp { unit: b, timezone: y }) => a == b && x.is_some() == y.is_some(),
+        _ => have == want,
+    }
+}
+
+// Sends every row to the file of its partition values.
+priv fn TableWriter.split(mut w: TableWriter, keys: [plasma.columnar.Array], stored: [plasma.columnar.Array], rows: u64) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let groups = std.mem.replace(mut w.groups, .None) ?? return
+    let ids: Vec<u64> = []
+    groups.insert(keys, mut ids) catch { plasma.kernels.GroupError { message } => fail invalid_request(message) }
+    let of_place: Vec<Vec<u32>> = [[] for _ in 0..groups.len()]
+    w.groups = .Some(groups)
+    for row in 0..rows { of_place[ids[row]].push(row.to_u32()) }
+    for k in 0..of_place.len() {
+        if of_place[k].is_empty() { continue }
+        if k == w.places.len() { w.places.push(Place { values: w.partition_texts(keys, of_place[k][0].to_u64())?, file: .None }) }
+        let part = Vec.with_capacity<plasma.columnar.Array>(stored.len())
+        for a in stored { part.push(plasma.kernels.take(a, of_place[k]) catch { e => fail array_error(e) }) }
+        w.add_rows(k, part, of_place[k].len())?
+    }
+}
+
+priv fn TableWriter.partition_texts(w: TableWriter, keys: [plasma.columnar.Array], row: u64) -> Vec<(str, Option<str>)> fails { Error } {
+    let out: Vec<(str, Option<str>)> = []
+    for k in 0..keys.len() {
+        let field = w.base.schema.fields[w.partitions[k]]
+        let v = value_at(keys[k], row) ?? {
+            out.push((field.name.clone(), .None))
+            continue
+        }
+        if v == .Text("") || v == .Binary([]) { fail invalid_request("the partition column `${field.name}` has an empty value; Delta Lake would read it as null") }
+        let text = text_of_value(v, field.data_type) ?? fail invalid_request("the partition column `${field.name}` has the value $v, which a Delta table cannot hold")
+        out.push((field.name.clone(), .Some(text)))
+    }
+    out
+}
+
+priv fn TableWriter.add_rows(mut w: TableWriter, k: u64, move columns: Vec<plasma.columnar.Array>, rows: u64) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let schema = w.file_schema()
+    let batch = plasma.columnar.RecordBatch.with_rows(schema.clone(), move columns, rows) catch { plasma.columnar.InvalidBatch { message } => fail invalid_request(message) }
+    let file = match std.mem.replace(mut w.places[k].file, .None) {
+        .Some(f) => f,
+        .None => {
+            let options = plasma.formats.parquet.WriteOptions { compression: w.rules.codec, row_group_bytes: std.num.min(w.options.file_bytes, 134_217_728) }
+            OpenFile { writer: plasma.formats.parquet.Writer.new(schema, options) catch { e => fail write_error(e) }, ready: [], facts: Gathered { most: w.rules.indexed } }
+        },
+    }
+    file.writer.write(batch) catch { e => fail write_error(e) }
+    file.ready.push_bytes(file.writer.take_output())
+    let observed = batch.into_columns()
+    observe(mut file.facts, observed, rows)
+    let full = file.ready.len() + file.writer.buffered_bytes() >= w.options.file_bytes
+    w.places[k].file = .Some(file)
+    if full { w.end_file(k)? }
+}
+
+priv fn write_error(e: plasma.formats.parquet.Error) -> Error {
+    let kind: ErrorKind = if e.kind is .InvalidRequest { .InvalidRequest } else { .Unsupported }
+    Error { kind, message: e.message.clone() }
+}
+
+priv fn TableWriter.file_schema(w: TableWriter) -> plasma.columnar.Schema {
+    plasma.columnar.Schema { fields: [w.base.schema.fields[i].clone() for i in w.stored] }
+}
+
+priv fn TableWriter.save_memory(mut w: TableWriter) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    while true {
+        let total: u64 = 0
+        let largest: (u64, u64) = (0, 0)
+        for k in 0..w.places.len() {
+            let size = open_bytes(w.places[k])
+            total += size
+            if size > largest.0 { largest = (size, k) }
+        }
+        if total <= w.options.memory_bytes { return }
+        w.end_file(largest.1)?
+    }
+}
+
+priv fn open_bytes(p: Place) -> u64 {
+    if p.file is .Some(f) { f.ready.len() + f.writer.buffered_bytes() } else { 0 }
+}
+
+// Stores the open file of a place, if it has one, and notes it for the commit.
+priv fn TableWriter.end_file(mut w: TableWriter, k: u64) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let OpenFile { writer, ready, facts } = std.mem.replace(mut w.places[k].file, .None) ?? return
+    ready.push_bytes(writer.finish() catch { e => fail write_error(e) })
+    let codec = if w.rules.codec_name.is_empty() { "" } else { ".${w.rules.codec_name}" }
+    let path = "part-${new_uuid()?}$codec.parquet"
+    objstore.ObjectStore.put(in_folder(w.base.table, path), ready, .Create) catch { e => fail storage_error(e) }
+    let out = "{\"add\":{\"path\":${quoted(path)},\"partitionValues\":"
+    push_text_map(mut out, w.places[k].values)
+    let rows = facts.rows
+    out.push(",\"size\":${ready.len()},\"modificationTime\":${now_milliseconds()},\"dataChange\":true,\"stats\":${quoted(gathered_text(facts, w.file_schema().fields))}}}\n")
+    w.added.push(out)
+    w.totals = Totals { files: w.totals.files + 1, rows: w.totals.rows + rows, bytes: w.totals.bytes + ready.len() }
+}
+
+priv fn push_removed(mut out: str, f: DataFile, now: i64) {
+    let a = f.source
+    out.push("{\"remove\":{\"path\":${quoted(a.path)},\"deletionTimestamp\":$now,\"dataChange\":true,\"extendedFileMetadata\":true,\"partitionValues\":")
+    push_text_map(mut out, a.partition_values)
+    out.push(",\"size\":${a.size}")
+    if a.deletion_vector is .Some(v) {
+        out.push(",\"deletionVector\":{\"storageType\":${quoted(v.storage)},\"pathOrInlineDv\":${quoted(v.place)}")
+        if v.offset is .Some(n) { out.push(",\"offset\":$n") }
+        out.push(",\"sizeInBytes\":${v.size},\"cardinality\":${v.rows}}")
+    }
+    out.push("}}\n")
+}

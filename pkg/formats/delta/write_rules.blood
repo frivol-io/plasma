@@ -1,0 +1,166 @@
+namespace plasma.formats.delta
+
+priv const WRITER_VERSION: i64 = 7
+// Some of these are only supported as long as the table does not use them. `check_writable` finds out.
+priv const WRITER_FEATURES: [str; 14] = [
+    "allowColumnDefaults", "appendOnly", "changeDataFeed", "checkConstraints", "columnMapping", "deletionVectors", "domainMetadata", "generatedColumns",
+    "identityColumns", "inCommitTimestamp", "invariants", "timestampNtz", "v2Checkpoint", "vacuumProtocolCheck",
+]
+
+// Properties that ask for something that Plasma does not do.
+priv const REFUSED_PROPERTIES: [(str, str); 7] = [
+    ("delta.enableChangeDataFeed", "the change data feed"),
+    ("delta.enableRowTracking", "row tracking"),
+    ("delta.enableIcebergCompatV1", "Iceberg compatibility"),
+    ("delta.enableIcebergCompatV2", "Iceberg compatibility"),
+    ("delta.enableIcebergCompatV3", "Iceberg compatibility"),
+    ("delta.enableTypeWidening", "type widening"),
+    ("delta.writePartitionColumnsToParquet", "partition columns in the data files"),
+]
+
+// Metadata of a column that asks a writer to check or make values. The last one covers all names that start with it.
+priv const REFUSED_COLUMNS: [(str, str); 3] = [
+    ("delta.invariants", "column invariants"),
+    ("delta.generationExpression", "generated columns"),
+    ("delta.identity.", "identity columns"),
+]
+
+priv struct WriteRules {
+    append_only: bool,
+    codec: plasma.formats.parquet.Compression,
+    // The name of the codec in file names.
+    codec_name: str,
+    // How many columns get statistics.
+    indexed: u64,
+    checkpoint_interval: u64,
+    json_statistics: bool,
+    parsed_statistics: bool,
+    // How long a checkpoint keeps removed files, in milliseconds. Always, if it is not known.
+    retention: Option<i64>,
+    commit_clock: Option<CommitClock>,
+}
+
+priv fn cannot_write(place: str, what: str) -> Error {
+    unsupported("$place uses $what, which Plasma cannot write; use another writer for this table")
+}
+
+// Refuses a table that asks for more than Plasma does. Writing anyway could damage it.
+priv fn check_writable(p: Protocol, configuration: [(str, Option<str>)], mapping: ColumnMapping, schema: str, place: str) fails { Error } {
+    if p.writer_version < 1 { fail damaged("$place has the writer version ${p.writer_version}") }
+    if p.writer_version > WRITER_VERSION {
+        fail unsupported("$place needs a writer of version ${p.writer_version}; Plasma supports version $WRITER_VERSION and older")
+    }
+    if p.writer_version == WRITER_VERSION {
+        let missing = [f.clone() for f in p.writer_features if !WRITER_FEATURES.any({ known => known == f })]
+        if !missing.is_empty() { fail unsupported("$place uses table features that Plasma cannot write: ${std.text.join(missing, ", ")}") }
+        for f in p.reader_features {
+            if !p.writer_features.contains(f) { fail damaged("the protocol of $place lists the feature `$f` for readers but not for writers") }
+        }
+    } else if p.reader_version >= READER_VERSION {
+        fail damaged("$place has the reader version ${p.reader_version} and the writer version ${p.writer_version}; table features need writer version 7")
+    }
+    if mapping != .None { fail cannot_write(place, "column mapping") }
+    for (name, value) in configuration {
+        let on = (value ?? "").trim().lower()
+        if name.starts_with("delta.constraints.") { fail cannot_write(place, "the CHECK constraint `${name["delta.constraints.".len()..]}`") }
+        if name == "delta.columnMapping.mode" && on != "" && on != "none" { fail cannot_write(place, "column mapping") }
+        if name == "delta.universalFormat.enabledFormats" && on != "" { fail cannot_write(place, "the universal format") }
+        for (refused, what) in REFUSED_PROPERTIES {
+            if name == refused && on != "" && on != "false" { fail cannot_write(place, "$what (`$name`)") }
+        }
+    }
+    check_fields(whole_object(schema, "the table schema")?, place)?
+}
+
+// Looks for columns with rules, also inside structs, lists and maps.
+priv fn check_fields(m: Members, place: str) fails { Error } {
+    for name in ["type", "elementType", "keyType", "valueType"] {
+        let v = member(m, name) ?? continue
+        if v.kind == .Text && text_member(m, name)? == .Some("void") { fail cannot_write(place, "a column of type `void`") }
+        if v.kind == .Object { check_fields(object_member(m, name)? ?? continue, place)? }
+    }
+    let fields = items_member(m, "fields")? ?? return
+    for v in fields {
+        if v.kind != .Object { fail wrong_member(m, "fields", "an array of objects") }
+        let values = plasma.formats.json.object_keys(m.data, v) catch { e => fail json_error(m.place, e) }
+        let field = Members { data: m.data, place: m.place.clone(), values }
+        for (key, _) in inside(field, "metadata").values {
+            for (refused, what) in REFUSED_COLUMNS {
+                if key == refused || refused.ends_with(".") && key.starts_with(refused) {
+                    fail cannot_write(place, "$what (`${text_member(field, "name")? ?? ""}`)")
+                }
+            }
+        }
+        check_fields(field, place)?
+    }
+}
+
+priv fn write_rules(p: Protocol, configuration: [(str, Option<str>)]) -> WriteRules fails { Error } {
+    let (codec, codec_name) = codec_property(configuration)?
+    let indexed = number_property(configuration, "delta.dataSkippingNumIndexedCols", 32)?
+    let interval = number_property(configuration, "delta.checkpointInterval", 10)?
+    if interval < 1 { fail wrong_property("delta.checkpointInterval", "$interval", "a number above 0") }
+    WriteRules {
+        append_only: flag_property(configuration, "delta.appendOnly", false)?,
+        codec,
+        codec_name,
+        indexed: if indexed < 0 { std.u64.MAX } else { indexed.to_u64() },
+        checkpoint_interval: interval.to_u64(),
+        json_statistics: flag_property(configuration, "delta.checkpoint.writeStatsAsJson", true)?,
+        parsed_statistics: flag_property(configuration, "delta.checkpoint.writeStatsAsStruct", false)?,
+        retention: interval_of(property(configuration, "delta.deletedFileRetentionDuration") ?? "interval 1 week"),
+        commit_clock: commit_clock(p, configuration)?,
+    }
+}
+
+priv fn wrong_property(name: str, value: str, want: str) -> Error {
+    invalid_request("the table property `$name` is `$value`; it must be $want")
+}
+
+priv fn flag_property(configuration: [(str, Option<str>)], name: str, usual: bool) -> bool fails { Error } {
+    let text = property(configuration, name) ?? return usual
+    match text.trim().lower() {
+        "true" => true,
+        "false" => false,
+        _ => fail wrong_property(name, text, "`true` or `false`"),
+    }
+}
+
+priv fn number_property(configuration: [(str, Option<str>)], name: str, usual: i64) -> i64 fails { Error } {
+    let text = property(configuration, name) ?? return usual
+    whole_number_of(.Some(text.trim())) ?? fail wrong_property(name, text, "a whole number")
+}
+
+priv fn codec_property(configuration: [(str, Option<str>)]) -> (plasma.formats.parquet.Compression, str) fails { Error } {
+    let name = "delta.parquet.compression.codec"
+    let text = property(configuration, name) ?? return (.Snappy, "snappy")
+    match text.trim().lower() {
+        "snappy" => (.Snappy, "snappy"),
+        "none" | "uncompressed" => (.Uncompressed, ""),
+        "gzip" => (.Gzip, "gz"),
+        "zstd" => (.Zstd, "zstd"),
+        "lz4_raw" | "lz4raw" => (.Lz4Raw, "lz4raw"),
+        _ => fail wrong_property(name, text, "`snappy`, `gzip`, `zstd`, `lz4_raw` or `none` for Plasma"),
+    }
+}
+
+// Reads times such as `interval 1 week` or `interval 7 days`, and gives milliseconds.
+priv fn interval_of(text: str) -> Option<i64> {
+    let words = [w.clone() for w in text.lower().split(" ") if !w.is_empty()]
+    let from: u64 = if !words.is_empty() && words[0] == "interval" { 1 } else { 0 }
+    if words.len() != from + 2 { return .None }
+    let n = whole_number_of(.Some(words[from].clone())) ?? return .None
+    let unit = words[from + 1]
+    let one = if unit.ends_with("s") { unit[..unit.len() - 1].clone() } else { unit.clone() }
+    let size: i64 = match one {
+        "week" => 604_800_000,
+        "day" => 86_400_000,
+        "hour" => 3_600_000,
+        "minute" => 60_000,
+        "second" => 1_000,
+        "millisecond" => 1,
+        _ => return .None,
+    }
+    if n < 0 { return .None }
+    .Some(std.i64.checked_mul(n, size) catch { std.Overflow { .. } => return .None })
+}

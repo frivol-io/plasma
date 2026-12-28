@@ -1,8 +1,8 @@
 # Delta Lake
 
 :::{note}
-Status: `pkg/formats/delta` finds a version of a table and reads its rows. Writing is not supported yet, and
-there is no SQL or Python API.
+Status: `pkg/formats/delta` reads tables, creates them, and appends and overwrites rows. It cannot update,
+delete or merge rows, or change the schema. There is no SQL or Python API.
 :::
 
 ## Open a table
@@ -98,9 +98,88 @@ the log or in a file of the table folder, and can have up to 256 MiB. Plasma che
 rows and, for a file, its checksum. It is an error if one of them differs from the log, or if the vector
 deletes a row that the data file does not have.
 
+## Write to a table
+
+```text
+let table = plasma.formats.delta.create_table("sales", schema, plasma.formats.delta.TableOptions {
+    partition_columns: ["day"],
+})?
+let writer = plasma.formats.delta.TableWriter.new(table, plasma.formats.delta.WriteOptions { mode: .Append })?
+for batch in batches { writer.add(batch)? }
+let version = writer.commit()?.version
+```
+
+`create_table` makes version 0, without rows. It is an error if the folder has a Delta table already.
+`TableOptions` has the partition columns, the name, the description and the table properties. Plasma accepts
+the `delta.` properties in the list below and all properties without that prefix.
+
+`TableWriter.new` takes the newest snapshot of a table. `add` writes data files, and `commit` puts them in the
+log as one version. Readers see all rows of the write or none. `.Append` adds rows; `.Overwrite` replaces all
+rows of the snapshot. If a write fails or is stopped, the table does not change. Data files that no version
+uses can stay in the table folder.
+
+A batch needs the columns of the table, in the same order and with the same types. A missing or extra column,
+another type, or a null in a column that cannot be null is an error. Types without a row in the table above
+cannot be stored. An empty text in a partition column is an error, because Delta Lake would read it as null.
+
+`file_bytes` sets the size at which a data file ends, 128 MiB by default. Each set of partition values has its
+own files. If the open files take more than `memory_bytes`, 512 MiB by default, the largest one ends early.
+
+### Several writers at once
+
+A commit file is only created if it does not exist yet, so two writers can never make the same version. The
+writer that comes second looks at the commit that won:
+
+- An append goes after it, unless it changed the schema, the properties or the protocol of the table.
+- An overwrite only goes after it if it also did not add or remove files.
+
+Otherwise `commit` fails with an error of kind `Conflict`. Open the table again and repeat the write.
+
+If the store fails and Plasma cannot find out whether the commit was written, the error says so. Look at the
+table before you repeat such a write.
+
+### Statistics
+
+Plasma writes the number of rows of each data file, and the null count, minimum and maximum of its first 32
+columns. A bound is always true, but not always exact:
+
+- Texts are cut to 32 characters. A cut maximum gets a last character that is one higher.
+- Timestamps have whole milliseconds, down for the minimum and up for the maximum.
+- Booleans, binary values, lists and maps have only a null count. Fields of a struct count as columns.
+- A column with NaN has no maximum, and an infinite bound is left out.
+
+### Checkpoints
+
+After every tenth version, the writer also writes a classic checkpoint and `_last_checkpoint`. If that fails,
+the commit is still good, and `checkpoint_error` of its result says what went wrong. Plasma does not delete
+old log files or data files.
+
+### Properties that a write follows
+
+| Property | Default |
+|---|---|
+| `delta.appendOnly` | `false`; with `true`, an overwrite is an error |
+| `delta.checkpointInterval` | `10` |
+| `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct` | `true`, `false` |
+| `delta.dataSkippingNumIndexedCols` | `32`; `-1` is all columns |
+| `delta.deletedFileRetentionDuration` | `interval 1 week`; how long checkpoints list removed files |
+| `delta.enableInCommitTimestamps` | `false` |
+| `delta.parquet.compression.codec` | `snappy`; also `gzip`, `zstd`, `lz4_raw` and `none` |
+
+`create_table` also accepts `delta.logRetentionDuration`, for other writers.
+
+### Tables that Plasma does not write to
+
+`TableWriter.new` refuses a table if a write could damage it. The error names the reason:
+
+- column mapping, CHECK constraints, column invariants, generated columns or identity columns
+- the change data feed, row tracking, type widening, Iceberg compatibility or the universal format
+- a column of type `void`, or only partition columns
+- a writer version above 7, or a writer feature that Plasma does not know
+
 ## Tables that give an error
 
-Plasma refuses a table if it could give wrong rows. The error names the reason.
+Plasma refuses to read a table if it could give wrong rows. The error names the reason.
 
 - The table uses a reader feature other than `columnMapping`, `deletionVectors`, `timestampNtz`,
   `v2Checkpoint` and `vacuumProtocolCheck`.

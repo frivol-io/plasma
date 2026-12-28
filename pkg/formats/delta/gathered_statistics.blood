@@ -1,0 +1,306 @@
+namespace plasma.formats.delta
+
+// Longer texts are cut to this many characters.
+priv const BOUND_CHARACTERS: u64 = 32
+
+// The statistics of a file that is being written.
+priv struct Gathered {
+    rows: u64 = 0,
+    // One for each column, going into structs, in the order of the schema.
+    leaves: Vec<LeafFacts> = [],
+    // Later columns get no statistics.
+    most: u64,
+    tight: bool = true,
+}
+
+priv struct LeafFacts {
+    nulls: u64 = 0,
+    nulls_known: bool = true,
+    low: Option<Value> = .None,
+    high: Option<Value> = .None,
+    nan: bool = false,
+}
+
+priv fn observe(mut g: Gathered, columns: [plasma.columnar.Array], rows: u64) {
+    let leaf: u64 = 0
+    for c in columns { observe_column(mut g, mut leaf, c, .None, rows) }
+    g.rows += rows
+}
+
+// `above` says in which rows the structs around the column are not null.
+priv fn observe_column(mut g: Gathered, mut leaf: u64, a: plasma.columnar.Array, above: Option<plasma.columnar.BitmapView>, rows: u64) {
+    if leaf >= g.most { return }
+    match a {
+        .Struct(x) => {
+            let merged: plasma.columnar.Bitmap = plasma.columnar.Bitmap.filled(0, true)
+            let own = x.validity()
+            if own is .Some(b) && above is .Some(c) { merged = b.and(c) }
+            let valid: Option<plasma.columnar.BitmapView> = if own.is_none() { above } else if above.is_none() { own } else { .Some(merged.view()) }
+            for i in 0..x.child_count() { observe_column(mut g, mut leaf, x.child(i), valid, rows) }
+            return
+        },
+        _ => {},
+    }
+    if leaf == g.leaves.len() { g.leaves.push(LeafFacts {}) }
+    observe_leaf(mut g.leaves[leaf], a, above, rows)
+    leaf += 1
+}
+
+priv fn observe_leaf(mut f: LeafFacts, a: plasma.columnar.Array, above: Option<plasma.columnar.BitmapView>, rows: u64) {
+    match a {
+        .I8(x) => integer_facts(mut f, x.view(), above, x.data_type()),
+        .I16(x) => integer_facts(mut f, x.view(), above, x.data_type()),
+        .I32(x) => integer_facts(mut f, x.view(), above, x.data_type()),
+        .I64(x) => integer_facts(mut f, x.view(), above, x.data_type()),
+        .F32(x) => {
+            let (low, high) = float_facts(mut f, x.view(), above) ?? return
+            widen(mut f, .Float(low.to_f32()), .Float(high.to_f32()))
+        },
+        .F64(x) => {
+            let (low, high) = float_facts(mut f, x.view(), above) ?? return
+            widen(mut f, .Double(low), .Double(high))
+        },
+        .I128(x) => {
+            let v = x.view()
+            let found: Option<(plasma.columnar.Int128, plasma.columnar.Int128)> = .None
+            for i in 0..rows {
+                if !both(v.validity, above, i) {
+                    f.nulls += 1
+                    continue
+                }
+                let y = v.values[i]
+                let (low, high) = found ?? (y, y)
+                found = .Some((if decimal_less(y, low) { y } else { low }, if decimal_less(high, y) { y } else { high }))
+            }
+            if found is .Some((low, high)) { widen(mut f, .Decimal(low), .Decimal(high)) }
+        },
+        .Offsets32(x) => {
+            let own = x.validity()
+            let bounded = x.data_type() is .Utf8
+            let (low, high): (Option<u64>, Option<u64>) = (.None, .None)
+            for i in 0..rows {
+                if !both(own, above, i) {
+                    f.nulls += 1
+                    continue
+                }
+                if !bounded { continue }
+                let here = x.value(i)
+                if low is .Some(k) { if std.bytes.cmp(here, x.value(k)) == .Less { low = .Some(i) } } else { low = .Some(i) }
+                if high is .Some(k) { if std.bytes.cmp(here, x.value(k)) == .Greater { high = .Some(i) } } else { high = .Some(i) }
+            }
+            if low is .Some(k) && high is .Some(m) { widen(mut f, .Text(std.text.from_utf8_lossy(x.value(k))), .Text(std.text.from_utf8_lossy(x.value(m)))) }
+        },
+        .Boolean(x) => f.nulls += missing(x.view().validity, above, rows),
+        .List(x) | .Map(x) => f.nulls += missing(x.validity(), above, rows),
+        _ => {},
+    }
+}
+
+@inline
+priv fn both(own: Option<plasma.columnar.BitmapView>, above: Option<plasma.columnar.BitmapView>, i: u64) -> bool {
+    if own is .Some(b) && !b.get(i) { return false }
+    if above is .Some(b) && !b.get(i) { return false }
+    true
+}
+
+priv fn missing(own: Option<plasma.columnar.BitmapView>, above: Option<plasma.columnar.BitmapView>, rows: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..rows { if !both(own, above, i) { n += 1 } }
+    n
+}
+
+priv fn integer_facts<T: plasma.columnar.Native + Copy + Whole>(mut f: LeafFacts, v: plasma.columnar.PrimitiveView<T>, above: Option<plasma.columnar.BitmapView>, t: plasma.columnar.DataType) {
+    let (low, high) = (std.i64.MAX, std.i64.MIN)
+    let n: u64 = 0
+    if v.validity.is_none() && above.is_none() {
+        n = v.values.len()
+        for x in v.values {
+            let y = Whole.to_whole<T>(x)
+            low = std.num.min(low, y)
+            high = std.num.max(high, y)
+        }
+    } else {
+        for i in 0..v.values.len() {
+            if !both(v.validity, above, i) { continue }
+            let y = Whole.to_whole<T>(v.values[i])
+            low = std.num.min(low, y)
+            high = std.num.max(high, y)
+            n += 1
+        }
+    }
+    f.nulls += v.values.len() - n
+    if n == 0 { return }
+    match t {
+        .Date32 => widen(mut f, .Date(low.to_i32()), .Date(high.to_i32())),
+        .Timestamp { .. } => widen(mut f, .Timestamp(low), .Timestamp(high)),
+        _ => widen(mut f, .Integer(low), .Integer(high)),
+    }
+}
+
+priv trait Whole { fn to_whole(x: Self) -> i64 }
+impl Whole for i8 { fn to_whole(x: i8) -> i64 { x.to_i64() } }
+impl Whole for i16 { fn to_whole(x: i16) -> i64 { x.to_i64() } }
+impl Whole for i32 { fn to_whole(x: i32) -> i64 { x.to_i64() } }
+impl Whole for i64 { fn to_whole(x: i64) -> i64 { x } }
+
+priv trait Real { fn to_real(x: Self) -> f64 }
+impl Real for f32 { fn to_real(x: f32) -> f64 { x.to_f64() } }
+impl Real for f64 { fn to_real(x: f64) -> f64 { x } }
+
+priv fn float_facts<T: plasma.columnar.Native + Copy + Real>(mut f: LeafFacts, v: plasma.columnar.PrimitiveView<T>, above: Option<plasma.columnar.BitmapView>) -> Option<(f64, f64)> {
+    let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+    let n: u64 = 0
+    for i in 0..v.values.len() {
+        if !both(v.validity, above, i) {
+            f.nulls += 1
+            continue
+        }
+        let y = Real.to_real<T>(v.values[i])
+        if y != y {
+            f.nan = true
+            continue
+        }
+        n += 1
+        if y < low { low = y }
+        if y > high { high = y }
+    }
+    if n == 0 { .None } else { .Some((low, high)) }
+}
+
+priv fn decimal_less(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> bool {
+    a.hi < b.hi || a.hi == b.hi && a.lo < b.lo
+}
+
+priv fn value_less(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Integer(x), .Integer(y)) => x < y,
+        (.Timestamp(x), .Timestamp(y)) => x < y,
+        (.Date(x), .Date(y)) => x < y,
+        (.Float(x), .Float(y)) => x < y,
+        (.Double(x), .Double(y)) => x < y,
+        (.Decimal(x), .Decimal(y)) => decimal_less(x, y),
+        (.Text(x), .Text(y)) => std.bytes.cmp(x, y) == .Less,
+        _ => false,
+    }
+}
+
+priv fn widen(mut f: LeafFacts, move low: Value, move high: Value) {
+    if f.low is .None || f.low is .Some(old) && value_less(low, old) { f.low = .Some(low) }
+    if f.high is .None || f.high is .Some(old) && value_less(old, high) { f.high = .Some(high) }
+}
+
+// The JSON text for a minimum. There is none if JSON or other readers cannot hold it. A zero can stand for both
+// zeros, and some readers put -0.0 before 0.0.
+priv fn low_text(f: LeafFacts, t: plasma.columnar.DataType) -> Option<str> {
+    match f.low ?? return .None {
+        .Text(x) => .Some(quoted(x[..std.text.floor_char_boundary(x, cut_at(x))])),
+        .Timestamp(x) => time_bound(x, t),
+        .Float(x) if x == 0.0 => .Some("-0.0"),
+        .Double(x) if x == 0.0 => .Some("-0.0"),
+        other => bound_text(other, t),
+    }
+}
+
+// NaN is larger than any other value for some readers, so a column with NaN has no maximum.
+priv fn high_text(f: LeafFacts, t: plasma.columnar.DataType) -> Option<str> {
+    if f.nan { return .None }
+    match f.high ?? return .None {
+        .Text(x) => .Some(quoted(upper_text(x) ?? return .None)),
+        .Timestamp(x) => time_bound(if x > std.i64.MAX - 999 { return .None } else { x + 999 }, t),
+        .Float(x) if x == 0.0 => .Some("0.0"),
+        .Double(x) if x == 0.0 => .Some("0.0"),
+        other => bound_text(other, t),
+    }
+}
+
+// Whole milliseconds, because some readers cannot read more digits.
+priv fn time_bound(micros: i64, t: plasma.columnar.DataType) -> Option<str> {
+    let text = timestamp_text(micros, 3, "T") ?? return .None
+    .Some(if t is .Timestamp { timezone: .Some(_), .. } { "\"${text}Z\"" } else { "\"$text\"" })
+}
+
+priv fn bound_text(v: Value, t: plasma.columnar.DataType) -> Option<str> {
+    match v {
+        .Integer(x) => .Some("$x"),
+        // Readers may use 64 bits, so these are all digits of the value and not the shortest ones for 32 bits.
+        .Float(x) => finite_text(x.to_f64()),
+        .Double(x) => finite_text(x),
+        .Decimal(x) => if t is .Decimal128 { scale, .. } { .Some(decimal_text(x, scale.to_u64())) } else { .None },
+        .Date(x) => .Some(quoted(date_text(x) ?? return .None)),
+        _ => .None,
+    }
+}
+
+priv fn finite_text(x: f64) -> Option<str> {
+    if x == std.f64.INFINITY || x == -std.f64.INFINITY { .None } else { .Some("$x") }
+}
+
+// Where the first `BOUND_CHARACTERS` characters end.
+priv fn cut_at(text: str) -> u64 {
+    let bytes: [u8] = text
+    let seen: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] & 0xc0 == 0x80 { continue }
+        if seen == BOUND_CHARACTERS { return i }
+        seen += 1
+    }
+    bytes.len()
+}
+
+// The text itself, or a short one that is larger than every text with the same first characters.
+priv fn upper_text(text: str) -> Option<str> {
+    let end = cut_at(text)
+    if end == text.len() { return .Some(text.clone()) }
+    while end > 0 {
+        end = std.text.floor_char_boundary(text, end - 1)
+        let c: u32 = std.text.decode_char(text, end).c
+        // The numbers from 0xd800 to 0xdfff are not characters.
+        let next: u32 = if c == 0xd7ff { 0xe000 } else { c + 1 }
+        if next > 0x10ffff { continue }
+        return .Some("${text[..end]}${std.text.from_scalar(next)}")
+    }
+    .None
+}
+
+// The `stats` of an add action. `fields` are the columns that were observed.
+priv fn gathered_text(g: Gathered, fields: [plasma.columnar.Field]) -> str {
+    let out = "{\"numRecords\":${g.rows}"
+    if !g.tight { out.push(",\"tightBounds\":false") }
+    for (name, part) in [("minValues", Statistic.Low), ("maxValues", .High), ("nullCount", .Nulls)] {
+        let leaf: u64 = 0
+        let inner = part_text(g, mut leaf, fields, part)
+        if inner != "{}" { out.push(",\"$name\":$inner") }
+    }
+    out.push("}")
+    out
+}
+
+@derive(Copy)
+priv enum Statistic { Low, High, Nulls }
+
+priv fn part_text(g: Gathered, mut leaf: u64, fields: [plasma.columnar.Field], part: Statistic) -> str {
+    let out = "{"
+    for f in fields {
+        let text: Option<str> = .None
+        if f.data_type is .Struct { fields: inner } {
+            let below = part_text(g, mut leaf, inner, part)
+            if below != "{}" { text = .Some(below) }
+        } else {
+            if leaf < g.leaves.len() {
+                text = match part {
+                    .Low => low_text(g.leaves[leaf], f.data_type),
+                    .High => high_text(g.leaves[leaf], f.data_type),
+                    .Nulls => if g.leaves[leaf].nulls_known { .Some("${g.leaves[leaf].nulls}") } else { .None },
+                }
+            }
+            leaf += 1
+        }
+        if text is .Some(t) {
+            if out.len() > 1 { out.push(",") }
+            push_quoted(mut out, f.name)
+            out.push(":$t")
+        }
+    }
+    out.push("}")
+    out
+}

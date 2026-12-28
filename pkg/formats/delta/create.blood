@@ -1,0 +1,139 @@
+namespace plasma.formats.delta
+
+pub struct TableOptions {
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub partition_columns: Vec<str> = [],
+    /// Table properties such as `delta.appendOnly`. Names that do not start with `delta.` are free.
+    pub properties: Vec<(str, str)> = [],
+}
+
+priv const KNOWN_PROPERTIES: [str; 9] = [
+    "delta.appendOnly", "delta.checkpoint.writeStatsAsJson", "delta.checkpoint.writeStatsAsStruct", "delta.checkpointInterval",
+    "delta.dataSkippingNumIndexedCols", "delta.deletedFileRetentionDuration", "delta.enableInCommitTimestamps",
+    "delta.logRetentionDuration", "delta.parquet.compression.codec",
+]
+
+/// Creates a table without rows in the folder `table` of the store and gives its first version. It is an
+/// error if there is a table already.
+pub fn create_table(table: str, schema: plasma.columnar.Schema, options: TableOptions) -> Snapshot needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let folder = folder_of(table)
+    let place = table_name(folder)
+    let text = schema_text(schema)?
+    let parsed = parse_schema(text, .None)?.schema
+    check_partitions(parsed, options.partition_columns)?
+    let configuration: Vec<(str, Option<str>)> = []
+    for (name, value) in options.properties {
+        if configuration.any({ p => p.0 == name }) { fail invalid_request("the table property `$name` is given twice") }
+        if name.starts_with("delta.") && !KNOWN_PROPERTIES.any({ known => known == name }) {
+            fail unsupported("Plasma cannot create a table with the property `$name`; it supports ${std.text.join([p.clone() for p in KNOWN_PROPERTIES], ", ")}")
+        }
+        configuration.push((name.clone(), .Some(value.clone())))
+    }
+    let clock = flag_property(configuration, "delta.enableInCommitTimestamps", false)?
+    let protocol = protocol_for(parsed.fields.any({ f => has_local_time(f.data_type) }), clock)
+    let _ = write_rules(protocol, configuration)?
+    let parts = log_parts(list_log(folder)?.names)
+    if !parts.commits.is_empty() || !parts.checkpoints.is_empty() { fail table_exists(place) }
+    let now = now_milliseconds()
+    let c = PreparedCommit {
+        folder: folder.clone(),
+        base: 0,
+        replaces: false,
+        transaction: new_uuid()?,
+        info: "\"operation\":\"CREATE TABLE\",\"operationParameters\":{\"partitionBy\":${quoted(texts_text(options.partition_columns))}},\"isBlindAppend\":true",
+        actions: "${protocol_line(protocol)}${table_line(options, text, configuration, now)?}",
+        has_clock: clock,
+    }
+    let key = in_folder(folder, "$LOG_FOLDER/${commit_name(0)}")
+    let failure: Option<objstore.Error> = match try objstore.ObjectStore.put(key, commit_text(c, now), .Create) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+    if failure is .Some(e) {
+        let found = read_commit(folder, 0, .Reading) catch { Error { .. } => fail storage_error(e) }
+        if found.transaction != .Some(c.transaction.clone()) { fail table_exists(place) }
+    }
+    Snapshot.open_version(folder, 0)?
+}
+
+priv fn table_exists(place: str) -> Error {
+    invalid_request("$place is a Delta table already; open it to write to it")
+}
+
+priv fn check_partitions(schema: plasma.columnar.Schema, columns: [str]) fails { Error } {
+    let seen = Set.new<str>()
+    for name in columns {
+        let i = schema.index_of(name) ?? fail invalid_request("the partition column `$name` is not in the schema")
+        if !seen.insert(name.clone()) { fail invalid_request("the partition column `$name` is given twice") }
+        if schema.fields[i].data_type is .Struct { .. } | .List { .. } | .Map { .. } {
+            fail invalid_request("the column `$name` is ${schema.fields[i].data_type}; Plasma cannot partition a table by that")
+        }
+    }
+    if schema.fields.is_empty() { fail invalid_request("the schema has no columns") }
+    if columns.len() == schema.fields.len() { fail invalid_request("every column is a partition column; a table needs at least one other column") }
+}
+
+priv fn has_local_time(t: plasma.columnar.DataType) -> bool {
+    match t {
+        .Timestamp { timezone, .. } => timezone.is_none(),
+        .Struct { fields } => fields.any { f => has_local_time(f.data_type) },
+        .List { field } | .Map { field, .. } => has_local_time(field.view().data_type),
+        _ => false,
+    }
+}
+
+// The lowest versions that allow what the table uses.
+priv fn protocol_for(local_time: bool, clock: bool) -> Protocol {
+    if !local_time && !clock { return Protocol { reader_version: 1, writer_version: 2, reader_features: [], writer_features: [] } }
+    let writer: Vec<str> = ["appendOnly", "invariants"]
+    if clock { writer.push("inCommitTimestamp") }
+    if !local_time { return Protocol { reader_version: 1, writer_version: 7, reader_features: [], writer_features: writer } }
+    writer.push("timestampNtz")
+    Protocol { reader_version: 3, writer_version: 7, reader_features: ["timestampNtz"], writer_features: writer }
+}
+
+priv fn protocol_line(p: Protocol) -> str {
+    let out = "{\"protocol\":{\"minReaderVersion\":${p.reader_version},\"minWriterVersion\":${p.writer_version}"
+    if p.reader_version == READER_VERSION { out.push(",\"readerFeatures\":${texts_text(p.reader_features)}") }
+    if p.writer_version == WRITER_VERSION { out.push(",\"writerFeatures\":${texts_text(p.writer_features)}") }
+    out.push("}}\n")
+    out
+}
+
+priv fn texts_text(items: [str]) -> str {
+    let out = ""
+    push_texts(mut out, items)
+    out
+}
+
+priv fn table_line(o: TableOptions, schema: str, configuration: [(str, Option<str>)], now: i64) -> str needs { std.sys.Random } fails { Error } {
+    let out = "{\"metaData\":{\"id\":${quoted(new_uuid()?)}"
+    if o.name is .Some(x) { out.push(",\"name\":${quoted(x)}") }
+    if o.description is .Some(x) { out.push(",\"description\":${quoted(x)}") }
+    out.push(",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":${quoted(schema)},\"partitionColumns\":${texts_text(o.partition_columns)},\"configuration\":")
+    push_text_map(mut out, configuration)
+    out.push(",\"createdTime\":$now}}\n")
+    out
+}
+
+priv fn new_uuid() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail Error { kind: .Storage, message: "the system gave no random bytes, which the name of a file needs" } }
+    uuid_text(bytes)
+}
+
+// Version 4: random bytes with six bits that say so.
+priv fn uuid_text(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if i == 6 { b = b & 0x0f | 0x40 }
+        if i == 8 { b = b & 0x3f | 0x80 }
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let (high, low) = ((b >> 4).to_u64(), (b & 15).to_u64())
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
