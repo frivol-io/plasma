@@ -5,7 +5,7 @@ Plasma is measured against other leading engines on the same machine, with the s
 | Suite | Scale | Status |
 |---|---|---|
 | Micro-benchmarks (`bench_*` in `pkg/**`) | n/a | `blood bench` |
-| [TPC-H](#tpc-h) | SF1, SF10, SF100 | runs; queries Plasma cannot run yet are listed as failed |
+| [TPC-H](#tpc-h) | SF1, SF10, SF100 | all 22 queries give the right answer at SF1 |
 | [Scaling](#scaling) | 8M rows, made in memory | runs; one worker against all cores |
 | ClickBench | full | planned (M2) |
 | H2O db-benchmark (groupby, join) | 0.5 GB to 50 GB | planned (M2) |
@@ -50,8 +50,8 @@ mean something:
 | 8, without its subquery | 79046 (one run) | 1162 | starts with `lineitem` |
 | 9, without its subquery | 31356, 38714 | 1945, 2375 | `lineitem`, `part`, `partsupp`, `orders`, then `supplier` with `nation` |
 
-As written, 8 and 9 compare every `part` with every `supplier`. Plasma cannot run their real texts yet, because they
-use `EXTRACT` (#286). There is no TPC-DS suite yet, so its join orders have not been checked.
+As written, 8 and 9 compare every `part` with every `supplier`. They were measured without their subquery because
+Plasma did not have `EXTRACT` yet. There is no TPC-DS suite yet, so its join orders have not been checked.
 
 **Sources.** `prepare.py` downloads two pinned tools into uv's cache. Neither is a dependency of
 Plasma, and git ignores everything they write to `bench/data`:
