@@ -1,0 +1,266 @@
+namespace plasma.sql
+
+// A window with everything that it takes from the named window it refers to.
+priv struct FullWindow {
+    partition_by: Vec<ExprId>,
+    order_by: Vec<OrderItem>,
+    frame: Option<FrameClause>,
+}
+
+// The windows of a WINDOW clause, with those they refer to filled in. A window can use the ones before it.
+priv fn named_windows(windows: [NamedWindow]) -> Vec<NamedWindow> fails { BindError } {
+    let out: Vec<NamedWindow> = []
+    for w in windows {
+        if find_window(out, w.name.text).is_some() {
+            fail BindError { message: "window ${shown_window(w.name)} is defined twice; give one of them another name", span: w.name.span }
+        }
+        let FullWindow { partition_by, order_by, frame } = extended(w.spec, out)?
+        out.push(NamedWindow { name: w.name.clone(), spec: WindowSpec { base: .None, partition_by, order_by, frame, span: w.spec.span } })
+    }
+    out
+}
+
+priv fn find_window(windows: [NamedWindow], name: str) -> Option<u64> {
+    for i in 0..windows.len() {
+        if windows[i].name.text == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn shown_window(name: Name) -> str {
+    plasma.plan.ColumnName.new(name.text).to_sql()
+}
+
+priv fn window_called(name: Name, windows: [NamedWindow]) -> view WindowSpec fails { BindError } {
+    let at = find_window(windows, name.text) ?? fail BindError { message: "window ${shown_window(name)} does not exist; define it earlier in the WINDOW clause of the same SELECT", span: name.span }
+    windows[at].spec
+}
+
+priv fn full_window(over: OverClause, windows: [NamedWindow]) -> FullWindow fails { BindError } {
+    match over {
+        .Named(name) => {
+            let spec = window_called(name, windows)?
+            FullWindow { partition_by: spec.partition_by.clone(), order_by: spec.order_by.clone(), frame: spec.frame }
+        },
+        .Inline(spec) => extended(spec, windows)?,
+    }
+}
+
+// The rules are those of PostgreSQL: a window can add ORDER BY and a frame to a named one, but change nothing.
+priv fn extended(spec: WindowSpec, windows: [NamedWindow]) -> FullWindow fails { BindError } {
+    let out = FullWindow { partition_by: spec.partition_by.clone(), order_by: spec.order_by.clone(), frame: spec.frame }
+    let .Some(name) = spec.base else { return out }
+    let base = window_called(name, windows)?
+    let shown = shown_window(name)
+    if !out.partition_by.is_empty() {
+        fail BindError { message: "a window that starts from window $shown cannot have its own PARTITION BY; leave out $shown, or the PARTITION BY", span: spec.span }
+    }
+    if !out.order_by.is_empty() && !base.order_by.is_empty() {
+        fail BindError { message: "window $shown already has ORDER BY, so a window that starts from it cannot have another; leave out one of them", span: spec.span }
+    }
+    if base.frame.is_some() {
+        fail BindError { message: "window $shown has a frame, so another window cannot start from it; write OVER $shown without parentheses, or remove its frame", span: spec.span }
+    }
+    out.partition_by = base.partition_by.clone()
+    if out.order_by.is_empty() { out.order_by = base.order_by.clone() }
+    out
+}
+
+// Like `push_operands`, also for a call with OVER: the operands of the call, then the partitions, the order and
+// the offsets of the frame.
+priv fn operands_of(ast: Ast, kind: ExprKind, windows: [NamedWindow], mut out: Vec<ExprId>) fails { BindError } {
+    let .Over { call, window } = kind else { return push_operands(kind, mut out) }
+    push_operands(ast.expr(call).kind, mut out)
+    push_window(full_window(window, windows)?, mut out)
+}
+
+priv fn bind_over(ast: Ast, call: ExprId, window: OverClause, move args: Vec<plasma.plan.BoundExpr>, scope: plasma.plan.Scope, clause: Clause, state: Lowering, span: Span) -> plasma.plan.BoundExpr fails { BindError } {
+    let .Call { name, args: written, filter } = ast.expr(call).kind else {
+        fail unsupported_at("OVER needs a function call before it; remove it", span)
+    }
+    if name.len() > 1 { fail no_schema(name) }
+    let function = name[0].text.clone()
+    if !(clause is .Select | .OrderBy) {
+        fail BindError { message: "window functions such as $function are not allowed in ${clause.name()}; compute it in a subquery in FROM and use the result", span }
+    }
+    let kind = with_span(try plasma.plan.function_kind(function), name[0].span)?
+    let inputs: u64 = 0
+    match written {
+        .Star => {
+            if kind == .Window { fail BindError { message: "$function(*) is not possible, because $function is not an aggregate; write $function()", span } }
+        },
+        .List { distinct, exprs } => {
+            if distinct { fail BindError { message: "DISTINCT is not supported inside a call with OVER; remove duplicates in a subquery in FROM first", span } }
+            if exprs.is_empty() && kind == .Aggregate { fail no_argument(function, span) }
+            inputs = exprs.len()
+        },
+    }
+    bind_window(function, inputs, filter.is_some(), full_window(window, state.windows)?, move args, scope, span)?
+}
+
+priv fn bind_window(function: str, inputs: u64, has_filter: bool, window: FullWindow, move args: Vec<plasma.plan.BoundExpr>, scope: plasma.plan.Scope, span: Span) -> plasma.plan.BoundExpr fails { BindError } {
+    let shape = plasma.plan.WindowShape {
+        inputs,
+        has_filter,
+        partitions: window.partition_by.len(),
+        orders: [window_order(item) for item in window.order_by],
+        frame: if window.frame is .Some(f) { plan_frame(f) } else { plasma.plan.WindowFrame.standard() },
+    }
+    plasma.plan.bind_op(.Window { function: function.clone(), shape: move shape }, move args, scope) catch {
+        plasma.types.TypeError { message } => fail BindError { message, span },
+        plasma.plan.NameError { message, .. } => fail BindError { message, span },
+    }
+}
+
+// Counts rows over every window of the WINDOW clause, so that a mistake in one that nothing uses is an error too.
+priv fn check_windows(ast: Ast, scope: plasma.plan.Scope, outer: [view plasma.plan.Scope], mut state: Lowering) fails { BindError } {
+    if state.windows.is_empty() { return }
+    let before = std.mem.take(mut state.found)
+    for w in state.windows.clone() {
+        let window = FullWindow { partition_by: w.spec.partition_by.clone(), order_by: w.spec.order_by.clone(), frame: w.spec.frame }
+        let parts: Vec<ExprId> = []
+        push_window(window, mut parts)
+        let args = [bind_expr(ast, id, scope, .Select, outer, mut state)? for id in parts]
+        let _ = bind_window("count", 0, false, window, move args, scope, w.spec.span)?
+    }
+    state.found = move before
+}
+
+priv fn push_window(window: FullWindow, mut out: Vec<ExprId>) {
+    for e in window.partition_by { out.push(e) }
+    for item in window.order_by { out.push(item.expr) }
+    let .Some(f) = window.frame else { return }
+    for bound in [f.start, f.end ?? .CurrentRow] {
+        if bound is .Preceding(e) | .Following(e) { out.push(e) }
+    }
+}
+
+priv fn window_order(item: OrderItem) -> plasma.plan.WindowOrder {
+    let descending = item.direction == .Descending
+    plasma.plan.WindowOrder { descending, nulls_first: if item.nulls is .Some(order) { order == .First } else { descending } }
+}
+
+priv fn plan_frame(f: FrameClause) -> plasma.plan.WindowFrame {
+    plasma.plan.WindowFrame {
+        units: match f.units {
+            .Rows => .Rows,
+            .Range => .Range,
+            .Groups => .Groups,
+        },
+        start: plan_bound(f.start),
+        end: plan_bound(f.end ?? .CurrentRow),
+        exclude: match f.exclude {
+            .None | .Some(.NoOthers) => .Nothing,
+            .Some(.CurrentRow) => .CurrentRow,
+            .Some(.Group) => .Group,
+            .Some(.Ties) => .Ties,
+        },
+    }
+}
+
+priv fn plan_bound(b: FrameBound) -> plasma.plan.FrameBound {
+    match b {
+        .UnboundedPreceding => .UnboundedPreceding,
+        .Preceding(_) => .Preceding,
+        .CurrentRow => .CurrentRow,
+        .Following(_) => .Following,
+        .UnboundedFollowing => .UnboundedFollowing,
+    }
+}
+
+// What stands for the subqueries and the window calls that are computed.
+priv struct Results {
+    placed: Known,
+    windows: plasma.plan.ExprSet,
+    columns: Vec<plasma.plan.BoundExpr>,
+}
+
+// Computes the window calls in `items`, after the grouping, and puts columns in their place. A subquery runs
+// before them unless it uses the result of one. Those stay in `requests`.
+priv fn with_windows(move input: plasma.plan.Plan, span: Span, mut items: Vec<Output>, mut requests: Vec<Request>, mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+    let used = requests.any({ r => uses_window(r, std.Set.new()) })
+    for item in items { used = used || plasma.plan.has_window(item.expr) }
+    if !used { return input }
+    let plan = move input
+    let (early, late): (Vec<Request>, Vec<Request>) = ([], [])
+    let waiting = std.Set.new<u64>()
+    for r in move std.mem.take(mut requests) {
+        if uses_window(r, waiting) {
+            for id in r.ids { waiting.insert(id) }
+            late.push(move r)
+        } else {
+            early.push(move r)
+        }
+    }
+    requests = move late
+    if !early.is_empty() {
+        let placed = Known { values: std.BTreeMap.new() }
+        plan = with_requests(move plan, move early, mut placed, mut state)?
+        replace_all(mut items, mut requests, Results { placed, windows: plasma.plan.ExprSet.new(), columns: [] })?
+    }
+    let known = plasma.plan.ExprSet.new()
+    let calls: Vec<plasma.plan.BoundExpr> = []
+    for item in items { add_windows(item.expr, mut known, mut calls) }
+    for r in requests {
+        for p in r.params { add_windows(p.value, mut known, mut calls) }
+        if r.guard is .Some(g) { add_windows(g, mut known, mut calls) }
+    }
+    let nodes: Vec<Vec<u64>> = []
+    for i in 0..calls.len() {
+        let at = nodes.len()
+        for k in 0..nodes.len() {
+            if plasma.plan.same_window(calls[nodes[k][0]], calls[i]) {
+                at = k
+                break
+            }
+        }
+        if at == nodes.len() {
+            nodes.push([])
+            state.joined_columns += plan.schema().len() + i
+            check_joined_columns(state, span)?
+        }
+        nodes[at].push(i)
+    }
+    let columns: Vec<u64> = Vec.filled(calls.len(), 0)
+    for node in nodes {
+        let width = plan.schema().len()
+        for i in 0..node.len() { columns[node[i]] = width + i }
+        plan = with_type_span(try plasma.plan.Plan.window(move plan, [calls[i].clone() for i in node]), span)?
+    }
+    let results = Results { placed: Known { values: std.BTreeMap.new() }, windows: move known, columns: [with_type_span(try plan.schema().column(at), span)? for at in columns] }
+    replace_all(mut items, mut requests, results)?
+    plan
+}
+
+// Whether a subquery needs the result of a window call, or of a subquery that is `waiting` for one.
+priv fn uses_window(r: Request, waiting: std.Set<u64>) -> bool {
+    if r.guard is .Some(g) && reads_window(g, waiting) { return true }
+    r.params.any({ p => reads_window(p.value, waiting) })
+}
+
+priv fn reads_window(e: plasma.plan.BoundExpr, waiting: std.Set<u64>) -> bool {
+    plasma.plan.contains(e, { n => n.op() is .Window { .. } || n.op() is .Column(c) && c.outer && waiting.contains(c.index) })
+}
+
+priv fn add_windows(e: plasma.plan.BoundExpr, mut known: plasma.plan.ExprSet, mut calls: Vec<plasma.plan.BoundExpr>) {
+    plasma.plan.walk(e) { n =>
+        if !(n.op() is .Window { .. }) { return .Continue }
+        if known.add(n) == calls.len() { calls.push(n.clone()) }
+        .SkipArgs
+    }
+}
+
+priv fn replace_all(mut items: Vec<Output>, mut requests: Vec<Request>, with: Results) fails { BindError } {
+    for i in 0..items.len() { items[i].expr = with_type_span(try replaced(items[i].expr.clone(), with), items[i].span)? }
+    for i in 0..requests.len() {
+        let span = requests[i].span
+        for k in 0..requests[i].params.len() { requests[i].params[k].value = with_type_span(try replaced(requests[i].params[k].value.clone(), with), span)? }
+        if requests[i].guard.clone() is .Some(g) { requests[i].guard = .Some(with_type_span(try replaced(move g, with), span)?) }
+    }
+}
+
+priv fn replaced(move e: plasma.plan.BoundExpr, with: Results) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.rewrite(substituted(move e, with.placed)?) { move n =>
+        if n.op() is .Window { .. } && with.windows.find(n) is .Some(at) { with.columns[at].clone() } else { move n }
+    }?
+}

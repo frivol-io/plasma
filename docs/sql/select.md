@@ -10,6 +10,7 @@ SELECT [ALL | DISTINCT] item [, ...]
 [WHERE condition]
 [GROUP BY expression [, ...]]
 [HAVING condition]
+[WINDOW name AS (window) [, ...]]
 [ORDER BY expression [ASC | DESC] [NULLS {FIRST | LAST}] [, ...]]
 [LIMIT {count | ALL}]
 [OFFSET start [ROW | ROWS]]
@@ -143,6 +144,7 @@ From tightest to loosest, as in
 | `CAST(x AS type)`, `x::type` | |
 | `f(a, b)`, `count(*)`, `count(DISTINCT a)` | |
 | `sum(a) FILTER (WHERE condition)` | |
+| `rank() OVER (PARTITION BY a ORDER BY b)` | [Window function](window-functions.md) |
 
 Put parentheses around a lower bound of `BETWEEN` that uses `AND`, `OR`, `NOT`, `IN`, `LIKE` or
 `IS NULL`.
@@ -168,7 +170,7 @@ SELECT a FROM pair ORDER BY a LIMIT 10
 
 ## Not supported yet
 
-These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); window functions; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
+These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words; and some functions with their own syntax,
 such as `TRIM(BOTH 'x' FROM s)` and `POSITION('x' IN s)`.

@@ -16,6 +16,7 @@ A full query becomes these nodes, from the input up. Clauses that are not there 
 | `Filter` | `WHERE` |
 | `Aggregate` | `GROUP BY`, and all aggregates in the query |
 | `Filter` | `HAVING` |
+| `Window` | window functions, one node for all calls with the same `PARTITION BY` and `ORDER BY` |
 | `Project` | the select list, then `ORDER BY` expressions that are not in it |
 | `Aggregate` | `DISTINCT` |
 | `Sort` | `ORDER BY` |
@@ -55,6 +56,12 @@ are different, as in PostgreSQL.
 
 `HAVING` without groups or aggregates, as in `SELECT 1 HAVING TRUE`, still needs one row, and an
 `Aggregate` cannot be without columns. It gets a `count(*)` that nothing uses.
+
+## Window functions
+
+`with_windows` in `bind_window.blood` takes the window calls out of the select list and `ORDER BY`, puts them in `Window` nodes and
+replaces each by a column. In a grouped query this happens after `Grouping`, so partition keys, order keys and
+arguments can use aggregates. Named windows are resolved during binding. Each is also checked if no call uses it.
 
 ## Names
 

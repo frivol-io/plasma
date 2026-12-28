@@ -22,9 +22,13 @@ here gives an error.
 | `min(x)`, `max(x)` | any type but `boolean` | the type of `x` | every input is null |
 
 They skip nulls. Over no rows, `count` is 0 and the others are null. `DISTINCT` uses each value once, and
-`FILTER (WHERE condition)` uses only the rows that meet the condition.
+`FILTER (WHERE condition)` uses only the rows that meet the condition. With `OVER` they are
+[window functions](window-functions.md).
 
 Aggregates cannot be nested, and can only be used in `SELECT`, `HAVING` and `ORDER BY`.
+
+The functions that only work with `OVER`, such as `rank` and `lag`, are on the page about
+[window functions](window-functions.md#functions).
 
 ## Other functions
 

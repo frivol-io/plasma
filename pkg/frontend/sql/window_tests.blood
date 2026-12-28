@@ -1,0 +1,142 @@
+namespace plasma.sql
+
+priv fn over_tree(ast: Ast, call: ExprId, window: OverClause) -> str {
+    let shown = match window {
+        .Named(name) => "<${name.text}>",
+        .Inline(spec) => window_tree(ast, spec),
+    }
+    "(over ${expr_tree(ast, call)} $shown)"
+}
+
+priv fn window_tree(ast: Ast, spec: WindowSpec) -> str {
+    let parts: Vec<str> = []
+    if spec.base is .Some(name) { parts.push("from <${name.text}>") }
+    if !spec.partition_by.is_empty() { parts.push("by${list_tree(ast, spec.partition_by)}") }
+    for item in spec.order_by {
+        let nulls = if item.nulls is .Some(n) { if n == .First { "First" } else { "Last" } } else { "" }
+        parts.push("order ${expr_tree(ast, item.expr)}${if item.direction == .Descending { " desc" } else { "" }}${if nulls.is_empty() { "" } else { " nulls $nulls" }}")
+    }
+    if spec.frame is .Some(f) {
+        let end = if f.end is .Some(b) { " to ${bound_tree(ast, b)}" } else { "" }
+        let exclude = if f.exclude is .Some(e) { " without ${std.text.show(e).replace("FrameExclusion.", "")}" } else { "" }
+        parts.push("${std.text.show(f.units).replace("FrameUnits.", "")} ${bound_tree(ast, f.start)}$end$exclude")
+    }
+    "[${std.text.join(parts, "; ")}]"
+}
+
+priv fn bound_tree(ast: Ast, bound: FrameBound) -> str {
+    match bound {
+        .UnboundedPreceding => "start",
+        .Preceding(e) => "${expr_tree(ast, e)} before",
+        .CurrentRow => "row",
+        .Following(e) => "${expr_tree(ast, e)} after",
+        .UnboundedFollowing => "end",
+    }
+}
+
+test "windows and frames are read" {
+    assert expr("rank() over ()") == "(over (call rank) [])"
+    assert expr("sum(a) filter (where b) over w + 1") == "(+ (over (call sum a (filter b)) <w>) 1)"
+    assert expr("sum(a) over (partition by b, c + 1 order by d desc nulls last, e)") == "(over (call sum a) [by b (+ c 1); order d desc nulls Last; order e])"
+    assert expr("sum(a) over (w order by b)") == "(over (call sum a) [from <w>; order b])"
+    assert expr("sum(a) over (rows 2 preceding)") == "(over (call sum a) [Rows 2 before])"
+    assert expr("sum(a) over (order by b range between b + 1 preceding and unbounded following exclude ties)") == "(over (call sum a) [order b; Range (+ b 1) before to end without Ties])"
+    assert expr("sum(a) over (groups between unbounded preceding and current row exclude current row)") == "(over (call sum a) [Groups start to row without CurrentRow])"
+    assert expr("sum(a) over (rows between 1 following and 2 following exclude no others)") == "(over (call sum a) [Rows 1 after to 2 after without NoOthers])"
+    assert tree("select a from t having b window w as (order by a), v as (w rows current row) order by 1") == "select a | from t | having b | window <w> [order a] | window <v> [from <w>; Rows row] | order 1"
+}
+
+test "words of windows are still names" {
+    assert expr("rank + rows") == "(+ rank rows)"
+    assert tree("select range, groups from t where unbounded > exclude") == "select range groups | from t | where (> unbounded exclude)"
+    assert expr("sum(a) over (order by range)") == "(over (call sum a) [order range])"
+}
+
+test "mistakes in windows say what is expected" {
+    assert rejects("select rank() over", "", "a window after OVER")
+    assert rejects("select rank() over (partition b)", "b", "BY after PARTITION")
+    assert rejects("select rank() over (order by b partition by c)", "partition", "at the end of the window")
+    assert rejects("select sum(a) over (rows 1)", ")", "PRECEDING or FOLLOWING")
+    assert rejects("select sum(a) over (rows between 1 preceding)", ")", "the end of the frame")
+    assert rejects("select sum(a) over (rows current row exclude b)", "b", "after EXCLUDE")
+    assert rejects("select a from t window w", "", "a window in parentheses")
+    assert rejects("select a from t window w as () having b", "having", "HAVING, WINDOW, ORDER BY")
+}
+
+test "windows print in a form that reads back" {
+    assert printed("select rank() over(partition by a,b order by c desc nulls last rows between 1 preceding and unbounded following exclude group) from t window w as (order by a), \"V\" as (w)")
+        == "SELECT rank() OVER (PARTITION BY a, b ORDER BY c DESC NULLS LAST ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM t WINDOW w AS (ORDER BY a), \"V\" AS (w)"
+    for source in ["count(*) over w", "sum(a) filter (where b) over (w)", "-sum(a) over (range a + 1 preceding)::text", "sum(a) over (groups between current row and 2 following exclude no others)", "sum(a) over (rows (a between 1 and 2)::int preceding)", "first_value(a) over (\"rows\" rows unbounded preceding exclude ties)"] {
+        assert survives("select $source")
+    }
+}
+
+test "windows become nodes above the grouping" {
+    for (source, expected) in [
+        ("SELECT x, rank() OVER (ORDER BY id) FROM a WHERE id > 1 ORDER BY x", "Sort a.x <- Project a.x, rank <- Window rank() OVER (ORDER BY a.id) AS rank <- Filter a.id > 1 <- Scan a (id, x)"),
+        ("SELECT sum(sum(x)) OVER (PARTITION BY id) FROM a GROUP BY id HAVING count(*) > 1", "Project sum <- Window sum(sum) OVER (PARTITION BY a.id) AS sum <- Filter count > CAST(1 AS bigint) <- Aggregate sum(a.x) AS sum, count(*) AS count by a.id <- Scan a (id, x)"),
+        ("SELECT rank() OVER w, count(*) OVER w, rank() OVER w + 1, max(x) OVER () FROM a WINDOW w AS (PARTITION BY id ORDER BY x)", "Project rank, count, rank + CAST(1 AS bigint) AS \"?column?\", max <- Window max(a.x) OVER () AS max <- Window rank() OVER (PARTITION BY a.id ORDER BY a.x) AS rank, count(*) OVER (PARTITION BY a.id ORDER BY a.x) AS count <- Scan a (id, x)"),
+        ("SELECT DISTINCT x FROM a ORDER BY rank() OVER (ORDER BY x)", "`rank() OVER (ORDER BY x)`: with SELECT DISTINCT, ORDER BY can only use what is in the select list; add this expression to the select list"),
+        ("SELECT x FROM a ORDER BY rank() OVER (ORDER BY x DESC) LIMIT 2", "Project a.x <- Limit 2 <- Sort rank <- Project a.x, rank <- Window rank() OVER (ORDER BY a.x DESC) AS rank <- Scan a (id, x)"),
+        ("SELECT sum(x) OVER (w ORDER BY id ROWS 1 PRECEDING) FROM a WINDOW w AS (PARTITION BY x)", "Project sum <- Window sum(a.x) OVER (PARTITION BY a.x ORDER BY a.id ROWS BETWEEN CAST(1 AS bigint) PRECEDING AND CURRENT ROW) AS sum <- Scan a (id, x)"),
+        ("SELECT sum((SELECT max(z) FROM c WHERE c.id = a.id)) OVER () FROM a", "Project sum <- Window sum(max) OVER () AS sum <- Apply single with a.id <- Scan a (id, x) <- Project max <- Aggregate max(c.z) AS max <- Filter c.id = a.id <- Scan c (id, z)"),
+        ("SELECT id FROM a ORDER BY row_number() OVER () IN (SELECT z FROM c)", "Project a.id <- Sort \"?column?\" <- Project a.id, count > CAST(0 AS bigint) AS \"?column?\" <- Apply single with row_number <- Window row_number() OVER () AS row_number <- Scan a (id, x) <- Aggregate count(*) AS count <- Filter operand = CAST(c.z AS bigint) <- Project c.z <- Scan c (id, z)"),
+        ("SELECT max(x) OVER () FROM a UNION ALL SELECT z FROM c", "Union <- Project max <- Window max(a.x) OVER () AS max <- Scan a (id, x) <- Project c.z <- Scan c (id, z)"),
+    ] {
+        let got = plan_lines(source)?
+        if got != expected { return std.test.fail_msg("$source\n$got") }
+    }
+}
+
+test "wrong uses of windows are refused with a reason" {
+    for (source, expected) in [
+        ("SELECT rank() FROM a", "`rank()`: rank is a window function; add an OVER clause, for example rank(...) OVER (ORDER BY ...)"),
+        ("SELECT x FROM a WHERE rank() OVER () = 1", "`rank() OVER ()`: window functions such as rank are not allowed in WHERE; compute it in a subquery in FROM and use the result"),
+        ("SELECT x FROM a GROUP BY x HAVING rank() OVER () = 1", "`rank() OVER ()`: window functions such as rank are not allowed in HAVING; compute it in a subquery in FROM and use the result"),
+        ("SELECT x FROM a GROUP BY rank() OVER ()", "`rank() OVER ()`: window functions such as rank are not allowed in GROUP BY; compute it in a subquery in FROM and use the result"),
+        ("SELECT rank() OVER () AS r FROM a GROUP BY r", "`r`: window functions are not allowed in GROUP BY, and this stands for one in the select list; compute it in a subquery in FROM and group by the result"),
+        ("SELECT rank() OVER () AS r FROM a GROUP BY 1", "`1`: window functions are not allowed in GROUP BY, and this stands for one in the select list; compute it in a subquery in FROM and group by the result"),
+        ("SELECT x FROM a JOIN b ON rank() OVER () = 1", "`rank() OVER ()`: window functions such as rank are not allowed in ON; compute it in a subquery in FROM and use the result"),
+        ("SELECT x FROM a LIMIT rank() OVER ()", "`rank() OVER ()`: LIMIT must be a number that is written out; columns and calculations are not supported there"),
+        ("SELECT sum(rank() OVER ()) FROM a", "`sum(rank() OVER ())`: window functions are not allowed in the arguments of sum(...); compute the inner one in a subquery in FROM first"),
+        ("SELECT sum(rank() OVER ()) OVER () FROM a", "`sum(rank() OVER ()) OVER ()`: window functions are not allowed in the arguments of sum(...); compute the inner one in a subquery in FROM first"),
+        ("SELECT rank() OVER (ORDER BY rank() OVER ()) FROM a", "`rank() OVER (ORDER BY rank() OVER ())`: window functions are not allowed in a window definition; compute the inner one in a subquery in FROM first"),
+        ("SELECT rank() OVER w FROM a", "`w`: window w does not exist; define it earlier in the WINDOW clause of the same SELECT"),
+        ("SELECT rank() OVER v FROM a WINDOW w AS (v), v AS ()", "`v`: window v does not exist; define it earlier in the WINDOW clause of the same SELECT"),
+        ("SELECT rank() OVER w FROM a WINDOW w AS (), w AS ()", "`w`: window w is defined twice; give one of them another name"),
+        ("SELECT rank() OVER (w PARTITION BY x) FROM a WINDOW w AS ()", "`(w PARTITION BY x)`: a window that starts from window w cannot have its own PARTITION BY; leave out w, or the PARTITION BY"),
+        ("SELECT rank() OVER (w ORDER BY x) FROM a WINDOW w AS (ORDER BY id)", "`(w ORDER BY x)`: window w already has ORDER BY, so a window that starts from it cannot have another; leave out one of them"),
+        ("SELECT rank() OVER (w ORDER BY (SELECT 1)) FROM a WINDOW w AS (PARTITION BY (SELECT 2))", "Project rank <- Window rank() OVER (PARTITION BY \"?column?\" ORDER BY \"?column?\") AS rank <- Apply single <- Apply single <- Scan a (id, x) <- Project 2 AS \"?column?\" <- Values, 1 rows <- Project 1 AS \"?column?\" <- Values, 1 rows"),
+        ("SELECT rank() OVER (w) FROM a WINDOW w AS (ROWS 1 PRECEDING)", "`(w)`: window w has a frame, so another window cannot start from it; write OVER w without parentheses, or remove its frame"),
+        ("SELECT x FROM a WINDOW w AS (ORDER BY nothing)", "`nothing`: column nothing does not exist; the columns here are id, x"),
+        ("SELECT x FROM a WINDOW w AS (ORDER BY rank() OVER ())", "`(ORDER BY rank() OVER ())`: window functions are not allowed in a window definition; compute the inner one in a subquery in FROM first"),
+        ("SELECT x FROM a WINDOW w AS (ROWS x PRECEDING)", "`(ROWS x PRECEDING)`: the offset of a ROWS frame must be the same for every row; use a constant instead of a column or aggregate"),
+        ("SELECT x FROM a WINDOW w AS (RANGE 1 PRECEDING)", "`(RANGE 1 PRECEDING)`: RANGE with an offset needs exactly one ORDER BY key, not 0; change ORDER BY, or use ROWS or GROUPS"),
+        ("SELECT abs(x) OVER () FROM a", "`abs`: function abs does not exist; it may not be supported yet"),
+        ("SELECT rank(x) OVER () FROM a", "`rank(x) OVER ()`: rank takes no arguments, not integer; change the arguments, or convert them with CAST(... AS type)"),
+        ("SELECT rank(*) OVER () FROM a", "`rank(*) OVER ()`: rank(*) is not possible, because rank is not an aggregate; write rank()"),
+        ("SELECT count() OVER () FROM a", "`count() OVER ()`: count needs an argument; write count(*) to count rows"),
+        ("SELECT count(DISTINCT x) OVER () FROM a", "`count(DISTINCT x) OVER ()`: DISTINCT is not supported inside a call with OVER; remove duplicates in a subquery in FROM first"),
+        ("SELECT rank() FILTER (WHERE x > 1) OVER () FROM a", "`rank() FILTER (WHERE x > 1) OVER ()`: FILTER only works with aggregates such as count or sum, not with rank; remove it"),
+        ("SELECT percent_rank() OVER () FROM a", "`percent_rank`: function percent_rank does not exist; it may not be supported yet"),
+        ("SELECT sum(x) OVER (ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM a", "`sum(x) OVER (ROWS BETWEEN CURRENT ROW AND 1 PRECEDING)`: this window frame ends before it starts; write the earlier bound first"),
+        ("SELECT sum(x) OVER (ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM a", "`sum(x) OVER (ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW)`: a window frame cannot start at UNBOUNDED FOLLOWING; start it earlier"),
+        ("SELECT sum(x) OVER (ROWS x PRECEDING) FROM a", "`sum(x) OVER (ROWS x PRECEDING)`: the offset of a ROWS frame must be the same for every row; use a constant instead of a column or aggregate"),
+        ("SELECT sum(x) OVER (GROUPS 1 PRECEDING) FROM a", "`sum(x) OVER (GROUPS 1 PRECEDING)`: GROUPS counts groups of rows that ORDER BY puts in the same place; add ORDER BY to the window, or use ROWS"),
+        ("SELECT sum(x) OVER (RANGE 1 PRECEDING) FROM a", "`sum(x) OVER (RANGE 1 PRECEDING)`: RANGE with an offset needs exactly one ORDER BY key, not 0; change ORDER BY, or use ROWS or GROUPS"),
+        ("SELECT sum(id) OVER (ORDER BY id, y RANGE 1 PRECEDING) FROM b", "`sum(id) OVER (ORDER BY id, y RANGE 1 PRECEDING)`: RANGE with an offset needs exactly one ORDER BY key, not 2; change ORDER BY, or use ROWS or GROUPS"),
+        ("SELECT sum(id) OVER (ORDER BY y RANGE 1 PRECEDING) FROM b", "`sum(id) OVER (ORDER BY y RANGE 1 PRECEDING)`: RANGE with an offset of type integer does not work for ORDER BY on text; use ROWS or GROUPS, or cast one of them"),
+        ("SELECT x, rank() OVER (ORDER BY id) FROM a GROUP BY x", "`id`: column a.id has more than one value in a group; add it to GROUP BY, or use an aggregate such as max(a.id); grouping by a key is not enough, because Plasma tables have no primary keys"),
+    ] {
+        let got = plan_lines(source)?
+        if got != expected { return std.test.fail_msg("$source\n$got") }
+    }
+}
+
+test "a window function cannot see only one of several grouping sets" {
+    let refused = "window functions in a query with GROUPING SETS, ROLLUP or CUBE are not supported yet; group in a subquery in FROM and use the window function on its result"
+    assert plan_lines("SELECT rank() OVER (ORDER BY sum(id)) FROM a GROUP BY ROLLUP (x)")? == "`rank() OVER (ORDER BY sum(id))`: $refused"
+    assert plan_lines("SELECT count(*) OVER w FROM a GROUP BY CUBE (x) WINDOW w AS ()")? == "`count(*) OVER w`: $refused"
+    assert plan_lines("SELECT rank() OVER () IN (SELECT id FROM b) FROM a GROUP BY ROLLUP (x)")?.ends_with(refused)
+    assert plan_lines("SELECT rank() OVER (ORDER BY s) FROM (SELECT sum(id) AS s FROM a GROUP BY ROLLUP (x)) AS t")? == "Project rank <- Window rank() OVER (ORDER BY t.s) AS rank <- Project s AS t.s <- Union <- Project sum AS s <- Aggregate sum(a.id) AS sum <- Scan a (id, x) <- Project sum AS s <- Aggregate sum(a.id) AS sum by a.x <- Scan a (id, x)"
+}
