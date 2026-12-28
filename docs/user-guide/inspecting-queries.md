@@ -41,7 +41,7 @@ If something is known about the tables, each line of the optimized plan ends wit
 - `[at most 1000 rows]` means that Plasma cannot tell how many rows a condition keeps, for example with `LIKE`.
 - `[rows unknown]` means that nothing is known about a table.
 
-Estimates never change the result of a query.
+Estimates decide the [order of joins](optimizing.md#joins-run-in-a-good-order), but not which rows the query returns.
 
 Expressions are written as SQL. A name after `AS` is the name of the column in the lines above.
 
@@ -52,9 +52,9 @@ can do this; tables in memory and CSV files are read completely.
 If a plan cannot be made, its part has the reason instead.
 
 A `Nested loop` compares every row of one side with every row of the other. That is slow for large tables. Joins
-without an equality between their two sides, in `ON` or in `WHERE`, need one. Tables are joined in the order you
-write them, so `FROM a, b, c WHERE a.id = c.id AND b.id = c.id` has one too, because nothing links `a` and `b`. Write
-`FROM a, c, b` instead.
+without an equality between their two sides, in `ON` or in `WHERE`, need one. If nothing is known about a table, tables
+are joined in the order you write them. `FROM a, b, c WHERE a.id = c.id AND b.id = c.id` then has one too, because
+nothing links `a` and `b`. Write `FROM a, c, b` instead.
 
 Long plans are shortened: anything nested more than 100 levels deep prints as `...`, and a line stops
 after 4,000 bytes. Line breaks and other control characters in names and values print as escapes, for

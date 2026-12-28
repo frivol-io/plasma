@@ -25,8 +25,20 @@ Both tables are filtered before the join, so the join has fewer rows to match.
 - A filter does not move past a `LIMIT`, or to the optional side of an outer join. That would change the
   result.
 
-Plasma joins tables in the order you write them. When you list tables with commas, put each table after one it
-has an equality with. A join without an equality, such as a `CROSS JOIN` or `ON a.x < b.x`, works but compares
+## Joins run in a good order
+
+If Plasma knows how many rows the tables have, it chooses the order of inner joins itself. It joins the
+tables that leave few rows first, and keeps the smaller side of a join in memory. For `FROM part, supplier, lineitem`
+it starts with `lineitem` and one of the others if nothing links `part` and `supplier`.
+
+- The sizes come from the statistics in Parquet files. CSV files have none. If they are missing for one of the
+  tables, Plasma joins in the order you write. Then put each table after one it has an equality with.
+- Outer, semi and anti joins stay where you put them. So do joins with a condition that can fail, such
+  as `ON 1 / a.n = b.n`.
+- Without `ORDER BY`, rows can come in another order than with other statistics. A `LIMIT` without `ORDER BY` can
+  then pick other rows, and a sum of `double precision` values can differ in its last digits.
+
+A join without an equality, such as a `CROSS JOIN` or `ON a.x < b.x`, works but compares
 every row of one table with every row of the other, which is slow for large tables.
 
 ## Only the columns you use are read
