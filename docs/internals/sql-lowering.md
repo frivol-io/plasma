@@ -74,6 +74,12 @@ Bound expressions do not keep how a column was written, so output names come fro
 `lower_query`, so lowering recurses once per level of nesting, as it does for a query in parentheses in a set
 operation. The parser allows 50 levels of both together, because a deeper query would run out of stack.
 
+## WITH
+
+`with_targets` in `with.blood` decides before lowering what each table name stands for. It compares positions in the
+text: the innermost query around the name that has a `WITH` entry of that name, and that entry must come first.
+`lower_ctes` then lowers each entry once, and each reference gets a copy of its plan.
+
 ## Subqueries in expressions
 
 Binding an expression with a subquery lowers the subquery and puts a *placeholder* in its place: an outer column with
@@ -102,6 +108,7 @@ Short text can ask for a large plan, so these are errors:
 | 2,000,000 nodes in those expressions | a column merged by many `FULL JOIN`s is a long expression |
 | 2,000,000 columns in all joins together, and the same for subqueries | each `Join` and `Apply` holds a description of all its columns |
 | 2,000,000 nodes in the conditions of subqueries | each repeats the expressions before it |
+| 200,000 nodes in the copies of common table expressions | each may use the one before it twice |
 
 ## TPC-H
 
