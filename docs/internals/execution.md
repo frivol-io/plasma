@@ -153,9 +153,12 @@ when there was no input. The `Aggregated` source of the next pipeline reads thos
 `FILTER` and other `DISTINCT` aggregates fail with a message for now.
 
 A **Sort** sink sorts each unit into a `SortedRun` on the worker that ran it; with `first` (top-N)
-each unit keeps only its top rows with `top_n_run`. After the run, `merge_runs` merges the runs in
-unit order. The units' rows are then concatenated with one worker per column, and the workers gather
-them in sorted order, one batch of `morsel_rows` rows each. Equal keys keep their input order with any number
+each unit keeps only its top rows with `top_n_run`. After the run, the units' rows are concatenated
+with one worker per column. With more than one worker and no `first`, `split_runs` cuts every run into
+four key ranges per worker, and each worker merges whole ranges with `merge_run_range` and gathers
+them, one batch of `morsel_rows` rows each; the output is the ranges in key order. Otherwise
+`merge_runs` merges the runs in unit order on one worker, and the workers gather the rows in sorted
+order. Equal keys keep their input order with any number
 of workers. The `Sorted` source passes those batches on in order, so a `LIMIT` above it takes the
 first rows. Sorting holds all rows in memory; spilling comes with the memory manager (M3).
 
@@ -275,9 +278,10 @@ own state while the morsels stream through, and the states are merged at the end
 - **Hash join build.** Each worker inserts some of the build side's batches into its own
   `JoinBuilder`. Worker `p` then builds partition `p` of the hash table with `JoinTable.build`.
   Probing is a streaming step: every worker probes its morsels against all partitions, read-only.
-- **Sort.** Workers sort each morsel into a `SortedRun`, and `merge_runs` merges the runs ordered
-  by morsel index. Equal keys then keep their input order, as with one worker. `ORDER BY ... LIMIT`
-  keeps only the top rows of each run with `top_n_run`.
+- **Sort.** Workers sort each morsel into a `SortedRun`. The runs are cut into key ranges, and
+  each worker merges whole ranges of all runs, ordered by morsel index. Equal keys are never split
+  between ranges, so they keep their input order, as with one worker. `ORDER BY ... LIMIT` keeps
+  only the top rows of each run with `top_n_run` and merges them on one worker.
 
 These kernels are described on the [kernels page](kernels.md). Tests run them on real worker
 threads and check that the result matches one worker.

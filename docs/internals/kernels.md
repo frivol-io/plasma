@@ -217,7 +217,11 @@ using a heap, without sorting everything, for `ORDER BY ... LIMIT`.
 each morsel into a run, and `merge_runs(runs, limit)` merges them with a heap of run
 heads into `RunRow { run, row }` pairs. On equal keys the earlier run comes first, so merging runs
 of consecutive morsels in order gives exactly the order of one stable sort over all the rows.
-Runs must have the same key types and orders.
+Runs must have the same key types and orders. `split_runs(runs, parts)` samples keys from every run
+to pick `parts - 1` splitter keys, and cuts each run where its keys reach a splitter (a binary search),
+so range `p` of every run holds the same keys and equal keys are never split between ranges.
+`merge_run_range(runs, cuts, p)` merges range `p` of all runs; merging the ranges one after another
+gives the same rows as `merge_runs`, so workers can merge different ranges at the same time.
 
 Each row's keys are encoded into bytes that compare in the right order with a plain byte comparison:
 a null marker, then big-endian integers with the sign bit flipped (16 bytes for a decimal, whose
