@@ -1,0 +1,70 @@
+namespace plasma.sql
+
+test "a condition that is only a subquery becomes a semi or anti join" {
+    assert plan_lines("SELECT x FROM a WHERE NOT EXISTS (SELECT DISTINCT y FROM b WHERE b.id = a.id ORDER BY y LIMIT 1) AND x > 1")? == "Project a.x <- Filter a.x > 1 <- Apply anti with a.id <- Scan a (id, x) <- Filter b.id = a.id <- Scan b (id, y)"
+    assert plan_lines("SELECT x FROM a WHERE x IN (SELECT z FROM c) AND id NOT IN (SELECT z FROM c)")? == "Project a.x <- Apply anti on a.id = c.z <- Apply semi on a.x = c.z <- Scan a (id, x) <- Project c.z <- Scan c (id, z) <- Project c.z <- Scan c (id, z)"
+    assert plan_lines("SELECT x FROM a JOIN c ON a.id = c.id AND EXISTS (SELECT 1 FROM b WHERE b.id = a.x)")? == "Project a.x <- Apply semi with a.x <- Filter a.id = c.id <- Join inner <- Scan a (id, x) <- Scan c (id, z) <- Filter b.id = a.x <- Scan b (id, y)"
+    assert plan_lines("SELECT x FROM a WHERE x > ALL (SELECT z FROM c)")? == "Project a.x <- Apply anti on a.x <= c.z <- Scan a (id, x) <- Project c.z <- Scan c (id, z)"
+}
+
+test "NOT IN with a null needs the value and not an anti join" {
+    let sql = "SELECT 1 AS one FROM (SELECT CASE WHEN x > 1 THEN x END AS v FROM a) AS t WHERE v NOT IN (SELECT z FROM c)"
+    let plan = plan_lines(sql)?
+    assert !plan.contains("Apply anti")
+    assert plan.contains("IS NULL")
+}
+
+test "a subquery used as a value is a column of a single join" {
+    assert plan_lines("SELECT (SELECT max(z) FROM c WHERE c.id = a.id) FROM a")? == "Project max <- Apply single with a.id <- Scan a (id, x) <- Project max <- Aggregate max(c.z) AS max <- Filter c.id = a.id <- Scan c (id, z)"
+    assert plan_lines("SELECT id FROM a WHERE x = 1 OR (x > 1 AND (SELECT z FROM c WHERE c.id = a.id) > 1)")?.contains("Apply single with a.id on a.x = 1 IS DISTINCT FROM TRUE AND a.x > 1 IS DISTINCT FROM FALSE")
+    assert plan_lines("SELECT CASE WHEN x > 1 THEN (SELECT z FROM c WHERE c.id = a.id) END FROM a")?.contains("Apply single with a.id on a.x > 1")
+}
+
+test "subqueries in a grouped query run below or above the aggregation" {
+    assert plan_lines("SELECT x, sum((SELECT z FROM c WHERE c.id = a.id)) FROM a GROUP BY x HAVING count(*) > (SELECT count(*) FROM c WHERE z = x)")? == "Project a.x, sum <- Filter count > count <- Apply single with a.x <- Aggregate sum(c.z) AS sum, count(*) AS count by a.x <- Apply single with a.id <- Scan a (id, x) <- Project c.z <- Filter c.id = a.id <- Scan c (id, z) <- Project count <- Aggregate count(*) AS count <- Filter c.z = a.x <- Scan c (id, z)"
+    assert plan_lines("SELECT (SELECT z FROM c WHERE c.id = a.id), count(*) FROM a GROUP BY 1")? == "Project c.z AS z, count <- Aggregate count(*) AS count by c.z <- Apply single with a.id <- Scan a (id, x) <- Project c.z <- Filter c.id = a.id <- Scan c (id, z)"
+    assert plan_lines("SELECT sum((SELECT z FROM c WHERE c.id = a.id)) IN (SELECT 1) FROM a")?.contains("Aggregate sum(c.z) AS sum <- Apply single with a.id <- Scan a (id, x)")
+    assert plan_lines("SELECT x, (SELECT z FROM c WHERE c.id = a.id) FROM a GROUP BY x")?.contains("this subquery uses column a.id of the outer query, which has more than one value in a group")
+}
+
+test "names are looked up in the closest query that has them" {
+    assert plan_lines("SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE EXISTS (SELECT 1 FROM c WHERE c.id = a.id AND c.z = b.id))")? == "Project a.x <- Apply semi with a.id <- Scan a (id, x) <- Apply semi with b.id <- Scan b (id, y) <- Filter c.id = a.id AND c.z = b.id <- Scan c (id, z)"
+    assert plan_lines("SELECT (SELECT t.k FROM (SELECT z + a.x AS k FROM c) AS t) FROM a")?.contains("Apply single with a.x")
+    assert plan_lines("SELECT x FROM a WHERE x = (SELECT z FROM c WHERE c.idd = a.x)")? == "`idd`: column c.idd does not exist; did you mean c.id?"
+    assert plan_lines("SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b JOIN c ON b.id = c.id WHERE id = 1)")? == "`id`: column id is ambiguous; it can be b.id or c.id"
+}
+
+test "names of the results of subqueries" {
+    assert result_columns("SELECT (SELECT 1), EXISTS (SELECT 1), 1 IN (SELECT 1), (SELECT y AS k FROM b), CASE WHEN TRUE THEN (SELECT 1) ELSE (SELECT 2) END FROM a")? == "?column? integer, exists boolean, ?column? boolean, k text, case integer"
+}
+
+test "subqueries that are refused" {
+    assert plan_lines("SELECT x FROM a LEFT JOIN c ON EXISTS (SELECT 1)")?.starts_with("`EXISTS (SELECT 1)`: a subquery in the ON condition of a LEFT, RIGHT or FULL JOIN is not supported yet")
+    assert plan_lines("SELECT x FROM a WHERE x = (SELECT * FROM c)")? == "`(SELECT * FROM c)`: a subquery used as a value must return one column, not 2; select only the column that you need"
+    assert plan_lines("SELECT x FROM a WHERE x = (SELECT max(a.id) FROM c)")?.starts_with("`max(a.id)`: this max only uses columns of the outer query")
+    assert plan_lines("SELECT x FROM a UNION SELECT z FROM c ORDER BY (SELECT 1)")?.starts_with("`(SELECT 1)`: ORDER BY after UNION cannot use a subquery")
+    assert plan_lines("SELECT x FROM a WHERE x IN (SELECT y FROM b)")?.starts_with("`x IN (SELECT y FROM b)`: integer and text have no common type")
+    assert plan_lines("SELECT x FROM a LIMIT (SELECT 1)")?.starts_with("`(SELECT 1)`: LIMIT must be a number")
+}
+
+test "subqueries in expressions nest as deep as the parser allows" {
+    let n = MAX_SUBQUERY_NESTING
+    for part in ["a.x IN ", "EXISTS ", "a.x > ALL ", "1 = 1 OR a.x = "] {
+        let source = "SELECT x FROM a WHERE ${std.text.repeat("$part(SELECT x FROM a AS b WHERE ", n)}x = 1${std.text.repeat(")", n)}"
+        assert result_columns(source)? == "x integer not null"
+    }
+    assert result_columns("SELECT ${std.text.repeat("(SELECT ", n)}x${std.text.repeat(")", n)} FROM a")? == "x integer"
+}
+
+test "subqueries in expressions parse and survive printing" {
+    assert expr("a in (select b)") == "(in a {select b})"
+    assert expr("a not in ((select b))") == "(not-in a {select b})"
+    assert expr("not exists ((select b from t)) and c") == "(and (not (exists {select b | from t})) c)"
+    assert expr("a + (select b) * 2") == "(+ a (* {select b} 2))"
+    assert expr("a + 1 >= some (select b) or c") == "(or (>=any (+ a 1) {select b}) c)"
+    assert expr("a <> all (select b)") == "(<>all a {select b})"
+    assert survives("select (a in (select b)) in (select c), (a = any (select b)) = all (select c), exists (select 1) is null, -(select 1)")
+    assert survives("select a between (select 1) and (select 2) and (a < all (select 3)) between b and c")
+    assert rejects("select exists (a)", "exists (a)", "EXISTS needs a subquery")
+    assert rejects("select a + any (select 1)", "any", "only supported after")
+}

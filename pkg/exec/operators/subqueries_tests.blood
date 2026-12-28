@@ -1,0 +1,76 @@
+namespace plasma.exec.operators
+
+priv fn optimized_answer(query: str, on: Items, workers: u64, morsel_rows: u64) -> str needs { std.tasks.Tasks, std.sys.Env } {
+    let plan = plasma.sql.plan_query(query, on.catalog) catch {
+        plasma.sql.SyntaxError { message, .. } => return "syntax error: $message",
+        plasma.sql.BindError { message, .. } => return "bind error: $message",
+    }
+    let better = plasma.optimizer.optimize(move plan, plasma.optimizer.default_rules(), false) catch { plasma.optimizer.Error { message } => return "optimizer error: $message" }
+    run_plan(better.plan, on.tables, workers, morsel_rows)
+}
+
+// The answers come from PostgreSQL 16.
+test "subqueries give the answers of PostgreSQL on one and four workers" {
+    let cases: Vec<(str, str)> = [
+        ("SELECT n, (SELECT max(b.n) FROM items b WHERE b.n < a.q) FROM items a ORDER BY n", "1,null;2,null;3,1;4,null;5,2;6,4;7,null"),
+        ("SELECT n, (SELECT count(*) FROM items b WHERE b.n < a.q) FROM items a ORDER BY n", "1,0;2,0;3,1;4,0;5,2;6,4;7,0"),
+        ("SELECT n, (SELECT b.name FROM items b WHERE b.n = a.q) FROM items a ORDER BY n", "1,null;2,apple;3,Pear;4,null;5,null;6,;7,null"),
+        ("SELECT n FROM items a WHERE q = (SELECT max(q) FROM items)", "6"),
+        ("SELECT n FROM items a WHERE q > (SELECT avg(b.q) FROM items b WHERE b.n <> a.n) ORDER BY n", "3;5;6"),
+        ("SELECT (SELECT n FROM items WHERE n > 100) IS NULL", "t"),
+        ("SELECT n FROM items WHERE n IN (SELECT q FROM items) ORDER BY n", "1;2;3;5"),
+        ("SELECT n FROM items WHERE n NOT IN (SELECT q FROM items) ORDER BY n", ""),
+        ("SELECT n FROM items WHERE n NOT IN (SELECT q FROM items WHERE q IS NOT NULL) ORDER BY n", "4;6;7"),
+        ("SELECT n FROM items WHERE q NOT IN (SELECT n FROM items WHERE n < 3) ORDER BY n", "1;5;6;7"),
+        ("SELECT n FROM items WHERE q NOT IN (SELECT n FROM items WHERE n > 100) ORDER BY n", "1;2;3;4;5;6;7"),
+        ("SELECT n, q IN (SELECT n FROM items WHERE n < 3), q IN (SELECT n FROM items WHERE n > 100), n IN (SELECT q FROM items) FROM items ORDER BY n", "1,f,f,t;2,t,f,t;3,t,f,t;4,null,f,null;5,f,f,t;6,f,f,null;7,f,f,null"),
+        ("SELECT n FROM items a WHERE EXISTS (SELECT 1 FROM items b WHERE b.q = a.n) ORDER BY n", "1;2;3;5"),
+        ("SELECT n FROM items a WHERE NOT EXISTS (SELECT b.q FROM items b WHERE b.q = a.n) ORDER BY n", "4;6;7"),
+        ("SELECT n FROM items a WHERE n = 1 OR EXISTS (SELECT 1 FROM items b WHERE b.q = a.n AND b.n > 3) ORDER BY n", "1;3;5"),
+        ("SELECT EXISTS (SELECT 1 FROM items WHERE n > 100), EXISTS (SELECT 1 / 0)", "f,t"),
+        ("SELECT n, q > ANY (SELECT n FROM items WHERE n < 3), q >= ALL (SELECT n FROM items WHERE n < 4) FROM items ORDER BY n", "1,f,f;2,f,f;3,t,f;4,null,null;5,t,t;6,t,t;7,f,f"),
+        ("SELECT n, q > ANY (SELECT q FROM items WHERE n > 100), q > ALL (SELECT q FROM items WHERE n > 100), n > ALL (SELECT q FROM items) FROM items ORDER BY n", "1,f,t,f;2,f,t,f;3,f,t,f;4,f,t,f;5,f,t,f;6,f,t,null;7,f,t,null"),
+        ("SELECT n FROM items a WHERE n <= ALL (SELECT b.n FROM items b WHERE b.q > a.q) ORDER BY n", "1;2;3;4;5;6"),
+        ("SELECT n FROM items a WHERE n <> SOME (SELECT b.q FROM items b WHERE b.n = a.n) ORDER BY n", "1;2;3;5;6;7"),
+        ("SELECT n, CASE WHEN n > 1 THEN (SELECT b.n FROM items b WHERE a.n > 1 AND b.n = 2) ELSE (SELECT b.n FROM items b WHERE b.n = a.n) END FROM items a WHERE n < 4 ORDER BY 1", "1,1;2,2;3,2"),
+        ("SELECT n FROM items a WHERE EXISTS (SELECT 1 FROM items b WHERE b.n = a.q AND b.q < (SELECT max(c.n) FROM items c WHERE c.q < a.n AND c.n > b.n)) ORDER BY n", "2;3;5;6"),
+        ("SELECT n FROM items a WHERE n IN (SELECT b.q FROM items b WHERE EXISTS (SELECT 1 FROM items c WHERE c.n = b.n AND c.n < a.n + 5)) ORDER BY n", "1;2;3;5"),
+        ("SELECT q > 1, count(*) FROM items GROUP BY 1 HAVING count(*) > (SELECT count(*) FROM items WHERE q IS NULL) ORDER BY 1", "f,3;t,3"),
+        ("SELECT q > 1 FROM items GROUP BY 1 HAVING count(*) IN (SELECT q FROM items) ORDER BY 1", "f;t;null"),
+        ("SELECT q > 1, sum((SELECT count(*) FROM items b WHERE b.n < a.n)) FROM items a GROUP BY 1 ORDER BY 1", "f,7;t,11;null,3"),
+        ("SELECT (SELECT count(*) FROM items b WHERE b.q > a.q) AS k, count(*) FROM items a GROUP BY 1 ORDER BY 1", "0,2;1,1;2,1;3,1;4,1;5,1"),
+        ("SELECT a.n, b.n FROM items a JOIN items b ON a.q = b.n AND b.n IN (SELECT c.q FROM items c WHERE c.n <> a.n) ORDER BY 1", ""),
+        ("SELECT n FROM items a ORDER BY (SELECT count(*) FROM items b WHERE b.q < a.q) DESC, n", "6;5;3;2;1;4;7"),
+        ("SELECT (SELECT sum(t.k) FROM (SELECT b.n + a.n AS k FROM items b WHERE b.n < 3) AS t) FROM items a ORDER BY 1", "5;7;9;11;13;15;17"),
+        ("SELECT n FROM items a WHERE (SELECT DISTINCT a.q FROM items) = 2", "3"),
+        ("SELECT n FROM items a WHERE n IN (SELECT 1 UNION SELECT a.q UNION ALL SELECT b.n FROM items b WHERE b.n = a.n AND b.n > 6) ORDER BY n", "1;7"),
+        ("SELECT n FROM items a WHERE q <> 0 AND 10 / q > (SELECT count(*) FROM items b WHERE b.n < a.n) ORDER BY n", "2;3"),
+        ("SELECT n FROM items a WHERE q <> 0 AND EXISTS (SELECT 1 FROM items b WHERE 10 / a.q = b.n) ORDER BY n", "3;5;6"),
+    ]
+    let on = items()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for case in cases {
+            expect("one worker: ${case.0}", optimized_answer(case.0, on, 1, 1000), case.1)
+            expect("four workers: ${case.0}", optimized_answer(case.0, on, 4, 2), case.1)
+        }
+    }
+}
+
+test "a subquery used as a value may not return two rows" {
+    let on = items()?
+    let cases: Vec<str> = [
+        "SELECT (SELECT n FROM items)",
+        "SELECT n FROM items a WHERE q = (SELECT b.n FROM items b WHERE b.n > a.n)",
+        "SELECT CASE WHEN n = 5 THEN (SELECT b.n FROM items b WHERE b.n > a.n) END FROM items a",
+    ]
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for query in cases {
+            for workers in [1u64, 4] {
+                let got = optimized_answer(query, on, workers, 2)
+                assert got.contains("a subquery used as a value returned more than one row")
+            }
+        }
+        let query = "SELECT n, CASE WHEN n = 6 THEN (SELECT b.n FROM items b WHERE b.n > a.n) END FROM items a WHERE n > 5 ORDER BY n"
+        expect(query, optimized_answer(query, on, 4, 2), "6,7;7,null")
+    }
+}

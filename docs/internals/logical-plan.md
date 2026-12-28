@@ -39,7 +39,7 @@ Other SQL constructs are combinations of these nodes:
 | `SELECT` without `FROM` | `Project` above `Values` with one row and no columns |
 
 An `Apply` runs its right input for each left row, and is how a subquery
-starts. The right input can use *outer* columns: a `BoundColumn` with `outer` set, whose `index` is the `id` of one of
+[starts](sql-lowering.md#subqueries-in-expressions). The right input can use *outer* columns: a `BoundColumn` with `outer` set, whose `index` is the `id` of one of
 the `params` of an `Apply` above. Each `param` is an expression over the left row. The kinds are `Semi`, `Anti` and
 `Single`, and a condition of `Single` reads only the left row: if it is not true, the right input does not run and its
 columns are null. The [optimizer](optimizer.md#subqueries) replaces every `Apply` with joins before anything else, so its
