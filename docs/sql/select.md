@@ -184,7 +184,7 @@ in `FROM`.
 These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); `DISTINCT ON`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words; and some functions with their own syntax,
-such as `TRIM(BOTH 'x' FROM s)` and `POSITION('x' IN s)`.
+such as `TRIM(BOTH 'x' FROM s)`.
 
 ## Differences from PostgreSQL
 

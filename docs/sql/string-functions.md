@@ -6,18 +6,17 @@ Status: the kernels for these functions exist; calling them from SQL comes with 
 
 Strings are UTF-8, and lengths and positions count characters (code points), not bytes: `'é'` typed as
 one code point has length 1, and `'e'` with a combining accent has length 2. The functions work on `text`
-in every Arrow layout. A null argument gives null, except in `concat`. Results follow PostgreSQL 16.
+in every Arrow layout. A null argument gives null, except in `concat` and `concat_ws`. Results follow PostgreSQL 16.
 
 | Function | Result |
 |---|---|
 | `length(s)` | the number of characters |
 | `lower(s)`, `upper(s)` | `s` in lowercase or uppercase, see [below](#letter-case) |
-| `position(part IN s)` | where `part` first starts, counted from 1; 0 if it does not occur; 1 if it is empty |
 | `substring(s FROM start FOR count)` | `count` characters from `start`; without `FOR`, the rest; without `FROM`, from the first; also written `substring(s, start, count)` |
 | `trim([LEADING \| TRAILING \| BOTH] chars FROM s)` | `s` without the leading or trailing characters that occur in `chars` |
 | `a \|\| b` | `a` followed by `b` |
 | `concat(a, b, ...)` | all arguments joined; a null counts as an empty string, and a boolean is written as `t` or `f` |
-| `strpos(s, part)` | where `part` first starts in `s`, counted from 1; 0 if it does not occur |
+| `strpos(s, part)` | where `part` first starts in `s`, counted from 1; 0 if it does not occur; 1 if it is empty |
 | `repeat(s, n)` | `s` `n` times; a negative `n` gives an empty string |
 | `reverse(s)` | `s` backwards, character by character |
 | `btrim(s, chars)`, `ltrim(s, chars)`, `rtrim(s, chars)` | `s` without the characters in `chars` at both ends, the start or the end |
@@ -26,8 +25,20 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
 | `replace(s, from, to)` | every occurrence of `from` in `s` replaced by `to`; an empty `from` changes nothing |
 | `split_part(s, delim, n)` | the `n`-th part of `s` split at `delim`, counting from 1, or from the end when `n` is negative; out of range gives an empty string |
 | `starts_with(s, prefix)` | whether `s` starts with `prefix` |
-| `ascii(s)` | the code point of the first character of `s`, as `integer`; an empty string is an error |
+| `ascii(s)` | the code point of the first character of `s`, as `integer`; 0 for an empty string |
 | `chr(n)` | the character with code point `n`; outside 1 to 1114111, or a surrogate, is an error |
+
+| Function | Result | Example | Gives |
+|---|---|---|---|
+| `concat_ws(separator, a, ...)` | all arguments joined with the separator between them; nulls are skipped | `concat_ws(', ', 'a', NULL, 'b')` | `'a, b'` |
+| `initcap(s)` | each word with a capital first letter and the rest in lowercase; words are letters and digits | `initcap('o''neil and SONS')` | `'O'Neil And Sons'` |
+| `translate(s, from, to)` | `s` with each character of `from` replaced by the one at the same place in `to`, or left out if `to` is shorter | `translate('banana', 'an', 'o')` | `'booo'` |
+| `octet_length(s)` | the number of bytes | `octet_length('café')` | `5` |
+| `char_length(s)` | the same as `length(s)` | `char_length('café')` | `4` |
+| `character_length(s)` | the same | `character_length('')` | `0` |
+| `position(part IN s)` | the same as `strpos(s, part)` | `position('na' IN 'banana')` | `3` |
+
+`concat_ws` is null only if the separator is.
 
 - `substring` starts counting at `start` even if that lies before the string, so
   `substring('hello' FROM 0 FOR 3)` is `'he'`. A negative count is an error.
@@ -36,11 +47,11 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
   cut as a function: `btrim('xyxabyx', 'xy')` is `'ab'`.
 - `left('hello', 2)` is `'he'` and `left('hello', -3)` is `'he'`; `right('hello', -3)` is `'lo'`.
 - `lpad('hi', 5, 'xy')` is `'xyxhi'` and `lpad('hello', 3)` is `'hel'`. A `fill` of zero characters
-  cannot pad, so `lpad('hi', 5, '')` is `'hi'`; PostgreSQL pads with spaces there.
+  cannot pad, so `lpad('hi', 5, '')` is `'hi'`.
 - `replace` does not overlap: `replace('aaa', 'aa', 'b')` is `'ba'`. `split_part('a,b,c', ',', -1)` is
   `'c'` and `split_part('abc', '', 1)` is `'abc'`; position 0 is an error.
 
-The texts that `concat`, `repeat`, `lpad`, `rpad` or `replace` returns for a batch of rows can have 256 MiB
+The texts that `concat`, `concat_ws`, `repeat`, `lpad`, `rpad`, `replace` or `translate` returns for a batch of rows can have 256 MiB
 together. More is an error, so that a call such as `repeat(s, 1000000000)` does not use up the memory.
 PostgreSQL limits each value to 1 GB instead.
 
