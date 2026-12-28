@@ -17,6 +17,7 @@ before another pipeline can go on is a breaker: a hash table, kept rows, an aggr
 | `Aggregate` | an `Aggregate` sink, and an `Aggregated` source in the next pipeline |
 | `Sort` | a `Sort` sink, and a `Sorted` source in the next pipeline |
 | `Union` | a pipeline per input, which pass their rows to one with a `Union` source |
+| `Intersect`, `Except` | an `Aggregate` over both inputs that counts each row, and a `Copies` operator |
 | `Join` | a `HashTable` sink for one side and a `HashProbe` operator for the other, or without an equality `KeepRows` and `NestedLoop` |
 
 - **Limit.** The operator stops its pipeline once it has enough rows. That includes the inputs of a union
@@ -25,6 +26,10 @@ before another pipeline can go on is a breaker: a hash table, kept rows, an aggr
   count plus its offset. The sort only has to return that many rows. The `Limit` stays, because it
   skips the offset. Without a count, or if the sum does not fit in 64 bits, everything is sorted.
 - **Order.** A pipeline with a `Sorted` source must keep the order of its rows up to its limit or the result.
+- **Copies.** `Intersect` and `Except` group both inputs together by all their columns and count how often each
+  row is in the left and in the right one. `Copies` reads the two counts and returns the row as often as the
+  result has it, in batches of `morsel_rows`. Of rows that are equal but look different, such as `0.0` and
+  `-0.0`, it returns copies of one.
 - **Aggregates.** Null keys form one group. Without groups the result is exactly one row, also for empty
   input.
 

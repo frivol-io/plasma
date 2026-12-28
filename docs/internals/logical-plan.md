@@ -19,12 +19,17 @@ columns, each with a name, a type and whether it can be null.
 | `Join` | 2 | left, then right; only left for `Semi` and `Anti` |
 | `Apply` | 2 | as the `Join` of its kind |
 | `Union` | 1 or more | names from the first input, at the common type of all inputs |
+| `Intersect`, `Except` | 2 | the same as for `Union` |
 
 A scan names its table with a string, `source`. Whoever builds the plan decides what that string means.
 
 A scan can also have a `filter`. Rows for which it is not true are not needed, so the source may leave them out,
 but it does not have to. A `Filter` above the scan therefore stays. The filter refers to columns by their
 position in `table`, not in `columns`. The optimizer [fills it in](optimizer.md#scans).
+
+`Union` keeps duplicates. `Intersect` and `Except` return a row once if `distinct` is set. Otherwise they
+return `min(m, n)` and `max(m - n, 0)` copies of a row that is `m` times in the first input and `n` times in
+the second. Rows are equal if `GROUP BY` puts them in one group, so nulls equal each other.
 
 Other SQL constructs are combinations of these nodes:
 
@@ -52,7 +57,8 @@ A `Single` join is a left join that raises an error when a left row has more tha
 ## Nullability
 
 - `Left` and `Single` make the right columns nullable, `Right` the left ones, and `Full` both.
-- A `Union` or `Values` column is nullable if it is in any input or row.
+- A `Union` or `Values` column is nullable if it is in any input or row, an `Intersect` column if it is in
+  both inputs, and an `Except` column if it is in the first.
 - An `Aggregate` without groups returns one row even if its input is empty. Its aggregates are
   therefore nullable, except those with the null rule `Never`, such as `count`. With groups, every group
   has at least one row. A rule that removes the last constant group must not leave an `Aggregate`
@@ -73,10 +79,11 @@ Every constructor goes through `Plan.from_parts`, which works out the schema and
 - aggregate calls outside `Aggregate`, and anything but an aggregate call as an aggregate
 - inputs or rows with different numbers of columns, or without a common type
 
-`Union` and `Values` cast to the common type, so the executor always sees equal types. References take
+`Union`, `Intersect`, `Except` and `Values` cast to the common type, so the executor always sees equal types. References take
 their nullability from the input.
 
-A column can have the type `unknown`, as in `SELECT NULL`. `Union` gives it a type from the other inputs.
+A column can have the type `unknown`, as in `SELECT NULL`. `Union`, `Intersect` and `Except` give it a type from
+the other inputs.
 Anywhere else, whoever builds the plan must cast it, usually to `text`.
 
 ## Rewriting

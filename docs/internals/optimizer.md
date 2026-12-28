@@ -49,8 +49,8 @@ condition. So `WHERE EXISTS (SELECT 1 FROM b WHERE b.x = a.x)` is a semi join on
   other aggregates are null, so a `Project` puts `coalesce(count, 0)` above the join. What the subquery does above
   the aggregate moves above the join too.
 - Some conditions cannot move, such as `b.x < a.x` below an aggregate, an outer column in a select list, or a
-  condition below one branch of a `UNION`. Then `asked_for` joins the subquery's rows to the distinct
-  values of the left rows, which makes them ordinary columns. The left input is then in the plan twice.
+  condition below one branch of a `UNION`, `INTERSECT` or `EXCEPT`. Then `asked_for` joins the subquery's rows to
+  the distinct values of the left rows, which makes them ordinary columns. The left input is then in the plan twice.
 
 Errors follow the [rules below](#conditions-that-can-raise-an-error). A calculation that may fail must not see rows of the
 subquery that belong to no left row. If a condition moved away from below it, it also needs `asked_for`. There are two
@@ -110,12 +110,13 @@ and becomes null. Add an operation to `evaluate.blood` once it has a kernel.
 |---|---|
 | `Sort`, `Union` | everything |
 | `Project` | everything, with columns replaced by their expressions. A condition that would grow past 200 nodes stays |
+| `Intersect`, `Except` | parts that cannot raise. They move into both inputs |
 | `Filter` | parts that cannot raise. If neither filter can raise, they become one |
 | `Aggregate` | parts that read only the groups |
 | `Join` | see below |
 | `Limit` | nothing, because it would pick other rows |
 
-A `real` or `double precision` group only moves as a direct operand of a comparison, `BETWEEN`, `IN` or
+Below an `Aggregate`, `Intersect` or `Except`, a `real` or `double precision` column only moves as a direct operand of a comparison, `BETWEEN`, `IN` or
 `IS NULL`. `0.0` and `-0.0` are one group, but `CAST(x AS text)` tells them apart.
 
 For a join it depends on the kind. "Left" means parts that read only the left input:
@@ -141,8 +142,8 @@ are [ordered](#ordering-joins).
 ### Conditions that can raise an error
 
 A moved condition must not see rows it did not see before, or `WHERE a.n <> 0 AND 1 / a.n > 0` could fail
-in a query that worked. A part that `may_fail` therefore stays above joins and other filters, with these
-exceptions:
+in a query that worked. A part that `may_fail` therefore stays above joins, `Intersect`, `Except` and other
+filters, with these exceptions:
 
 - It moves below a `Sort`, `Union`, `Project` or, if it reads only the groups, an `Aggregate`. It sees the same
   values there.
@@ -172,6 +173,7 @@ without the others:
 - A `Scan` lists only the columns that are read. `count(*)` needs none.
 - A `Project`, `Values` or `Aggregate` loses the results nobody uses. An error in one of those does not
   appear any more. An `Aggregate` keeps all its groups, because they decide which rows there are.
+- `Intersect` and `Except` need every column of their inputs, because they compare whole rows.
 - `Join`, `Sort` and `Union` hold or combine whole rows. If a node below one returns a column that only its own
   condition needed, a `Project` drops it first.
 
@@ -211,6 +213,8 @@ compare plans anyway must choose what an unknown means.
 | `Join` of kind `Semi` | the different values on the right, divided by those on the left. With more than one condition only a limit |
 | `Join` of kind `Anti` | only a limit |
 | `Join` of kind `Single` | the rows of the left input |
+| `Intersect` | only a limit: the input with fewer rows |
+| `Except` | only a limit: the first input |
 | `Aggregate` | the product of the different values of its groups, at most its input. Unknown for a group that is an expression |
 
 A column keeps its number of different values when another column is filtered, because the rows that are left
@@ -219,7 +223,7 @@ largest number of different values there can be, and the estimate if nothing bet
 values that are far apart.
 
 The largest errors come from columns that are not independent, and from values that are much more common than others.
-Results of expressions, aggregates and `Union` have no column estimates.
+Results of expressions, aggregates, `Union`, `Intersect` and `Except` have no column estimates.
 
 ## Ordering joins
 
@@ -238,6 +242,7 @@ can come in another order.
 - **Outer, semi and anti joins**, and any other kind. They are inputs of the joins around them, and joins below them
   are ordered on their own. A full join may swap its sides. Left and right joins keep the optional side in memory
   whichever way they are written, so a swap gains nothing.
+- **`Intersect` and `Except`**, which are inputs in the same way. The joins below each side are ordered on their own.
 - **Joins with an input of which nothing is known.** Without statistics for every table, all orders are guesses, so
   the order stays as written.
 
