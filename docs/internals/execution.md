@@ -227,8 +227,8 @@ own state while the morsels stream through, and the states are merged at the end
   its groups by partition with `GroupTable.partition_groups`, one table per morsel. Worker `p` then
   merges the groups listed for partition `p` of every table with `GroupTable.merge_groups` and
   `Accumulator.merge_groups`, so the merge runs on all cores, no group is merged twice, and no worker
-  walks the other partitions' groups.
-  The output is the partitions one after another.
+  walks the other partitions' groups. With one worker table there is nothing to merge, and its groups
+  are the result. The output is the partitions one after another.
 - **Hash join build.** Each worker inserts some of the build side's batches into its own
   `JoinBuilder`. Worker `p` then builds partition `p` of the hash table with `JoinTable.build`.
   Probing is a streaming step: every worker probes its morsels against all partitions, read-only.
