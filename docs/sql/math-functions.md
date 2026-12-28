@@ -20,8 +20,41 @@ are `NaN`, of zero `-Infinity`, and `sqrt` of a negative number is `NaN`.
 `mod` has the [common type](data-types.md#common-type) of its arguments. PostgreSQL raises an error for
 `mod(a, 0)` on integers; here it is null.
 
+## More functions
+
+These compute with `double precision` and return it. Angles are in radians.
+
+| Function | Result | Example | Gives |
+|---|---|---|---|
+| `ceiling(x)` | the same as `ceil(x)` | `ceiling(2.1)` | `3` |
+| `cbrt(x)` | the cube root | `cbrt(-27)` | `-3` |
+| `log10(x)` | the logarithm to base 10 | `log10(0.01)` | `-2` |
+| `pi()` | the number π | `pi()` | `3.141592653589793` |
+| `degrees(x)` | radians in degrees | `degrees(pi())` | `180` |
+| `radians(x)` | degrees in radians | `radians(180)` | `3.141592653589793` |
+| `sin(x)` | the sine | `CAST(sin(1) AS decimal(9, 6))` | `0.841471` |
+| `cos(x)` | the cosine | `cos(0)` | `1` |
+| `tan(x)` | the tangent | `tan(0)` | `0` |
+| `cot(x)` | the cotangent | `CAST(cot(1) AS decimal(9, 6))` | `0.642093` |
+| `asin(x)` | the angle with this sine | `asin(0)` | `0` |
+| `acos(x)` | the angle with this cosine | `acos(1)` | `0` |
+| `atan(x)` | the angle with this tangent | `CAST(atan(1) AS decimal(9, 6))` | `0.785398` |
+| `atan2(y, x)` | the angle of the point (`x`, `y`), from -π to π | `atan2(0, -1)` | `3.141592653589793` |
+| `sinh(x)` | the hyperbolic sine | `CAST(sinh(1) AS decimal(9, 6))` | `1.175201` |
+| `cosh(x)` | the hyperbolic cosine | `cosh(0)` | `1` |
+| `tanh(x)` | the hyperbolic tangent | `CAST(tanh(1) AS decimal(9, 6))` | `0.761594` |
+| `asinh(x)` | the inverse of `sinh` | `CAST(asinh(1) AS decimal(9, 6))` | `0.881374` |
+| `acosh(x)` | the inverse of `cosh` | `acosh(1)` | `0` |
+| `atanh(x)` | the inverse of `tanh` | `atanh(0)` | `0` |
+
+These are errors: `log10` of zero or a negative number, `sin`, `cos`, `tan` and `cot` of infinity, `asin`, `acos`
+and `atanh` of a number outside -1 to 1, and `acosh` of a number below 1.
+
 ## Differences from PostgreSQL
 
+- The last digits of a cube root, logarithm or trigonometric function can differ, as they do between C libraries.
+- `log10` of a `decimal` is `double precision`. PostgreSQL returns `numeric`.
+- `sind`, `cosd` and the other functions with angles in degrees do not exist yet.
 - `ceil`, `floor`, `trunc` and `round` return `double precision` for every input. PostgreSQL keeps
   `numeric` and `real` as they are.
 - `abs` and `sign` of a `decimal` go through `double precision`. PostgreSQL keeps `decimal`.
