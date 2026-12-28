@@ -4,7 +4,7 @@ import pathlib
 import sys
 import threading
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 LIBRARY = pathlib.Path(__file__).parent / "_lib" / ("libplasma.dylib" if sys.platform == "darwin" else "libplasma.so")
 
 _thread = threading.local()
@@ -53,6 +53,8 @@ def library() -> ctypes.CDLL:
     lib.plasma_abi_version.restype = ctypes.c_uint32
     lib.plasma_arrow_roundtrip.restype = ctypes.c_uint64
     lib.plasma_arrow_roundtrip.argtypes = [ctypes.c_uint64] * 6 + [ctypes.c_void_p, ctypes.c_size_t]
+    lib.plasma_sql.restype = ctypes.c_uint64
+    lib.plasma_sql.argtypes = [ctypes.c_char_p, ctypes.c_size_t] + [ctypes.c_void_p, ctypes.c_size_t] * 2 + [ctypes.c_uint64] * 4 + [ctypes.c_void_p, ctypes.c_size_t]
     version = lib.plasma_abi_version()
     if version != ABI_VERSION:
         raise ImportError(f"{LIBRARY} has C API version {version}, expected {ABI_VERSION}; reinstall blood-plasma")

@@ -32,6 +32,23 @@ A struct array without nulls at the top level is read as a record batch; one wit
 `StructArray`. Exported lists keep their offsets and export the whole child array; imported lists are
 rebased so the child holds only the values the lists use.
 
+## Running a query
+
+`plasma_sql` runs one SQL query and returns all its rows as one record batch. Its `request` is JSON:
+
+```json
+{"query": "SELECT city, count(*) FROM places JOIN visits USING (id) GROUP BY city",
+ "files": [{"name": "visits", "path": "visits.parquet"}],
+ "tables": ["places", "places"]}
+```
+
+`files` are tables read from disk: a `.parquet` path goes to the Parquet reader, any other path is read
+as CSV. `tables` names the table of each record batch passed in `schemas` and `arrays`, so a table in
+memory may arrive as several batches with the same columns. The query runs on all cores, capped by
+`PLASMA_MAX_THREADS`, and the result is written into `out_schema` and `out_array`, with its columns even
+when there are no rows. The call returns 0, or the length of the message it wrote into `error` for a
+syntax error, an unknown table, an unreadable file or a malformed request.
+
 ## ABI version
 
 `plasma_abi_version()` returns the version of the C API. The Python package refuses to load a
