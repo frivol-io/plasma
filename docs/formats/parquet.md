@@ -39,6 +39,15 @@ groups become lists (the standard 3-level encoding and two-level repeated fields
 and repetition levels rebuild nulls, empty lists and nesting. Other encodings of lists, maps and
 other exotic group annotations are rejected with an error that names the column.
 
+### On all cores
+
+`plasma.exec.operators.read_row_groups(file, metadata, options, settings)` reads a file on every
+worker. Each worker takes one row group at a time and reads it with its own `Reader`, so the batches
+come back in row group order, the same batches one `Reader` returns. It also sums the readers'
+`counts`. `settings.workers` and `PLASMA_MAX_THREADS` cap the workers as for queries (see
+[Threads](../user-guide/threads.md)). `max_memory` holds for each worker's reader, so a read can
+hold up to that many times `max_memory`. A file with one row group still reads on one worker.
+
 ## Skipping data
 
 ```text

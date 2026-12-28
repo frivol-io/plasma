@@ -1,0 +1,67 @@
+namespace plasma.exec.operators
+
+priv fn parquet_file() -> Vec<u8> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error } {
+    let batches = driver_table()?
+    let w = plasma.formats.parquet.Writer.new(batches[0].schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: 700 })?
+    for b in batches {
+        w.write(b)?
+    }
+    w.finish()?
+}
+
+priv fn sequential(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions) -> Vec<plasma.columnar.RecordBatch> fails { plasma.formats.parquet.Error } {
+    let r = plasma.formats.parquet.Reader.new(file, metadata, options)?
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    while r.next_batch()? is .Some(b) {
+        out.push(b)
+    }
+    out
+}
+
+priv fn batch_sizes(batches: [plasma.columnar.RecordBatch]) -> str {
+    std.text.join(["${b.rows()}" for b in batches], ",")
+}
+
+test "reading row groups on all workers gives the batches of one reader in order" {
+    let file = parquet_file() catch { _ => return assert false }
+    let metadata = plasma.formats.parquet.read_metadata(file, 1 << 30) catch { _ => return assert false }
+    assert metadata.row_groups.len() > 4
+    let options = plasma.formats.parquet.ReadOptions { columns: .Some(["v", "k"]), batch_rows: 256 }
+    let want = sequential(file, metadata, options) catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for workers in [1u64, 4, 0] {
+            let got = read_row_groups(file, metadata, options, plasma.exec.scheduler.Settings { workers, morsel_rows: 1 }) catch { _ => return assert false }
+            assert batch_sizes(got.batches) == batch_sizes(want)
+            assert driver_text(got.batches) == driver_text(want)
+            assert got.counts.row_groups_read == metadata.row_groups.len()
+        }
+    }
+}
+
+test "chosen row groups come back in the order asked for" {
+    let file = parquet_file() catch { _ => return assert false }
+    let metadata = plasma.formats.parquet.read_metadata(file, 1 << 30) catch { _ => return assert false }
+    let options = plasma.formats.parquet.ReadOptions { row_groups: .Some([3, 0, 5]) }
+    let want = sequential(file, metadata, options) catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let got = read_row_groups(file, metadata, options, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 1 }) catch { _ => return assert false }
+        assert driver_text(got.batches) == driver_text(want)
+        assert got.counts.row_groups_read == 3
+    }
+}
+
+test "a bad option fails before any worker starts" {
+    let file = parquet_file() catch { _ => return assert false }
+    let metadata = plasma.formats.parquet.read_metadata(file, 1 << 30) catch { _ => return assert false }
+    let options = plasma.formats.parquet.ReadOptions { columns: .Some(["missing"]) }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let out = try {
+            let got = read_row_groups(file, metadata, options, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 1 })?
+            "${got.batches.len()}"
+        } catch {
+            plasma.formats.parquet.Error { message, .. } => message,
+            plasma.exec.scheduler.SettingsError { message } => message,
+        }
+        assert out.starts_with("the file has no top-level column `missing`")
+    }
+}
