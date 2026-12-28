@@ -38,6 +38,11 @@ py-test:
     prek run pytest --all-files --stage pre-push
 
 [group('check')]
+[doc('Read the reader tables of Delta Acceptance Testing (a download of 70 kB) and compare their rows')]
+dat:
+    uv run --script tests/delta/dat.py
+
+[group('check')]
 [doc('Everything CI runs, except the commit checks')]
 ci:
     prek run --all-files
