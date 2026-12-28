@@ -100,6 +100,10 @@ Pipeline 3, after 2
 default). It starts `settings.workers` workers on `std.tasks`. `0`, the default, means one worker
 per core; the count never exceeds the number of morsels. `PLASMA_MAX_THREADS` caps it,
 explicit worker counts included, and an invalid value makes `run` fail with `SettingsError`.
+`settings.memory_limit` is the byte budget of a query, 0 for none; `memory_limit(settings)` lets
+`PLASMA_MEMORY_LIMIT` override it. `execute` makes one `plasma.memory.Manager` for the query and reserves the
+size of every batch that a sink collects or sorts and of every batch of an eagerly decoded Parquet file. Nothing
+is released before the query ends.
 Each worker takes the next morsel from a shared atomic cursor, so fast workers simply take more
 morsels and no worker idles while work is left.
 
