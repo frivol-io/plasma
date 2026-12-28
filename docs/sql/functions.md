@@ -1,7 +1,8 @@
 # Functions
 
 :::{note}
-Status: Plasma checks calls to these functions and works out their types, but cannot run SQL yet.
+Status: Plasma checks calls to these functions, works out their types and runs them. Casts between some
+types, such as `time` and text, do not exist yet.
 :::
 
 Arguments are converted if an [implicit cast](data-types.md#casts) exists. A function that is not listed
