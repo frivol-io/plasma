@@ -91,3 +91,24 @@ rows = pa.table(
     }
 )
 pq.write_table(rows, OUT / "rows.parquet", compression="snappy", use_deprecated_int96_timestamps=True)
+
+
+def numbered(name: str, kind: pa.DataType, number: int) -> pa.Field:
+    return pa.field(name, kind, metadata={"PARQUET:field_id": str(number)})
+
+
+mapped = pa.schema(
+    [
+        numbered("one", pa.int64(), 1),
+        numbered("two", pa.int64(), 2),
+        numbered("pair", pa.struct([numbered("x", pa.int32(), 4), numbered("y", pa.int32(), 5)]), 3),
+        numbered("items", pa.list_(pa.struct([numbered("x", pa.int32(), 7), numbered("y", pa.int32(), 8)])), 6),
+        numbered("words", pa.map_(text, pa.struct([numbered("x", pa.int32(), 10), numbered("y", pa.int32(), 11)])), 9),
+        numbered("plain", pa.list_(pa.int32()), 12),
+    ]
+)
+mapped_rows = [
+    {"one": 1, "two": 2, "pair": {"x": 4, "y": 5}, "items": [{"x": 7, "y": 8}, None], "words": [("k", {"x": 10, "y": 11})], "plain": [12]},
+    {"one": None, "two": 20, "pair": None, "items": [], "words": None, "plain": [None]},
+]
+pq.write_table(pa.Table.from_pylist(mapped_rows, schema=mapped), OUT / "mapped.parquet", compression="snappy")

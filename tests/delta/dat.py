@@ -27,12 +27,6 @@ SHA256 = "19c045bc6f4e8531d1985d0f7bb156d788e65078b435d613c8e4a9c753b4a982"
 WIDE = decimal.Context(prec=80)
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-# Tables that Plasma has to refuse, with a part of the error.
-REFUSED = {
-    "column_mapping": "column mapping by name",
-    "iceberg_compat_v1": "column mapping by name",
-}
-
 
 def download(folder: pathlib.Path) -> None:
     if folder.exists():
@@ -91,10 +85,6 @@ def read_expected(folder: pathlib.Path, columns: list[str]) -> list[str]:
 def compare(program: pathlib.Path, table: pathlib.Path) -> str | None:
     """What is wrong with the way Plasma reads this table, if anything."""
     run = subprocess.run([program, table / "delta"], capture_output=True, text=True, timeout=120)
-    if table.name in REFUSED:
-        if run.returncode == 1 and REFUSED[table.name] in run.stderr:
-            return None
-        return f"expected an error with `{REFUSED[table.name]}`, got exit code {run.returncode}: {run.stderr.strip()}"
     if run.returncode != 0:
         return f"exit code {run.returncode}: {run.stderr.strip()}"
     lines = [json.loads(line) for line in run.stdout.splitlines()]
@@ -126,8 +116,7 @@ def main() -> None:
     wrong = 0
     for table in tables:
         problem = compare(program, table)
-        result = "refused" if table.name in REFUSED else "ok"
-        print(f"{table.name}: {result if problem is None else 'WRONG: ' + problem}")
+        print(f"{table.name}: {'ok' if problem is None else 'WRONG: ' + problem}")
         wrong += problem is not None
     if wrong:
         sys.exit(f"{wrong} of {len(tables)} tables are wrong")

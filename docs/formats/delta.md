@@ -2,7 +2,7 @@
 
 :::{note}
 Status: `pkg/formats/delta` finds the newest version of a table and reads its rows.
-Column mapping, older versions and writing are not supported yet, and there is no SQL or
+Older versions and writing are not supported yet, and there is no SQL or
 Python API.
 :::
 
@@ -67,6 +67,16 @@ system used another time zone.
 
 The whole file is read into memory. It can have up to 4 GiB.
 
+### Column mapping
+
+A table with column mapping gives its columns fixed names or ids in the files, so that they can be renamed and
+dropped without writing the files again. Plasma supports the modes `name` and `id`, also for fields inside
+structs, lists and maps. Snapshots, rows and statistics have the names of the table. With `id`, it is an error
+if a file has no field ids.
+
+The mode is ignored if the protocol of the table does not have column mapping. Some versions of Spark list
+the feature for writers only; Plasma then uses the mode.
+
 ### Deletion vectors
 
 A deletion vector lists the deleted rows of a file. `read_file` leaves these rows out. The vector can be in
@@ -78,7 +88,7 @@ deletes a row that the data file does not have.
 
 Plasma refuses a table if it could give wrong rows. The error names the reason.
 
-- The table uses column mapping, or a reader feature other than `columnMapping`, `deletionVectors`,
+- The table uses a reader feature other than `columnMapping`, `deletionVectors`,
   `timestampNtz`, `v2Checkpoint` and `vacuumProtocolCheck`.
 - The reader version is above 3, or the files are not Parquet.
 - A data file or deletion vector has an absolute path, or a path that leads out of the table folder. A

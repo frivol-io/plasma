@@ -17,32 +17,43 @@ priv fn file_rows(s: Snapshot, f: DataFile, data: [u8], deleted: Option<DeletedR
         fail damaged("the deletion vector of `${f.path}` deletes row $last, but the file has ${metadata.rows} rows")
     }
     let sources = Vec.with_capacity<Source>(s.schema.fields.len())
-    let stored: Vec<str> = []
-    for field in s.schema.fields {
+    let stored: Vec<u64> = []
+    let columns = no_fields(f.path)
+    for i in 0..metadata.columns.len() { add_field(mut columns, i, metadata.columns[i].name, metadata.columns[i].field_id) }
+    for i in 0..s.schema.fields.len() {
+        let field = s.schema.fields[i]
         if s.partition_columns.find_index({ name => name == field.name }) is .Some(k) {
             sources.push(.Partition(k))
             continue
         }
-        if !has_name([c.name.clone() for c in metadata.columns], field.name, f.path)? {
+        if find_field(columns, s.stored[i], field.name, s.mapping)? is .Some(at) {
+            sources.push(.Stored(stored.len()))
+            stored.push(at)
+        } else {
             sources.push(.Missing)
-            continue
         }
-        sources.push(.Stored(stored.len()))
-        stored.push(field.name.clone())
     }
     let out: Vec<plasma.columnar.RecordBatch> = []
     if stored.is_empty() {
         let rows = metadata.rows - f.deleted_rows
-        if rows > 0 { out.push(table_batch(s, f, sources, [], rows)?) }
+        if rows > 0 { out.push(table_batch(s, f, sources, [], [], rows)?) }
         return out
     }
-    let options = plasma.formats.parquet.ReadOptions { columns: .Some(stored), wide_timestamp_unit: .Some(.Microsecond) }
+    let names: Vec<str> = []
+    let ids: Vec<Vec<plasma.formats.parquet.FieldId>> = []
+    for at in stored {
+        let name = metadata.columns[at].name
+        if columns.names.get_cloned(name) == .Some(REPEATED_FIELD) { fail damaged("${f.path} has more than one column `$name`") }
+        names.push(name.clone())
+        ids.push(metadata.columns[at].children.clone())
+    }
+    let options = plasma.formats.parquet.ReadOptions { columns: .Some(names), wide_timestamp_unit: .Some(.Microsecond) }
     let r = plasma.formats.parquet.Reader.new(data, metadata, options) catch { e => fail parquet_error(f.path, e) }
     let done: u64 = 0
     let block: u64 = 0
     while (r.next_batch() catch { e => fail parquet_error(f.path, e) }) is .Some(batch) {
         let rows = batch.rows()
-        let part = table_batch(s, f, sources, batch.into_columns(), rows)?
+        let part = table_batch(s, f, sources, ids, batch.into_columns(), rows)?
         if deleted is .Some(d) {
             let kept = kept_rows(d, done, rows, mut block)
             if kept.len() < rows { part = taken(part, kept, f.path)? }
@@ -67,7 +78,7 @@ priv enum Source {
     Missing,
 }
 
-priv fn table_batch(s: Snapshot, f: DataFile, sources: [Source], move stored: Vec<plasma.columnar.Array>, rows: u64) -> plasma.columnar.RecordBatch fails { Error } {
+priv fn table_batch(s: Snapshot, f: DataFile, sources: [Source], ids: [Vec<plasma.formats.parquet.FieldId>], move stored: Vec<plasma.columnar.Array>, rows: u64) -> plasma.columnar.RecordBatch fails { Error } {
     let given: Vec<Option<plasma.columnar.Array>> = []
     for a in move stored { given.push(.Some(move a)) }
     let columns = Vec.with_capacity<plasma.columnar.Array>(sources.len())
@@ -81,22 +92,11 @@ priv fn table_batch(s: Snapshot, f: DataFile, sources: [Source], move stored: Ve
             },
             .Stored(k) => {
                 let a = std.mem.replace(mut given[k], .None) ?? fail damaged("${f.path}: the column `${field.name}` is read twice")
-                columns.push(conform(move a, field.data_type, "${f.path}: the column `${field.name}`")?)
+                columns.push(conform(move a, field.data_type, s.mapping, s.stored[i].children, ids[k], "${f.path}: the column `${field.name}`")?)
             },
         }
     }
     plasma.columnar.RecordBatch.with_rows(s.schema.clone(), columns, rows) catch { e => fail damaged("${f.path}: ${e.message}") }
-}
-
-// Whether `names` has `name`. Another spelling of it is an error: it would read as null otherwise.
-priv fn has_name(names: [str], name: str, place: str) -> bool fails { Error } {
-    let other: Option<str> = .None
-    for n in names {
-        if n == name { return true }
-        if n.lower() == name.lower() { other = .Some(n.clone()) }
-    }
-    if other is .Some(n) { fail damaged("$place has a column `$n`, but the table schema calls it `$name`") }
-    false
 }
 
 priv fn array_error(e: plasma.columnar.InvalidArray) -> Error {
@@ -158,33 +158,38 @@ priv fn empty_lists(item: plasma.columnar.DataType, t: plasma.columnar.DataType,
     plasma.columnar.ListArray.new(t.clone(), plasma.columnar.Buffer.from_vec(offsets), constant(.Null, item, 0)?, move validity)?
 }
 
-// Gives a column of a file the type `want` of the table. It never changes a value.
-priv fn conform(move a: plasma.columnar.Array, want: plasma.columnar.DataType, place: str) -> plasma.columnar.Array fails { Error } {
+// Gives a column of a file the type `want` of the table. It never changes a value. `stored` and `ids` are the
+// fields below the column in the table and in the file.
+priv fn conform(move a: plasma.columnar.Array, want: plasma.columnar.DataType, mapping: ColumnMapping, stored: [StoredField], ids: [plasma.formats.parquet.FieldId], place: str) -> plasma.columnar.Array fails { Error } {
     let have = a.data_type()
-    if have == want { return a }
+    // With column mapping, equal names can stand for different fields.
+    if have == want && (mapping == .None || stored.is_empty()) { return a }
     match (move a, want) {
         (.Struct(x), .Struct { fields }) => {
-            let names = if have is .Struct { fields: stored } { [f.name.clone() for f in stored] } else { [] }
+            let known = no_fields(place)
+            if have is .Struct { fields: inner } {
+                for i in 0..inner.len() { add_field(mut known, i, inner[i].name, if i < ids.len() { ids[i].id } else { .None }) }
+            }
             let children = Vec.with_capacity<plasma.columnar.Array>(fields.len())
-            for f in fields {
+            for k in 0..fields.len() {
+                let f = fields[k]
                 let below = "$place, field `${f.name}`"
-                if !has_name(names, f.name, place)? {
-                    if !f.nullable { fail damaged("$below is missing and cannot be null") }
-                    children.push(constant(.Null, f.data_type, x.len())?)
+                if find_field(known, stored[k], f.name, mapping)? is .Some(i) {
+                    children.push(conform(x.child(i).to_owned(), f.data_type, mapping, stored[k].children, ids_at(ids, i), below)?)
                     continue
                 }
-                let i = names.find_index({ n => n == f.name }) ?? 0
-                children.push(conform(x.child(i).to_owned(), f.data_type, below)?)
+                if !f.nullable { fail damaged("$below is missing and cannot be null") }
+                children.push(constant(.Null, f.data_type, x.len())?)
             }
             let bits = validity_of(x.validity())
             .Struct(plasma.columnar.StructArray.new(want.clone(), x.len(), children, move bits) catch { e => fail array_error(e) })
         },
-        (.List(x), .List { field }) => .List(conform_list(x, conform(x.values().to_owned(), field.view().data_type, "the items of $place")?, want)?),
-        (.Map(x), .Map { field, .. }) => .Map(conform_list(x, conform_entries(x.values(), field.view().data_type, place)?, want)?),
+        (.List(x), .List { field }) => .List(conform_list(x, conform(x.values().to_owned(), field.view().data_type, mapping, children_at(stored, 0), ids_at(ids, 0), "the items of $place")?, want)?),
+        (.Map(x), .Map { field, .. }) => .Map(conform_list(x, conform_entries(x.values(), field.view().data_type, mapping, stored, ids, place)?, want)?),
         (.I64(x), .Timestamp { timezone, .. }) => {
-            let .Timestamp { unit, timezone: stored } = have else { fail mismatch(place, have, want) }
+            let .Timestamp { unit, timezone: zone } = have else { fail mismatch(place, have, want) }
             // The table says that the column holds UTC. INT96 has no place for a time zone.
-            if stored.is_some() && timezone.is_none() { fail mismatch(place, have, want) }
+            if zone.is_some() && timezone.is_none() { fail mismatch(place, have, want) }
             let values = Vec.with_capacity<i64>(x.len())
             let v = x.view()
             for i in 0..x.len() {
@@ -213,12 +218,12 @@ priv fn conform_list(x: plasma.columnar.ListArray<i32>, move values: plasma.colu
 }
 
 // Key and value go by position, because writers give them different names.
-priv fn conform_entries(entries: plasma.columnar.Array, want: plasma.columnar.DataType, place: str) -> plasma.columnar.Array fails { Error } {
+priv fn conform_entries(entries: plasma.columnar.Array, want: plasma.columnar.DataType, mapping: ColumnMapping, stored: [StoredField], ids: [plasma.formats.parquet.FieldId], place: str) -> plasma.columnar.Array fails { Error } {
     let .Struct(x) = entries else { fail mismatch(place, entries.data_type(), want) }
     let .Struct { fields } = want else { fail mismatch(place, entries.data_type(), want) }
     if x.child_count() != 2 || fields.len() != 2 { fail mismatch(place, entries.data_type(), want) }
-    let keys = conform(x.child(0).to_owned(), fields[0].data_type, "the keys of $place")?
-    let values = conform(x.child(1).to_owned(), fields[1].data_type, "the values of $place")?
+    let keys = conform(x.child(0).to_owned(), fields[0].data_type, mapping, children_at(stored, 0), ids_at(ids, 0), "the keys of $place")?
+    let values = conform(x.child(1).to_owned(), fields[1].data_type, mapping, children_at(stored, 1), ids_at(ids, 1), "the values of $place")?
     .Struct(plasma.columnar.StructArray.new(want.clone(), x.len(), [move keys, move values], .None) catch { e => fail array_error(e) })
 }
 

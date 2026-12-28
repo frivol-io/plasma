@@ -18,6 +18,8 @@ pub struct Snapshot {
     pub created: Option<i64>,
     pub files: Vec<DataFile>,
     priv table: str,
+    priv mapping: ColumnMapping,
+    priv stored: Vec<StoredField>,
 }
 
 pub struct DataFile {
@@ -54,8 +56,8 @@ pub fn Snapshot.open(table: str) -> Snapshot needs { objstore.ObjectStore } fail
 pub fn Snapshot.statistics(s: Snapshot, i: u64) -> Option<FileStatistics> fails { Error } requires i < s.files.len() {
     match s.files[i].statistics {
         .Missing => .None,
-        .Json(text) => .Some(statistics_of_json(text, s.schema, "the statistics of `${s.files[i].path}`")?),
-        .Parsed(p) => .Some(p.clone()),
+        .Json(text) => .Some(statistics_of_json(text, s.schema, s.stored, "the statistics of `${s.files[i].path}`")?),
+        .Parsed(p) => .Some(with_table_names(p, s.schema, s.stored)),
     }
 }
 
@@ -98,26 +100,24 @@ priv fn snapshot_of(move r: Replay, version: u64, folder: str) -> Snapshot fails
     let protocol = protocol ?? fail damaged("the log of ${table_name(folder)} has no protocol action")
     let t = table ?? fail damaged("the log of ${table_name(folder)} has no metaData action")
     check_protocol(protocol, folder)?
-    for (name, value) in t.configuration {
-        if name == "delta.columnMapping.mode" && value is .Some(mode) && mode != "none" {
-            fail unsupported("${table_name(folder)} uses column mapping by $mode, which Plasma cannot read yet")
-        }
-    }
+    let mapping = mapping_of(protocol, t.configuration)?
     if t.provider != "parquet" { fail unsupported("the files of ${table_name(folder)} have the format `${t.provider}`; Plasma can only read Parquet files") }
     for (path, _) in removed_absolute.items_view() {
         fail unsupported("the log of ${table_name(folder)} removes `$path`, a file outside the table folder; Plasma cannot read such tables")
     }
-    let schema = parse_schema(t.schema)?
+    let TableSchema { schema, stored } = parse_schema(t.schema, mapping)?
     let types: Vec<plasma.columnar.DataType> = []
+    let names: Vec<str> = []
     for name in t.partition_columns {
         let i = schema.index_of(name) ?? fail damaged("the partition column `$name` is not in the table schema")
         let data_type = schema.fields[i].data_type.clone()
         if data_type is .Struct { .. } | .List { .. } | .Map { .. } { fail damaged("the partition column `$name` is nested") }
         types.push(data_type)
+        names.push(stored[i].name.clone())
     }
     let has_vectors = has_feature(protocol, "deletionVectors")
     let files = Vec.with_capacity<DataFile>(active.len())
-    while (try active.pop()) is .Ok(a) { files.push(data_file(move a, t.partition_columns, types, has_vectors)?) }
+    while (try active.pop()) is .Ok(a) { files.push(data_file(move a, t.partition_columns, names, types, has_vectors)?) }
     Snapshot {
         version,
         protocol,
@@ -130,6 +130,8 @@ priv fn snapshot_of(move r: Replay, version: u64, folder: str) -> Snapshot fails
         created: t.created,
         files,
         table: folder.clone(),
+        mapping,
+        stored,
     }
 }
 
@@ -148,11 +150,15 @@ priv fn check_protocol(p: Protocol, folder: str) fails { Error } {
     if !missing.is_empty() { fail unsupported("${table_name(folder)} uses table features that Plasma cannot read: ${std.text.join(missing, ", ")}") }
 }
 
+priv fn called(name: str, stored: str) -> str {
+    if name == stored { "`$name`" } else { "`$name`, which is `$stored` in the log" }
+}
+
 priv fn has_feature(p: Protocol, name: str) -> bool {
     p.reader_version == READER_VERSION && p.reader_features.any({ f => f == name })
 }
 
-priv fn data_file(move a: AddedFile, columns: [str], types: [plasma.columnar.DataType], has_vectors: bool) -> DataFile fails { Error } {
+priv fn data_file(move a: AddedFile, columns: [str], names: [str], types: [plasma.columnar.DataType], has_vectors: bool) -> DataFile fails { Error } {
     if is_absolute(a.path) { fail unsupported("the data file `${a.path}` has an absolute path; Plasma only reads files in the table folder") }
     let path = percent_decoded(a.path)?
     check_inside(path)?
@@ -165,8 +171,8 @@ priv fn data_file(move a: AddedFile, columns: [str], types: [plasma.columnar.Dat
     let size = count_of(.Some(a.size)) ?? fail damaged("the data file `$path` has the size ${a.size}")
     let values = Vec.with_capacity<Value>(columns.len())
     for i in 0..columns.len() {
-        let at = a.partition_values.find_index { p => p.0 == columns[i] }
-        let k = at ?? fail damaged("the data file `$path` has no value for the partition column `${columns[i]}`")
+        let at = a.partition_values.find_index { p => p.0 == names[i] }
+        let k = at ?? fail damaged("the data file `$path` has no value for the partition column ${called(columns[i], names[i])}")
         let text = if a.partition_values[k].1 is .Some(v) { v.clone() } else { "" }
         if text.is_empty() {
             values.push(.Null)

@@ -25,26 +25,28 @@ priv enum StoredStatistics {
     Parsed(FileStatistics),
 }
 
-priv fn statistics_of_json(text: str, schema: plasma.columnar.Schema, place: str) -> FileStatistics fails { Error } {
+priv fn statistics_of_json(text: str, schema: plasma.columnar.Schema, stored: [StoredField], place: str) -> FileStatistics fails { Error } {
     let root = whole_object(text, place)?
     let rows = count_of(integer_member(root, "numRecords")?)
     let tight = if member(root, "tightBounds") is .Some(v) { v.kind != .Bool || v.bool_value } else { true }
     let out = FileStatistics { rows, tight_bounds: tight, columns: [] }
-    collect_columns(schema.fields, inside(root, "minValues"), inside(root, "maxValues"), inside(root, "nullCount"), [], mut out)
+    collect_columns(schema.fields, stored, inside(root, "minValues"), inside(root, "maxValues"), inside(root, "nullCount"), [], mut out)
     out
 }
 
-priv fn collect_columns(fields: [plasma.columnar.Field], min: Members, max: Members, nulls: Members, path: [str], mut out: FileStatistics) {
-    for f in fields {
+priv fn collect_columns(fields: [plasma.columnar.Field], stored: [StoredField], min: Members, max: Members, nulls: Members, path: [str], mut out: FileStatistics) {
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let name = stored[i].name
         let here = path.to_vec()
         here.push(f.name.clone())
         if f.data_type is .Struct { fields: inner } {
-            collect_columns(inner, inside(min, f.name), inside(max, f.name), inside(nulls, f.name), here, mut out)
+            collect_columns(inner, stored[i].children, inside(min, name), inside(max, name), inside(nulls, name), here, mut out)
             continue
         }
         let missing: Option<u64> = .None
-        if member(nulls, f.name) is .Some(v) && v.kind == .Int { missing = trusted_nulls(count_of(.Some(v.int_value)), out) }
-        let column = ColumnStatistics { path: here, nulls: missing, min: bound(min, f), max: bound(max, f) }
+        if member(nulls, name) is .Some(v) && v.kind == .Int { missing = trusted_nulls(count_of(.Some(v.int_value)), out) }
+        let column = ColumnStatistics { path: here, nulls: missing, min: bound(min, name, f.data_type), max: bound(max, name, f.data_type) }
         if column.nulls.is_some() || column.min.is_some() || column.max.is_some() { out.columns.push(column) }
     }
 }
@@ -72,20 +74,40 @@ priv fn trusted_nulls(nulls: Option<u64>, s: FileStatistics) -> Option<u64> {
 }
 
 // A bound that does not fit the type of its column is left out, which is always safe.
-priv fn bound(values: Members, f: plasma.columnar.Field) -> Option<Value> {
-    let v = member(values, f.name) ?? return .None
+priv fn bound(values: Members, name: str, t: plasma.columnar.DataType) -> Option<Value> {
+    let v = member(values, name) ?? return .None
     match v.kind {
         .Text => {
             let text = plasma.formats.json.parse_string(values.data, v) catch { plasma.formats.json.ParseError { .. } => return .None }
-            value_of_text(text, f.data_type)
+            value_of_text(text, t)
         },
         .Int | .Float => {
-            if f.data_type is .Utf8 | .Binary | .Date32 | .Timestamp { .. } { return .None }
-            value_of_text(std.text.from_utf8_lossy(values.data[v.start..v.end]), f.data_type)
+            if t is .Utf8 | .Binary | .Date32 | .Timestamp { .. } { return .None }
+            value_of_text(std.text.from_utf8_lossy(values.data[v.start..v.end]), t)
         },
-        .Bool => if f.data_type is .Boolean { .Some(.Boolean(v.bool_value)) } else { .None },
+        .Bool => if t is .Boolean { .Some(.Boolean(v.bool_value)) } else { .None },
         .Null | .Object | .Array => .None,
     }
+}
+
+// The same statistics with the names of the table. Statistics of dropped columns are left out.
+priv fn with_table_names(s: FileStatistics, schema: plasma.columnar.Schema, stored: [StoredField]) -> FileStatistics {
+    let columns: Vec<ColumnStatistics> = []
+    for c in s.columns {
+        if table_path(c.path, schema.fields, stored) is .Some(path) { columns.push(ColumnStatistics { path, nulls: c.nulls, min: c.min.clone(), max: c.max.clone() }) }
+    }
+    FileStatistics { rows: s.rows, tight_bounds: s.tight_bounds, columns }
+}
+
+priv fn table_path(path: [str], fields: [plasma.columnar.Field], stored: [StoredField]) -> Option<Vec<str>> {
+    if path.is_empty() { return .None }
+    let i = stored.find_index({ f => f.name == path[0] }) ?? return .None
+    let out: Vec<str> = [fields[i].name.clone()]
+    match fields[i].data_type {
+        .Struct { fields: inner } => for name in table_path(path[1..], inner, stored[i].children) ?? return .None { out.push(name.clone()) },
+        _ => if path.len() > 1 { return .None },
+    }
+    .Some(out)
 }
 
 priv fn statistics_of_struct(stats: plasma.columnar.StructArray, row: u64) -> FileStatistics {
