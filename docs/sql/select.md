@@ -168,9 +168,20 @@ WITH big AS (SELECT a, b FROM t WHERE a > 1), pair(a, b) AS (SELECT big.a, big.b
 SELECT a FROM pair ORDER BY a LIMIT 10
 ```
 
+## VALUES and TABLE
+
+`VALUES (row), ...` is a query that returns the given rows, with columns named `column1`, `column2` and so on:
+
+```sql
+VALUES (1, 'a'), (2, 'b')
+```
+
+`TABLE name` is `SELECT * FROM name`. Both work anywhere a query does, including set operations and subqueries
+in `FROM`.
+
 ## Not supported yet
 
-These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
+These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); `DISTINCT ON`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words; and some functions with their own syntax,
 such as `TRIM(BOTH 'x' FROM s)` and `POSITION('x' IN s)`.

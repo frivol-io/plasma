@@ -11,7 +11,7 @@ query {UNION | INTERSECT | EXCEPT} [ALL | DISTINCT] query
 [OFFSET start]
 ```
 
-A `query` is a [`SELECT`](select.md), or any query in parentheses.
+A `query` is a [`SELECT`](select.md), [`VALUES`](select.md#values-and-table), or any query in parentheses.
 
 | Operation | Rows |
 |---|---|
