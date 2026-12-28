@@ -162,6 +162,25 @@ when there was no input. The `Aggregated` source of the next pipeline reads thos
 `HAVING` is a filter there. `count`, `count(DISTINCT ...)`, `sum`, `avg`, `min` and `max` run;
 `FILTER` and other `DISTINCT` aggregates fail with a message for now.
 
+(spilling-a-grouped-aggregate)=
+#### Spilling a grouped aggregate
+
+Under a memory limit each worker reserves what its `GroupTable` and accumulators grow by. When the table can't
+grow, the worker stops adding groups and scatters rows instead: it encodes their keys into `KeyRows` and files
+them with their aggregate inputs by hash partition, eight partitions per worker. Those chunks are reserved too.
+When a chunk can't be, the worker finishes its morsel, marks itself paused and returns `Stop`, which ends the
+scheduler round once the other workers finish their morsels. Every morsel below the highest one any worker ran
+is done, so `run_units` spills on the driver thread and starts another round at the next morsel:
+`spill_chunks` turns each worker's chunks into batches (encoded keys as `LargeBinary`, their hashes, then the
+inputs) and appends them to one `SpillFile` per partition, and frees their reservations. Workers of the new
+round start with empty tables.
+
+`merge_workers` then merges the partitions a round at a time, from the last down, as many as there are
+workers: it reads back their spill files, which removes them, and each worker merges one partition from every
+worker's table, in-memory chunks and spilled chunks. Only one round of spilled rows is in memory at once.
+`run_phase` removes any spill file still left when the phase fails. `Executed.spilled` counts the bytes
+written.
+
 A **Sort** sink sorts each unit into a `SortedRun` on the worker that ran it; with `first` (top-N)
 each unit keeps only its top rows with `top_n_run`. After the run, the units' rows are concatenated
 with one worker per column. With more than one worker and no `first`, `split_runs` cuts every run into

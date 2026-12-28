@@ -23,6 +23,13 @@ priv struct WorkerAgg {
     scatter_after: u64,
     // Empty while the worker pre-aggregates; one list of chunks per partition once it scatters.
     scattered: Vec<Vec<Scattered>>,
+    // Under a memory limit: bytes of the table and of `scattered` reserved so far, and whether the worker
+    // holds more chunks than it could reserve and waits for the driver to spill them.
+    limited: bool,
+    table_bytes: u64,
+    chunk_bytes: u64,
+    chunk_reserved: u64,
+    paused: bool,
 }
 
 priv struct Scattered {
@@ -39,7 +46,9 @@ priv struct MergeJob {
     workers: Vec<WorkerAgg>,
     parts: Vec<Vec<Vec<u64>>>,
     plan: AggPlan,
-    partitions: u64,
+    // Morsel `i` merges partition `first + i`, with the chunks read back from its spill file in `spilled[i]`.
+    first: u64,
+    spilled: Vec<Vec<Scattered>>,
 }
 
 @derive(Copy)
@@ -116,7 +125,7 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
         }
         .Some(plasma.kernels.GroupTable.new(move types) catch { plasma.kernels.GroupError { message } => fail Error { message } })
     }
-    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>() }
+    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), limited: false, table_bytes: 0, chunk_bytes: 0, chunk_reserved: 0, paused: false }
 }
 
 priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.RecordBatch) fails { Error } {
@@ -136,9 +145,7 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
         group_count = t.len()
         w.seen = w.seen + n
         if w.partitions > 1 && w.seen >= w.scatter_after && 2 * group_count > w.seen {
-            for _ in 0..w.partitions {
-                w.scattered.push(Vec.new<Scattered>())
-            }
+            start_scatter(mut w)
         }
         w.table = .Some(t)
     } else {
@@ -165,13 +172,13 @@ impl plasma.exec.scheduler.MorselWork<MergeState> for MergeJob {
     }
 
     fn step(job: MergeJob, mut state: MergeState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
-        let batch = merge_partition(job.workers, job.parts, job.plan, m.index) catch {
+        let batch = merge_partition(job.workers, job.parts, job.plan, job.first + m.index, job.spilled[m.index]) catch {
             Error { message } => {
                 state.error = .Some(message)
                 return .Stop
             },
         }
-        state.pieces.push(Piece { index: m.index, batch })
+        state.pieces.push(Piece { index: job.first + m.index, batch })
         .Continue
     }
 }
@@ -223,11 +230,99 @@ priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: 
                 .None
             })
         }
+        if w.limited {
+            w.chunk_bytes += k.byte_size()
+            for v in taken { if v is .Some(a) { w.chunk_bytes += a.byte_size() } }
+        }
         w.scattered[p].push(Scattered { keys: k, values: taken })
     }
 }
 
-priv fn merge_partition(workers: [WorkerAgg], parts: [Vec<Vec<u64>>], plan: AggPlan, p: u64) -> plasma.columnar.RecordBatch fails { Error } {
+priv fn start_scatter(mut w: WorkerAgg) {
+    for _ in 0..w.partitions {
+        w.scattered.push(Vec.new<Scattered>())
+    }
+}
+
+// Reserves what the worker has grown by. A table that can't grow makes the worker scatter its rows, and chunks
+// that can't be reserved make it pause until the driver spills them.
+priv fn account_agg(mut w: WorkerAgg, memory: plasma.memory.Manager, specs: u64) {
+    if w.table is .Some(t) {
+        let bytes = t.byte_size() + 16 * specs * t.len()
+        if bytes > w.table_bytes && w.scattered.is_empty() {
+            let grew = try { let _ = memory.reserve(bytes - w.table_bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+            if grew { w.table_bytes = bytes } else { start_scatter(mut w) }
+        }
+    }
+    if w.chunk_bytes > w.chunk_reserved {
+        let held = try { let _ = memory.reserve(w.chunk_bytes - w.chunk_reserved)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+        if held { w.chunk_reserved = w.chunk_bytes } else { w.paused = true }
+    }
+}
+
+// Writes the worker's scattered chunks to the spill file of their partition, creating the files on first use.
+priv fn spill_chunks(mut w: WorkerAgg, mut files: Vec<plasma.memory.SpillFile>, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    for p in 0..w.scattered.len() {
+        let chunks = std.mem.take(mut w.scattered[p])
+        for c in move chunks {
+            let b = chunk_batch(move c)?
+            while files.len() < w.scattered.len() {
+                files.push_linear(plasma.memory.SpillFile.create(b.schema()) catch { plasma.memory.SpillError { message } => fail Error { message } })
+            }
+            let before = files[p].bytes()
+            files[p].write(b) catch { plasma.memory.SpillError { message } => fail Error { message } }
+            memory.add_spilled(files[p].bytes() - before)
+        }
+    }
+    memory.free(w.chunk_reserved)
+    w.chunk_bytes = 0
+    w.chunk_reserved = 0
+    w.paused = false
+}
+
+priv fn chunk_batch(move c: Scattered) -> plasma.columnar.RecordBatch fails { Error } {
+    let Scattered { keys, values } = move c
+    let rows = keys.len()
+    let (encoded, hashes) = keys.into_arrays() catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "keys", data_type: .LargeBinary, nullable: false }, plasma.columnar.Field { name: "hashes", data_type: .UInt64, nullable: false }]
+    let columns: Vec<plasma.columnar.Array> = [move encoded, move hashes]
+    let i: u64 = 0
+    for v in move values {
+        if move v is .Some(a) {
+            fields.push(plasma.columnar.Field { name: "v$i", data_type: a.data_type() })
+            columns.push(move a)
+        }
+        i += 1
+    }
+    new_batch(move fields, move columns, rows)?
+}
+
+priv fn batch_chunk(move b: plasma.columnar.RecordBatch, plan: AggPlan) -> Scattered fails { Error } {
+    let columns: Vec<Option<plasma.columnar.Array>> = []
+    for a in move b.into_columns() { columns.push(.Some(move a)) }
+    if columns.len() < 2 {
+        fail Error { message: "a spilled aggregate chunk has ${columns.len()} columns; it needs its keys and their hashes" }
+    }
+    let encoded = std.mem.take(mut columns[0]) ?? fail Error { message: "a spilled aggregate chunk has no keys" }
+    let hashes = std.mem.take(mut columns[1]) ?? fail Error { message: "a spilled aggregate chunk has no key hashes" }
+    let keys = plasma.kernels.KeyRows.from_arrays(encoded, hashes) catch { plasma.kernels.GroupError { message } => fail Error { message } }
+    let values = Vec.with_capacity<Option<plasma.columnar.Array>>(plan.specs.len())
+    let next: u64 = 2
+    for spec in plan.specs {
+        if spec.arg is .Some(_) {
+            if next >= columns.len() {
+                fail Error { message: "a spilled aggregate chunk has ${columns.len() - 2} value columns but the aggregate needs more" }
+            }
+            values.push(std.mem.take(mut columns[next]))
+            next += 1
+        } else {
+            values.push(.None)
+        }
+    }
+    Scattered { keys, values }
+}
+
+priv fn merge_partition(workers: [WorkerAgg], parts: [Vec<Vec<u64>>], plan: AggPlan, p: u64, spilled: [Scattered]) -> plasma.columnar.RecordBatch fails { Error } {
     let merged = new_worker_agg(plan)?
     let ids = Vec.new<u64>()
     let t = std.mem.take(mut merged.table) ?? fail Error { message: "a grouped aggregate has no group table" }
@@ -242,21 +337,24 @@ priv fn merge_partition(workers: [WorkerAgg], parts: [Vec<Vec<u64>>], plan: AggP
             }
         }
         if p < workers[w].scattered.len() {
-            for chunk in workers[w].scattered[p] {
-                t.insert_rows(chunk.keys, mut ids)
-                for k in 0..merged.accs.len() {
-                    if chunk.values[k] is .Some(v) {
-                        merged.accs[k].update(ids.view_of(), t.len(), v) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
-                    } else {
-                        merged.accs[k].update_rows(ids.view_of(), t.len())
-                    }
-                }
-            }
+            for chunk in workers[w].scattered[p] { merge_chunk(mut t, mut merged.accs, mut ids, chunk)? }
         }
     }
+    for chunk in spilled { merge_chunk(mut t, mut merged.accs, mut ids, chunk)? }
     let group_count = t.len()
     merged.table = .Some(t)
     finish_groups(mut merged, plan, group_count)?
+}
+
+priv fn merge_chunk(mut t: plasma.kernels.GroupTable, mut accs: Vec<plasma.kernels.Accumulator>, mut ids: Vec<u64>, chunk: Scattered) fails { Error } {
+    t.insert_rows(chunk.keys, mut ids)
+    for k in 0..accs.len() {
+        if chunk.values[k] is .Some(v) {
+            accs[k].update(ids.view_of(), t.len(), v) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
+        } else {
+            accs[k].update_rows(ids.view_of(), t.len())
+        }
+    }
 }
 
 priv fn merge_totals(workers: [WorkerAgg], plan: AggPlan) -> plasma.columnar.RecordBatch fails { Error } {
@@ -296,12 +394,14 @@ priv fn finish_groups(mut w: WorkerAgg, plan: AggPlan, group_count: u64) -> plas
     new_batch(move fields, move columns, group_count)?
 }
 
-priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+// Partitions with spill files merge a few at a time, as many as there are workers, so that only their rows are read
+// back at once.
+priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     if plan.groups.len() == 0 {
         let out: Vec<plasma.columnar.RecordBatch> = [merge_totals(workers.view_of(), plan)?]
         return out
     }
-    if workers.len() == 1 && workers[0].scattered.len() == 0 {
+    if workers.len() == 1 && workers[0].scattered.len() == 0 && files.is_empty() {
         let group_count = if workers[0].table is .Some(t) { t.len() } else { 0 }
         let batch = finish_groups(mut workers[0], plan, group_count)?
         let out: Vec<plasma.columnar.RecordBatch> = []
@@ -310,26 +410,42 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
         }
         return out
     }
-    let partitions = scattered_partitions(workers) ?? std.num.max(1, workers.len())
+    let partitions = if files.is_empty() { scattered_partitions(workers) ?? std.num.max(1, workers.len()) } else { files.len() }
     let parts = split_groups(workers, partitions, settings)?
-    let job = MergeJob { workers, parts, plan: clone_plan(plan), partitions }
-    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, partitions) catch {
-        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
-    }
+    let round = if files.is_empty() { partitions } else { plasma.exec.scheduler.worker_count(settings, partitions) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } } }
+    let job = MergeJob { workers, parts, plan: clone_plan(plan), first: 0, spilled: Vec.new<Vec<Scattered>>() }
     let slots = Vec.with_capacity<Option<plasma.columnar.RecordBatch>>(partitions)
     for _ in 0..partitions {
         slots.push(.None)
     }
-    for s in 0..states.len() {
-        if states[s].error is .Some(message) {
-            fail Error { message: message.clone() }
+    let end = partitions
+    while end > 0 {
+        let start = if end > round { end - round } else { 0 }
+        let spilled = Vec.with_capacity<Vec<Scattered>>(end - start)
+        for _ in start..end { spilled.push(Vec.new<Scattered>()) }
+        while files.len() > start {
+            let f = files.pop_linear() catch { std.NotFound { .. } => break }
+            let p = files.len()
+            let batches = f.read_back() catch { plasma.memory.SpillError { message } => fail Error { message } }
+            for b in move batches { spilled[p - start].push(batch_chunk(move b, plan)?) }
         }
-        let pieces = std.mem.take(mut states[s].pieces)
-        while pieces.len() > 0 {
-            let piece = pieces.pop() catch { std.NotFound { .. } => break }
-            let Piece { index, batch } = move piece
-            slots[index] = .Some(move batch)
+        job.first = start
+        job.spilled = move spilled
+        let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, end - start) catch {
+            plasma.exec.scheduler.SettingsError { message } => fail Error { message },
         }
+        for s in 0..states.len() {
+            if states[s].error is .Some(message) {
+                fail Error { message: message.clone() }
+            }
+            let pieces = std.mem.take(mut states[s].pieces)
+            while pieces.len() > 0 {
+                let piece = pieces.pop() catch { std.NotFound { .. } => break }
+                let Piece { index, batch } = move piece
+                slots[index] = .Some(move batch)
+            }
+        }
+        end = start
     }
     let out = Vec.with_capacity<plasma.columnar.RecordBatch>(partitions)
     for i in 0..partitions {
