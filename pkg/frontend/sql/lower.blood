@@ -146,6 +146,54 @@ priv fn sort_key(outputs: Outputs, at: u64, item: OrderItem) -> plasma.plan.Sort
 // One SELECT with its ORDER BY, LIMIT and OFFSET. In a set operation, a column that nothing gave a type may get
 // one from the other operands.
 priv fn select_core(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, in_set: bool, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+    if has_grouping_set(select.group_by.view_of()) {
+        return grouping_sets_query(ast, select, order_by, limit, offset, outer, mut state)?
+    }
+    select_plain(ast, select, order_by, limit, offset, in_set, [], false, outer, mut state)?
+}
+
+// GROUPING SETS, ROLLUP and CUBE become one branch per grouping set, combined with UNION ALL. A column
+// that a set does not group by is NULL in that branch, and GROUPING(...) is the bitmask of the columns
+// that the branch's set does not have.
+priv fn grouping_sets_query(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+    let sets = expand_sets(select.group_by.view_of(), select.span)?
+    let union: Vec<ExprId> = []
+    for set in sets.view_of() {
+        for e in set { if !contains_expr(union.view_of(), e) { union.push(e) } }
+    }
+    let branches: Vec<plasma.plan.Plan> = []
+    for set in sets {
+        // Every group expression of every set is a candidate NULL; `collect` checks the branch's own
+        // set first, so only the expressions of the other sets become NULL.
+        let branch = Select { distinct: select.distinct, items: select.items.clone(), from: select.from.clone(), filter: select.filter, group_by: [GroupItem.Expr(e) for e in set], having: select.having, span: select.span }
+        branches.push(select_plain(ast, branch, [], .None, .None, true, union.view_of(), true, outer, mut state)?)
+    }
+    let plan = if branches.len() == 1 { branches[0].clone() } else { with_type_span(try plasma.plan.Plan.union(move branches), select.span)? }
+    let keys = result_keys(ast, order_by, plan.schema())?
+    let (count, skip) = limits(ast, limit, offset)?
+    let plan = if !keys.is_empty() { with_type_span(try plasma.plan.Plan.sort(move plan, move keys), select.span)? } else { plan }
+    if count.is_some() || skip > 0 { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, skip), select.span)? }
+    plan
+}
+
+priv fn contains_expr(exprs: [ExprId], e: ExprId) -> bool {
+    for other in exprs { if other == e { return true } }
+    false
+}
+
+priv fn has_grouping_set(items: [GroupItem]) -> bool {
+    for item in items {
+        match item {
+            .Expr(_) => {},
+            _ => return true,
+        }
+    }
+    false
+}
+
+// One set of a grouping-set query: a plain GROUP BY plus the group expressions of the other sets, which
+// become NULL where they are used.
+priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, in_set: bool, null_groups: [ExprId], grouping_sets: bool, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
     let (items, distinct, span) = (select.items.view_of(), select.distinct, select.span)
     let Source { scope, plan } = from_clause(ast, select.from, span, outer, mut state)?
     if select.filter is .Some(e) {
@@ -157,8 +205,15 @@ priv fn select_core(ast: Ast, select: Select, order_by: [OrderItem], limit: Opti
     let outputs = select_outputs(ast, items, scope, untyped, outer, mut state)?
     let groups: Vec<plasma.plan.BoundExpr> = []
     let chosen = std.Set.new<u64>()
-    for e in select.group_by {
-        if group_expr(ast, items, e, scope, outputs, mut chosen, outer, mut state)? is .Some(group) { groups.push(group) }
+    for item in select.group_by {
+        if item is .Expr(e) {
+            if group_expr(ast, items, e, scope, outputs, mut chosen, outer, mut state)? is .Some(group) { groups.push(group) }
+        }
+    }
+    let nulls: Vec<plasma.plan.BoundExpr> = []
+    let null_chosen = std.Set.new<u64>()
+    for e in null_groups {
+        if group_expr(ast, items, e, scope, outputs, mut null_chosen, outer, mut state)? is .Some(group) { nulls.push(group) }
     }
     let having: Option<plasma.plan.BoundExpr> = .None
     if select.having is .Some(e) { having = .Some(bind_labelled(ast, items, e, scope, .Having, true, outer, mut state)?) }
@@ -190,9 +245,19 @@ priv fn select_core(ast: Ast, select: Select, order_by: [OrderItem], limit: Opti
         for i in 0..groups.len() { groups[i] = with_type_span(try substituted(groups[i].clone(), known), span)? }
         if having is .Some(h) { having = .Some(with_type_span(try substituted(h.clone(), known), span)?) }
     }
-    let grouped = !groups.is_empty() || having.is_some()
+    if !grouping_sets {
+        for item in outs {
+            if uses_grouping(item.expr) {
+                fail BindError { message: "GROUPING() is only supported with GROUPING SETS, ROLLUP or CUBE", span: item.span }
+            }
+        }
+        if having is .Some(h) && uses_grouping(h) {
+            fail BindError { message: "GROUPING() is only supported with GROUPING SETS, ROLLUP or CUBE", span }
+        }
+    }
+    let grouped = !groups.is_empty() || having.is_some() || !nulls.is_empty() || grouping_sets
     for item in outs { grouped = grouped || has_aggregate(item.expr) }
-    if grouped { plan = with_groups(ast, select, scope, move plan, move groups, move having, mut outs, mut requests, mut state)? }
+    if grouped { plan = with_groups(ast, select, scope, move plan, move groups, nulls.view_of(), move having, mut outs, mut requests, mut state)? }
     if !requests.is_empty() {
         let placed = Known { values: std.BTreeMap.new() }
         plan = with_requests(move plan, move requests, mut placed, mut state)?
@@ -389,7 +454,7 @@ priv fn has_aggregate(e: plasma.plan.BoundExpr) -> bool {
 // Adds the aggregation and HAVING, and makes the outputs refer to its columns. Subqueries that a group or the
 // argument of an aggregate needs run below the aggregation. The others stay in `requests`, except for those of
 // HAVING.
-priv fn with_groups(ast: Ast, select: Select, scope: plasma.plan.Scope, move input: plasma.plan.Plan, move groups: Vec<plasma.plan.BoundExpr>, move having: Option<plasma.plan.BoundExpr>, mut items: Vec<Output>, mut requests: Vec<Request>, mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+priv fn with_groups(ast: Ast, select: Select, scope: plasma.plan.Scope, move input: plasma.plan.Plan, move groups: Vec<plasma.plan.BoundExpr>, nulls: [plasma.plan.BoundExpr], move having: Option<plasma.plan.BoundExpr>, mut items: Vec<Output>, mut requests: Vec<Request>, mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
     let span = select.span
     let below = move input
     if !requests.is_empty() {
@@ -416,6 +481,7 @@ priv fn with_groups(ast: Ast, select: Select, scope: plasma.plan.Scope, move inp
     let no_groups = groups.is_empty()
     let grouping = plasma.plan.Grouping.new()
     for g in groups { grouping.group_by(g) }
+    for n in nulls { grouping.null_out(n) }
     let parts: Vec<plasma.plan.GroupedExpr> = []
     for item in items {
         parts.push(grouping.collect(item.expr.clone()) catch {
@@ -651,4 +717,79 @@ priv fn type_label(ty: TypeName) -> str {
         .Timestamp { with_time_zone } => if with_time_zone { "timestamptz" } else { "timestamp" },
         .Interval(_) => "interval",
     }
+}
+
+priv fn uses_grouping(e: plasma.plan.BoundExpr) -> bool {
+    plasma.plan.contains(e, { n => n.op() is .Aggregate { function, .. } && function.name == "grouping" })
+}
+
+// Expands ROLLUP, CUBE and GROUPING SETS into the plain sets of expressions they stand for.
+priv fn expand_sets(items: [GroupItem], span: Span) -> Vec<Vec<ExprId>> fails { BindError } {
+    let sets: Vec<Vec<ExprId>> = [[]]
+    for item in items {
+        let item_sets = expand_item(item, span)?
+        let next: Vec<Vec<ExprId>> = []
+        for prefix in sets.view_of() {
+            for suffix in item_sets.view_of() {
+                let combined = prefix.clone()
+                for e in suffix { combined.push(e) }
+                next.push(combined)
+            }
+        }
+        sets = next
+    }
+    sets
+}
+
+priv fn expand_item(item: GroupItem, span: Span) -> Vec<Vec<ExprId>> fails { BindError } {
+    match item {
+        .Expr(e) => {
+            let one: Vec<ExprId> = [e]
+            [one]
+        },
+        .Group(inner) => {
+            let flat = flatten(inner.view_of())
+            [flat]
+        },
+        .Rollup(inner) => {
+            let flat = flatten(inner.view_of())
+            let sets: Vec<Vec<ExprId>> = []
+            for keep in 0..flat.len() + 1 {
+                sets.push(flat[0..keep].to_vec())
+            }
+            sets
+        },
+        .Cube(inner) => {
+            let flat = flatten(inner.view_of())
+            let n = flat.len()
+            if n > 10 {
+                fail BindError { message: "CUBE over $n expressions would make ${1u64 << n} grouping sets; group by fewer expressions at once", span }
+            }
+            let sets: Vec<Vec<ExprId>> = []
+            let total = 1u64 << n
+            for mask in 0..total {
+                let set: Vec<ExprId> = []
+                for i in 0..n {
+                    if (mask >> i) & 1 == 1 { set.push(flat[i]) }
+                }
+                sets.push(set)
+            }
+            sets
+        },
+        .Sets(list) => [flatten(set.view_of()) for set in list],
+    }
+}
+
+priv fn flatten(items: [GroupItem]) -> Vec<ExprId> {
+    let out: Vec<ExprId> = []
+    for item in items {
+        match item {
+            .Expr(e) => out.push(e),
+            .Group(inner) | .Rollup(inner) | .Cube(inner) => {
+                for e in flatten(inner.view_of()) { out.push(e) }
+            },
+            .Sets(_) => {},
+        }
+    }
+    out
 }

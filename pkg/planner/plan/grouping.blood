@@ -47,6 +47,9 @@ priv fn add_hashed(mut s: ExprSet, e: BoundExpr, hash: u64) -> u64 {
 pub struct Grouping {
     priv groups: ExprSet,
     priv aggregates: ExprSet,
+    /// Group expressions of the other sets of a grouping-set query: where they appear outside an
+    /// aggregate, they are NULL in this set's rows.
+    priv nulls: ExprSet,
 }
 
 /// A column that has no single value in a group. `occurrence` counts the references to it before this one
@@ -60,6 +63,10 @@ pub struct UngroupedColumn {
 priv enum GroupedPart {
     Group(u64),
     Aggregate(u64),
+    /// A group expression of another set of a grouping-set query; replaced with a NULL of its type.
+    Null(u64),
+    /// A GROUPING(...) call; replaced with the bitmask of the arguments in `nulls`.
+    Grouping(u64),
 }
 
 @derive(Copy)
@@ -72,20 +79,28 @@ priv struct GroupedNode {
 pub struct GroupedExpr {
     priv expr: BoundExpr,
     priv parts: Vec<GroupedNode>,
+    /// The type of each `Null` part, in the order the parts were found.
+    priv null_types: Vec<plasma.types.SqlType>,
 }
 
 pub fn Grouping.new() -> Grouping {
-    Grouping { groups: ExprSet.new(), aggregates: ExprSet.new() }
+    Grouping { groups: ExprSet.new(), aggregates: ExprSet.new(), nulls: ExprSet.new() }
 }
 
 pub fn Grouping.group_by(mut g: Grouping, e: BoundExpr) {
     let _ = g.groups.add(e)
 }
 
+/// Marks `e` as a group expression that this set does not have; uses of it become NULL.
+pub fn Grouping.null_out(mut g: Grouping, e: BoundExpr) {
+    let _ = g.nulls.add(e)
+}
+
 /// Finds the groups and aggregates in `e`. The largest part that is a group counts, so with
 /// `GROUP BY a + 1` the expression `(a + 1) * 2` is fine although `a` is not a group.
 pub fn Grouping.collect(mut g: Grouping, move e: BoundExpr) -> GroupedExpr fails { UngroupedColumn } {
     let parts: Vec<GroupedNode> = []
+    let null_types: Vec<plasma.types.SqlType> = []
     {
         let nodes = preorder(e)
         let hashes = hash_nodes(nodes)
@@ -95,6 +110,24 @@ pub fn Grouping.collect(mut g: Grouping, move e: BoundExpr) -> GroupedExpr fails
             let found: Option<GroupedPart> = .None
             if find_hashed(g.groups, node, hashes[i].0) is .Some(id) {
                 found = .Some(.Group(id))
+            } else if find_hashed(g.nulls, node, hashes[i].0) is .Some(_) {
+                null_types.push(node.data_type().to_owned())
+                found = .Some(.Null(null_types.len() - 1))
+            } else if node.op is .Aggregate { function, .. } && function.name == "grouping" {
+                // The direct arguments of this node are the subtrees that follow it in preorder.
+                let size0 = hashes[i].1
+                let n = node.args.len()
+                let m = 0u64
+                let child = i + 1
+                let arg = 0u64
+                while child < i + size0 {
+                    let in_nulls = find_hashed(g.nulls, nodes[child].0, hashes[child].0) is .Some(_)
+                    let in_groups = find_hashed(g.groups, nodes[child].0, hashes[child].0) is .Some(_)
+                    if in_nulls && !in_groups { m = m | (1u64 << (n - 1 - arg)) }
+                    arg += 1
+                    child += hashes[child].1
+                }
+                found = .Some(.Grouping(m))
             } else if node.op is .Aggregate { .. } {
                 found = .Some(.Aggregate(add_hashed(mut g.aggregates, node, hashes[i].0)))
             } else if node.op is .Column(c) && !c.outer {
@@ -109,7 +142,7 @@ pub fn Grouping.collect(mut g: Grouping, move e: BoundExpr) -> GroupedExpr fails
             }
         }
     }
-    GroupedExpr { expr: e, parts }
+    GroupedExpr { expr: e, parts, null_types }
 }
 
 /// The input that all collected expressions are computed from: a row per group with the groups, then the
@@ -124,19 +157,21 @@ pub fn Grouping.plan(g: Grouping, move input: Plan) -> Plan fails { plasma.types
 
 /// The expression over the columns of `Grouping.plan`.
 pub fn GroupedExpr.above(move e: GroupedExpr, g: Grouping, grouped: Schema) -> BoundExpr fails { plasma.types.TypeError } {
-    let GroupedExpr { expr, parts } = move e
+    let GroupedExpr { expr, parts, null_types } = move e
     let visit: u64 = 0
     let next: u64 = 0
     rewrite(move expr) { move node =>
         let at = visit
         visit += 1
         if next < parts.len() && parts[next].visit == at {
-            let index = match parts[next].part {
-                .Group(i) => i,
-                .Aggregate(i) => g.groups.exprs.len() + i,
-            }
+            let part = parts[next].part
             next += 1
-            grouped.column(index)?
+            match part {
+                .Group(i) => grouped.column(i)?,
+                .Aggregate(i) => grouped.column(g.groups.exprs.len() + i)?,
+                .Null(i) => BoundExpr.literal(Literal.null(null_types[i].clone())),
+                .Grouping(mask) => BoundExpr.literal(Literal.exact(plasma.columnar.Int128.from_i64(mask.to_i64()), .BigInt)?),
+            }
         } else {
             move node
         }
