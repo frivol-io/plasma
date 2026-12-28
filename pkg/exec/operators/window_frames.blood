@@ -1,0 +1,109 @@
+namespace plasma.exec.operators
+
+// The first row of the frame of each row from `from` to `to`, and the row after the last one. A frame is empty if
+// they are equal.
+priv fn frames_of(w: WindowInput, call: WindowCall, from: u64, to: u64) -> (Vec<u64>, Vec<u64>) fails { Error } {
+    let starts = frame_edges(w, call, false, from, to)?
+    let ends = frame_edges(w, call, true, from, to)?
+    for i in 0..starts.len() { ends[i] = std.num.max(starts[i], ends[i]) }
+    (starts, ends)
+}
+
+priv fn frame_edges(w: WindowInput, call: WindowCall, end: bool, from: u64, to: u64) -> Vec<u64> fails { Error } {
+    let bound = if end { call.frame.end } else { call.frame.start }
+    let units = call.frame.units
+    let offset = if end { call.end } else { call.start }
+    if offset is .Some(at) {
+        let offsets: view plasma.columnar.Array = w.columns.column(at)
+        if units == .Range { return range_edges(w, offsets, bound == .Preceding, end, from, to)? }
+        return offset_edges(w, offsets, units, bound == .Preceding, end, from, to)?
+    }
+    let out = Vec.with_capacity<u64>(to - from)
+    let s = spot_at(w, from)
+    for _ in from..to {
+        out.push(match bound {
+            .UnboundedPreceding => s.begin,
+            .UnboundedFollowing => s.end,
+            _ => if units == .Rows { s.row + if end { 1 } else { 0 } } else if end { s.group_end } else { s.group_begin },
+        })
+        next_spot(w, mut s)
+    }
+    out
+}
+
+priv fn offset_edges(w: WindowInput, offsets: plasma.columnar.Array, units: plasma.plan.FrameUnits, preceding: bool, end: bool, from: u64, to: u64) -> Vec<u64> fails { Error } {
+    let out = Vec.with_capacity<u64>(to - from)
+    let s = spot_at(w, from)
+    let by = frame_offset(offsets, s.begin, units)?
+    let after: u64 = if end { 1 } else { 0 }
+    for _ in from..to {
+        if s.row == s.begin { by = frame_offset(offsets, s.begin, units)? }
+        out.push(if units == .Rows {
+            if preceding { if by > s.row - s.begin { s.begin } else { s.row - by + after } } else { std.num.min(s.end, s.row + by + after) }
+        } else if preceding {
+            if by > s.group - s.first_group { s.begin } else { w.groups[s.group - by + after].to_u64() }
+        } else {
+            std.num.min(s.end, w.groups[std.num.min(w.groups.len() - 1, s.group + by + after)].to_u64())
+        })
+        next_spot(w, mut s)
+    }
+    out
+}
+
+// An offset beyond every row is as good as a larger one.
+priv fn frame_offset(offsets: plasma.columnar.Array, row: u64, units: plasma.plan.FrameUnits) -> u64 fails { Error } {
+    let name = if units == .Rows { "ROWS" } else { "GROUPS" }
+    let by = integers_at(offsets, row) ?? fail Error { message: "the offset of a $name frame is null; use a value that is not" }
+    if by < 0 {
+        fail Error { message: "the offset of a $name frame must be 0 or more, got $by; use PRECEDING and FOLLOWING to choose the direction" }
+    }
+    std.num.min(by.to_u64(), std.u32.MAX.to_u64())
+}
+
+priv fn range_edges(w: WindowInput, offsets: plasma.columnar.Array, preceding: bool, end: bool, from: u64, to: u64) -> Vec<u64> fails { Error } {
+    let keys: view plasma.columnar.Array = w.columns.column(w.plan.partitions)
+    let descending = w.plan.orders[0].descending
+    let out = Vec.with_capacity<u64>(to - from)
+    let s = spot_at(w, from)
+    let found: Option<(plasma.kernels.RangeSearch, u64, u64)> = .None
+    let edge: u64 = 0
+    for i in 0..to - from {
+        if i == 0 || s.row == s.begin {
+            let search = plasma.kernels.RangeSearch.new(keys.data_type(), offsets, s.begin, plasma.kernels.RangeEdge { preceding, end, descending }) catch {
+                plasma.kernels.SortError { message } => fail Error { message },
+            }
+            let (first, last) = rows_with_keys(w, keys, s)
+            found = .Some((move search, first, last))
+            edge = first
+        } else if s.row > s.group_begin {
+            out.push(out[i - 1])
+            next_spot(w, mut s)
+            continue
+        }
+        // A null is only near other nulls.
+        if !keys.is_valid(s.row) {
+            out.push(if end { s.group_end } else { s.group_begin })
+        } else if found is .Some((search, _, last)) {
+            edge = search.find(keys, s.row, edge, last)
+            out.push(edge)
+        }
+        next_spot(w, mut s)
+    }
+    out
+}
+
+// Nulls are together, at the start or the end of the partition.
+priv fn rows_with_keys(w: WindowInput, keys: plasma.columnar.Array, s: WindowSpot) -> (u64, u64) {
+    let first = if keys.is_valid(s.begin) { s.begin } else { w.groups[s.first_group + 1].to_u64() }
+    let last = if first == s.end || keys.is_valid(s.end - 1) { s.end } else { w.groups[last_start(w.groups.view_of(), s.end - 1)].to_u64() }
+    (first, last)
+}
+
+// What EXCLUDE leaves of a frame, in order. A part is empty if it does not end after it starts.
+@inline
+priv fn frame_parts(exclude: plasma.plan.FrameExclusion, s: WindowSpot, start: u64, end: u64) -> [(u64, u64); 3] {
+    if exclude == .Nothing { return [(start, end), (0, 0), (0, 0)] }
+    let (from, to) = if exclude == .CurrentRow { (s.row, s.row + 1) } else { (s.group_begin, s.group_end) }
+    let own = if exclude == .Ties && start <= s.row && s.row < end { (s.row, s.row + 1) } else { (0u64, 0u64) }
+    [(start, std.num.min(end, from)), own, (std.num.max(start, to), end)]
+}

@@ -8,7 +8,7 @@ rows and no driver that runs a pipeline.
 
 `plan_pipelines(plan)` (`pkg/exec/operators`) returns a `PhysicalPlan`. Each `Pipeline` has a source, a list of
 operators and a sink, and rows go through it without waiting for the rest. A sink that needs all rows
-before another pipeline can go on is a breaker: a hash table, kept rows, an aggregate or a sort.
+before another pipeline can go on is a breaker: a hash table, kept rows, an aggregate, a sort or a window.
 
 | Logical node | Physical plan |
 |---|---|
@@ -16,6 +16,7 @@ before another pipeline can go on is a breaker: a hash table, kept rows, an aggr
 | `Filter`, `Project`, `Limit` | an operator |
 | `Aggregate` | an `Aggregate` sink, and an `Aggregated` source in the next pipeline |
 | `Sort` | a `Sort` sink, and a `Sorted` source in the next pipeline |
+| `Window` | a `Window` sink, and a `Windowed` source in the next pipeline |
 | `Union` | a pipeline per input, which pass their rows to one with a `Union` source |
 | `Intersect`, `Except` | an `Aggregate` over both inputs that counts each row, and a `Copies` operator |
 | `Join` | a `HashTable` sink for one side and a `HashProbe` operator for the other, or without an equality `KeepRows` and `NestedLoop` |
@@ -167,6 +168,9 @@ order. Equal keys keep their input order with any number
 of workers. The `Sorted` source passes those batches on in order, so a `LIMIT` above it takes the
 first rows. Sorting holds all rows in memory; spilling comes with the memory manager (M3).
 
+A **Window** sink collects its rows and [computes the calls](#window-functions). The `Windowed` source passes the
+result on.
+
 A **HashTable** sink collects the build side's batches in unit order. A second scheduler run gives
 each worker some of those batches: it evaluates the join keys and inserts them into its own
 `JoinBuilder`, numbering the rows by their position in the build side. A third run builds partition
@@ -207,6 +211,31 @@ of a unit are therefore never in memory together, also with several nested loops
 
 What the pairs become can still be large: a result, a full sort, a hash table and the inputs of a union
 are held in memory. A sort with `first` keeps at most about twice that many rows per unit.
+
+### Window functions
+
+`window_rows` computes the calls of one `Window` node in these steps. Each runs on all workers, also if there is
+only one partition:
+
+1. Sort the rows by the partition keys and the order, as the `Sort` sink does. Without keys they stay as they are.
+2. Evaluate the arguments of the calls, one batch at a time, and put them side by side.
+3. Find the rows where a partition or a group of ties starts.
+4. Build a tree of totals for each aggregate that needs one.
+5. Compute the results for `morsel_rows` rows at a time.
+
+A moving aggregate is not computed again for every row, because that takes rows times frame length:
+
+- If the frame starts at the start of the partition, each total is the previous one plus the new rows.
+- Frames in `ROWS` of up to 64 rows are added up row by row.
+- Other frames use the tree. Its lowest level has a total for each 16 rows, the next for each 256, and so on. A frame
+  adds the largest nodes that lie inside it and the single rows at its ends, so the work grows with the logarithm of its length.
+- `EXCLUDE` cuts a frame into at most three parts, which are added up as one.
+
+A sum of `bigint` or `ubigint` is computed as a decimal and converted at the end, because the total of a node can be out of
+range where the result is not. Sums of floats can differ in their last digits when the frame is long, because the
+additions happen in another order than in PostgreSQL.
+
+All rows are in memory, at most 2^32.
 
 ### Scans of Parquet files
 

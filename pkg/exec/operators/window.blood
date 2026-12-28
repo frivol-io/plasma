@@ -1,0 +1,403 @@
+namespace plasma.exec.operators
+
+// One column of a `Window` node. The numbers in it are positions in the columns that the plan evaluates.
+priv struct WindowCall {
+    kind: WindowKind,
+    inputs: Vec<u64>,
+    frame: plasma.plan.WindowFrame,
+    start: Option<u64>,
+    end: Option<u64>,
+    // Whether the offsets of the frame are the same in every partition.
+    fixed: bool,
+    field: plasma.columnar.Field,
+}
+
+@derive(Copy, Eq)
+priv enum WindowKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Ntile,
+    Lag,
+    Lead,
+    First,
+    Last,
+    Nth,
+    CountRows,
+    Aggregate(plasma.kernels.AggFunc),
+}
+
+// Evaluates `exprs` for every row: the keys of the partitions, those of the order, then what the calls need.
+priv struct WindowPlan {
+    exprs: Vec<plasma.plan.BoundExpr>,
+    partitions: u64,
+    orders: Vec<plasma.plan.WindowOrder>,
+    calls: Vec<WindowCall>,
+}
+
+priv fn window_plan(partition: [plasma.plan.BoundExpr], order: [plasma.plan.SortKey], calls: [plasma.plan.NamedExpr]) -> WindowPlan fails { Error } {
+    let exprs = [e.clone() for e in partition]
+    for k in order { exprs.push(k.expr.clone()) }
+    let known = plasma.plan.ExprSet.new()
+    let extra: Vec<plasma.plan.BoundExpr> = []
+    let out = Vec.with_capacity<WindowCall>(calls.len())
+    for c in calls {
+        let .Window { function, shape } = c.expr.op() else { fail Error { message: "expected a window call, got another expression" } }
+        let kind = window_kind(function.name, shape.inputs)?
+        let inputs = [a.clone() for a in c.expr.args()[0..shape.inputs]]
+        if kind is .Aggregate(func) {
+            inputs = [window_argument(func, inputs, if shape.has_filter { .Some(c.expr.args()[shape.inputs].clone()) } else { .None }) catch {
+                plasma.types.TypeError { message } => fail Error { message },
+            }]
+            if shape.inputs == 0 && !shape.has_filter {
+                kind = .CountRows
+                inputs = []
+            }
+        }
+        let positions: Vec<u64> = []
+        for e in move inputs { positions.push(add_input(move e, mut known, mut extra) + exprs.len()) }
+        let bounds: Vec<Option<u64>> = []
+        let fixed = true
+        for at in [shape.start_offset(), shape.end_offset()] {
+            if at is .Some(i) {
+                let offset = c.expr.args()[i]
+                fixed = fixed && !plasma.plan.contains(offset, { n => n.op() is .Column(_) })
+                bounds.push(.Some(add_input(offset.clone(), mut known, mut extra) + exprs.len()))
+            } else {
+                bounds.push(.None)
+            }
+        }
+        let field = plasma.columnar.Field { name: c.name.name.clone(), data_type: c.expr.data_type().to_arrow(), nullable: c.expr.nullable() }
+        out.push(WindowCall { kind, inputs: move positions, frame: shape.frame, start: bounds[0], end: bounds[1], fixed, field })
+    }
+    exprs.append_move(move extra)
+    let orders = [plasma.plan.WindowOrder { descending: k.descending, nulls_first: k.nulls_first } for k in order]
+    WindowPlan { exprs, partitions: partition.len(), orders, calls: move out }
+}
+
+priv fn add_input(move e: plasma.plan.BoundExpr, mut known: plasma.plan.ExprSet, mut extra: Vec<plasma.plan.BoundExpr>) -> u64 {
+    let at = known.add(e)
+    if at == extra.len() { extra.push(move e) }
+    at
+}
+
+priv fn window_kind(name: str, inputs: u64) -> WindowKind fails { Error } {
+    match name {
+        "row_number" => .RowNumber,
+        "rank" => .Rank,
+        "dense_rank" => .DenseRank,
+        "ntile" => .Ntile,
+        "lag" => .Lag,
+        "lead" => .Lead,
+        "first_value" => .First,
+        "last_value" => .Last,
+        "nth_value" => .Nth,
+        "count" => .Aggregate(.Count),
+        "sum" => .Aggregate(.Sum),
+        "avg" => .Aggregate(.Avg),
+        "min" => .Aggregate(.Min),
+        "max" => .Aggregate(.Max),
+        _ => fail Error { message: "$name() with OVER can't run yet" },
+    }
+}
+
+// The value that a row adds to the aggregate, null if it adds nothing. Sums of 64-bit integers are computed as
+// decimals, so that only the result has to fit and not every part of it.
+priv fn window_argument(func: plasma.kernels.AggFunc, inputs: [plasma.plan.BoundExpr], move filter: Option<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let value = if inputs.is_empty() { plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(true)) } else { inputs[0].clone() }
+    if func == .Sum && value.data_type() is .BigInt | .UBigInt {
+        value = plasma.plan.BoundExpr.cast(move value, plasma.types.SqlType.decimal(20, 0)?, false)?
+    }
+    if move filter is .Some(condition) { plasma.plan.BoundExpr.case(.None, [(move condition, move value)], .None)? } else { value }
+}
+
+// The input in the order of its partitions, with the columns of the plan next to it.
+@derive(Copy)
+priv struct WindowInput {
+    plan: view WindowPlan,
+    columns: view plasma.columnar.RecordBatch,
+    // The first row of each partition and of each group of rows that ORDER BY puts in the same place, then the
+    // number of rows.
+    partitions: view Vec<u32>,
+    groups: view Vec<u32>,
+}
+
+// A row of the input and where its partition and its group start and end.
+@derive(Copy)
+priv struct WindowSpot {
+    row: u64,
+    partition: u64,
+    group: u64,
+    first_group: u64,
+    begin: u64,
+    end: u64,
+    group_begin: u64,
+    group_end: u64,
+}
+
+priv fn spot_at(w: WindowInput, row: u64) -> WindowSpot {
+    let partition = last_start(w.partitions.view_of(), row)
+    let group = last_start(w.groups.view_of(), row)
+    let begin = w.partitions[partition].to_u64()
+    WindowSpot {
+        row,
+        partition,
+        group,
+        first_group: last_start(w.groups.view_of(), begin),
+        begin,
+        end: w.partitions[partition + 1].to_u64(),
+        group_begin: w.groups[group].to_u64(),
+        group_end: w.groups[group + 1].to_u64(),
+    }
+}
+
+// The position of the last start that is not after `row`.
+priv fn last_start(starts: [u32], row: u64) -> u64 {
+    let (low, high) = (0u64, starts.len())
+    while low + 1 < high {
+        let mid = low + (high - low) / 2
+        if starts[mid].to_u64() <= row { low = mid } else { high = mid }
+    }
+    low
+}
+
+@inline
+priv fn next_spot(w: WindowInput, mut s: WindowSpot) {
+    s.row += 1
+    if s.row < s.group_end || s.group + 2 >= w.groups.len() { return }
+    s.group += 1
+    s.group_begin = s.group_end
+    s.group_end = w.groups[s.group + 1].to_u64()
+    if s.row < s.end { return }
+    s.partition += 1
+    s.first_group = s.group
+    s.begin = s.end
+    s.end = w.partitions[s.partition + 1].to_u64()
+}
+
+/// Adds the results of the calls to batches that are sorted by the keys of the partitions and the order.
+priv fn window_rows(move batches: Vec<plasma.columnar.RecordBatch>, plan: WindowPlan, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let units: Vec<plasma.columnar.RecordBatch> = []
+    let starts: Vec<u64> = [0]
+    let rows: u64 = 0
+    for b in move batches {
+        if b.rows() == 0 { continue }
+        rows += b.rows()
+        starts.push(rows)
+        units.push(move b)
+    }
+    if rows == 0 { return [] }
+    if rows >= std.u32.MAX.to_u64() {
+        fail Error { message: "window functions over $rows rows need an external sort, which isn't supported yet; use fewer than ${std.u32.MAX} rows" }
+    }
+    let evaluated = in_parallel(EvaluateWindow { exprs: plan.exprs, units }, units.len(), settings)?
+    let columns = concat_parallel(move evaluated, settings)?
+    let chunk = settings.morsel_rows
+    let marks = in_parallel(MarkWindow { plan, columns, chunk }, (rows - 1) / chunk + 1, settings)?
+    let (partitions, groups): (Vec<u32>, Vec<u32>) = ([], [])
+    for m in move marks {
+        let (some_partitions, some_groups) = move m
+        partitions.append_move(move some_partitions)
+        groups.append_move(move some_groups)
+    }
+    partitions.push(rows.to_u32())
+    groups.push(rows.to_u32())
+    let input = WindowInput { plan, columns, partitions, groups }
+    let trees = Vec.with_capacity<Vec<plasma.kernels.Accumulator>>(plan.calls.len())
+    for call in plan.calls { trees.push(if needs_tree(input, call, starts)? { totals_tree(input, call, settings)? } else { [] }) }
+    let results = in_parallel(ComputeWindow { input, trees, starts }, units.len(), settings)?
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(units.len())
+    for b in move units {
+        let fields = b.schema().fields.clone()
+        for call in plan.calls { fields.push(call.field.clone()) }
+        let count = b.rows()
+        let all = b.into_columns()
+        all.append_move(std.mem.take(mut results[out.len()]))
+        out.push(new_batch(move fields, move all, count)?)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct EvaluateWindow {
+    exprs: view Vec<plasma.plan.BoundExpr>,
+    units: view Vec<plasma.columnar.RecordBatch>,
+}
+
+impl PartWork<plasma.columnar.RecordBatch> for EvaluateWindow {
+    fn part(job: EvaluateWindow, index: u64) -> plasma.columnar.RecordBatch fails { Error } {
+        let batch = job.units[index]
+        let fields = Vec.with_capacity<plasma.columnar.Field>(job.exprs.len())
+        let columns = Vec.with_capacity<plasma.columnar.Array>(job.exprs.len())
+        for e in job.exprs {
+            let a = evaluate(e, batch)?
+            fields.push(plasma.columnar.Field { name: "", data_type: a.data_type(), nullable: true })
+            columns.push(move a)
+        }
+        new_batch(move fields, move columns, batch.rows())?
+    }
+}
+
+@derive(Copy)
+priv struct MarkWindow {
+    plan: view WindowPlan,
+    columns: view plasma.columnar.RecordBatch,
+    chunk: u64,
+}
+
+impl PartWork<(Vec<u32>, Vec<u32>)> for MarkWindow {
+    fn part(job: MarkWindow, index: u64) -> (Vec<u32>, Vec<u32>) fails { Error } {
+        let from = index * job.chunk
+        let to = std.num.min(job.columns.rows(), from + job.chunk)
+        let keys = Vec.new<view plasma.columnar.Array>()
+        for c in 0..job.plan.partitions + job.plan.orders.len() {
+            let key: view plasma.columnar.Array = job.columns.column(c)
+            keys.push(key)
+        }
+        try {
+            let partitions = plasma.kernels.key_changes(keys[0..job.plan.partitions], from, to)?
+            let groups = plasma.kernels.key_changes(keys.view_of(), from, to)?
+            (partitions, groups)
+        } catch { plasma.kernels.SortError { message } => fail Error { message } }
+    }
+}
+
+@derive(Copy)
+priv struct ComputeWindow {
+    input: WindowInput,
+    // One for each call, empty if it does not need one.
+    trees: view Vec<Vec<plasma.kernels.Accumulator>>,
+    starts: view Vec<u64>,
+}
+
+impl PartWork<Vec<plasma.columnar.Array>> for ComputeWindow {
+    fn part(job: ComputeWindow, index: u64) -> Vec<plasma.columnar.Array> fails { Error } {
+        let out = Vec.with_capacity<plasma.columnar.Array>(job.input.plan.calls.len())
+        for i in 0..job.input.plan.calls.len() {
+            out.push(window_column(job.input, job.input.plan.calls[i], job.trees[i], job.starts[index], job.starts[index + 1])?)
+        }
+        out
+    }
+}
+
+// The results of a call for the rows from `from` to `to`.
+priv fn window_column(w: WindowInput, call: WindowCall, tree: [plasma.kernels.Accumulator], from: u64, to: u64) -> plasma.columnar.Array fails { Error } {
+    match call.kind {
+        .RowNumber => numbered(w, from, to) { s => s.row - s.begin + 1 }?,
+        .Rank => numbered(w, from, to) { s => s.group_begin - s.begin + 1 }?,
+        .DenseRank => numbered(w, from, to) { s => s.group - s.first_group + 1 }?,
+        .CountRows => {
+            let (starts, ends) = frames_of(w, call, from, to)?
+            numbered(w, from, to) { s =>
+                let count: u64 = 0
+                for (a, b) in frame_parts(call.frame.exclude, s, starts[s.row - from], ends[s.row - from]) { if a < b { count += b - a } }
+                count
+            }?
+        },
+        .Ntile => tiles(w, call, from, to)?,
+        .Lag | .Lead => shifted(w, call, from, to)?,
+        .First | .Last | .Nth => frame_values(w, call, from, to)?,
+        .Aggregate(func) => frame_aggregates(w, call, func, tree, from, to)?,
+    }
+}
+
+priv fn numbered(w: WindowInput, from: u64, to: u64, count: WindowSpot -> u64) -> plasma.columnar.Array fails { Error } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(to - from)
+    let s = spot_at(w, from)
+    for _ in from..to {
+        b.push(count(s).to_i64())
+        next_spot(w, mut s)
+    }
+    .I64(b.finish(.Int64) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+}
+
+priv fn integers_at(a: plasma.columnar.Array, row: u64) -> Option<i64> {
+    match a {
+        .I32(x) => if x.view().get(row) is .Some(v) { .Some(v.to_i64()) } else { .None },
+        .I64(x) => x.view().get(row),
+        _ => .None,
+    }
+}
+
+priv fn tiles(w: WindowInput, call: WindowCall, from: u64, to: u64) -> plasma.columnar.Array fails { Error } {
+    let counts = w.columns.column(call.inputs[0])
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(to - from)
+    let s = spot_at(w, from)
+    for _ in from..to {
+        if integers_at(counts, s.begin) is .Some(tiles) {
+            if tiles <= 0 { fail Error { message: "ntile needs a number above 0, got $tiles; say into how many parts to split the rows" } }
+            let (size, larger) = ((s.end - s.begin) / tiles.to_u64(), (s.end - s.begin) % tiles.to_u64())
+            let at = s.row - s.begin
+            // The first `larger` parts have one row more than the others.
+            let tile = if at < larger * (size + 1) { at / (size + 1) } else { larger + (at - larger * (size + 1)) / size }
+            b.push((tile + 1).to_i32())
+        } else {
+            b.push_null()
+        }
+        next_spot(w, mut s)
+    }
+    .I32(b.finish(.Int32) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+}
+
+priv fn shifted(w: WindowInput, call: WindowCall, from: u64, to: u64) -> plasma.columnar.Array fails { Error } {
+    let places = Vec.with_capacity<Place>(to - from)
+    let s = spot_at(w, from)
+    for _ in from..to {
+        let by: Option<i64> = .Some(1)
+        if call.inputs.len() > 1 { by = integers_at(w.columns.column(call.inputs[1]), s.row) }
+        let place = Place { source: NOWHERE, row: 0 }
+        if by is .Some(n) {
+            let target = s.row.to_i64() + if call.kind == .Lag { -n } else { n }
+            if target >= s.begin.to_i64() && target < s.end.to_i64() {
+                place = Place { source: 0, row: target.to_u32() }
+            } else if call.inputs.len() > 2 {
+                place = Place { source: 1, row: s.row.to_u32() }
+            }
+        }
+        places.push(place)
+        next_spot(w, mut s)
+    }
+    chosen_rows(w, call, places)?
+}
+
+priv fn frame_values(w: WindowInput, call: WindowCall, from: u64, to: u64) -> plasma.columnar.Array fails { Error } {
+    let (starts, ends) = frames_of(w, call, from, to)?
+    let places = Vec.with_capacity<Place>(to - from)
+    let s = spot_at(w, from)
+    for i in 0..to - from {
+        let found: Option<u64> = .None
+        let left: Option<i64> = .Some(1)
+        if call.kind == .Nth {
+            left = integers_at(w.columns.column(call.inputs[1]), s.row)
+            if left is .Some(n) && n <= 0 { fail Error { message: "nth_value needs a position above 0, got $n; the first row of the frame is 1" } }
+        }
+        if left is .Some(n) {
+            let skip = (n - 1).to_u64()
+            for (a, b) in frame_parts(call.frame.exclude, s, starts[i], ends[i]) {
+                if a >= b { continue }
+                if call.kind == .Last {
+                    found = .Some(b - 1)
+                } else if skip < b - a {
+                    found = .Some(a + skip)
+                    break
+                } else {
+                    skip -= b - a
+                }
+            }
+        }
+        places.push(if found is .Some(row) { Place { source: 0, row: row.to_u32() } } else { Place { source: NOWHERE, row: 0 } })
+        next_spot(w, mut s)
+    }
+    chosen_rows(w, call, places)?
+}
+
+priv fn chosen_rows(w: WindowInput, call: WindowCall, places: [Place]) -> plasma.columnar.Array fails { Error } {
+    let sources = Vec.new<view plasma.columnar.Array>()
+    for at in [0u64, 2] {
+        if at < call.inputs.len() {
+            let source: view plasma.columnar.Array = w.columns.column(call.inputs[at])
+            sources.push(source)
+        }
+    }
+    pick_rows(sources, places, call.field.data_type) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+}
