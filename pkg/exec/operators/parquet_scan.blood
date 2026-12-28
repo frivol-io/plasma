@@ -61,12 +61,49 @@ priv fn forget_repeated(mut columns: Vec<StoredColumn>) -> bool {
     found
 }
 
-// Reads `columns` of the file on all workers. Leaves out some of the rows that do not meet `filter`.
-priv fn scan_parquet(t: ParquetTable, table: [plasma.plan.Field], columns: [u64], filter: Option<plasma.plan.BoundExpr>, settings: plasma.exec.scheduler.Settings) -> ParquetScan needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+// How one scan reads a file: the reader options, the fields of the columns it reads and, for each
+// column the scan returns, its place among them.
+priv struct ParquetPlan {
+    options: plasma.formats.parquet.ReadOptions,
+    table: Vec<plasma.plan.Field>,
+    columns: Vec<u64>,
+}
+
+// A file whose row groups the workers decode while the pipeline runs, one row group per unit, so only
+// the row groups in flight are in memory.
+priv struct GroupSource {
+    file: view ParquetTable,
+    plan: ParquetPlan,
+    groups: Vec<u64>,
+}
+
+// Each worker gets at least this many row groups before a scan streams them; with fewer, a worker that
+// draws a large row group last holds up the others.
+priv const GROUPS_PER_WORKER: u64 = 2
+
+// A source that streams the row groups of `t`, or `None` if the file has too few of them to keep every
+// worker busy, or the scan reads no columns.
+priv fn group_source(t: view ParquetTable, table: [plasma.plan.Field], columns: [u64], filter: Option<plasma.plan.BoundExpr>, settings: plasma.exec.scheduler.Settings) -> Option<GroupSource> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if columns.is_empty() {
+        return .None
+    }
+    let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    let count = t.metadata.row_groups.len()
+    if !streams(count, workers) {
+        return .None
+    }
+    let plan = parquet_plan(t, table, columns, filter, settings)?
+    .Some(GroupSource { file: t, plan, groups: [g for g in 0..count] })
+}
+
+priv fn streams(row_groups: u64, workers: u64) -> bool {
+    row_groups >= GROUPS_PER_WORKER * workers
+}
+
+priv fn parquet_plan(t: ParquetTable, table: [plasma.plan.Field], columns: [u64], filter: Option<plasma.plan.BoundExpr>, settings: plasma.exec.scheduler.Settings) -> ParquetPlan fails { Error } {
     if table.len() != t.columns.len() {
         fail Error { message: "${t.path} has ${t.columns.len()} columns but the table has ${table.len()}" }
     }
-    if columns.is_empty() { return ParquetScan { batches: [bare_rows(t)?], table: [], columns: [], counts: plasma.formats.parquet.ReadCounts {} } }
     let chosen: Vec<u64> = []
     if t.repeats { for i in 0..table.len() { chosen.push(i) } }
     let places: Vec<u64> = []
@@ -78,12 +115,32 @@ priv fn scan_parquet(t: ParquetTable, table: [plasma.plan.Field], columns: [u64]
     let options = plasma.formats.parquet.ReadOptions { batch_rows: settings.morsel_rows }
     if !t.repeats { options.columns = .Some([t.columns[i].name.clone() for i in chosen]) }
     if filter is .Some(e) { options.condition = condition_for(e, t.columns) }
+    ParquetPlan { options, table: [table[i].clone() for i in chosen], columns: places }
+}
+
+// Reads `columns` of the file on all workers. Leaves out some of the rows that do not meet `filter`.
+priv fn scan_parquet(t: ParquetTable, table: [plasma.plan.Field], columns: [u64], filter: Option<plasma.plan.BoundExpr>, settings: plasma.exec.scheduler.Settings) -> ParquetScan needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if columns.is_empty() {
+        if table.len() != t.columns.len() {
+            fail Error { message: "${t.path} has ${t.columns.len()} columns but the table has ${table.len()}" }
+        }
+        return ParquetScan { batches: [bare_rows(t)?], table: [], columns: [], counts: plasma.formats.parquet.ReadCounts {} }
+    }
+    let ParquetPlan { options, table: fields, columns: places } = parquet_plan(t, table, columns, filter, settings)?
     let read = read_row_groups(t.file, t.metadata, options, settings) catch {
         plasma.formats.parquet.Error { message, .. } => fail Error { message: "${t.path}: $message" },
         plasma.exec.scheduler.SettingsError { message } => fail Error { message },
     }
     let ParquetRead { batches, counts } = move read
-    ParquetScan { batches, table: [table[i].clone() for i in chosen], columns: places, counts }
+    ParquetScan { batches, table: fields, columns: places, counts }
+}
+
+// The next batch of a row group, in the columns and types of the scan.
+priv fn next_group_batch(src: GroupSource, mut r: plasma.formats.parquet.Reader) -> Option<plasma.columnar.RecordBatch> fails { Error } {
+    let next = r.next_batch() catch { plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" } }
+    let .Some(b) = next else { return .None }
+    let rows = b.rows()
+    .Some(scan_columns(b, 0, rows, src.plan.table, src.plan.columns)?)
 }
 
 priv fn bare_rows(t: ParquetTable) -> plasma.columnar.RecordBatch fails { Error } {

@@ -62,7 +62,9 @@ The proof of concept is multi-core from the start, then adds streaming and out-o
 ## Streaming and spilling
 
 Pipelines hold only the morsels in flight, so scans, filters and projections stream data larger
-than memory. A global memory manager (`pkg/core/memory`) enforces a budget (`memory_limit`, default 80%
+than memory. A Parquet scan decodes one row group per unit inside its pipeline (see
+[execution](execution.md#scans-of-parquet-files)); the file's bytes are still read whole until the reader
+can fetch byte ranges. A global memory manager (`pkg/core/memory`) enforces a budget (`memory_limit`, default 80%
 of RAM). Hash join, hash aggregate, sort and window reserve memory from it and spill partitions to
 local disk as Arrow IPC files when the budget runs out. Every one of these operators has tests that
 force spilling with a tiny budget.
