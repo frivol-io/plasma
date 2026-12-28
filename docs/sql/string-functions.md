@@ -13,7 +13,7 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
 | `length(s)` | the number of characters |
 | `lower(s)`, `upper(s)` | `s` in lowercase or uppercase, see [below](#letter-case) |
 | `position(part IN s)` | where `part` first starts, counted from 1; 0 if it does not occur; 1 if it is empty |
-| `substring(s FROM start FOR count)` | `count` characters from `start`; without `FOR`, the rest |
+| `substring(s FROM start FOR count)` | `count` characters from `start`; without `FOR`, the rest; without `FROM`, from the first; also written `substring(s, start, count)` |
 | `trim([LEADING \| TRAILING \| BOTH] chars FROM s)` | `s` without the leading or trailing characters that occur in `chars` |
 | `a \|\| b` | `a` followed by `b` |
 | `concat(a, b, ...)` | all arguments joined; a null counts as an empty string |
