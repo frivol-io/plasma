@@ -64,10 +64,13 @@ The proof of concept is multi-core from the start, then adds streaming and out-o
 Pipelines hold only the morsels in flight, so scans, filters and projections stream data larger
 than memory. A Parquet scan decodes one row group per unit inside its pipeline (see
 [execution](execution.md#scans-of-parquet-files)); the file's bytes are still read whole until the reader
-can fetch byte ranges. A global memory manager (`pkg/core/memory`) enforces a budget (`memory_limit`, default 80%
-of RAM). Hash join, hash aggregate, sort and window reserve memory from it and spill partitions to
+can fetch byte ranges. A memory manager (`pkg/core/memory`) enforces a budget per query (`memory_limit`
+or `PLASMA_MEMORY_LIMIT`). The default will be 80% of RAM; until Blood can report the machine's memory
+([anomalyco/blood#10990](https://github.com/anomalyco/blood/issues/10990)) there is no limit unless one is set.
+Hash join, hash aggregate, sort and window reserve memory from it and spill partitions to
 local disk as Arrow IPC files when the budget runs out. Every one of these operators has tests that
-force spilling with a tiny budget.
+force spilling with a tiny budget. Today the rows that sinks collect and the columns of eagerly decoded Parquet
+files are counted, and a query over its budget fails with an error instead of spilling.
 
 (design-python)=
 ## Python through a stable C API
