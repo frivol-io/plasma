@@ -61,7 +61,7 @@ Every task also has a [`just`](https://github.com/casey/just) recipe: run `just`
 | `pkg/bindings/` | `capi`: the stable C API (`libplasma`, `plasma.h`) |
 | `pkg/libs/` | Generic Blood libraries: `thrift`, `avro`, `objstore`, `golden` (golden-file tests). **Must not depend on any `plasma.*` package**; each moves to a `frivol-io/blood-*` repo once its API settles |
 | `python/` | The `blood-plasma` Python package, its `ctypes` binding to `libplasma` and tests |
-| `tests/sqllogictest`, `tests/golden`, `tests/data` | Integration tests and fixtures |
+| `tests/sqllogictest`, `tests/golden`, `tests/delta`, `tests/data` | Integration tests and fixtures |
 | `bench/` | Benchmarks against other engines |
 | `docs/` | Sphinx documentation; `docs/internals/design.md` explains the design choices |
 | `skills/plasma/` | Agent Skill for *users* of Plasma |
@@ -139,6 +139,7 @@ Reviewers ask for comments like these to be removed.
 | Golden files | `tests/golden/`, checked by Blood tests; update with `just golden-update` | `blood-test` |
 | C API | `pkg/bindings/capi`, `scripts/capi_smoke.py` | `capi` |
 | SQL conformance | `tests/sqllogictest/**/*.test` | `pytest` |
+| Delta Lake tables | `tests/delta/`; downloads the reader tables of Delta Acceptance Testing | none; run `just dat` |
 | Python | `python/tests/` | `pytest` |
 | Benchmarks | `bench/`, `bench_*` functions | none; `ci:bench` label |
 
