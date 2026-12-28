@@ -1,0 +1,158 @@
+namespace plasma.optimizer
+
+// Says anything, because statistics may be wrong or old and still not change a result.
+priv fn random_statistics(mut r: Random, tables: [TestTable]) -> Statistics {
+    let s = Statistics.new()
+    for i in 0..tables.len() {
+        if draw(mut r, 12) == 0 { continue }
+        let columns: Vec<plasma.types.ColumnStatistics> = []
+        for f in tables[i].fields {
+            if draw(mut r, 4) == 0 { continue }
+            let distinct: Option<u64> = if draw(mut r, 3) == 0 { .None } else { .Some(draw(mut r, 2000)) }
+            let range: Option<(f64, f64)> = if draw(mut r, 3) == 0 { .None } else { .Some((0.0, draw(mut r, 1000).to_f64())) }
+            columns.push(known(f.name.name, .Some(draw(mut r, 50)), range, distinct))
+        }
+        let sizes: [u64; 5] = [0, 1, 10, 1000, 1000000]
+        s.add("$i", .{ rows: sizes[draw(mut r, 5)], columns })
+    }
+    s
+}
+
+priv fn random_joins(mut r: Random, tables: [TestTable], inputs: u64) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    if inputs == 1 { return random_plan(mut r, tables, draw(mut r, 2))? }
+    let first = 1 + draw(mut r, inputs - 1)
+    let left = random_joins(mut r, tables, first)?
+    let right = random_joins(mut r, tables, inputs - first)?
+    let kinds: [plasma.plan.JoinKind; 10] = [.Inner, .Inner, .Inner, .Inner, .Inner, .Left, .Right, .Full, .Semi, .Anti]
+    let both = left.schema().fields.clone()
+    both.append_move(right.schema().fields.clone())
+    let on: Option<plasma.plan.BoundExpr> = .None
+    if draw(mut r, 4) > 0 { on = .Some(random_condition(mut r, both)?) }
+    let joined = plasma.plan.Plan.join(move left, move right, kinds[draw(mut r, 10)], move on)?
+    let fields = joined.schema().fields.clone()
+    match draw(mut r, 5) {
+        0 => plasma.plan.Plan.filter(move joined, random_condition(mut r, fields)?)?,
+        1 => {
+            let items: Vec<plasma.plan.BoundExpr> = [column_at(fields, draw(mut r, fields.len())) for _ in 0..1 + draw(mut r, 4)]
+            plasma.plan.Plan.project(move joined, move items)?
+        },
+        _ => joined,
+    }
+}
+
+priv fn sorted_rows(p: plasma.plan.Plan, tables: [TestTable], how: How) -> Option<str> fails { plasma.types.TypeError } {
+    try {
+        let rows = [rows_text([row.clone()]) for row in run_plan(p, tables, how)?]
+        rows.sort()
+        .Some(std.text.join(rows, " "))
+    } catch {
+        Raise => .None,
+        _ => ?,
+    }
+}
+
+priv fn picks_rows(p: plasma.plan.Plan) -> bool {
+    plasma.plan.contains(p, { n => n.op() is .Limit { .. } })
+}
+
+test "another join order returns the same rows and raises no new errors" (seed: u64) {
+    let r = Random { state: seed + 700 }
+    let (reordered, filled, raised) = (0u64, 0u64, 0u64)
+    for _ in 0..500 {
+        let tables = [random_table(mut r, "a")?, random_table(mut r, "b")?, random_table(mut r, "c")?]
+        let p = random_joins(mut r, tables, 2 + draw(mut r, 3))?
+        if picks_rows(p) { continue }
+        let statistics = random_statistics(mut r, tables)
+        let written = optimize(p.clone(), default_rules(), false)?.plan
+        let out = optimize_with(p.clone(), statistics, false) catch {
+            Error { message } => return std.test.fail_msg("${p.outline(99)}\n$message"),
+        }
+        assert out.unfinished.is_none()
+        let failure = "${written.outline(99)}\nbecame\n${out.plan.outline(99)}"
+        if out.plan.schema().types() != p.schema().types() || [f.name.clone() for f in out.plan.schema().fields] != [f.name.clone() for f in p.schema().fields] { return std.test.fail_msg("other columns: $failure") }
+        let again = optimize_with(out.plan.clone(), statistics, false)?
+        if again.plan != out.plan { return std.test.fail_msg("$failure\nand then\n${again.plan.outline(99)}") }
+        for how in [How.Eager, How.NoErrors] {
+            let before = sorted_rows(written, tables, how)?
+            let after = sorted_rows(out.plan, tables, how)?
+            if before is .Some(rows) {
+                if rows != "" { filled += 1 }
+                if after != before { return std.test.fail_msg("$failure\nrows $rows\nbecame ${after ?? "an error"}") }
+            } else {
+                raised += 1
+            }
+        }
+        if out.plan != written { reordered += 1 }
+    }
+    std.test.assert_eq("reordered $reordered, filled $filled, raised $raised", reordered > 100 && filled > 100 && raised > 5, true)
+}
+
+priv fn ordered(p: plasma.plan.Plan, statistics: Statistics) -> str fails { plasma.types.TypeError } {
+    let result = order_joins(p.clone(), statistics)?
+    if result.is_changed() { result.into_node().outline(99) } else { "as written" }
+}
+
+priv fn inner(move a: plasma.plan.Plan, move b: plasma.plan.Plan, left: str, right: str) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let both = plasma.plan.Plan.join(a.clone(), b.clone(), .Inner, .None)?
+    plasma.plan.Plan.join(move a, move b, .Inner, .Some(same(both, left, right)?))?
+}
+
+test "the smaller side gets the hash table, and the columns keep their order" {
+    let s = facts_about_tables()
+    let scans = "    Scan a (id, n, price, note)\n    Scan b (id, n, price, note)"
+    assert ordered(inner(part("a")?, part("b")?, "a.id", "b.id")?, s)? == "as written"
+    let turned = order_joins(inner(part("b")?, part("a")?, "b.id", "a.id")?, s)?.into_node()
+    std.test.assert_eq("turned", turned.outline(99), "Project b.id, b.n, b.price, b.note, a.id, a.n, a.price, a.note\n  Join inner on b.id = a.id\n$scans")
+    let full = plasma.plan.Plan.join(part("b")?, part("a")?, .Full, .None)?
+    std.test.assert_eq("full", ordered(full, s)?, "Project b.id, b.n, b.price, b.note, a.id, a.n, a.price, a.note\n  Join full\n$scans")
+}
+
+test "a large table links two small ones that have no condition together" {
+    let both = plasma.plan.Plan.join(part("a")?, part("b")?, .Inner, .None)?
+    let all = plasma.plan.Plan.join(both.clone(), part("uses")?, .Inner, .None)?
+    let on = all_of([same(all, "uses.id", "a.id")?, same(all, "uses.n", "b.id")?])?
+    let p = plasma.plan.Plan.join(move both, part("uses")?, .Inner, move on)?
+    let got = ordered(p, facts_about_tables())?
+    let lines = [l.trim().clone() for l in got.lines() if !l.trim().starts_with("Project")]
+    if lines.len() != 5 || !lines[0].starts_with("Join inner on") || !lines[1].starts_with("Join inner on") { return std.test.fail_msg(got) }
+}
+
+test "nothing moves when it cannot be judged or might raise an error" {
+    let s = facts_about_tables()
+    assert ordered(inner(part("b")?, part("a")?, "b.id", "a.id")?, Statistics.new())? == "as written"
+    assert ordered(inner(part("b")?, part("nobody_knows")?, "b.id", "nobody_knows.id")?, s)? == "as written"
+    let both = plasma.plan.Plan.join(part("b")?, part("a")?, .Inner, .None)?
+    let on = all_of([same(both, "b.id", "a.id")?, risky(both, "a.n")?])?
+    assert ordered(plasma.plan.Plan.join(part("b")?, part("a")?, .Inner, move on)?, s)? == "as written"
+    for kind in [plasma.plan.JoinKind.Left, .Right, .Semi, .Anti] {
+        let on = same(both, "b.id", "a.id")?
+        let p = plasma.plan.Plan.join(part("b")?, part("a")?, kind, .Some(move on))?
+        std.test.assert_eq("$kind", ordered(p, s)?, "as written")
+    }
+    assert ordered(part("a")?, s)? == "as written"
+}
+
+test "a filter that nothing is known about counts as keeping half" {
+    let s = Statistics.new()
+    s.add("a", .{ rows: 1000, columns: [] })
+    s.add("b", .{ rows: 700, columns: [] })
+    let a = part("a")?
+    let odd = plasma.plan.BoundExpr.like(col(a, "a.note")?, plasma.plan.BoundExpr.literal(.text("%x%")), .None, false)?
+    let filtered_a = where_all(move a, [move odd])?
+    assert ordered(inner(part("b")?, part("a")?, "b.id", "a.id")?, s)? != "as written"
+    assert ordered(inner(part("b")?, filtered_a.clone(), "b.id", "a.id")?, s)? == "as written"
+    assert ordered(inner(move filtered_a, part("b")?, "a.id", "b.id")?, s)? != "as written"
+}
+
+test "joins of 200 tables are put in order" {
+    let s = Statistics.new()
+    s.add("t0", .{ rows: 5, columns: [] })
+    let p = part("t0")?
+    for i in 1..200 {
+        s.add("t$i", .{ rows: 10 + i * 37 % 1000, columns: [] })
+        p = inner(move p, part("t$i")?, "t${i - 1}.id", "t$i.id")?
+    }
+    let out = optimize_with(p.clone(), s, false)?
+    assert out.unfinished.is_none()
+    assert out.plan.schema().types() == p.schema().types()
+}

@@ -1,0 +1,228 @@
+namespace plasma.optimizer
+
+// Up to this many inputs every order is considered. The time grows threefold with each input.
+priv const MOST_SEARCHED: u64 = 12
+
+// A cheap tree for the graph. Inputs that no condition links are joined after the others.
+priv fn best_tree(g: JoinGraph) -> JoinTree {
+    let out = JoinTree { joins: [] }
+    // The node that holds each part of the graph so far, with its rows.
+    let done: Vec<(u64, f64)> = []
+    for part in linked_parts(g) {
+        done.push(if part.len() <= MOST_SEARCHED { search_all(g, part, mut out) } else { search_greedily(g, part, mut out) })
+    }
+    done.sort_by({ a, b => order_of_sizes(a, b) })
+    let (at, rows) = done[0]
+    for i in 1..done.len() {
+        let (next, more) = done[i]
+        out.joins.push(sides_by_size(at, rows, next, more))
+        at = g.rows.len() + out.joins.len() - 1
+        rows = combined_rows(rows, more, 1.0)
+    }
+    out
+}
+
+priv fn order_of_sizes(a: (u64, f64), b: (u64, f64)) -> std.Ordering {
+    if a.1 < b.1 || a.1 == b.1 && a.0 < b.0 { .Less } else { .Greater }
+}
+
+// The smaller side goes right, where the hash table is.
+priv fn sides_by_size(a: u64, a_rows: f64, b: u64, b_rows: f64) -> (u64, u64) {
+    if b_rows <= a_rows { (a, b) } else { (b, a) }
+}
+
+priv fn linked_parts(g: JoinGraph) -> Vec<Vec<u64>> {
+    let first: Vec<u64> = [i for i in 0..g.rows.len()]
+    for link in g.links {
+        for i in 1..link.inputs.len() {
+            let a = part_of(first, link.inputs[0])
+            let b = part_of(first, link.inputs[i])
+            if a < b { first[b] = a } else { first[a] = b }
+        }
+    }
+    let out: Vec<Vec<u64>> = []
+    let position: Vec<u64> = Vec.filled(g.rows.len(), 0)
+    for i in 0..g.rows.len() {
+        let part = part_of(first, i)
+        if part == i {
+            position[i] = out.len()
+            out.push([])
+        }
+        out[position[part]].push(i)
+    }
+    out
+}
+
+priv fn part_of(first: [u64], i: u64) -> u64 {
+    let at = i
+    while first[at] != at { at = first[at] }
+    at
+}
+
+// Finds the cheapest tree by finding it for every linked subset first. A subset is a number with a bit for
+// each member of `part`. Returns the last node with its rows.
+priv fn search_all(g: JoinGraph, part: [u64], mut out: JoinTree) -> (u64, f64) {
+    let n = part.len()
+    let sets = 1u64 << n
+    let bit: Vec<u64> = Vec.filled(g.rows.len(), 0)
+    for i in 0..n { bit[part[i]] = 1u64 << i }
+    let linked_to: Vec<u64> = Vec.filled(sets, 0)
+    let keyed_to: Vec<u64> = Vec.filled(sets, 0)
+    let shares: Vec<(u64, f64)> = []
+    let wide_keys: Vec<(u64, u64)> = []
+    for link in g.links {
+        let all = bits_of(link.inputs, bit)
+        if all == 0 { continue }
+        if link.share != 1.0 { shares.push((all, link.share)) }
+        for i in link.inputs { linked_to[bit[i]] |= all }
+        if link.sides is .Some((a, b)) {
+            let (x, y) = (bits_of(a, bit), bits_of(b, bit))
+            if a.len() == 1 && b.len() == 1 {
+                keyed_to[x] |= y
+                keyed_to[y] |= x
+            } else {
+                wide_keys.push((x, y))
+            }
+        }
+    }
+    let rows: Vec<f64> = Vec.filled(sets, 0.0)
+    let is_linked: Vec<bool> = Vec.filled(sets, false)
+    let cost: Vec<f64> = Vec.filled(sets, 0.0)
+    let left: Vec<u64> = Vec.filled(sets, 0)
+    for set in 1..sets {
+        let lowest = set & (~set + 1)
+        let rest = set ^ lowest
+        linked_to[set] = linked_to[lowest] | linked_to[rest]
+        keyed_to[set] = keyed_to[lowest] | keyed_to[rest]
+        is_linked[set] = is_one_part(lowest, set, linked_to)
+        if !is_linked[set] { continue }
+        rows[set] = rows_of_set(g, part, set, shares)
+        if rest == 0 { continue }
+        let best = 10.0 * MOST_ROWS
+        // Goes through every split once, because the side without the lowest member decides it.
+        let b = rest
+        while b > 0 {
+            let a = set ^ b
+            if is_linked[a] && is_linked[b] && cost[a] + cost[b] < best {
+                let has_key = keyed_to[a] & b != 0 || is_key_between(wide_keys, a, b)
+                let (l, r) = if rows[b] <= rows[a] { (a, b) } else { (b, a) }
+                let total = cost[a] + cost[b] + cost_of_join(rows[l], rows[r], rows[set], has_key)
+                if total < best {
+                    best = total
+                    left[set] = l
+                }
+            }
+            b = (b - 1) & rest
+        }
+        cost[set] = std.num.min(best, MOST_ROWS)
+    }
+    (push_joins(g, part, left, mut out), rows[sets - 1])
+}
+
+priv fn bits_of(inputs: [u64], bit: [u64]) -> u64 {
+    let out: u64 = 0
+    for i in inputs { out |= bit[i] }
+    out
+}
+
+priv fn is_one_part(start: u64, set: u64, linked_to: [u64]) -> bool {
+    let reached = start
+    let next = start
+    while next != 0 {
+        let lowest = next & (~next + 1)
+        let found = linked_to[lowest] & set & ~reached
+        reached |= found
+        next = (next ^ lowest) | found
+    }
+    reached == set
+}
+
+// Multiplies in the same order for every set, so that a set has the same rows however it is split.
+priv fn rows_of_set(g: JoinGraph, part: [u64], set: u64, shares: [(u64, f64)]) -> f64 {
+    let out: f64 = 1.0
+    for i in 0..part.len() {
+        if set & (1u64 << i) != 0 { out = combined_rows(out, g.rows[part[i]], 1.0) }
+    }
+    for (all, share) in shares {
+        if all & set == all { out *= share }
+    }
+    std.num.min(out, MOST_ROWS)
+}
+
+priv fn is_key_between(keys: [(u64, u64)], a: u64, b: u64) -> bool {
+    for (x, y) in keys {
+        if x & a == x && y & b == y || x & b == x && y & a == y { return true }
+    }
+    false
+}
+
+// Appends the joins of the whole set, the ones below first, and returns the last node.
+priv fn push_joins(g: JoinGraph, part: [u64], left: [u64], mut out: JoinTree) -> u64 {
+    let stack: Vec<(u64, bool)> = [(left.len() - 1, false)]
+    let nodes: Vec<u64> = []
+    while !stack.is_empty() {
+        let (set, ready) = stack.pop() catch { NotFound => break }
+        if left[set] == 0 {
+            nodes.push(part[set.trailing_zeros()])
+        } else if ready {
+            let r = nodes.pop() catch { NotFound => break }
+            let l = nodes.pop() catch { NotFound => break }
+            out.joins.push((l, r))
+            nodes.push(g.rows.len() + out.joins.len() - 1)
+        } else {
+            stack.push((set, true))
+            stack.push((set ^ left[set], false))
+            stack.push((left[set], false))
+        }
+    }
+    nodes[0]
+}
+
+// Joins the two linked nodes that return the fewest rows together until one is left.
+priv fn search_greedily(g: JoinGraph, part: [u64], mut out: JoinTree) -> (u64, f64) {
+    let node: Vec<u64> = [i for i in 0..g.rows.len()]
+    let rows = g.rows.clone()
+    let inside: Vec<bool> = Vec.filled(g.rows.len(), false)
+    for i in part { inside[i] = true }
+    let links = [i for i in 0..g.links.len() if !g.links[i].inputs.is_empty() && inside[g.links[i].inputs[0]]]
+    let last = (part[0], rows[part[0]])
+    for _ in 1..part.len() {
+        let shares = Map.new<(u64, u64), f64>()
+        let open: Vec<u64> = []
+        for i in links {
+            let link = g.links[i]
+            let a = node[link.inputs[0]]
+            let b = a
+            let others = false
+            for input in link.inputs {
+                let n = node[input]
+                if n == a || n == b { continue }
+                if b == a { b = n } else { others = true }
+            }
+            if a == b { continue }
+            open.push(i)
+            let pair = if a < b { (a, b) } else { (b, a) }
+            let before = shares.lookup(pair) ?? 1.0
+            shares.insert(pair, if others { before } else { before * link.share })
+        }
+        links = move open
+        let best: Option<(u64, u64)> = .None
+        let fewest = 10.0 * MOST_ROWS
+        shares.for_each { pair, share =>
+            let count = combined_rows(rows[pair.0], rows[pair.1], share)
+            if count < fewest {
+                fewest = count
+                best = .Some(pair)
+            }
+        }
+        let (a, b) = best ?? break
+        out.joins.push(sides_by_size(a, rows[a], b, rows[b]))
+        let joined = g.rows.len() + out.joins.len() - 1
+        // Joins of other parts of the graph have numbers too.
+        rows.append_move(Vec.filled(joined - rows.len(), 0.0))
+        rows.push(fewest)
+        for i in part { if node[i] == a || node[i] == b { node[i] = joined } }
+        last = (joined, fewest)
+    }
+    last
+}
