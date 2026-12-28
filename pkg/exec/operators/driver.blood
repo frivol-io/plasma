@@ -130,30 +130,43 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
     }
 }
 
-// Sends a unit through the operators into the sink. A nested loop returns its rows in batches, and each one
-// goes all the way down before the next is made. `loops` holds the loops that are not done, the innermost last.
+// Sends a unit through the operators into the sink. A nested loop or `Copies` returns its rows in
+// batches, and each one goes all the way down before the next is made. `loops` holds those that are not done, the
+// innermost last.
 priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: plasma.columnar.RecordBatch, index: u64) fails { Error } {
-    let loops: Vec<PairWorkAt> = []
+    let loops: Vec<WorkAt> = []
     let from = job.first_operator
     let next: Option<plasma.columnar.RecordBatch> = .Some(move input)
     while move next is .Some(ready) {
         let (batch, reached) = run_operators(job.operators, from, move ready, job.joins, mut state.scratch)?
         if reached < job.operators.len() && job.operators[reached] is .NestedLoop(spec) {
-            loops.push(PairWorkAt { operator: reached, work: start_pairs(spec, built_join(job.joins, spec.build)?, move batch)? })
+            loops.push(WorkAt { operator: reached, work: .Pairs(start_pairs(spec, built_join(job.joins, spec.build)?, move batch)?) })
+        } else if reached < job.operators.len() && job.operators[reached] is .Copies { except, distinct, .. } {
+            loops.push(WorkAt { operator: reached, work: .Copies(start_copies(move batch, except, distinct)?) })
         } else if sink_batch(job, mut state, move batch, index)? == .Stop {
             return
         }
         next = .None
-        while next is .None && !loops.is_empty() {
-            let last = loops.len() - 1
-            let at = loops[last].operator
-            let .NestedLoop(spec) = job.operators[at] else { break }
-            match next_pairs(spec, built_join(job.joins, spec.build)?, mut loops[last].work, job.morsel_rows, mut state.scratch.marks[at])? {
-                .Some(pairs) => if pairs.rows() > 0 {
-                    next = .Some(move pairs)
-                    from = at + 1
+        while next is .None {
+            let WorkAt { operator: at, work } = loops.pop() catch { std.NotFound { .. } => break }
+            let made: Option<plasma.columnar.RecordBatch> = .None
+            let rest = match move work {
+                .Pairs(pairs) => {
+                    let .NestedLoop(spec) = job.operators[at] else { break }
+                    made = next_pairs(spec, built_join(job.joins, spec.build)?, mut pairs, job.morsel_rows, mut state.scratch.marks[at])?
+                    RowWork.Pairs(move pairs)
                 },
-                .None => loops.truncate(last),
+                .Copies(copies) => {
+                    made = next_copies(mut copies, job.morsel_rows)?
+                    RowWork.Copies(move copies)
+                },
+            }
+            if move made is .Some(rows) {
+                loops.push(WorkAt { operator: at, work: move rest })
+                if rows.rows() > 0 {
+                    next = .Some(move rows)
+                    from = at + 1
+                }
             }
         }
     }
@@ -258,7 +271,7 @@ priv fn check_expressions(plan: PhysicalPlan) fails { Error } {
             match op {
                 .Filter { condition } => check_expression(condition)?,
                 .Project { exprs } => for e in exprs { check_expression(e.expr)? },
-                .Limit { .. } => {},
+                .Limit { .. } | .Copies { .. } => {},
                 .HashProbe(probe) => {
                     for k in probe.keys { check_expression(k.expr)? }
                     if probe.leftover is .Some(condition) { check_expression(condition)? }
@@ -414,7 +427,8 @@ priv fn has_error(states: [PhaseState]) -> bool {
     false
 }
 
-// Stops at the first nested loop and returns its position, or the number of operators if there is none.
+// Stops at the first nested loop or `Copies` and returns its position, or the number of operators if there is
+// none.
 priv fn run_operators(operators: [Operator], from: u64, move input: plasma.columnar.RecordBatch, joins: [Option<BuiltJoin>], mut scratch: ProbeScratch) -> (plasma.columnar.RecordBatch, u64) fails { Error } {
     let batch = move input
     for i in from..operators.len() {
@@ -441,7 +455,7 @@ priv fn run_operators(operators: [Operator], from: u64, move input: plasma.colum
                 new_batch(move fields, move columns, batch.rows())?
             },
             .Limit { .. } => batch,
-            .NestedLoop(_) => return (batch, i),
+            .NestedLoop(_) | .Copies { .. } => return (batch, i),
             .HashProbe(probe) => {
                 if joins[probe.build] is .Some(built) {
                     probe_batch(probe, built, batch, mut scratch.matches, mut scratch.marks[i])?

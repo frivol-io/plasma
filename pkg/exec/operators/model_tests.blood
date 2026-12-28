@@ -43,6 +43,7 @@ priv fn truth(b: bool) -> Option<i64> {
 
 priv fn cell(e: plasma.plan.BoundExpr, r: Row) -> Option<i64> {
     if e.op() is .Column(c) { return r.cells[c.index] }
+    if e.op() is .Literal(l) && l.value() is .Boolean(b) { return truth(b) }
     if e.op() is .Literal(l) { return (try std.num.parse_i64(l.to_sql())).ok() }
     let x = cell(e.args()[0], r)
     let y: Option<i64> = if e.args().len() > 1 { cell(e.args()[1], r) } else { .None }
@@ -84,10 +85,11 @@ priv fn limited(rows: [Row], count: Option<u64>, offset: u64) -> Vec<Row> {
     rows[start..end].to_vec()
 }
 
-// Every aggregate is count(*).
-priv fn counted(rows: [Row], groups: [plasma.plan.NamedExpr], aggregates: u64) -> Vec<Row> {
+// Aggregates are count(*), or count of a column.
+priv fn counted(rows: [Row], groups: [plasma.plan.NamedExpr], aggregates: [plasma.plan.NamedExpr]) -> Vec<Row> {
     let keys: Vec<Row> = if groups.is_empty() { [row([])] } else { [] }
-    let counts: Vec<i64> = if groups.is_empty() { [0] } else { [] }
+    let zero: Vec<i64> = Vec.filled(aggregates.len(), 0)
+    let counts: Vec<Vec<i64>> = if groups.is_empty() { [zero.clone()] } else { [] }
     for r in rows {
         let key = projected(groups, r)
         let at = keys.len()
@@ -96,11 +98,14 @@ priv fn counted(rows: [Row], groups: [plasma.plan.NamedExpr], aggregates: u64) -
         }
         if at == keys.len() {
             keys.push(move key)
-            counts.push(0)
+            counts.push(zero.clone())
         }
-        counts[at] += 1
+        for i in 0..aggregates.len() {
+            let args = aggregates[i].expr.args()
+            if args.is_empty() || cell(args[0], r).is_some() { counts[at][i] += 1 }
+        }
     }
-    [joined(keys[i], Row { cells: Vec.filled(aggregates, .Some(counts[i])) }) for i in 0..keys.len()]
+    [joined(keys[i], Row { cells: [.Some(n) for n in counts[i]] }) for i in 0..keys.len()]
 }
 
 priv fn comes_before(a: Row, b: Row, keys: [plasma.plan.SortKey]) -> bool {
@@ -129,6 +134,21 @@ priv fn sorted_rows(rows: [Row], keys: [plasma.plan.SortKey]) -> Vec<Row> {
     out
 }
 
+// The rows of `left` that can each take away an equal row of `right`, or those that cannot.
+priv fn with_partner(left: [Row], right: [Row], wanted: bool, distinct: bool) -> Vec<Row> {
+    let rest = right.to_vec()
+    let out: Vec<Row> = []
+    for r in left {
+        let found = rest.contains(r)
+        if found && !distinct {
+            let at = [i for i in 0..rest.len() if rest[i] == r][0]
+            rest = [rest[i].clone() for i in 0..rest.len() if i != at]
+        }
+        if found == wanted && !(distinct && out.contains(r)) { out.push(r.clone()) }
+    }
+    out
+}
+
 priv fn logical_rows(p: plasma.plan.Plan) -> Vec<Row> {
     let below = [logical_rows(i) for i in p.inputs()]
     match p.op() {
@@ -136,7 +156,7 @@ priv fn logical_rows(p: plasma.plan.Plan) -> Vec<Row> {
         .Values { rows, .. } => [Row { cells: [cell(e, row([])) for e in r] } for r in rows],
         .Filter { condition } => [r.clone() for r in below[0] if holds(condition, r)],
         .Project { exprs } => [projected(exprs, r) for r in below[0]],
-        .Aggregate { groups, aggregates } => counted(below[0], groups, aggregates.len()),
+        .Aggregate { groups, aggregates } => counted(below[0], groups, aggregates),
         .Sort { keys } => sorted_rows(below[0], keys),
         .Limit { count, offset } => limited(below[0], count, offset),
         .Apply { .. } => [],
@@ -145,6 +165,8 @@ priv fn logical_rows(p: plasma.plan.Plan) -> Vec<Row> {
             for rows in below { out.append_move(rows.clone()) }
             out
         },
+        .Intersect { distinct } => with_partner(below[0], below[1], true, distinct),
+        .Except { distinct } => with_partner(below[0], below[1], false, distinct),
         .Join { kind, condition } => {
             let out: Vec<Row> = []
             let used: Vec<bool> = Vec.filled(below[1].len(), false)
@@ -259,6 +281,15 @@ priv fn physical_rows(plan: PhysicalPlan) -> Vec<Row> {
                 .Filter { condition } => [r.clone() for r in rows if holds(condition, r)],
                 .Project { exprs } => [projected(exprs, r) for r in rows],
                 .Limit { count, offset } => limited(rows, count, offset),
+                .Copies { except, distinct, output } => {
+                    let out: Vec<Row> = []
+                    for r in rows {
+                        let (m, n) = (r.cells[output.len()] ?? 0, r.cells[output.len() + 1] ?? 0)
+                        let copies = if except { if distinct && n > 0 { 0 } else { m - n } } else { std.num.min(m, n) }
+                        for _ in 0..if distinct { std.num.min(copies, 1) } else { copies } { out.push(Row { cells: r.cells[0..output.len()].to_vec() }) }
+                    }
+                    out
+                },
                 .HashProbe(probe) => probed(rows, probe, plan, mut m),
                 .NestedLoop(spec) => compared(rows, spec, plan, mut m),
             }
@@ -267,7 +298,7 @@ priv fn physical_rows(plan: PhysicalPlan) -> Vec<Row> {
         match p.sink {
             .Result => result = move rows,
             .Union { into } => m.kept[into].append_move(move rows),
-            .Aggregate { groups, aggregates } => m.kept[at] = counted(rows, groups, aggregates.len()),
+            .Aggregate { groups, aggregates } => m.kept[at] = counted(rows, groups, aggregates),
             .Sort { keys, first } => m.kept[at] = limited(sorted_rows(rows, keys), first, 0),
             .HashTable { .. } | .KeepRows => {
                 m.matched[at] = Vec.filled(rows.len(), false)
