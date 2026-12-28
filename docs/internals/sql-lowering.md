@@ -84,6 +84,6 @@ Short text can ask for a large plan, so these are errors:
 ## TPC-H
 
 `tpch_tests.blood` lowers queries 1, 3, 5, 6, 10, 12, 13, 14 and 19. Those with subqueries are in
-`tests/golden/explain`: 2, 4, 11, 16, 17, 18, 20, 21, 22, and 15 without `WITH`. Queries 7, 8
-and 9 need `EXTRACT`. Queries 5, 6, 10, 12 and 14 add an interval of months or years to a date, which the binder
-refuses, so the tests write the resulting date.
+`tests/golden/explain`: 2, 4, 7, 8, 9, 11, 16, 17, 18, 20, 21, 22, and 15 without `WITH`. Queries 5, 6,
+10, 12 and 14 add an interval of months or years to a date, which the binder refuses, so the tests write the
+resulting date.

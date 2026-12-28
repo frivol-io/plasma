@@ -53,6 +53,12 @@ and every other combination with a null is null. `is_null` and `is_not_null` nev
 The six ordinary comparisons on primitive arrays write their result eight rows at a time into
 bytes, with no per-row branches or builder calls, and take the validity from the inputs as a whole.
 
+## Dates
+
+`extract` takes a `DatetimeField` from a `Date32` or timestamp column and returns the unscaled values of a
+decimal. `plasma.types.extracted_type` gives its type, which holds the field of every value the input type can
+have, so `extract` never fails on a value. The rules are in the [SQL reference](../sql/date-functions.md).
+
 ## Strings
 
 `length`, `lower`, `upper`, `position`, `substring`, `trim_chars`, `concat` and `like` work on `Utf8`,

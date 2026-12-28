@@ -14,6 +14,7 @@ the differences from PostgreSQL, each with tested examples.
 
 cast
 data-types
+date-functions
 explain
 functions
 joins
