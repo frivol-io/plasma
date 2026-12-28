@@ -1,0 +1,149 @@
+namespace plasma.exec.operators
+
+priv struct ColumnPiece {
+    index: u64,
+    array: plasma.columnar.Array,
+}
+
+@derive(Copy)
+priv struct ConcatJob {
+    batches: view Vec<plasma.columnar.RecordBatch>,
+}
+
+priv struct ConcatState {
+    pieces: Vec<ColumnPiece>,
+    error: Option<str>,
+}
+
+impl plasma.exec.scheduler.MorselWork<ConcatState> for ConcatJob {
+    fn start(job: ConcatJob, worker: u64) -> ConcatState {
+        ConcatState { pieces: Vec.new<ColumnPiece>(), error: .None }
+    }
+
+    fn step(job: ConcatJob, mut state: ConcatState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let array = plasma.kernels.concat_column(job.batches.view_of(), m.index) catch {
+            plasma.columnar.InvalidArray { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        state.pieces.push(ColumnPiece { index: m.index, array })
+        .Continue
+    }
+}
+
+@derive(Copy)
+priv struct GatherJob {
+    all: view plasma.columnar.RecordBatch,
+    order: view Vec<plasma.kernels.RunRow>,
+    starts: view Vec<u64>,
+    chunk: u64,
+}
+
+impl plasma.exec.scheduler.MorselWork<ScanState> for GatherJob {
+    fn start(job: GatherJob, worker: u64) -> ScanState {
+        ScanState { pieces: Vec.new<Piece>(), error: .None }
+    }
+
+    fn step(job: GatherJob, mut state: ScanState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let at = m.index * job.chunk
+        let len = if job.order.len() - at < job.chunk { job.order.len() - at } else { job.chunk }
+        let batch = gather_sorted(job.all, job.order.view_of(), job.starts.view_of(), at, len) catch {
+            Error { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        state.pieces.push(Piece { index: m.index, batch })
+        .Continue
+    }
+}
+
+// One worker per column, so joining the batches of a large input does not wait on one core.
+priv fn concat_parallel(move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if batches.len() == 0 {
+        fail Error { message: "nothing to concatenate; pass at least one batch" }
+    }
+    if batches.len() == 1 {
+        return batches.pop() catch { std.NotFound { .. } => fail Error { message: "nothing to concatenate; pass at least one batch" } }
+    }
+    let width = batches[0].column_count()
+    let rows: u64 = 0
+    for b in batches {
+        if b.column_count() != width {
+            fail Error { message: "cannot concatenate a batch of ${b.column_count()} columns onto one of $width" }
+        }
+        rows += b.rows()
+    }
+    let fields = batches[0].schema().fields.clone()
+    if width == 0 {
+        return new_batch(move fields, Vec.new<plasma.columnar.Array>(), rows)?
+    }
+    let job = ConcatJob { batches }
+    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, width) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let slots = Vec.with_capacity<Option<plasma.columnar.Array>>(width)
+    for _ in 0..width {
+        slots.push(.None)
+    }
+    for s in 0..states.len() {
+        if states[s].error is .Some(message) {
+            fail Error { message: message.clone() }
+        }
+        let pieces = std.mem.take(mut states[s].pieces)
+        for piece in move pieces {
+            let ColumnPiece { index, array } = move piece
+            slots[index] = .Some(move array)
+        }
+    }
+    let columns = Vec.with_capacity<plasma.columnar.Array>(width)
+    for c in 0..width {
+        if std.mem.take(mut slots[c]) is .Some(a) {
+            columns.push(a)
+        } else {
+            fail Error { message: "column $c was not concatenated" }
+        }
+    }
+    new_batch(move fields, move columns, rows)?
+}
+
+priv fn merge_sorted_parallel(move pieces: Vec<SortedPiece>, plan: SortPlan, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if pieces.len() == 0 {
+        return Vec.new<plasma.columnar.RecordBatch>()
+    }
+    let (batches, starts, order) = sorted_order(move pieces, plan)?
+    if order.len() == 0 {
+        return Vec.new<plasma.columnar.RecordBatch>()
+    }
+    let all = concat_parallel(move batches, settings)?
+    let chunk = settings.morsel_rows
+    let count = (order.len() - 1) / chunk + 1
+    let job = GatherJob { all, order, starts, chunk }
+    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let slots = Vec.with_capacity<Option<plasma.columnar.RecordBatch>>(count)
+    for _ in 0..count {
+        slots.push(.None)
+    }
+    for s in 0..states.len() {
+        if states[s].error is .Some(message) {
+            fail Error { message: message.clone() }
+        }
+        let gathered = std.mem.take(mut states[s].pieces)
+        for piece in move gathered {
+            let Piece { index, batch } = move piece
+            slots[index] = .Some(move batch)
+        }
+    }
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(count)
+    for i in 0..count {
+        if std.mem.take(mut slots[i]) is .Some(b) {
+            out.push(b)
+        } else {
+            fail Error { message: "chunk $i of a sorted result was not gathered" }
+        }
+    }
+    out
+}

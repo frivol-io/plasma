@@ -144,8 +144,8 @@ when there was no input. The `Aggregated` source of the next pipeline reads thos
 
 A **Sort** sink sorts each unit into a `SortedRun` on the worker that ran it; with `first` (top-N)
 each unit keeps only its top rows with `top_n_run`. After the run, `merge_runs` merges the runs in
-unit order, `concat_batches` puts the units' rows side by side, and `take_batch` gathers them in
-sorted order into batches of `morsel_rows` rows. Equal keys keep their input order with any number
+unit order. The units' rows are then concatenated with one worker per column, and the workers gather
+them in sorted order, one batch of `morsel_rows` rows each. Equal keys keep their input order with any number
 of workers. The `Sorted` source passes those batches on in order, so a `LIMIT` above it takes the
 first rows. Sorting holds all rows in memory; spilling comes with the memory manager (M3).
 
@@ -153,7 +153,8 @@ A **HashTable** sink collects the build side's batches in unit order. A second s
 each worker some of those batches: it evaluates the join keys and inserts them into its own
 `JoinBuilder`, numbering the rows by their position in the build side. A third run builds partition
 `p` of the hash table on worker `p` with `JoinTable.build`, as many partitions as there were
-builders. The batches are then concatenated, so a build row number is a row of one batch. A hash
+builders. The batches are then concatenated with one worker per column, so a build row number is a row of one
+batch. A hash
 table holds at most 2^32 rows.
 
 A **HashProbe** operator evaluates its keys on each unit and looks them up in all partitions, which
