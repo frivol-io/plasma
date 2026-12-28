@@ -145,7 +145,8 @@ and dates, 16 for decimals, or a length and the bytes for strings. All batches m
 table was made for, so decimal keys always share one scale. When no key is a string, every encoding
 has the same width: a batch is encoded at fixed strides, and the table finds group `g`'s key at
 `g` times that width without reading where it starts. The table hashes and compares these encodings in
-an open-addressing table that doubles when it is half full. A warm table reuses its buffers, so
+an open-addressing table that doubles when it is half full. Each slot keeps the top 31 bits of its
+key's hash next to the group id, so a probe passes the slots of other keys without loading them. A warm table reuses its buffers, so
 inserting a batch doesn't allocate. `keys()` decodes the groups back into columns of the original
 types. `merge(other, ids)` adds another table's groups, so each worker of the morsel scheduler can
 build its own table and the results are merged at the end. `partition_groups(partitions)` lists a
