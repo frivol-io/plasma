@@ -1,0 +1,121 @@
+namespace plasma.formats.parquet
+
+// What one row group says about one column. A bound is `.None` if it is unknown.
+priv struct GroupValues {
+    // Values that are not null, or all rows if the number of nulls is unknown.
+    values: u64,
+    distinct: Option<u64>,
+    low: Option<Key>,
+    high: Option<Key>,
+}
+
+/// Puts together what the footer and the headers of the dictionary pages say about each column. Anything the
+/// file does not say, or says in a way that Plasma does not trust, is unknown. Nested columns are left out.
+pub fn table_statistics(file: [u8], metadata: FileMetadata) -> plasma.types.TableStatistics {
+    let columns: Vec<plasma.types.ColumnStatistics> = []
+    for c in metadata.columns {
+        if c.shape is .Flat { leaf } { columns.push(column_statistics(file, metadata.row_groups, c, leaf)) }
+    }
+    plasma.types.TableStatistics { rows: metadata.rows, columns }
+}
+
+priv fn column_statistics(file: [u8], groups: [RowGroup], column: Column, leaf: Leaf) -> plasma.types.ColumnStatistics {
+    let nulls: Option<u64> = .Some(0)
+    let known: Vec<GroupValues> = []
+    for g in groups {
+        if g.rows == 0 { continue }
+        let chunk = g.chunks[column.leaf]
+        let s = Statistics {}
+        let trusted = describes(chunk, leaf, g.rows)
+        if trusted && chunk.statistics is .Some(at) && at <= file.len() {
+            s = read_statistics(file, at) catch { thrift.Error { .. } => Statistics {} }
+        }
+        let missing: Option<u64> = if leaf.optional { count_of(s.nulls, g.rows) } else { .Some(0) }
+        nulls = if nulls is .Some(a) && missing is .Some(b) { .Some(a + b) } else { .None }
+        let values = g.rows - (missing ?? 0)
+        if values == 0 { continue }
+        let f = facts(file, leaf, g.rows, s)
+        let distinct: Option<u64> = if trusted { distinct_values(file, chunk, s, values) } else { .None }
+        known.push(GroupValues { values, distinct, low: move f.low, high: move f.high })
+    }
+    let (low, high) = number_range(known)
+    plasma.types.ColumnStatistics { name: column.name.clone(), nulls, low, high, distinct: total_distinct(move known) }
+}
+
+priv fn number_range(groups: [GroupValues]) -> (Option<f64>, Option<f64>) {
+    let low: Option<f64> = .None
+    let high: Option<f64> = .None
+    for i in 0..groups.len() {
+        let a = number_of(groups[i].low) ?? return (.None, .None)
+        let b = number_of(groups[i].high) ?? return (.None, .None)
+        low = .Some(if low is .Some(v) { std.num.min(v, a) } else { a })
+        high = .Some(if high is .Some(v) { std.num.max(v, b) } else { b })
+    }
+    (low, high)
+}
+
+priv fn number_of(key: Option<Key>) -> Option<f64> {
+    match key {
+        .Some(.Exact { unscaled, scale }) => .Some(unscaled.to_f64() / std.f64.pow(10.0, scale.to_f64())),
+        .Some(.Real(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+// How many different values a column chunk has, from its statistics or the size of its dictionary.
+priv fn distinct_values(file: [u8], chunk: ColumnChunk, s: Statistics, values: u64) -> Option<u64> {
+    if s.distinct is .Some(n) && n > 0 && n.to_u64() <= values { return .Some(n.to_u64()) }
+    if !chunk.dictionary_only { return .None }
+    let at = chunk.dictionary_page_offset ?? return .None
+    if at <= 0 || at.to_u64() >= file.len() { return .None }
+    let (header, _) = read_page_header(file[at.to_u64()..]) catch { thrift.Error { .. } => return .None }
+    if header.kind != DICTIONARY_PAGE || header.values <= 0 { return .None }
+    .Some(std.num.min(header.values.to_u64(), values))
+}
+
+// Row groups with separate ranges have no value in common. Otherwise the largest row group counts as a random
+// sample of the column, as rows are usually not sorted by a column whose ranges overlap.
+priv fn total_distinct(move groups: Vec<GroupValues>) -> Option<u64> {
+    if groups.is_empty() { return .Some(0) }
+    let sum: u64 = 0
+    let largest: u64 = 0
+    let sample: u64 = 0
+    for g in groups {
+        let n = g.distinct ?? return .None
+        sum = std.u64.saturating_add(sum, n)
+        if n > largest {
+            largest = n
+            sample = g.values
+        }
+    }
+    if groups.len() == 1 || have_separate_ranges(mut groups) { return .Some(sum) }
+    .Some(std.num.max(largest, std.num.min(from_sample(largest.to_f64(), sample.to_f64(), sum.to_f64()), 1e18).to_u64()))
+}
+
+priv fn have_separate_ranges(mut groups: Vec<GroupValues>) -> bool {
+    for g in groups { if g.low.is_none() || g.high.is_none() { return false } }
+    groups.sort_by({ a, b => order_of(a.low, b.low) ?? .Equal })
+    for i in 1..groups.len() {
+        if order_of(groups[i - 1].high, groups[i].low) != .Some(.Less) { return false }
+    }
+    true
+}
+
+priv fn order_of(a: Option<Key>, b: Option<Key>) -> Option<std.Ordering> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => compare_keys(x, y),
+        _ => .None,
+    }
+}
+
+// `n` rows drawn from `d` values that are equally common have about d * (1 - e^(-n / d)) different ones. Finds
+// the `d`, up to `most`, for which that is `seen`.
+priv fn from_sample(seen: f64, n: f64, most: f64) -> f64 {
+    let low = seen
+    let high = most
+    for _ in 0..64 {
+        let d = (low + high) / 2.0
+        if d * (1.0 - std.f64.exp(-n / d)) < seen { low = d } else { high = d }
+    }
+    high
+}
