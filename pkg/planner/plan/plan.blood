@@ -70,6 +70,12 @@ pub enum Operation {
     /// Rows of the first input that are not in the second: once if `distinct`. Otherwise each row in the
     /// second takes away one equal row.
     Except { distinct: bool },
+    /// Returns the rows of the first input. Then it runs the second input again and again, each time with the
+    /// rows of the round before in its `LastRound` nodes with this `id`, and returns those rows too, until
+    /// a round has none. There is always at least one round. With `distinct`, rows equal to earlier ones are dropped before they count.
+    Recursive { id: u64, name: str, distinct: bool },
+    /// The rows of the round before, inside the second input of a `Recursive`.
+    LastRound { id: u64, name: str, fields: Vec<Field> },
 }
 
 /// A logical plan: a tree of operations whose expressions are bound and checked.
@@ -95,7 +101,7 @@ pub fn Plan.schema(p: Plan) -> view Schema {
 /// Visits the expressions of this node, but not of its inputs.
 pub fn Plan.each_expr(p: Plan, visit: BoundExpr -> ()) {
     match p.op {
-        .Scan { .. } | .Limit { .. } | .Union | .Intersect { .. } | .Except { .. } => {},
+        .Scan { .. } | .Limit { .. } | .Union | .Intersect { .. } | .Except { .. } | .Recursive { .. } | .LastRound { .. } => {},
         .Values { rows, .. } => {
             for row in rows { for e in row { visit(e) } }
         },
@@ -227,11 +233,23 @@ pub fn Plan.except(move left: Plan, move right: Plan, distinct: bool) -> Plan fa
     Plan.from_parts(.Except { distinct }, [move left, move right])?
 }
 
+/// A recursive query. Names and types are those of `first`, and any column can be null. `rounds` reads the rows of
+/// the round before from `Plan.last_round` with the same `id`, which no other recursion around it may have. `name`
+/// is for messages.
+pub fn Plan.recursive(move first: Plan, move rounds: Plan, id: u64, name: str, distinct: bool) -> Plan fails { plasma.types.TypeError } {
+    Plan.from_parts(.Recursive { id, name: name.clone(), distinct }, [move first, move rounds])?
+}
+
+/// The rows of the round before of recursion `id`, whose first input is `first`.
+pub fn Plan.last_round(first: Plan, id: u64, name: str) -> Plan fails { plasma.types.TypeError } {
+    Plan.from_parts(.LastRound { id, name: name.clone(), fields: as_nullable(first.schema.fields) }, [])?
+}
+
 /// Builds any node, with the same checks and casts as the other constructors.
 pub fn Plan.from_parts(move op: Operation, move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
     let arity: u64 = match op {
-        .Scan { .. } | .Values { .. } => 0,
-        .Join { .. } | .Apply { .. } | .Intersect { .. } | .Except { .. } => 2,
+        .Scan { .. } | .Values { .. } | .LastRound { .. } => 0,
+        .Join { .. } | .Apply { .. } | .Intersect { .. } | .Except { .. } | .Recursive { .. } => 2,
         .Union => std.num.max(inputs.len(), 1),
         _ => 1,
     }
@@ -294,6 +312,11 @@ pub fn Plan.from_parts(move op: Operation, move inputs: Vec<Plan>) -> Plan fails
         .Union => set_node(.Union, "UNION", move inputs)?,
         .Intersect { distinct } => set_node(.Intersect { distinct }, "INTERSECT", move inputs)?,
         .Except { distinct } => set_node(.Except { distinct }, "EXCEPT", move inputs)?,
+        .Recursive { id, name, distinct } => recursive_node(id, move name, distinct, move inputs)?,
+        .LastRound { id, name, fields } => {
+            let shown = as_nullable(fields)
+            plan_node(.LastRound { id, name, fields: shown.clone() }, move inputs, move shown)
+        },
     }
 }
 
@@ -434,6 +457,27 @@ priv fn set_node(move op: Operation, name: str, move inputs: Vec<Plan>) -> Plan 
     let cast = Vec.with_capacity<Plan>(inputs.len())
     for input in move inputs { cast.push(with_types(move input, fields)?) }
     plan_node(move op, move cast, move fields)
+}
+
+// Every round reads what the round before returned, so the first input has to decide the types.
+priv fn recursive_node(id: u64, move name: str, distinct: bool, move inputs: Vec<Plan>) -> Plan fails { plasma.types.TypeError } {
+    let rounds = inputs.pop() catch { NotFound => fail plasma.types.TypeError { message: "a recursive query needs two inputs" } }
+    let first = inputs.pop() catch { NotFound => fail plasma.types.TypeError { message: "a recursive query needs two inputs" } }
+    let width = first.schema.len()
+    if rounds.schema.len() != width {
+        fail plasma.types.TypeError { message: "the two sides of UNION in a recursive query have $width and ${rounds.schema.len()} columns; select the same number of columns in each" }
+    }
+    for i in 0..width {
+        let wanted = first.schema.fields[i].data_type
+        let found = rounds.schema.fields[i].data_type
+        let both = common_column_type([wanted.clone(), found.clone()], i)?
+        if both != wanted {
+            fail plasma.types.TypeError { message: "column ${i + 1} of the recursive query is ${wanted.name()} before the UNION but ${found.name()} in the recursive part; cast one of them, so that the recursive part does not need a wider type" }
+        }
+    }
+    let fields = [Field { name: ColumnName.new(f.name.name), data_type: f.data_type.clone(), nullable: true } for f in first.schema.fields]
+    let fitted = with_types(move rounds, fields)?
+    plan_node(.Recursive { id, name, distinct }, [move first, move fitted], move fields)
 }
 
 priv fn with_types(move input: Plan, wanted: [Field]) -> Plan fails { plasma.types.TypeError } {

@@ -64,6 +64,7 @@ These are refused with an error:
 
 - `LIMIT` and `OFFSET` in a subquery with outer columns.
 - `FULL JOIN` in or above the part of a subquery that uses outer columns.
+- A `Recursive` whose inputs use outer columns.
 - Plans that need the left input twice if that has a `LIMIT`, adds up floating-point numbers or has a window function
   whose result depends on the order of ties, because the two copies could give different rows.
 - Plans with more than 20,000 copied nodes. Subqueries in a row could otherwise double the plan each time.
@@ -117,6 +118,7 @@ and becomes null. Add an operation to `evaluate.blood` once it has a kernel.
 | `Window` | parts that read only partition keys that are plain columns |
 | `Join` | see below |
 | `Limit` | nothing, because it would pick other rows |
+| `Recursive` | nothing, because a later round can need a row that the filter drops |
 
 Below an `Aggregate`, `Window`, `Intersect` or `Except`, a `real` or `double precision` column only moves as a direct
 operand of a comparison, `BETWEEN`, `IN` or `IS NULL`. `0.0` and `-0.0` are one group, but `CAST(x AS text)` tells them apart.
@@ -180,7 +182,8 @@ without the others:
 - A `Project`, `Values` or `Aggregate` loses the results nobody uses. An error in one of those does not
   appear any more. An `Aggregate` keeps all its groups, because they decide which rows there are.
 - A `Window` loses the calls nobody uses, and goes away without any.
-- `Intersect` and `Except` need every column of their inputs, because they compare whole rows.
+- `Intersect` and `Except` need every column of their inputs, because they compare whole rows. So does
+  `Recursive`: its `LastRound` nodes return all columns, and with `distinct` it compares whole rows.
 - `Join`, `Sort`, `Window` and `Union` hold or combine whole rows. If a node below one returns a column that only its own
   condition needed, a `Project` drops it first.
 
@@ -231,7 +234,7 @@ largest number of different values there can be, and the estimate if nothing bet
 values that are far apart.
 
 The largest errors come from columns that are not independent, and from values that are much more common than others.
-Results of expressions, aggregates, window functions, `Union`, `Intersect` and `Except` have no column estimates.
+Results of expressions, aggregates, window functions, `Union`, `Intersect` and `Except` have no column estimates. The rows of a `Recursive` are unknown.
 
 ## Ordering joins
 

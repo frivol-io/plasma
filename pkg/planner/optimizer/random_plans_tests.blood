@@ -76,7 +76,7 @@ priv fn random_plan(mut r: Random, tables: [TestTable], depth: u64) -> plasma.pl
     }
     let input = random_plan(mut r, tables, depth - 1)?
     let fields = input.schema().fields.clone()
-    match draw(mut r, 13) {
+    match draw(mut r, 14) {
         0 | 1 | 2 | 3 => plasma.plan.Plan.filter(move input, random_condition(mut r, fields)?)?,
         4 | 5 => {
             let items: Vec<plasma.plan.BoundExpr> = []
@@ -112,6 +112,7 @@ priv fn random_plan(mut r: Random, tables: [TestTable], depth: u64) -> plasma.pl
             if draw(mut r, 2) == 0 { ordered } else { plasma.plan.Plan.limit(move ordered, .Some(draw(mut r, 5)), draw(mut r, 3))? }
         },
         11 => random_windows(mut r, move input)?,
+        12 => random_recursion(mut r, tables, move input)?,
         _ => {
             let second = plasma.plan.Plan.filter(input.clone(), random_condition(mut r, fields)?)?
             match draw(mut r, 3) {
@@ -124,6 +125,43 @@ priv fn random_plan(mut r: Random, tables: [TestTable], depth: u64) -> plasma.pl
             }
         },
     }
+}
+
+// The last column counts the rounds, so that the recursion ends.
+priv fn random_recursion(mut r: Random, tables: [TestTable], move input: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let id = 1000 + draw(mut r, 1000000)
+    let width = input.schema().len()
+    let items = [column_at(input.schema().fields, i) for i in 0..width]
+    items.push(number("0")?)
+    let first = plasma.plan.Plan.project(move input, move items)?
+    let last = plasma.plan.Plan.last_round(first, id, "t")?
+    let going = comparing(.Lt, last.schema().column(width)?, number("2")?)?
+    let rounds = plasma.plan.Plan.filter(move last, move going)?
+    match draw(mut r, 4) {
+        0 => {
+            let kinds: [plasma.plan.JoinKind; 4] = [.Inner, .Left, .Semi, .Anti]
+            let second = random_plan(mut r, tables, draw(mut r, 2))?
+            let both = rounds.schema().fields.clone()
+            both.append_move(second.schema().fields.clone())
+            rounds = plasma.plan.Plan.join(move rounds, move second, kinds[draw(mut r, 4)], .Some(random_condition(mut r, both)?))?
+        },
+        1 => {
+            let own = plasma.plan.Plan.last_round(first, id, "t")?
+            let both = rounds.schema().fields.clone()
+            both.append_move(own.schema().fields.clone())
+            rounds = plasma.plan.Plan.join(move rounds, move own, .Semi, .Some(random_condition(mut r, both)?))?
+        },
+        2 => rounds = plasma.plan.Plan.filter(move rounds, random_condition(mut r, first.schema().fields)?)?,
+        _ => {},
+    }
+    let below = rounds.schema().fields.clone()
+    let next: Vec<plasma.plan.BoundExpr> = []
+    for i in 0..width {
+        let same = [k for k in 0..below.len() if below[k].data_type == first.schema().fields[i].data_type]
+        next.push(column_at(below, same[draw(mut r, same.len())]))
+    }
+    next.push(math(.Add, column_at(below, width), number("1")?)?)
+    plasma.plan.Plan.recursive(move first, plasma.plan.Plan.project(move rounds, move next)?, id, "t", draw(mut r, 2) == 0)?
 }
 
 priv fn holds(e: plasma.plan.BoundExpr, row: [plasma.plan.Literal], how: How) -> bool fails { Raise, plasma.types.TypeError } {
@@ -169,11 +207,12 @@ priv fn same_rows(a: [plasma.plan.Literal], b: [plasma.plan.Literal]) -> bool fa
 // Runs a plan the plain way: every node computes everything it says, for every row it gets.
 priv fn run_plan(p: plasma.plan.Plan, tables: [TestTable], how: How) -> Vec<Vec<plasma.plan.Literal>> fails { Raise, plasma.types.TypeError } {
     if p.op() is .Apply { kind, params, condition } { return run_apply(p.inputs(), kind, params, condition, tables, how)? }
+    if p.op() is .Recursive { id, distinct, .. } { return run_recursive(p.inputs(), id, distinct, tables, how)? }
     let below: Vec<Vec<Vec<plasma.plan.Literal>>> = []
     for i in p.inputs() { below.push(run_plan(i, tables, how)?) }
     let out: Vec<Vec<plasma.plan.Literal>> = []
     match p.op() {
-        .Apply { .. } => {},
+        .Apply { .. } | .Recursive { .. } | .LastRound { .. } => {},
         .Scan { source, columns, filter, .. } => {
             for row in tables[std.num.parse_u64(source) catch { _ => fail Raise.Raise }].rows {
                 if filter is .None || filter is .Some(e) && holds(e, row, how)? { out.push([row[c].clone() for c in columns]) }
@@ -282,6 +321,40 @@ priv fn run_plan(p: plasma.plan.Plan, tables: [TestTable], how: How) -> Vec<Vec<
         },
     }
     out
+}
+
+// Runs the second input with the rows of the round before written into it.
+priv fn run_recursive(inputs: [plasma.plan.Plan], id: u64, distinct: bool, tables: [TestTable], how: How) -> Vec<Vec<plasma.plan.Literal>> fails { Raise, plasma.types.TypeError } {
+    let out: Vec<Vec<plasma.plan.Literal>> = []
+    let last = new_rows(run_plan(inputs[0], tables, how)?, distinct, out)?
+    loop {
+        out.append_move(last.clone())
+        last = new_rows(run_plan(with_last_round(inputs[1], id, last)?, tables, how)?, distinct, out)?
+        if last.is_empty() { return out }
+    }
+}
+
+priv fn new_rows(move rows: Vec<Vec<plasma.plan.Literal>>, distinct: bool, seen: [Vec<plasma.plan.Literal>]) -> Vec<Vec<plasma.plan.Literal>> fails { Raise, plasma.types.TypeError } {
+    if !distinct { return rows }
+    let out: Vec<Vec<plasma.plan.Literal>> = []
+    for row in move rows {
+        let known = false
+        for s in seen { known = known || same_rows(s, row)? }
+        for s in out { known = known || same_rows(s, row)? }
+        if !known { out.push(move row) }
+    }
+    out
+}
+
+priv fn with_last_round(p: plasma.plan.Plan, id: u64, rows: [Vec<plasma.plan.Literal>]) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    plasma.plan.rewrite(p.clone()) { move n =>
+        if n.op() is .LastRound { id: own, fields, .. } && own == id {
+            let cells = [[plasma.plan.BoundExpr.literal(v.clone()) for v in row] for row in rows]
+            plasma.plan.Plan.from_parts(.Values { fields: fields.clone(), rows: move cells }, [])?
+        } else {
+            move n
+        }
+    }?
 }
 
 // Runs the subquery again for each row, with the parameters written into it. It also runs without a row,
