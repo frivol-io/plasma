@@ -45,6 +45,9 @@ Estimates never change the result of a query.
 
 Expressions are written as SQL. A name after `AS` is the name of the column in the lines above.
 
+`Scan sales (...), may skip unless s.price > 15` means that the scan knows the filter and may leave out data in
+which no row meets it. The filter still runs on the rows that were read. Scans do not leave anything out yet.
+
 If a plan cannot be made, its part has the reason instead.
 
 A `Nested loop` compares every row of one side with every row of the other. That is slow for large tables. Joins
