@@ -119,8 +119,13 @@ Moving a filter down can hide an error, because an expression above it gets fewe
 
 ### Scans
 
-A `Scan` has no field for a condition. A filter that reaches one stays directly above it, and that is where a
-file reader can find what it may skip.
+A filter that reaches a `Scan` stays directly above it. `hand_filters_to_scans` also copies it into the scan, so
+that a source can skip data in which no row meets it. The source decides what it can use. No source uses it yet.
+
+- Only the parts before the first one that `may_fail` are copied. In `WHERE 1 / a.n > 0 AND a.day = 5` the
+  division has to see every row, so a scan may not skip any. Here an expression can have 10,000 nodes instead of 100.
+- For `a.day = 5 AND 1 / a.n > 0` the scan gets `a.day = 5`. Skipping can hide an error in rows where `a.day` is null.
+  Without skipping they reach the division, because a null does not decide an `AND`.
 
 ## Removing columns
 

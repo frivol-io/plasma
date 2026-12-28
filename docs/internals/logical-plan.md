@@ -21,6 +21,10 @@ columns, each with a name, a type and whether it can be null.
 
 A scan names its table with a string, `source`. Whoever builds the plan decides what that string means.
 
+A scan can also have a `filter`. Rows for which it is not true are not needed, so the source may leave them out,
+but it does not have to. A `Filter` above the scan therefore stays. The filter refers to columns by their
+position in `table`, not in `columns`. The optimizer [fills it in](optimizer.md#scans).
+
 Other SQL constructs are combinations of these nodes:
 
 | SQL | Plan |
