@@ -131,7 +131,7 @@ the unit through the pipeline's operators:
 - **Scan** reads the planned columns of a registered table and casts each one to the type the plan
   gives it, so text is `Utf8View` from here on. A scan unit is a range of rows of one table batch.
   The worker that gets it copies and casts just that range, so reading a table uses every core and
-  each row is copied once. A pipeline with a nested loop reads its units first, also on all workers,
+  each row is copied once. String columns become views as the range is copied, with no second pass. A pipeline with a nested loop reads its units first, also on all workers,
   because the loop cuts them again by the number of pairs.
 - **Values** evaluates each row into a one-row batch. **Union** passes on the batches of its inputs.
 - **Filter** evaluates its condition and keeps the rows where it is true; null drops the row.

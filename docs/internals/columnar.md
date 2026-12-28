@@ -45,7 +45,9 @@ length, then either the bytes themselves when they fit in 12 bytes, or a 4-byte 
 index and an offset into one of the data buffers. The builder starts a new data buffer every 16 MiB.
 
 UTF-8 types validate every value when the array is built. `to_view` and `to_offsets` convert
-between the two layouts.
+between the two layouts. `slice_to_view` turns a range of an offsets array into views, and
+`ViewArray.slice` copies a range of views. Both skip validation, because their source is already
+valid, and copy the bytes of the range once.
 
 ## Nested arrays
 
