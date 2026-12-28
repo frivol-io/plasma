@@ -23,6 +23,11 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
 | `btrim(s, chars)`, `ltrim(s, chars)`, `rtrim(s, chars)` | `s` without the characters in `chars` at both ends, the start or the end |
 | `left(s, n)`, `right(s, n)` | the first or last `n` characters of `s`; a negative `n` drops that many from the other end |
 | `lpad(s, n [, fill])`, `rpad(s, n [, fill])` | `s` padded on the left or right to `n` characters with `fill` (a space by default), truncated to `n` if it is longer |
+| `replace(s, from, to)` | every occurrence of `from` in `s` replaced by `to`; an empty `from` changes nothing |
+| `split_part(s, delim, n)` | the `n`-th part of `s` split at `delim`, counting from 1, or from the end when `n` is negative; out of range gives an empty string |
+| `starts_with(s, prefix)` | whether `s` starts with `prefix` |
+| `ascii(s)` | the code point of the first character of `s`, as `integer`; an empty string is an error |
+| `chr(n)` | the character with code point `n`; outside 1 to 1114111, or a surrogate, is an error |
 
 - `substring` starts counting at `start` even if that lies before the string, so
   `substring('hello' FROM 0 FOR 3)` is `'he'`. A negative count is an error.
@@ -32,6 +37,8 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
 - `left('hello', 2)` is `'he'` and `left('hello', -3)` is `'he'`; `right('hello', -3)` is `'lo'`.
 - `lpad('hi', 5, 'xy')` is `'xyxhi'` and `lpad('hello', 3)` is `'hel'`. A `fill` of zero characters
   cannot pad, so `lpad('hi', 5, '')` is `'hi'`; PostgreSQL pads with spaces there.
+- `replace` does not overlap: `replace('aaa', 'aa', 'b')` is `'ba'`. `split_part('a,b,c', ',', -1)` is
+  `'c'` and `split_part('abc', '', 1)` is `'abc'`; position 0 is an error.
 
 ## LIKE and ILIKE
 
