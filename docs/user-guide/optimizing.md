@@ -1,8 +1,7 @@
 # How Plasma optimizes queries
 
 :::{note}
-Status: the optimizer exists, but you cannot run a query with it yet. The Parquet reader does not skip
-row groups yet either.
+Status: the optimizer exists, but you cannot run a query with it yet.
 :::
 
 Plasma rewrites a query before it runs. The result stays the same, but fewer rows and columns are read. You do
@@ -34,6 +33,21 @@ every row of one table with every row of the other, which is slow for large tabl
 
 A query on a table with 100 columns that uses three of them reads three. This also works through joins, `GROUP
 BY` and subqueries, so a `SELECT *` in a subquery costs nothing extra. `count(*)` on a table reads no columns.
+
+## Data in Parquet files is skipped
+
+A Parquet file is split into row groups, and usually stores the smallest and largest value of each column in them.
+With `WHERE day = DATE '2024-03-01'`, Plasma does not read the row groups in which no row can have that day.
+Page indexes and Bloom filters are used too, if the file has them.
+
+This works for conditions that compare a column with a fixed value: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` and
+`IS NULL`, also combined with `AND`, `OR` and `NOT`. To skip more:
+
+- Sort the file by the column you filter on most. In a file without any order, each row group has values from the
+  whole range, so nothing can be skipped.
+- Compare the column itself. `day >= DATE '2024-01-01'` skips data, `EXTRACT(year FROM day) >= 2024` does not. `LIKE`
+  does not either.
+- Put conditions that can fail, such as `10 / n > 1`, last. Only the conditions before them are used.
 
 ## Constants are computed once
 

@@ -109,11 +109,13 @@ scope stops the run the same way.
 ### Running pipelines
 
 `execute(plan, tables, settings)` runs a `PhysicalPlan` over `Tables` and returns the
-result batches. A table is either in-memory batches (`Tables.add`) or a file (`Tables.add_file`,
-read with the Parquet or CSV reader; `file_table` builds its catalog entry from the file's
-schema). It runs the pipelines in list order. For each one it cuts the source into units of
-at most `settings.morsel_rows` rows, and the scheduler hands one unit to a worker at a time. The
-worker pushes the unit through the pipeline's operators:
+result batches. A table is either in-memory batches (`Tables.add`) or a file (`Tables.add_file`).
+`file_table` builds the catalog entry of a file from its schema. A CSV file is read into batches when it
+is added. A Parquet file is [read per scan](#scans-of-parquet-files).
+
+`execute` runs the pipelines in list order. For each one it cuts the source into units of at most
+`settings.morsel_rows` rows, and the scheduler hands one unit to a worker at a time. The worker pushes
+the unit through the pipeline's operators:
 
 - **Scan** reads the planned columns of a registered table and casts each one to the type the plan
   gives it, so text is `Utf8View` from here on. A scan unit is a range of rows of one table batch.
@@ -191,11 +193,21 @@ of a unit are therefore never in memory together, also with several nested loops
 What the pairs become can still be large: a result, a full sort, a hash table and the inputs of a union
 are held in memory. A sort with `first` keeps at most about twice that many rows per unit.
 
+### Scans of Parquet files
+
+`Tables.add_file` keeps the bytes and the footer of a Parquet file in memory and decodes no data. Each scan in a
+query decodes its own columns with [`read_row_groups`](../formats/parquet.md#on-all-cores), and hands the reader its
+filter as a condition. All batches of the scan are in memory before its pipeline starts. A query that scans a
+file twice decodes it twice. A scan without columns, as in `count(*)`, takes the number of rows from the footer.
+
+`execute_with_counts` also returns a `ScanCounts` for each scan of a Parquet file: the position of its pipeline in
+the plan, and how many row groups and pages were read and skipped.
+
 ### Filters as Parquet conditions
 
 `condition_for` turns the filter of a scan into a [condition](../formats/parquet.md#skipping-data) for the Parquet
-reader. Every row for which the filter is true meets the condition; others may meet it too. No scan uses it yet
-([#60](https://github.com/frivol-io/plasma/issues/60)).
+reader. Every row for which the filter is true meets the condition; others may meet it too.
+Filters above the scan still run, so the result does not depend on what is skipped.
 
 It translates comparisons of a column with a literal, `BETWEEN`, `IN`, `IS NULL`, `IS DISTINCT FROM`, boolean
 columns, and `AND`, `OR` and `NOT` of those. A part it cannot translate is left out of an `AND`, but makes a
@@ -205,6 +217,7 @@ whole `OR` impossible to translate.
   or a larger scale, `real` to `double precision`, times to a finer unit. Other casts can round, so `CAST(big AS
   double precision) = 0.5` is not translated.
 - A column is only used if the file stores it in the type the table gives it.
+- A column that shares its name with another column of the file is not used.
 
 ### Expressions
 

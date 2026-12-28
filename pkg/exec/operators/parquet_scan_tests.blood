@@ -1,0 +1,248 @@
+namespace plasma.exec.operators
+
+priv fn result_text(batches: [plasma.columnar.RecordBatch]) -> str {
+    let rows: Vec<str> = []
+    for b in batches {
+        for r in 0..b.rows() { rows.push(std.text.join([cell_text(b.column(c), r) for c in 0..b.column_count()], ",")) }
+    }
+    std.text.join(rows, ";")
+}
+
+// Registers the bytes of a file under a path that is gone afterwards.
+priv fn on_disk(file: Vec<u8>, name: str) -> Tables needs { std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("plasma-scan")?
+    defer tmp.close_quiet()
+    let path = tmp.join("t.parquet")?
+    std.sys.Fs.write(path, file)?
+    let tables = Tables.new()
+    tables.add_file(name, path)?
+    tables
+}
+
+// The rows of a query, and what its scans did together.
+priv fn ran<C: plasma.plan.Catalog>(query: str, catalog: C, tables: Tables, skipping: bool, workers: u64) -> (str, plasma.formats.parquet.ReadCounts) needs { std.tasks.Tasks, std.sys.Env } {
+    let total = plasma.formats.parquet.ReadCounts {}
+    try {
+        let done = execute_with_counts(planned(query, catalog, skipping)?, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 3 })?
+        for s in done.scans { add_counts(mut total, s.counts) }
+        (result_text(done.batches), total)
+    } catch { Error { message } => ("error: $message", total) }
+}
+
+// The rows were worked out by hand from the values in `kinds`.
+test "a query skips row groups and gives the same rows" {
+    let cases: Vec<(str, str, u64)> = [
+        ("SELECT id FROM t WHERE id = 5", "5", 4),
+        ("SELECT id FROM t WHERE id > 100", "", 5),
+        ("SELECT id FROM t WHERE id <= 2 OR id = 9", "1;2;9", 3),
+        ("SELECT id FROM t WHERE small BETWEEN 1 AND 10", "4;5", 2),
+        ("SELECT id FROM t WHERE money = 1", "3", 3),
+        ("SELECT id FROM t WHERE money > 1.499 AND money < 2", "5", 3),
+        ("SELECT id FROM t WHERE r = 16777217", "", 4),
+        ("SELECT id FROM t WHERE r > CAST(0.1 AS double precision) AND r < 1", "3;4", 3),
+        ("SELECT id FROM t WHERE r = 0", "8", 4),
+        ("SELECT id FROM t WHERE f = CAST('NaN' AS double precision)", "7", 4),
+        ("SELECT id FROM t WHERE f > 1", "5;6;7", 3),
+        ("SELECT id FROM t WHERE name >= 'ab' AND name < 'b'", "4;5", 3),
+        ("SELECT id FROM t WHERE day = DATE '2024-02-29'", "4", 3),
+        ("SELECT id FROM t WHERE at >= TIMESTAMP '2024-02-29 12:00:00' AND at < TIMESTAMP '2025-01-01 00:00:00'", "4;5;6", 2),
+        ("SELECT id FROM t WHERE ok AND id < 7", "3;4;6", 3),
+        ("SELECT id FROM t WHERE small IS NULL", "9;10", 4),
+        ("SELECT id FROM t WHERE small IS NOT NULL AND id > 6", "7;8", 4),
+        ("SELECT id FROM t WHERE small IS DISTINCT FROM 5 AND id > 8", "9;10", 4),
+        ("SELECT count(*) FROM t WHERE id > 6", "4", 3),
+        ("SELECT count(*) FROM t", "10", 0),
+        ("SELECT id FROM t WHERE id > 6 ORDER BY id DESC LIMIT 2", "10;9", 3),
+        ("SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id + 1 WHERE a.id > 8 AND b.id < 9", "9,8", 5),
+        ("SELECT id FROM t WHERE id < 2 UNION ALL SELECT small FROM t WHERE id > 8 UNION ALL SELECT id FROM t WHERE id = 5", "1;null;null;5", 12),
+        ("SELECT a.id, b.id FROM t a JOIN t b ON a.id < b.id WHERE a.id > 8", "9,10", 4),
+        ("SELECT id FROM t WHERE 10 / id > 4 AND id < 100", "1;2", 0),
+    ]
+    let on = kinds()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let files = on_disk(on.file, "t")?
+        for (query, want, skipped) in cases {
+            for workers in [1u64, 4] {
+                let (rows, counts) = ran(query, on.catalog, files, true, workers)
+                expect(query, rows, want)
+                std.test.assert_eq("$query skipped ${counts.row_groups_skipped_by_statistics}", counts.row_groups_skipped_by_statistics, skipped)
+                let (all, whole) = ran(query, on.catalog, files, false, workers)
+                expect("without skipping, $query", all, want)
+                std.test.assert_eq("$query skipped nothing", whole.row_groups_skipped_by_statistics, 0)
+                let (memory, _) = ran(query, on.catalog, on.tables, true, workers)
+                expect("in memory, $query", memory, want)
+            }
+        }
+    }
+}
+
+test "a scan reads the pages of its own columns only" {
+    let on = kinds()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let files = on_disk(on.file, "t")?
+        let cases: Vec<(str, u64, u64)> = [("SELECT id FROM t", 5, 5), ("SELECT name, id FROM t WHERE id > 6", 4, 2), ("SELECT count(*) FROM t", 0, 0), ("SELECT * FROM t", 45, 5)]
+        for (query, pages, groups) in cases {
+            let (_, counts) = ran(query, on.catalog, files, true, 4)
+            std.test.assert_eq("$query read ${counts.pages_read} pages", counts.pages_read, pages)
+            std.test.assert_eq("$query read ${counts.row_groups_read} row groups", counts.row_groups_read, groups)
+        }
+    }
+}
+
+test "each scan of a file has its own counts" {
+    let on = kinds()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let files = on_disk(on.file, "t")?
+        let plan = planned("SELECT a.id FROM t a JOIN t b ON a.id = b.id WHERE b.id = 3", on.catalog, true)?
+        let done = execute_with_counts(plan, files, plasma.exec.scheduler.Settings { workers: 2 })?
+        expect("join", result_text(done.batches), "3")
+        assert done.scans.len() == 2
+        for s in done.scans {
+            let .Scan { filter, .. } = plan.pipelines[s.pipeline].source else { return std.test.fail_msg("pipeline ${s.pipeline} is not a scan") }
+            assert s.counts.row_groups_read == (if filter.is_some() { 1 } else { 5 })
+        }
+        let memory = execute_with_counts(plan, on.tables, plasma.exec.scheduler.Settings { workers: 2 })?
+        assert memory.scans.is_empty()
+    }
+}
+
+// The file comes from pyarrow. `id` is the row number from 0, the row groups have 250, 250 and 100 rows, and
+// pages have 50.
+test "a file with Bloom filters, a page index and a nested column" {
+    let path = "pkg/formats/parquet/testdata/page_index.parquet"
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let files = Tables.new()
+        files.add_file("t", path)?
+        let columns: Vec<plasma.plan.TableColumn> = []
+        if files.files[0] is .Some(f) {
+            for c in f.columns { columns.push(plasma.plan.TableColumn { name: c.name.clone(), data_type: if c.data_type is .Some(t) { t.clone() } else { .Text }, nullable: true }) }
+        }
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(plasma.plan.Table { name: ["t"], source: "t", columns: move columns })?
+        for workers in [1u64, 4] {
+            let (rows, counts) = ran("SELECT id FROM t WHERE id >= 298 AND id < 301", catalog, files, true, workers)
+            expect("page index", rows, "298;299;300")
+            assert counts.row_groups_skipped_by_statistics == 2 && counts.row_groups_read == 1 && counts.pages_skipped > 0
+            let (all, whole) = ran("SELECT id FROM t WHERE id >= 298 AND id < 301", catalog, files, false, workers)
+            expect("whole file", all, rows)
+            assert whole.row_groups_read == 3 && whole.pages_skipped == 0
+            assert ran("SELECT count(*) FROM t", catalog, files, true, workers).0 == "600"
+        }
+    }
+}
+
+test "columns that share a name each keep their own values" {
+    let batch = a_and_b([row([.None, .Some(20)]), row([.Some(2), .Some(10)])])?
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: 1 })?
+    w.write(batch)?
+    let file = w.finish()?
+    for i in 1..file.len() {
+        if file[i - 1] == 'c' && file[i] == '1' { file[i] = '0' }
+    }
+    let fields = [plasma.plan.Field { name: plasma.plan.ColumnName.new("x$i"), data_type: .BigInt, nullable: true } for i in 0..2]
+    let whole = plasma.plan.Plan.scan("t", fields.clone(), [0, 1])?
+    let filter = plasma.plan.BoundExpr.is_null(whole.schema().column(1)?, true)?
+    let second = plasma.plan.Plan.from_parts(.Scan { source: "t", table: move fields, columns: [1, 0, 1], filter: .Some(move filter) }, [])?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let files = on_disk(file, "t")?
+        expect("both", run_plan(whole, files, 2, 100), "null,20;2,10")
+        expect("filtered", run_plan(second, files, 2, 100), "20,null,20;10,2,10")
+    }
+}
+
+test "damage in a file that a query needs names the file" {
+    let on = kinds()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let damaged = on_disk(on.file, "t")?
+        if std.mem.take(mut damaged.files[0]) is .Some(f) {
+            let start = f.metadata.row_groups[0].chunks[0].data_page_offset.to_u64()
+            for i in 0..8 { f.file[start + i] = 255 }
+            damaged.files[0] = .Some(move f)
+        }
+        for workers in [1u64, 4] {
+            let (text, _) = ran("SELECT id FROM t", on.catalog, damaged, true, workers)
+            assert text.starts_with("error: ") && text.contains("t.parquet: row group 0, column `id`")
+            assert ran("SELECT small FROM t WHERE small = 1", on.catalog, damaged, true, workers).0 == "1"
+        }
+        if std.mem.take(mut damaged.files[0]) is .Some(f) {
+            f.metadata.rows = std.u64.MAX
+            damaged.files[0] = .Some(move f)
+        }
+        assert ran("SELECT count(*) FROM t", on.catalog, damaged, true, 1).0.contains("the footer claims 18446744073709551615 rows")
+        assert run_plan(driver_scan("t")?, damaged, 1, 100).contains("t.parquet has 9 columns but the table has 3")
+    }
+}
+
+priv const LITERALS: [str; 34] = [
+    "0", "1", "-5", "10", "2147483647", "9223372036854775807", "NULL", "1.5", "1.005", "-1.50", "0.1", "99999999.99",
+    "CAST(0.1 AS real)", "CAST(0.1 AS double precision)", "CAST('NaN' AS double precision)", "CAST('NaN' AS real)", "CAST('-0.0' AS double precision)",
+    "CAST('-0.0' AS real)", "CAST('Infinity' AS double precision)", "CAST(16777217 AS double precision)", "CAST(16777216 AS real)",
+    "''", "'a'", "'ab'", "'abc'", "'é'", "'Zoe'", "DATE '2024-02-29'", "DATE '1969-12-31'", "DATE '9999-12-31'",
+    "TIMESTAMP '2024-02-29 00:00:00'", "TIMESTAMP '1969-12-31 23:59:59.5'", "TIMESTAMP '2024-02-29 12:00:00.000001'", "true",
+]
+
+priv fn random_literal(mut d: Dice, kind: u64) -> str {
+    let (from, to): (u64, u64) = match kind {
+        0 | 1 | 2 | 3 | 4 => (0, 21),
+        5 => (21, 27),
+        6 | 7 => (27, 33),
+        _ => (33, 34),
+    }
+    if roll(mut d, 12) == 0 { "NULL" } else { LITERALS[from + roll(mut d, to - from)].clone() }
+}
+
+priv fn random_test(mut d: Dice) -> str {
+    let names: [str; 9] = ["id", "small", "money", "r", "f", "name", "day", "at", "ok"]
+    let kind = roll(mut d, 9)
+    let column = names[kind].clone()
+    if kind < 5 && roll(mut d, 6) == 0 {
+        let targets: [str; 5] = ["double precision", "numeric(20,4)", "numeric(12,1)", "real", "bigint"]
+        column = "CAST($column AS ${targets[roll(mut d, 5)]})"
+    }
+    let a = random_literal(mut d, kind)
+    let b = random_literal(mut d, kind)
+    let negated = if roll(mut d, 2) == 0 { "NOT " } else { "" }
+    let signs: [str; 8] = ["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"]
+    match roll(mut d, 9) {
+        0 => "$column ${negated}BETWEEN $a AND $b",
+        1 | 2 => "$column ${negated}IN ($a, $b, ${random_literal(mut d, kind)})",
+        3 => "$column IS ${negated}NULL",
+        4 => "$a ${signs[roll(mut d, 8)]} $column",
+        5 => if kind < 5 { "$column ${signs[roll(mut d, 8)]} ${names[roll(mut d, 5)]}" } else { "$column = $column" },
+        _ => "$column ${signs[roll(mut d, 8)]} $a",
+    }
+}
+
+priv fn random_filter(mut d: Dice, depth: u64) -> str {
+    if depth == 0 { return random_test(mut d) }
+    match roll(mut d, 6) {
+        0 | 1 => "(${random_filter(mut d, depth - 1)} AND ${random_filter(mut d, depth - 1)})",
+        2 | 3 => "(${random_filter(mut d, depth - 1)} OR ${random_filter(mut d, depth - 1)})",
+        4 => "NOT (${random_filter(mut d, depth - 1)})",
+        _ => random_test(mut d),
+    }
+}
+
+test "random filters give the same rows with and without skipping" {
+    let on = kinds()?
+    let d = Dice { state: 60 }
+    let (answered, skipping, rowful) = (0u64, 0u64, 0u64)
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let files = on_disk(on.file, "t")?
+        for round in 0..1200 {
+            let query = "SELECT id FROM t WHERE ${random_filter(mut d, round % 4)}"
+            let (rows, counts) = ran(query, on.catalog, files, true, 1 + round % 4)
+            let (all, _) = ran(query, on.catalog, on.tables, false, 1)
+            // Skipping can hide an error, in a row where the parts handed to the scan are null.
+            if !all.starts_with("error") {
+                expect(query, rows, all)
+                answered += 1
+            }
+            if counts.row_groups_skipped_by_statistics > 0 {
+                skipping += 1
+                if rows != "" { rowful += 1 }
+            }
+        }
+    }
+    std.test.assert_eq("$answered answered, $skipping skipped, $rowful of them with rows", answered > 600 && skipping > 300 && rowful > 150, true)
+}
