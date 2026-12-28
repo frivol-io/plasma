@@ -5,7 +5,15 @@ priv struct SqlRequest {
     query: str,
     files: Vec<FileSource>,
     tables: Vec<str>,
+    results: Vec<ResultSource> = [],
     memory_limit: u64 = 0,
+}
+
+/// A table that is the result of an earlier query, by the handle `plasma_sql_open` returned.
+@derive(std.Json)
+pub struct ResultSource {
+    pub name: str,
+    pub handle: u64,
 }
 
 /// A table read from a Parquet file (`.parquet`) or a CSV file (anything else).
@@ -42,6 +50,11 @@ pub fn sql(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_ar
 }
 
 priv fn answer_request(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.columnar.RecordBatch needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
+    let out = answer_batches(request, schemas, arrays, true)?
+    out.pop() catch { std.NotFound { .. } => fail QueryError { message: "the query returned no batch" } }
+}
+
+priv fn answer_batches(request: [u8], schemas: [u64], arrays: [u64], whole: bool) -> Vec<plasma.columnar.RecordBatch> needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
     let r = parse_request(request)?
     if r.tables.len() != schemas.len() || r.tables.len() != arrays.len() {
         fail QueryError { message: "the request names ${r.tables.len()} input batches but passes ${schemas.len()} schemas and ${arrays.len()} arrays; pass one schema and one array for each name in `tables`" }
@@ -53,7 +66,15 @@ priv fn answer_request(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.c
         }
         batches.push(import_batch(schemas[i], arrays[i])?)
     }
-    run_sql(r.query, r.files, r.tables, move batches, plasma.exec.scheduler.Settings { memory_limit: r.memory_limit })?
+    let names = r.tables.clone()
+    for source in r.results {
+        let copies = result_batches(source.handle) catch { QueryError { message } => fail QueryError { message: "table `${source.name}`: $message" } }
+        for b in move copies {
+            names.push(source.name.clone())
+            batches.push(move b)
+        }
+    }
+    run_query(r.query, r.files, names, move batches, plasma.exec.scheduler.Settings { memory_limit: r.memory_limit }, whole)?
 }
 
 priv fn parse_request(request: [u8]) -> SqlRequest fails { QueryError } {
@@ -65,6 +86,17 @@ priv fn parse_request(request: [u8]) -> SqlRequest fails { QueryError } {
 /// Runs one SQL query on all cores and returns its rows as one record batch. `names[i]` is the table of
 /// `batches[i]`, and a table may have several batches with the same columns.
 pub fn run_sql(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let out = run_query(query, files, names, move batches, settings, true)?
+    out.pop() catch { std.NotFound { .. } => fail QueryError { message: "the query returned no batch" } }
+}
+
+/// Like `run_sql`, but returns the rows in the batches the query made, without copying them into one. A query
+/// without rows returns one batch without rows.
+pub fn run_sql_batches(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    run_query(query, files, names, move batches, settings, false)?
+}
+
+priv fn run_query(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, whole: bool) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
     if names.len() != batches.len() {
         fail QueryError { message: "${names.len()} table names for ${batches.len()} batches; name the table of every batch" }
     }
@@ -110,7 +142,12 @@ pub fn run_sql(query: str, files: [FileSource], names: [str], move batches: Vec<
     let plasma.optimizer.Optimized { plan: better, .. } = move optimized
     try {
         let physical = plasma.exec.operators.plan_pipelines(move better)?
-        plasma.exec.operators.execute_into_batch(physical, tables, settings)?
+        if whole {
+            let one: Vec<plasma.columnar.RecordBatch> = [plasma.exec.operators.execute_into_batch(physical, tables, settings)?]
+            one
+        } else {
+            plasma.exec.operators.execute_into_batches(physical, tables, settings)?
+        }
     } catch {
         plasma.exec.operators.Error { message } => fail QueryError { message },
     }

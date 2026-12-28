@@ -1,0 +1,134 @@
+namespace plasma.capi
+
+// The rows of a query that a caller reads one batch at a time. `left` holds the batches not handed out yet, the
+// next one last.
+priv struct ResultStream {
+    schema: plasma.columnar.Schema,
+    left: Vec<plasma.columnar.RecordBatch>,
+    rows: u64,
+    read: bool,
+}
+
+/// Runs one SQL query on all cores like `plasma_sql`, and writes into `handle` a result that hands out its rows one
+/// record batch at a time with `plasma_result_next`. Close it with `plasma_result_close`. Besides the fields of
+/// `plasma_sql`, `request` may have `"results": [{"name": "...", "handle": ...}]`: tables that are results of
+/// earlier queries that have not been read. Returns 0, or the length of the message written into `error`.
+@export("plasma_sql_open")
+pub fn sql_open(request: [u8], schemas: [u64], arrays: [u64], mut handle: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let result = try {
+            handle = open_stream(answer_batches(request, schemas, arrays, false)?)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Writes the schema of the result `handle` into `out_schema`. Returns 0, or the length of the message written
+/// into `error`.
+@export("plasma_result_schema")
+pub fn result_schema(handle: u64, out_schema: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap } {
+        let cb = Callbacks { release_schema, release_array }
+        let result = try {
+            export_batch_schema(stream_schema(handle)?, out_schema, cb)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Writes the number of rows of the result `handle` into `rows`. Returns 0, or the length of the message written
+/// into `error`.
+@export("plasma_result_rows")
+pub fn result_rows(handle: u64, mut rows: u64, mut error: [u8]) -> u64 {
+    rows = stream_rows(handle) catch { QueryError { message } => return write_error(message, mut error) }
+    0
+}
+
+/// Moves the next record batch of the result `handle` into `out_array` and sets `more`; after the last batch it
+/// sets `more` to false and writes nothing. The result keeps no copy of a batch it has handed out. Returns 0, or
+/// the length of the message written into `error`.
+@export("plasma_result_next")
+pub fn result_next(handle: u64, out_array: u64, release_schema: u64, release_array: u64, mut more: bool, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap } {
+        let cb = Callbacks { release_schema, release_array }
+        let result = try {
+            let batch = next_batch(handle)?
+            more = batch is .Some(_)
+            if move batch is .Some(b) {
+                export_batch(b, out_array, cb)?
+            }
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Frees the result `handle` and the batches it has not handed out. Closing a handle twice does nothing.
+@export("plasma_result_close")
+pub fn result_close(handle: u64) {
+    let _ = std.hot.try_box_drop<ResultStream>(handle)
+}
+
+priv fn stream_schema(handle: u64) -> plasma.columnar.Schema fails { QueryError } {
+    std.hot.try_with_box<ResultStream, plasma.columnar.Schema>(handle) { s => s.schema.clone() } ?? fail unknown_handle(handle)
+}
+
+priv fn stream_rows(handle: u64) -> u64 fails { QueryError } {
+    std.hot.try_with_box<ResultStream, u64>(handle) { s => s.rows } ?? fail unknown_handle(handle)
+}
+
+// The next batch of the result `handle`, moved out of it, or `None` after the last one.
+priv fn next_batch(handle: u64) -> Option<plasma.columnar.RecordBatch> fails { QueryError } {
+    let next = std.hot.try_with_box_mut<ResultStream, Option<plasma.columnar.RecordBatch>>(handle) { mut s =>
+        s.read = true
+        if s.left.is_empty() { .None } else { .Some(s.left.pop() catch { std.NotFound { .. } => return .None }) }
+    }
+    next ?? fail unknown_handle(handle)
+}
+
+priv fn open_stream(move batches: Vec<plasma.columnar.RecordBatch>) -> u64 fails { QueryError } {
+    if batches.is_empty() { fail QueryError { message: "the query returned no batch" } }
+    let schema = batches[0].schema().to_owned()
+    let rows = batches.fold(0u64) { n, b => n + b.rows() }
+    batches.reverse()
+    let stream = ResultStream { schema, left: move batches, rows, read: false }
+    std.hot.try_box_new_shared(move stream) catch {
+        _ => fail QueryError { message: "cannot keep the result of the query; too many results are open, close some" },
+    }
+}
+
+// Copies of the batches of the result `handle` that it has not handed out, in order.
+priv fn result_batches(handle: u64) -> Vec<plasma.columnar.RecordBatch> fails { QueryError } {
+    let copied = std.hot.try_with_box<ResultStream, Result<Vec<plasma.columnar.RecordBatch>, str>>(handle) { s =>
+        if s.read { return .Err("the result has been read already, so its rows are gone; keep them, for example as a pyarrow Table, and pass that") }
+        let out = Vec.with_capacity<plasma.columnar.RecordBatch>(s.left.len())
+        for i in 0..s.left.len() {
+            let b = s.left[s.left.len() - 1 - i]
+            let columns = [b.column(c).to_owned() for c in 0..b.column_count()]
+            let copy = plasma.columnar.RecordBatch.with_rows(b.schema().to_owned(), move columns, b.rows()) catch {
+                plasma.columnar.InvalidBatch { message } => return .Err(message),
+            }
+            out.push(copy)
+        }
+        .Ok(out)
+    }
+    match copied ?? fail unknown_handle(handle) {
+        .Ok(batches) => batches,
+        .Err(message) => fail QueryError { message },
+    }
+}
+
+priv fn unknown_handle(handle: u64) -> QueryError {
+    QueryError { message: "$handle is not an open result; it was closed, or it did not come from plasma_sql_open" }
+}
