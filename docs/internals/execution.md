@@ -102,6 +102,11 @@ explicit worker counts included, and an invalid value makes `run` fail with `Set
 Each worker takes the next morsel from a shared atomic cursor, so fast workers simply take more
 morsels and no worker idles while work is left.
 
+`fit_morsel_rows(morsel_rows, rows, workers)` shrinks the morsels of a small input to about four per
+worker, but not below `MIN_MORSEL_ROWS` (8,192) or above `morsel_rows`. Otherwise a 150,000-row table
+would be three morsels and keep three cores busy. With one worker the size stays `morsel_rows`. Scans
+cut their tables with this size.
+
 A job implements `MorselWork<S>`. `start` builds one state per worker, and `step` processes one
 morsel into that state. `run` returns the states, and the caller merges them: partial sums, hash
 tables or result batches. Workers share the job read-only and never lock. Each `Morsel` carries its
