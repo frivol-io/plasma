@@ -73,6 +73,20 @@ SELECT x FROM t GROUP BY x + 1;            -- error: x has more than one value i
 Plasma tables have no primary keys, so grouping by a key does not make the other columns of that table
 available, as it does in PostgreSQL. Add them to `GROUP BY`.
 
+### Grouping sets: ROLLUP, CUBE, GROUPING SETS
+
+`GROUP BY ROLLUP(a, b)`, `CUBE(a, b)` and `GROUPING SETS ((a), (b), ())` aggregate over several sets of
+grouping expressions at once, as if the query were the `UNION ALL` of one query per set. A column that the
+current set does not group by is NULL in its rows. `ROLLUP(a, b)` is `GROUPING SETS ((a, b), (a), ())`,
+`CUBE(a, b)` is every subset of `{a, b}`, and a parenthesized list such as `(a, b)` groups as one element.
+
+```sql
+SELECT n % 3, sum(q) FROM items GROUP BY ROLLUP(n % 3) ORDER BY 1;
+```
+
+`GROUPING(a, b)` returns the bitmask of the arguments that the current set does not have; the leftmost
+argument is the highest bit. It is only allowed with `ROLLUP`, `CUBE` or `GROUPING SETS`.
+
 ## ORDER BY
 
 An item is a position, a label or an expression. A label must stand alone and wins over a column of the same
@@ -154,8 +168,7 @@ SELECT a FROM pair ORDER BY a LIMIT 10
 
 ## Not supported yet
 
-These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); window functions; `GROUPING SETS`, `ROLLUP`
-and `CUBE`; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
+These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); window functions; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words; and some functions with their own syntax,
 such as `TRIM(BOTH 'x' FROM s)` and `POSITION('x' IN s)`.
