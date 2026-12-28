@@ -1,0 +1,140 @@
+namespace plasma.formats.delta
+
+priv fn time_of(ms: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: ms * 1_000_000 }
+}
+
+priv fn version_text(v: Result<Snapshot, Error>) -> str {
+    match v {
+        .Ok(s) => "${s.version}: ${s.schema.fields.len()} ${std.text.join([f.path.clone() for f in s.files], " ")}",
+        .Err(e) => "${e.kind}: ${e.message}",
+    }
+}
+
+priv fn picked(log: Listing, time: i64) -> str needs { objstore.ObjectStore } {
+    match try version_at("t", log, time) {
+        .Ok(v) => "$v",
+        .Err(e) => "${e.kind}: ${e.message}",
+    }
+}
+
+priv fn listing(times: [(u64, i64)]) -> Listing {
+    let commit_times = Map.new<u64, i64>()
+    let names: Vec<str> = []
+    for (v, t) in times {
+        commit_times.insert(v, t)
+        names.push(commit_name(v))
+    }
+    Listing { names, commit_times, hint: .None }
+}
+
+test "older versions have the files, schema and protocol of their time" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            store("t/_delta_log/${commit_name(0)}", "$PROTOCOL${metadata_line("")}${add_line("a")}")?
+            store("t/_delta_log/${commit_name(1)}", "${remove_line("a")}${add_line("b")}")?
+            let wider = metadata_line("").replace("\\\"fields\\\":[", "\\\"fields\\\":[{\\\"name\\\":\\\"new\\\",\\\"type\\\":\\\"long\\\",\\\"nullable\\\":true},")
+            store("t/_delta_log/${commit_name(2)}", "$wider${add_line("c")}")?
+            store("t/_delta_log/${commit_name(3)}", "{\"protocol\":{\"minReaderVersion\":9,\"minWriterVersion\":9}}\n")?
+            assert version_text(try Snapshot.open_version("t", 0)) == "0: 2 a"
+            assert version_text(try Snapshot.open_version("t/", 1)) == "1: 2 b"
+            assert version_text(try Snapshot.open_version("t", 2)) == "2: 3 b c"
+            assert version_text(try Snapshot.open_version("t", 3)).contains("needs a reader of version 9")
+            assert version_text(try Snapshot.open_version("t", 4)) == "ErrorKind.InvalidRequest: `t` has no version 4; the newest one is 3"
+            assert version_text(try Snapshot.open_at("t", time_of(0))).contains("`t` has no version from 1970-01-01T00:00:00Z or before; the oldest commit that can be used is version 0 of 2")
+            assert version_text(try Snapshot.open_at("t", time_of(9_000_000_000_000))).contains("needs a reader of version 9")
+            assert picked(listing([(0, 10), (1, 20), (2, 20), (3, 50)]), 20) == "1"
+        }
+    }
+}
+
+test "the time of a commit is when its file was written" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            store("t/_delta_log/${commit_name(0)}", "$PROTOCOL${metadata_line("")}")?
+            for v in 1..5u64 { store("t/_delta_log/${commit_name(v)}", add_line("a$v"))? }
+            let log = listing([(0, 100), (1, 200), (2, 150), (3, 300), (4, 400)])
+            // Version 2 looks older than version 1, so it counts as one millisecond later.
+            let cases: Vec<(i64, str)> = [(100, "0"), (199, "0"), (200, "1"), (201, "2"), (299, "2"), (300, "3"), (400, "4"), (std.i64.MAX, "4")]
+            for (time, want) in cases { std.test.assert_eq("$time", picked(log, time), want) }
+            assert picked(log, 99).contains("InvalidRequest: `t` has no version from 1970-01-01T00:00:00.099Z or before; the oldest commit that can be used is version 0 of 1970-01-01T00:00:00.1Z")
+            log.commit_times.remove(3)
+            assert picked(log, 300).contains("Storage: the store does not say when `${commit_name(3)}`")
+        }
+    }
+}
+
+test "cleaned up versions are not found by time" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            store("t/_delta_log/${padded(2)}.checkpoint.parquet", fixture("classic")?)?
+            for v in 3..6u64 { store("t/_delta_log/${commit_name(v)}", add_line("a$v"))? }
+            // Version 1 is left over: version 0 and with it version 1 are gone.
+            let log = listing([(1, 100), (3, 300), (4, 400), (5, 500)])
+            log.names.push("${padded(2)}.checkpoint.parquet")
+            assert picked(log, 100).contains("the oldest commit that can be used is version 3 of 1970-01-01T00:00:00.3Z")
+            assert picked(log, 450) == "4"
+            let without: Vec<str> = []
+            for n in log.names { if n != commit_name(4) { without.push(n.clone()) } }
+            log.names = without
+            log.names.push("${padded(5)}.checkpoint.parquet")
+            store("t/_delta_log/${padded(5)}.checkpoint.parquet", fixture("classic")?)?
+            assert picked(log, 350).contains("Damaged: ")
+        }
+    }
+}
+
+test "commits with their own time" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let feature = "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":7,\"writerFeatures\":[\"inCommitTimestamp\"]}}\n"
+            let on = "\"delta.enableInCommitTimestamps\":\"true\""
+            let since = "$on,\"delta.inCommitTimestampEnablementVersion\":\"2\",\"delta.inCommitTimestampEnablementTimestamp\":\"1000\""
+            store("t/_delta_log/${commit_name(0)}", "$PROTOCOL${metadata_line("")}")?
+            store("t/_delta_log/${commit_name(1)}", add_line("a"))?
+            store("t/_delta_log/${commit_name(2)}", "{\"commitInfo\":{\"inCommitTimestamp\":1000}}\n$feature${metadata_line(since)}")?
+            for v in 3..9u64 { store("t/_delta_log/${commit_name(v)}", "{\"commitInfo\":{\"inCommitTimestamp\":${v * 1000}}}\n${add_line("a$v")}")? }
+            // The files were copied later, so their own times say nothing about versions 2 to 8.
+            let log = listing([(0, 100), (1, 200), (2, 9000), (3, 9000), (4, 9000), (5, 9000), (6, 9000), (7, 9000), (8, 9000)])
+            let cases: Vec<(i64, str)> = [(100, "0"), (999, "1"), (1000, "2"), (2999, "2"), (3000, "3"), (5500, "5"), (7999, "7"), (8000, "8"), (99999, "8")]
+            for (time, want) in cases { std.test.assert_eq("$time", picked(log, time), want) }
+            store("t/_delta_log/${commit_name(8)}", add_line("a8"))?
+            assert picked(log, 99999).contains("Damaged: t/_delta_log/${commit_name(8)} has no `inCommitTimestamp`")
+            store("u/_delta_log/${commit_name(0)}", "{\"commitInfo\":{\"inCommitTimestamp\":5}}\n$feature${metadata_line(on)}")?
+            assert version_text(try Snapshot.open_at("u", time_of(5))) == "0: 2 "
+            assert version_text(try Snapshot.open_at("u", time_of(4))).contains("is version 0 of 1970-01-01T00:00:00.005Z")
+        }
+    }
+}
+
+test "when commits have their own time" {
+    let p = Protocol { reader_version: 1, writer_version: 7, reader_features: [], writer_features: ["inCommitTimestamp"] }
+    let on: Vec<(str, Option<str>)> = [("delta.enableInCommitTimestamps", .Some("true"))]
+    assert commit_clock(p, on)? is .Some(c) && c.version == 0 && c.time == std.i64.MIN
+    assert commit_clock(p, [])? is .None && commit_clock(p, [("delta.enableInCommitTimestamps", .Some("false"))])? is .None
+    let old = p.clone()
+    old.writer_features = []
+    assert commit_clock(old, on)? is .None
+    for version in ["-1", "x", "99999999999999999999"] {
+        let wrong = on.clone()
+        wrong.push(("delta.inCommitTimestampEnablementVersion", .Some(version.clone())))
+        wrong.push(("delta.inCommitTimestampEnablementTimestamp", .Some("5")))
+        assert (try commit_clock(p, wrong)).err() is .Some(e) && e.message.contains("must both be whole numbers")
+    }
+    on.push(("delta.inCommitTimestampEnablementVersion", .Some("5")))
+    assert (try commit_clock(p, on)).err() is .Some(_)
+}
+
+test "times that cannot grow" {
+    assert increasing([]).is_empty()
+    assert increasing([(0, 5), (1, 5), (2, 5), (3, 8)]) == [(0u64, 5i64), (1, 6), (2, 7), (3, 8)]
+    assert time_text(std.i64.MAX).contains("ms since 1970-01-01")
+}

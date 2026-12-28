@@ -82,18 +82,19 @@ def read_expected(folder: pathlib.Path, columns: list[str]) -> list[str]:
     return sorted(rows)
 
 
-def compare(program: pathlib.Path, table: pathlib.Path) -> str | None:
-    """What is wrong with the way Plasma reads this table, if anything."""
-    run = subprocess.run([program, table / "delta"], capture_output=True, text=True, timeout=120)
+def compare(program: pathlib.Path, table: pathlib.Path, name: str) -> str | None:
+    """What is wrong with the way Plasma reads `latest` or a version such as `v1` of this table, if anything."""
+    command = [program, table / "delta"] + ([] if name == "latest" else [name.removeprefix("v")])
+    run = subprocess.run(command, capture_output=True, text=True, timeout=120)
     if run.returncode != 0:
         return f"exit code {run.returncode}: {run.stderr.strip()}"
     lines = [json.loads(line) for line in run.stdout.splitlines()]
     head, rows = lines[0], sorted(json.dumps(line) for line in lines[1:])
-    wanted = json.loads((table / "expected/latest/table_version_metadata.json").read_text())
-    for name, want in [("version", "version"), ("reader", "min_reader_version"), ("writer", "min_writer_version"), ("properties", "properties")]:
-        if head[name] != wanted[want]:
-            return f"{name} is {head[name]}, expected {wanted[want]}"
-    expected = read_expected(table / "expected/latest/table_content", head["columns"])
+    wanted = json.loads((table / "expected" / name / "table_version_metadata.json").read_text())
+    for key, want in [("version", "version"), ("reader", "min_reader_version"), ("writer", "min_writer_version"), ("properties", "properties")]:
+        if head[key] != wanted[want]:
+            return f"{key} is {head[key]}, expected {wanted[want]}"
+    expected = read_expected(table / "expected" / name / "table_content", head["columns"])
     if rows != expected:
         return f"the rows differ\n  Plasma:   {rows[:5]}\n  expected: {expected[:5]}"
     if head["rows"] not in (None, len(expected)):
@@ -114,12 +115,13 @@ def main() -> None:
     if not tables:
         sys.exit(f"{folder} has no tables; remove it and run this script again")
     wrong = 0
-    for table in tables:
-        problem = compare(program, table)
-        print(f"{table.name}: {'ok' if problem is None else 'WRONG: ' + problem}")
+    versions = [(table, version.name) for table in tables for version in sorted((table / "expected").iterdir())]
+    for table, version in versions:
+        problem = compare(program, table, version)
+        print(f"{table.name} {version}: {'ok' if problem is None else 'WRONG: ' + problem}")
         wrong += problem is not None
     if wrong:
-        sys.exit(f"{wrong} of {len(tables)} tables are wrong")
+        sys.exit(f"{wrong} of {len(versions)} table versions are wrong")
 
 
 if __name__ == "__main__":
