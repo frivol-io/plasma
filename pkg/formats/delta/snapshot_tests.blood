@@ -1,0 +1,232 @@
+namespace plasma.formats.delta
+
+priv const PROTOCOL: str = "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n"
+priv const COLUMNS: str = r#"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true},{\"name\":\"letter\",\"type\":\"string\",\"nullable\":true}]}"#
+
+priv fn metadata_line(extra: str) -> str {
+    "{\"metaData\":{\"id\":\"t\",\"format\":{\"provider\":\"parquet\"},\"schemaString\":\"$COLUMNS\",\"partitionColumns\":[\"letter\"],\"configuration\":{$extra}}}\n"
+}
+
+priv fn add_line(path: str) -> str {
+    "{\"add\":{\"path\":\"$path\",\"partitionValues\":{\"letter\":\"a\"},\"size\":1,\"modificationTime\":2,\"dataChange\":true}}\n"
+}
+
+priv fn remove_line(path: str) -> str {
+    "{\"remove\":{\"path\":\"$path\",\"dataChange\":true}}\n"
+}
+
+// The snapshot after these commits, oldest first. The first one also gets a protocol and a metaData action.
+priv fn snapshot_after(commits: [str]) -> Snapshot fails { Error } {
+    let r = Replay {}
+    let i = commits.len()
+    while i > 0 {
+        i -= 1
+        let text = if i == 0 { "$PROTOCOL${metadata_line("")}${commits[i]}" } else { commits[i].clone() }
+        replay_actions(mut r, read_json_actions(text, commit_name(i))?)?
+    }
+    snapshot_of(move r, commits.len() - 1, "t")?
+}
+
+priv fn paths_after(commits: [str]) -> str fails { Error } {
+    std.text.join([f.path.clone() for f in snapshot_after(commits)?.files], " ")
+}
+
+priv fn failure(commits: [str]) -> str {
+    if (try snapshot_after(commits)).err() is .Some(e) { e.message.clone() } else { "no error" }
+}
+
+priv fn single(text: str) -> str {
+    let r = Replay {}
+    try {
+        replay_actions(mut r, read_json_actions(text, "c")?)?
+        let _ = snapshot_of(move r, 0, "t")?
+        "no error"
+    } catch { Error { message, .. } => message }
+}
+
+test "the newest action for a file counts" {
+    assert paths_after(["${add_line("a")}${add_line("b")}", add_line("c")])? == "a b c"
+    assert paths_after([add_line("a"), "${remove_line("a")}${add_line("b")}"])? == "b"
+    assert paths_after([add_line("a"), remove_line("a"), add_line("a")])? == "a"
+    assert paths_after([add_line("a"), remove_line("a")])? == ""
+    assert paths_after([add_line("a%20b"), remove_line("a b")])? == ""
+    assert paths_after([remove_line("a")])? == ""
+    assert failure(["${add_line("a")}${remove_line("a")}"]).contains("adds and removes the file `a`")
+}
+
+test "a file that is added again keeps only its newest description" {
+    let again = "{\"add\":{\"path\":\"a\",\"partitionValues\":{\"letter\":null},\"size\":7,\"modificationTime\":8,\"dataChange\":false,\"stats\":\"{\\\"numRecords\\\":3}\"}}"
+    let s = snapshot_after([add_line("a"), again])?
+    assert s.files.len() == 1
+    assert s.files[0].size == 7 && s.files[0].modified == 8 && s.files[0].partition_values[0] is .Null
+    assert s.statistics(0)? is .Some(f) && f.rows == .Some(3)
+    assert snapshot_after([add_line("a")])?.statistics(0)? is .None
+}
+
+test "newer protocol and metadata replace older ones" {
+    let s = snapshot_after(["", "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"timestampNtz\"],\"writerFeatures\":[\"timestampNtz\"]}}\n${metadata_line("\"k\":\"v\"")}"])?
+    assert s.version == 1 && s.protocol.reader_version == 3 && s.configuration == [("k", .Some("v"))]
+    assert s.partition_columns == ["letter"] && s.id == "t" && s.name == .None
+}
+
+test "actions and members that Plasma does not know are ignored" {
+    let other = "{\"commitInfo\":{\"a\":[1]}}\n{\"txn\":{\"appId\":\"x\",\"version\":1}}\n{\"domainMetadata\":{}}\n\r\n{\"cdc\":{\"path\":\"/x\"}}\n{\"new\":1}\n"
+    assert paths_after(["$other${add_line("a")}"])? == "a"
+}
+
+test "files with deletion vectors" {
+    let vector = "\"deletionVector\":{\"storageType\":\"u\",\"pathOrInlineDv\":\"x\",\"offset\":1,\"sizeInBytes\":1,\"cardinality\":1}"
+    let with_vector = "{\"add\":{\"path\":\"a\",\"partitionValues\":{\"letter\":\"a\"},\"size\":1,\"modificationTime\":2,$vector}}\n"
+    assert failure([add_line("a"), "${remove_line("a")}$with_vector"]).contains("`a` has a deletion vector")
+    assert paths_after([with_vector.clone(), "{\"remove\":{\"path\":\"a\",$vector}}\n${add_line("b")}"])? == "b"
+    // Another vector is another file, so this remove does not touch it.
+    assert failure([with_vector, remove_line("a")]).contains("deletion vector")
+}
+
+test "files outside the table folder" {
+    assert failure([add_line("s3://other/a")]).contains("absolute path")
+    assert failure([add_line("../a")]).contains("`..` part")
+    assert failure([add_line("%2E%2E/a")]).contains("`..` part")
+    assert paths_after([add_line("s3://other/a"), "${remove_line("s3://other/a")}${add_line("b")}"])? == "b"
+    assert failure([add_line("a"), remove_line("s3://bucket/table/a")]).contains("removes `s3://bucket/table/a`")
+}
+
+test "tables that Plasma cannot read" {
+    let table = metadata_line("")
+    assert single("{\"protocol\":{\"minReaderVersion\":4,\"minWriterVersion\":7}}\n$table").contains("needs a reader of version 4")
+    assert single("{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"typeWidening\",\"deletionVectors\",\"next\"]}}\n$table").contains("cannot read: typeWidening, next")
+    assert single("$PROTOCOL${metadata_line("\"delta.columnMapping.mode\":\"id\"")}").contains("column mapping by id")
+    assert single("$PROTOCOL${metadata_line("\"delta.columnMapping.mode\":\"none\"")}") == "no error"
+    assert single("$PROTOCOL${std.text.replace(table, "\"parquet\"", "\"orc\"")}").contains("format `orc`")
+}
+
+test "damaged logs" {
+    let table = metadata_line("")
+    assert single(table).contains("no protocol action")
+    assert single("{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7}}\n$table").contains("has no `readerFeatures`")
+    assert single(PROTOCOL).contains("no metaData action")
+    assert single("$PROTOCOL$PROTOCOL$table").contains("two protocol actions")
+    assert single("$PROTOCOL$table$table").contains("two metaData actions")
+    assert single("").contains("is empty")
+    assert single("\n \n").contains("is empty")
+    assert single("$PROTOCOL{\"add\":").starts_with("c, line 2: ")
+    assert single("$PROTOCOL[1]").contains("line 2: expected a JSON object")
+    assert single("$PROTOCOL$table{\"add\":{\"path\":\"a\"}}").contains("`partitionValues` is missing")
+    assert single("$PROTOCOL$table{\"add\":{\"path\":5}}").contains("`path` is not a string")
+    assert single("$PROTOCOL$table{\"add\":{\"path\":\"a\",\"partitionValues\":{},\"size\":1,\"modificationTime\":1}}").contains("no value for the partition column `letter`")
+    assert single("$PROTOCOL$table${std.text.replace(add_line("a"), "\"size\":1", "\"size\":-1")}").contains("the size -1")
+    assert single("$PROTOCOL$table${std.text.replace(add_line("a"), "\"size\":1", "\"size\":99999999999999999999")}").contains("`size` is not a whole number")
+    assert single("$PROTOCOL${std.text.replace(table, "[\"letter\"]", "[\"digit\"]")}").contains("`digit` is not in the table schema")
+}
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("pkg/formats/delta/testdata/$name.parquet")?
+}
+
+priv fn store(key: str, data: [u8]) needs { objstore.ObjectStore } fails { objstore.Error } {
+    objstore.ObjectStore.put(key, data, .Overwrite)?
+}
+
+priv fn open_error(table: str) -> str needs { objstore.ObjectStore } {
+    if (try Snapshot.open(table)).err() is .Some(e) { e.message.clone() } else { "no error" }
+}
+
+priv fn check_letters(s: Snapshot) fails { Error } {
+    assert s.version == 2 && s.id == "t-1" && s.name == .Some("letters") && s.created == .Some(1700000000000)
+    assert s.configuration == [("delta.checkpointInterval", .Some("2")), ("delta.appendOnly", .Some("false"))]
+    assert s.protocol.reader_features == ["v2Checkpoint"]
+    let files = Map.new<str, u64>()
+    for i in 0..s.files.len() { files.insert(s.files[i].path.clone(), i) }
+    assert files.len() == 3
+    let a = files.get_cloned("letter=a/1.parquet") ?? fail damaged("no file 1")
+    let b = files.get_cloned("letter=b c/2.parquet") ?? fail damaged("no file 2")
+    let c = files.get_cloned("3.parquet") ?? fail damaged("no file 3")
+    assert s.files[a].partition_values == [.Text("a")] && s.files[b].partition_values == [.Text("b c")]
+    assert s.files[c].partition_values == [.Null] && s.files[c].size == 30 && s.files[c].modified == 3
+    assert s.statistics(a)? is .Some(f) && f.rows == .Some(3) && column_of(f, ["id"]) is .Some(x) && x.max == .Some(.Integer(9))
+    assert s.statistics(b)? is .Some(f) && f.rows == .Some(4) && f.tight_bounds && f.columns.len() == 3
+        && column_of(f, ["id"]) is .Some(x) && x.nulls == .Some(1) && x.min == .Some(.Integer(-5)) && x.max == .Some(.Integer(5))
+        && column_of(f, ["at"]) is .Some(y) && y.min == .Some(.Timestamp(1577836800000000))
+        && column_of(f, ["inner", "x"]) is .Some(z) && z.nulls == .Some(2) && z.max == .Some(.Integer(2))
+    assert s.statistics(c)? is .None
+}
+
+test "a snapshot from a checkpoint" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        let classic = fixture("classic")?
+        let v2 = fixture("v2")?
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            store("one/_delta_log/${padded(2)}.checkpoint.parquet", classic)?
+            store("one/_delta_log/_last_checkpoint", "{\"version\":2,\"size\":7}")?
+            check_letters(Snapshot.open("one")?)?
+            check_letters(Snapshot.open("one/")?)?
+
+            store("two/_delta_log/${padded(2)}.checkpoint.0000000001.0000000002.parquet", fixture("part_1")?)?
+            store("two/_delta_log/${padded(2)}.checkpoint.0000000002.0000000002.parquet", fixture("part_2")?)?
+            check_letters(Snapshot.open("two")?)?
+
+            store("three/_delta_log/${padded(2)}.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.parquet", v2)?
+            assert open_error("three").contains("three/_delta_log/_sidecars/side-1.parquet` does not exist")
+            store("three/_delta_log/_sidecars/side-1.parquet", fixture("side_1")?)?
+            store("three/_delta_log/_sidecars/side-2.parquet", fixture("side_2")?)?
+            check_letters(Snapshot.open("three")?)?
+
+            store("one/_delta_log/${commit_name(3)}", "${remove_line("letter=a/1.parquet")}${add_line("4.parquet")}")?
+            store("one/_delta_log/_last_checkpoint", "{\"vers")?
+            let s = Snapshot.open("one")?
+            assert s.version == 3 && s.name == .Some("letters")
+            assert std.text.join([f.path.clone() for f in s.files], " ") == "letter=b c/2.parquet 3.parquet 4.parquet"
+        }
+    }
+}
+
+test "damaged checkpoints" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        let classic = fixture("classic")?
+        let v2 = fixture("v2")?
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            store("a/_delta_log/${padded(2)}.checkpoint.x.parquet", classic)?
+            assert open_error("a").contains("has no checkpointMetadata action")
+            store("b/_delta_log/${padded(5)}.checkpoint.x.parquet", v2)?
+            assert open_error("b").contains("the checkpoint of version 2")
+            store("c/_delta_log/${padded(2)}.checkpoint.parquet", fixture("side_1")?)?
+            assert open_error("c").contains("no protocol or no metaData action")
+            store("d/_delta_log/${padded(2)}.checkpoint.x.parquet", v2)?
+            store("d/_delta_log/_sidecars/side-1.parquet", v2)?
+            store("d/_delta_log/_sidecars/side-2.parquet", fixture("side_2")?)?
+            assert open_error("d") != "no error"
+            for n in 0..classic.len() / 400 {
+                store("e/_delta_log/${padded(2)}.checkpoint.parquet", classic[..n * 400])?
+                assert open_error("e").starts_with("e/_delta_log/")
+            }
+            let broken = classic.clone()
+            for n in 0..classic.len() / 50 {
+                let at = n * 50
+                broken[at] = broken[at] ^ 0x55
+                store("f/_delta_log/${padded(2)}.checkpoint.parquet", broken)?
+                let _ = open_error("f")
+                broken[at] = classic[at]
+            }
+            assert open_error("missing").contains("`missing` is not a Delta table")
+        }
+    }
+}
+
+test "a v2 checkpoint in JSON" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        let text = "{\"checkpointMetadata\":{\"version\":4}}\n$PROTOCOL${metadata_line("")}${add_line("a")}${remove_line("b")}{\"sidecar\":{\"path\":\"s.parquet\",\"sizeInBytes\":1,\"modificationTime\":1}}\n"
+        let side = fixture("side_1")?
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            store("_delta_log/${padded(4)}.checkpoint.x.json", text)?
+            store("_delta_log/_sidecars/s.parquet", side)?
+            let s = Snapshot.open("")?
+            assert s.version == 4 && s.files.len() == 2
+        }
+    }
+}

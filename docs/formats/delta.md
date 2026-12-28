@@ -1,0 +1,68 @@
+# Delta Lake
+
+:::{note}
+Status: `pkg/formats/delta` finds the newest version of a table, but does not read its rows yet.
+Deletion vectors, column mapping, older versions and writing are not supported yet, and there is no SQL or
+Python API.
+:::
+
+## Open a table
+
+```text
+provide { objstore.Local(objstore.LocalRoot.open("/data")?) } {
+    let table = plasma.formats.delta.Snapshot.open("sales")?
+    for i in 0..table.files.len() {
+        let statistics = table.statistics(i)?
+    }
+}
+```
+
+`Snapshot.open` takes the folder of the table in the [object store](storage.md); `""` is the root of the
+store. The snapshot has the version, protocol, schema, partition columns, table properties and active files.
+Each file has its path in the table folder, size, modification time and partition values.
+
+`statistics(i)` gives what the log says about `files[i]`: the number of rows, and the null count, minimum and
+maximum of each column. A value that does not fit the type of its column is left out. Writers may cut long
+texts and round timestamps down to milliseconds, so a `max` of these can be smaller than the largest value.
+
+## How the log is read
+
+Plasma starts at the newest complete checkpoint and applies the commits after it. It reads classic
+checkpoints in one or more files, and v2 checkpoints in Parquet or JSON with their sidecar files. If a part
+of the newest checkpoint is missing, Plasma uses an older one or the commits.
+
+It is an error if a commit is missing, or if `_last_checkpoint` names a newer version than the log has. The
+table would otherwise look older than it is. A `_last_checkpoint` that is not valid is ignored. Compacted
+log files and checksum files are not used.
+
+## Types
+
+| Delta | Plasma |
+|---|---|
+| `byte`, `short`, `integer`, `long` | Int8, Int16, Int32, Int64 |
+| `float`, `double`, `boolean`, `date` | Float32, Float64, Boolean, Date32 |
+| `decimal(p, s)` | Decimal128 |
+| `string`, `binary` | Utf8, Binary |
+| `timestamp` | Timestamp in microseconds, UTC |
+| `timestamp_ntz` | Timestamp in microseconds without a time zone |
+| `struct`, `array`, `map` | Struct, List, Map |
+| `void` | Utf8, null in every row |
+
+Any other type is an error.
+
+A partition value of a `timestamp` column can be written without a time zone. It is then in the time zone of
+the system that wrote it, which the log does not name. Plasma takes it as UTC, so the value is off if that
+system used another time zone.
+
+## Tables that give an error
+
+Plasma refuses a table if it could give wrong rows. The error names the reason.
+
+- An active file has a deletion vector. The table feature alone is fine.
+- The table uses column mapping, or a reader feature other than `columnMapping`, `deletionVectors`,
+  `timestampNtz`, `v2Checkpoint` and `vacuumProtocolCheck`.
+- The reader version is above 3, or the files are not Parquet.
+- A file has an absolute path, or a path that leads out of the table folder. A removed file with an absolute
+  path is also an error, unless the log shows that it was added with the same path.
+
+A file of the log can have up to 4 GiB.

@@ -1,0 +1,77 @@
+namespace plasma.formats.delta
+
+// Reads the JSON form of a table schema.
+priv fn parse_schema(text: str) -> plasma.columnar.Schema fails { Error } {
+    let root = whole_object(text, "the table schema")?
+    if text_member(root, "type")? != .Some("struct") { fail damaged("the table schema is not a struct") }
+    plasma.columnar.Schema { fields: struct_fields(root)? }
+}
+
+priv fn struct_fields(m: Members) -> Vec<plasma.columnar.Field> fails { Error } {
+    let items = items_member(m, "fields")? ?? fail missing_member(m, "fields")
+    let fields = Vec.with_capacity<plasma.columnar.Field>(items.len())
+    let seen = Set.new<str>()
+    for v in items {
+        if v.kind != .Object { fail wrong_member(m, "fields", "an array of objects") }
+        let values = plasma.formats.json.object_keys(m.data, v) catch { e => fail json_error(m.place, e) }
+        let f = Members { data: m.data, place: m.place.clone(), values }
+        let name = text_member(f, "name")? ?? fail missing_member(f, "name")
+        if seen.contains(name.lower()) { fail damaged("${m.place}: two columns are called `$name`, or differ only in upper and lower case") }
+        seen.insert(name.lower())
+        f.place = "the type of column `$name`"
+        let nullable = if member(f, "nullable") is .Some(n) { n.kind != .Bool || n.bool_value } else { true }
+        fields.push(plasma.columnar.Field { name, data_type: member_type(f, "type")?, nullable })
+    }
+    fields
+}
+
+priv fn member_type(m: Members, name: str) -> plasma.columnar.DataType fails { Error } {
+    let v = member(m, name) ?? fail missing_member(m, name)
+    if v.kind == .Text { return primitive_type(text_member(m, name)? ?? "", m.place)? }
+    let inner = object_member(m, name)? ?? fail missing_member(m, name)
+    inner.place = m.place.clone()
+    match text_member(inner, "type")? ?? fail missing_member(inner, "type") {
+        "struct" => .Struct { fields: struct_fields(inner)? },
+        "array" => {
+            let nullable = if member(inner, "containsNull") is .Some(n) { n.kind != .Bool || n.bool_value } else { true }
+            .List { field: Box.new(plasma.columnar.Field { name: "element", data_type: member_type(inner, "elementType")?, nullable }) }
+        },
+        "map" => {
+            let nullable = if member(inner, "valueContainsNull") is .Some(n) { n.kind != .Bool || n.bool_value } else { true }
+            let key = plasma.columnar.Field { name: "key", data_type: member_type(inner, "keyType")?, nullable: false }
+            let value = plasma.columnar.Field { name: "value", data_type: member_type(inner, "valueType")?, nullable }
+            .Map { field: Box.new(plasma.columnar.Field { name: "key_value", data_type: .Struct { fields: [key, value] }, nullable: false }), keys_sorted: false }
+        },
+        other => fail unsupported("${m.place} is `$other`, which Plasma does not support"),
+    }
+}
+
+priv fn primitive_type(name: str, place: str) -> plasma.columnar.DataType fails { Error } {
+    match name {
+        // A void column is null in every row. SQL gives an untyped null the type text as well.
+        "string" | "void" => .Utf8,
+        "long" => .Int64,
+        "integer" => .Int32,
+        "short" => .Int16,
+        "byte" => .Int8,
+        "float" => .Float32,
+        "double" => .Float64,
+        "boolean" => .Boolean,
+        "binary" => .Binary,
+        "date" => .Date32,
+        "timestamp" => .Timestamp { unit: .Microsecond, timezone: .Some("UTC") },
+        "timestamp_ntz" => .Timestamp { unit: .Microsecond, timezone: .None },
+        _ => decimal_type(name) ?? fail unsupported("$place is `$name`, which Plasma does not support"),
+    }
+}
+
+priv fn decimal_type(name: str) -> Option<plasma.columnar.DataType> {
+    if !name.starts_with("decimal(") || !name.ends_with(")") { return .None }
+    let inner = name[8..name.len() - 1].clone()
+    let parts = inner.split(",")
+    if parts.len() != 2 { return .None }
+    let precision = std.num.parse_u64(parts[0].trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let scale = std.num.parse_u64(parts[1].trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if precision == 0 || precision > 38 || scale > precision { return .None }
+    .Some(.Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() })
+}

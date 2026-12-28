@@ -1,0 +1,138 @@
+namespace plasma.formats.delta
+
+/// What the log says about the rows of a file. Only writers check it, so a wrong statement is possible.
+pub struct FileStatistics {
+    pub rows: Option<u64>,
+    /// Whether `min` and `max` are values of the file. If not, they can lie outside its values.
+    pub tight_bounds: bool,
+    pub columns: Vec<ColumnStatistics>,
+}
+
+/// Writers may cut long texts, and cut timestamps down to milliseconds. So a `max` of these types can be
+/// smaller than the largest value.
+@derive(Eq, Show)
+pub struct ColumnStatistics {
+    /// The name of the column, or the names on the way to a field of a struct.
+    pub path: Vec<str>,
+    pub nulls: Option<u64>,
+    pub min: Option<Value>,
+    pub max: Option<Value>,
+}
+
+priv enum StoredStatistics {
+    Missing,
+    Json(str),
+    Parsed(FileStatistics),
+}
+
+priv fn statistics_of_json(text: str, schema: plasma.columnar.Schema, place: str) -> FileStatistics fails { Error } {
+    let root = whole_object(text, place)?
+    let rows = count_of(integer_member(root, "numRecords")?)
+    let tight = if member(root, "tightBounds") is .Some(v) { v.kind != .Bool || v.bool_value } else { true }
+    let out = FileStatistics { rows, tight_bounds: tight, columns: [] }
+    collect_columns(schema.fields, inside(root, "minValues"), inside(root, "maxValues"), inside(root, "nullCount"), [], mut out)
+    out
+}
+
+priv fn collect_columns(fields: [plasma.columnar.Field], min: Members, max: Members, nulls: Members, path: [str], mut out: FileStatistics) {
+    for f in fields {
+        let here = path.to_vec()
+        here.push(f.name.clone())
+        if f.data_type is .Struct { fields: inner } {
+            collect_columns(inner, inside(min, f.name), inside(max, f.name), inside(nulls, f.name), here, mut out)
+            continue
+        }
+        let missing: Option<u64> = .None
+        if member(nulls, f.name) is .Some(v) && v.kind == .Int { missing = trusted_nulls(count_of(.Some(v.int_value)), out) }
+        let column = ColumnStatistics { path: here, nulls: missing, min: bound(min, f), max: bound(max, f) }
+        if column.nulls.is_some() || column.min.is_some() || column.max.is_some() { out.columns.push(column) }
+    }
+}
+
+// The members of the object `name`. There are none if it is missing or something else.
+priv fn inside(m: Members, name: str) -> Members from { m } {
+    let none: Vec<(str, plasma.formats.json.Value)> = []
+    let values = if member(m, name) is .Some(v) {
+        plasma.formats.json.object_keys(m.data, v) catch { plasma.formats.json.ParseError { .. } => none }
+    } else {
+        none
+    }
+    Members { data: m.data, place: m.place.clone(), values }
+}
+
+priv fn count_of(n: Option<i64>) -> Option<u64> {
+    let v = n ?? return .None
+    if v < 0 { .None } else { .Some(v.to_u64()) }
+}
+
+// Once bounds are wide, a null count only says something if it covers no row or every row.
+priv fn trusted_nulls(nulls: Option<u64>, s: FileStatistics) -> Option<u64> {
+    let n = nulls ?? return .None
+    if s.tight_bounds || n == 0 || s.rows == .Some(n) { .Some(n) } else { .None }
+}
+
+// A bound that does not fit the type of its column is left out, which is always safe.
+priv fn bound(values: Members, f: plasma.columnar.Field) -> Option<Value> {
+    let v = member(values, f.name) ?? return .None
+    match v.kind {
+        .Text => {
+            let text = plasma.formats.json.parse_string(values.data, v) catch { plasma.formats.json.ParseError { .. } => return .None }
+            value_of_text(text, f.data_type)
+        },
+        .Int | .Float => {
+            if f.data_type is .Utf8 | .Binary | .Date32 | .Timestamp { .. } { return .None }
+            value_of_text(std.text.from_utf8_lossy(values.data[v.start..v.end]), f.data_type)
+        },
+        .Bool => if f.data_type is .Boolean { .Some(.Boolean(v.bool_value)) } else { .None },
+        .Null | .Object | .Array => .None,
+    }
+}
+
+priv fn statistics_of_struct(stats: plasma.columnar.StructArray, row: u64) -> FileStatistics {
+    let out = FileStatistics { rows: count_of(integer_value(stats, child_index(stats, "numRecords"), row)), tight_bounds: true, columns: [] }
+    if child_index(stats, "tightBounds") is .Some(i) && value_at(stats.child(i), row) == .Some(.Boolean(false)) { out.tight_bounds = false }
+    let places = Map.new<str, u64>()
+    for (path, v) in leaf_values(stats, "minValues", row) {
+        let i = place_of(path, mut places, mut out.columns)
+        out.columns[i].min = .Some(v.clone())
+    }
+    for (path, v) in leaf_values(stats, "maxValues", row) {
+        let i = place_of(path, mut places, mut out.columns)
+        out.columns[i].max = .Some(v.clone())
+    }
+    for (path, v) in leaf_values(stats, "nullCount", row) {
+        if v is .Integer(n) && trusted_nulls(count_of(.Some(n)), out) is .Some(nulls) {
+            let i = place_of(path, mut places, mut out.columns)
+            out.columns[i].nulls = .Some(nulls)
+        }
+    }
+    out
+}
+
+priv fn place_of(path: Vec<str>, mut places: Map<str, u64>, mut columns: Vec<ColumnStatistics>) -> u64 {
+    let key = std.text.join(path, "\u{0}")
+    if places.get_cloned(key) is .Some(i) { return i }
+    places.insert(key, columns.len())
+    columns.push(ColumnStatistics { path: path.clone(), nulls: .None, min: .None, max: .None })
+    columns.len() - 1
+}
+
+priv fn leaf_values(stats: plasma.columnar.StructArray, name: str, row: u64) -> Vec<(Vec<str>, Value)> {
+    let out: Vec<(Vec<str>, Value)> = []
+    if child_index(stats, name) is .Some(i) { push_leaves(stats.child(i), row, [], mut out) }
+    out
+}
+
+priv fn push_leaves(a: plasma.columnar.Array, row: u64, path: [str], mut out: Vec<(Vec<str>, Value)>) {
+    match a {
+        .Struct(s) => {
+            if !s.is_valid(row) { return }
+            for i in 0..s.child_count() {
+                let below = path.to_vec()
+                if s.data_type() is .Struct { fields } { below.push(fields[i].name.clone()) }
+                push_leaves(s.child(i), row, below, mut out)
+            }
+        },
+        _ => if value_at(a, row) is .Some(v) { out.push((path.to_vec(), v)) },
+    }
+}

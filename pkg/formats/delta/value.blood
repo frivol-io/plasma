@@ -1,0 +1,189 @@
+namespace plasma.formats.delta
+
+/// One value of a flat column.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Boolean(bool),
+    /// Of any width.
+    Integer(i64),
+    Float(f32),
+    Double(f64),
+    /// Without its decimal point: 12.50 in a column with scale 2 is 1250.
+    Decimal(plasma.columnar.Int128),
+    /// Days since 1970-01-01.
+    Date(i32),
+    /// Microseconds since 1970-01-01.
+    Timestamp(i64),
+    Text(str),
+    Binary(Vec<u8>),
+}
+
+// The value that the log writes as `text` for a column of type `t`.
+priv fn value_of_text(text: str, t: plasma.columnar.DataType) -> Option<Value> {
+    match t {
+        .Utf8 => .Some(.Text(text.clone())),
+        // Bytes that are not UTF-8 are lost when a writer makes text of them.
+        .Binary => if text.contains("\u{fffd}") { .None } else { .Some(.Binary(std.bytes.of_str(text))) },
+        .Boolean => match text {
+            "true" => .Some(.Boolean(true)),
+            "false" => .Some(.Boolean(false)),
+            _ => .None,
+        },
+        .Int8 => integer_within(text, 127),
+        .Int16 => integer_within(text, 32_767),
+        .Int32 => integer_within(text, 2_147_483_647),
+        .Int64 => integer_within(text, std.i64.MAX),
+        .Float32 => {
+            let v = float_of_text(text) ?? return .None
+            .Some(.Float(v.to_f32()))
+        },
+        .Float64 => {
+            let v = float_of_text(text) ?? return .None
+            .Some(.Double(v))
+        },
+        .Decimal128 { precision, scale } => {
+            let v = decimal_of_text(text, precision.to_u64(), scale.to_i64()) ?? return .None
+            .Some(.Decimal(v))
+        },
+        .Date32 => {
+            let days = plasma.kernels.parse_date(text) ?? return .None
+            if days < std.i32.MIN.to_i64() || days > std.i32.MAX.to_i64() { return .None }
+            .Some(.Date(days.to_i32()))
+        },
+        .Timestamp { timezone, .. } => {
+            let v = timestamp_of_text(text, timezone.is_some()) ?? return .None
+            .Some(.Timestamp(v))
+        },
+        _ => .None,
+    }
+}
+
+priv fn integer_within(text: str, most: i64) -> Option<Value> {
+    let v = std.num.parse_i64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if v > most || v < -most - 1 { return .None }
+    .Some(.Integer(v))
+}
+
+priv fn float_of_text(text: str) -> Option<f64> {
+    match text {
+        "NaN" => return .Some(std.f64.NAN),
+        "Infinity" => return .Some(std.f64.INFINITY),
+        "-Infinity" => return .Some(-std.f64.INFINITY),
+        _ => {},
+    }
+    .Some(std.num.parse_f64(text) catch { std.Malformed { .. } => return .None })
+}
+
+// Gives nothing if the value has more digits than the type; it never rounds.
+priv fn decimal_of_text(text: str, precision: u64, scale: i64) -> Option<plasma.columnar.Int128> {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    let negative = bytes.len() > 0 && bytes[0] == '-'
+    if negative || bytes.len() > 0 && bytes[0] == '+' { at = 1 }
+    let digits: Vec<u8> = []
+    let shift = scale
+    let (seen, fraction) = (false, false)
+    while at < bytes.len() && bytes[at] != 'e' && bytes[at] != 'E' {
+        let b = bytes[at]
+        at += 1
+        if b == '.' && !fraction {
+            fraction = true
+            continue
+        }
+        if b < '0' || b > '9' { return .None }
+        seen = true
+        if fraction { shift -= 1 }
+        if b != '0' || !digits.is_empty() { digits.push(b - '0') }
+    }
+    if !seen { return .None }
+    if at < bytes.len() {
+        let exponent = std.num.parse_i64(text[at + 1..]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        if exponent > 1000 || exponent < -1000 { return .None }
+        shift += exponent
+    }
+    if digits.is_empty() { return .Some(plasma.columnar.Int128 { lo: 0, hi: 0 }) }
+    while shift < 0 {
+        if digits.is_empty() || digits[digits.len() - 1] != 0 { return .None }
+        digits.truncate(digits.len() - 1)
+        shift += 1
+    }
+    if digits.len() + shift.to_u64() > precision { return .None }
+    for _ in 0..shift { digits.push(0) }
+    // 38 digits fit in 127 bits, held here in four parts of 32.
+    let parts: [u64; 4] = [0, 0, 0, 0]
+    for d in digits {
+        let carry = d.to_u64()
+        for k in 0..4u64 {
+            let part = parts[k] * 10 + carry
+            parts[k] = part & 0xffffffff
+            carry = part >> 32
+        }
+    }
+    let lo = parts[0] | parts[1] << 32
+    let hi = parts[2] | parts[3] << 32
+    if negative { .Some(plasma.columnar.Int128 { lo: negated(lo), hi: ((hi ^ std.u64.MAX) + (if lo == 0 { 1 } else { 0 })).to_i64() }) } else { .Some(plasma.columnar.Int128 { lo, hi: hi.to_i64() }) }
+}
+
+priv fn negated(lo: u64) -> u64 {
+    if lo == 0 { 0 } else { (lo ^ std.u64.MAX) + 1 }
+}
+
+// Microseconds. `zoned` types may have a time zone; without one the text is taken as UTC.
+priv fn timestamp_of_text(text: str, zoned: bool) -> Option<i64> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let end = n
+    let offset: i64 = 0
+    if n > 11 && bytes[n - 1] == 'Z' {
+        end = n - 1
+    } else if n > 16 && (bytes[n - 6] == '+' || bytes[n - 6] == '-') && bytes[n - 3] == ':' {
+        end = n - 6
+        for i in [n - 5, n - 4, n - 2, n - 1] { if bytes[i] < '0' || bytes[i] > '9' { return .None } }
+        let hours = (bytes[n - 5] - '0').to_i64() * 10 + (bytes[n - 4] - '0').to_i64()
+        let minutes = (bytes[n - 2] - '0').to_i64() * 10 + (bytes[n - 1] - '0').to_i64()
+        if hours > 18 || minutes > 59 { return .None }
+        offset = (hours * 60 + minutes) * 60
+        if bytes[n - 6] == '-' { offset = -offset }
+    }
+    if end < n && !zoned { return .None }
+    let t = plasma.kernels.parse_timestamp(bytes[..end]) ?? return .None
+    if t.nanos % 1000 != 0 { return .None }
+    let micros = std.i64.checked_mul(t.seconds - offset, 1_000_000) catch { std.Overflow { .. } => return .None }
+    .Some(std.i64.checked_add(micros, t.nanos / 1000) catch { std.Overflow { .. } => return .None })
+}
+
+// The value at `i` of a flat column that the Parquet reader gave, unless it is null.
+priv fn value_at(a: plasma.columnar.Array, i: u64) -> Option<Value> {
+    match a {
+        .Boolean(x) => if x.view().get(i) is .Some(v) { .Some(.Boolean(v)) } else { .None },
+        .I8(x) => if x.view().get(i) is .Some(v) { .Some(.Integer(v.to_i64())) } else { .None },
+        .I16(x) => if x.view().get(i) is .Some(v) { .Some(.Integer(v.to_i64())) } else { .None },
+        .I32(x) => if x.view().get(i) is .Some(v) { .Some(if x.data_type() is .Date32 { .Date(v) } else { .Integer(v.to_i64()) }) } else { .None },
+        .I64(x) => {
+            let v = x.view().get(i) ?? return .None
+            if x.data_type() is .Timestamp { unit, .. } {
+                return .Some(.Timestamp(micros_of(v, unit) ?? return .None))
+            }
+            .Some(.Integer(v))
+        },
+        .F32(x) => if x.view().get(i) is .Some(v) { .Some(.Float(v)) } else { .None },
+        .F64(x) => if x.view().get(i) is .Some(v) { .Some(.Double(v)) } else { .None },
+        .I128(x) => if x.view().get(i) is .Some(v) { .Some(.Decimal(v)) } else { .None },
+        .Offsets32(x) => {
+            let bytes = x.get(i) ?? return .None
+            if x.data_type() is .Utf8 { .Some(.Text(std.text.from_utf8_lossy(bytes))) } else { .Some(.Binary(bytes.to_vec())) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn micros_of(v: i64, unit: plasma.columnar.TimeUnit) -> Option<i64> {
+    let by: i64 = match unit {
+        .Second => 1_000_000,
+        .Millisecond => 1_000,
+        .Microsecond => 1,
+        .Nanosecond => return .Some(std.i64.div_floor(v, 1000)),
+    }
+    .Some(std.i64.checked_mul(v, by) catch { std.Overflow { .. } => return .None })
+}
