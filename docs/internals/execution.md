@@ -317,7 +317,6 @@ If a guarded argument cannot raise an error, it runs for all rows, because that 
 `execute` checks every expression of the plan before it reads any data. An expression without a kernel
 gives an error even if no row would reach it. Among those that do not run yet:
 
-- functions other than `coalesce`, `lower`, `upper`, `trim`, `length`, `substring` and `extract`
 - casts from `time` and `interval`
 - casts between a `timestamp` and a time zone other than UTC, and from `timestamp with time zone` to `text`
 - a `time` plus or minus anything, and an `interval` times or divided by a number

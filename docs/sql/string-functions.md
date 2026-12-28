@@ -1,9 +1,5 @@
 # String functions
 
-:::{note}
-Status: the kernels for these functions exist; calling them from SQL comes with the planner.
-:::
-
 Strings are UTF-8, and lengths and positions count characters (code points), not bytes: `'é'` typed as
 one code point has length 1, and `'e'` with a combining accent has length 2. The functions work on `text`
 in every Arrow layout. A null argument gives null, except in `concat` and `concat_ws`. Results follow PostgreSQL 16.
