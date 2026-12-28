@@ -1,0 +1,125 @@
+namespace plasma.sql
+
+// Each reference gets a copy of the plan, so a list where every query uses the one before it twice would double
+// the plan each time.
+priv const MAX_COPIED_NODES: u64 = 200000
+
+// A common table expression that is ready to use.
+priv struct CommonTable {
+    // Where its definition starts in the text.
+    key: u64,
+    table: plasma.plan.Table,
+    plan: plasma.plan.Plan,
+    nodes: u64,
+}
+
+// The name of a common table expression and the text in which it can be used.
+@derive(Copy)
+priv struct WithName {
+    key: u64,
+    query: Span,
+    // The expressions of the same list up to here cannot see it.
+    hidden: Span,
+}
+
+@derive(Copy)
+priv enum Target {
+    Catalog,
+    // As `Catalog`, but a common table expression that is not visible there has the name too.
+    Hidden,
+    // The common table expression that starts at this position.
+    Common(u64),
+}
+
+// What the name of each table of the statement stands for.
+priv fn with_targets(ast: Ast) -> Vec<Target> fails { BindError } {
+    let names = with_names(ast)?
+    let out = Vec.with_capacity<Target>(ast.tables.len())
+    for t in ast.tables {
+        let target: Target = .Catalog
+        if t.kind is .Named(name) && name.len() == 1 && names.get_cloned(name[0].text) is .Some(known) {
+            let innermost = Span { start: 0, end: std.u64.MAX }
+            for w in known {
+                if !lies_in(t.span, w.query) || !lies_in(w.query, innermost) { continue }
+                if lies_in(t.span, w.hidden) {
+                    if target is .Catalog { target = .Hidden }
+                    continue
+                }
+                target = .Common(w.key)
+                innermost = w.query
+            }
+        }
+        out.push(target)
+    }
+    out
+}
+
+priv fn lies_in(inner: Span, outer: Span) -> bool {
+    inner.start >= outer.start && inner.end <= outer.end
+}
+
+priv fn with_names(ast: Ast) -> std.BTreeMap<str, Vec<WithName>> fails { BindError } {
+    let out = std.BTreeMap.new<str, Vec<WithName>>()
+    add_names(ast.query, mut out)?
+    for query in ast.queries { add_names(query, mut out)? }
+    out
+}
+
+// Recursion is safe, because the parser limits how deep queries nest.
+priv fn add_names(query: Query, mut out: std.BTreeMap<str, Vec<WithName>>) fails { BindError } {
+    let own = std.Set.new<str>()
+    for cte in query.ctes {
+        let name = cte.name.text
+        if own.contains(name) {
+            fail BindError { message: "the name ${plasma.plan.quote_identifier(name)} is used twice in this WITH list; rename one of them", span: cte.name.span }
+        }
+        own.insert(name.clone())
+        let known = out.get_cloned(name) ?? []
+        known.push(WithName { key: cte.span.start, query: query.span, hidden: Span { start: query.span.start, end: cte.span.end } })
+        out.insert(name.clone(), move known)
+        add_names(cte.query, mut out)?
+    }
+}
+
+priv fn lower_ctes(ast: Ast, ctes: [Cte], outer: [view plasma.plan.Scope], mut state: Lowering) fails { BindError } {
+    for cte in ctes {
+        let plan = lower_query(ast, cte.query, false, outer, mut state)?
+        add_common_table(cte, move plan, mut state)?
+    }
+}
+
+priv fn add_common_table(cte: Cte, move plan: plasma.plan.Plan, mut state: Lowering) fails { BindError } {
+    let name = cte.name.text
+    check_column_names(cte, plan.schema().len())?
+    let named = with_type_span(try plasma.plan.Plan.rename(move plan, name, texts(cte.columns)), cte.span)?
+    let columns = [plasma.plan.TableColumn { name: f.name.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable } for f in named.schema().fields]
+    let nodes: u64 = 0
+    plasma.plan.walk(named) { _ =>
+        nodes += 1
+        .Continue
+    }
+    state.ctes.push(CommonTable { key: cte.span.start, table: plasma.plan.Table { name: [name.clone()], source: "", columns }, plan: move named, nodes })
+}
+
+priv fn check_column_names(cte: Cte, columns: u64) fails { BindError } {
+    if cte.columns.is_empty() || cte.columns.len() == columns { return }
+    fail BindError { message: "the common table expression ${plasma.plan.quote_identifier(cte.name.text)} lists ${cte.columns.len()} column names, but its query returns $columns columns; give each column one name", span: cte.span }
+}
+
+priv fn common_source(ast: Ast, id: TableId, key: u64, name: [Name], alias: Option<TableAlias>, mut state: Lowering) -> Source fails { BindError } {
+    let known = state.ctes[position_of_key(state.ctes, key) ?? fail used_twice(ast.table(id))]
+    state.copied_nodes += known.nodes
+    if state.copied_nodes > MAX_COPIED_NODES {
+        fail BindError { message: "the common table expressions of this query are used so often that the plan gets more than $MAX_COPIED_NODES steps, because each use is a copy; use them fewer times", span: whole(name) }
+    }
+    let scope = match alias {
+        .None => with_span(try plasma.plan.Scope.table(known.table, .None, []), whole(name))?,
+        .Some(a) => aliased(known.table, a)?,
+    }
+    Source { scope: move scope, plan: known.plan.clone() }
+}
+
+priv fn position_of_key(ctes: [CommonTable], key: u64) -> Option<u64> {
+    for i in 0..ctes.len() { if ctes[i].key == key { return .Some(i) } }
+    .None
+}
