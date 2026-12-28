@@ -140,11 +140,14 @@ pub enum InputFormat {
     Array,
 }
 
-@derive(Copy)
 pub struct ReadOptions {
     pub format: InputFormat = .Ndjson,
     pub sample_rows: u64 = 100,
     pub batch_rows: u64 = 2048,
+    /// When set, the columns and their types come from this schema instead of being inferred, and values
+    /// are cast to them: dates, timestamps and decimals are read from their JSON text or number, and
+    /// binary from a base64 string.
+    pub schema: Option<plasma.columnar.Schema> = .None,
 }
 
 pub struct Reader {
@@ -159,8 +162,12 @@ pub struct Reader {
 pub fn Reader.new(move source: str, move data: Vec<u8>, move options: ReadOptions) -> Reader fails { Error } {
     let at = 0u64
     let line = 1u64
-    let schema = infer_schema(data, at, line, options) catch { ParseError { at: pos, message } =>
-        fail Error { source, line: line_of(data, pos), message }
+    let schema = if options.schema is .Some(given) {
+        given.clone()
+    } else {
+        infer_schema(data, at, line, options) catch { ParseError { at: pos, message } =>
+            fail Error { source, line: line_of(data, pos), message }
+        }
     }
     let start = if options.format == .Array {
         let pos = skip_ws(data, 0)
@@ -322,7 +329,16 @@ priv fn build_column(data: [u8], values: [Value], lines: [u64], field: plasma.co
         .Float64 => build_float(data, values, lines, name, source)?,
         .Struct { fields } => build_struct(data, values, lines, name, fields, source)?,
         .List { field: item_field } => build_list(data, values, lines, name, item_field.view().data_type.clone(), source)?,
-        _ => build_text(data, values, lines, name, source)?,
+        .LargeList { field: item_field } => build_list(data, values, lines, name, item_field.view().data_type.clone(), source)?,
+        .Binary | .LargeBinary | .BinaryView => build_base64(data, values, lines, name, source)?,
+        .Utf8 | .LargeUtf8 | .Utf8View => build_text(data, values, lines, name, source)?,
+        // Dates, timestamps, decimals and the rest: read the JSON value as text or a number, then cast.
+        _ => {
+            let natural = build_natural(data, values, lines, name, source)?
+            plasma.kernels.cast(natural, field.data_type) catch {
+                plasma.kernels.CastError { message } => fail Error { source: source.clone(), line: 0, message: "column `${name}`: $message" },
+            }
+        },
     }
 }
 
@@ -703,4 +719,95 @@ priv fn finish_list(move offsets: Vec<i32>, move vals: plasma.columnar.Array, mo
         fail Error { source: source.clone(), line: 0, message }
     }
     .List { array: arr }
+}
+
+// Reads the field as whatever the JSON literal is: a number column for numbers, text for strings.
+priv fn build_natural(data: [u8], values: [Value], lines: [u64], name: str, source: str) -> plasma.columnar.Array fails { Error } {
+    let kinds: Vec<Kind> = []
+    for i in 0..values.len() {
+        let fv = find_field(data, values[i], name) catch { ParseError { at: pos, message } =>
+            fail Error { source: source.clone(), line: lines[i], message }
+        }
+        if fv is .Some(v) && v.kind != .Null { kinds.push(v.kind) }
+    }
+    let any_float = false
+    let any_int = false
+    for k in kinds {
+        if k == .Float { any_float = true }
+        if k == .Int { any_int = true }
+    }
+    if any_float {
+        build_float(data, values, lines, name, source)?
+    } else if any_int {
+        build_int(data, values, lines, name, source)?
+    } else {
+        build_text(data, values, lines, name, source)?
+    }
+}
+
+// Binary values are written as base64 strings.
+priv fn build_base64(data: [u8], values: [Value], lines: [u64], name: str, source: str) -> plasma.columnar.Array fails { Error } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(values.len())
+    for i in 0..values.len() {
+        let fv = find_field(data, values[i], name) catch { ParseError { at: pos, message } =>
+            fail Error { source: source.clone(), line: lines[i], message }
+        }
+        if fv is .None {
+            b.push_null()
+            continue
+        }
+        let v = fv ?? Value { kind: .Null, start: 0, end: 0 }
+        if v.kind == .Null {
+            b.push_null()
+            continue
+        }
+        if v.kind != .Text {
+            fail Error { source: source.clone(), line: lines[i], message: "column `${name}` expected a base64 string, got ${v.kind}" }
+        }
+        let s = parse_string(data, v) catch { ParseError { at: pos, message } =>
+            fail Error { source: source.clone(), line: lines[i], message }
+        }
+        let decoded = base64_decode(s) catch {
+            std.NotFound { .. } => fail Error { source: source.clone(), line: lines[i], message: "column `${name}` is not valid base64: ${s}" },
+        }
+        b.push(decoded) catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: lines[i], message } }
+    }
+    .Offsets32(b.finish(.Binary)? catch { plasma.columnar.InvalidArray { message } => fail Error { source: source.clone(), line: 0, message } })
+}
+
+priv fn base64_decode(s: str) -> Vec<u8> fails { std.NotFound } {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    if n % 4 != 0 { fail std.NotFound {} }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < n {
+        let v = 0u32
+        let pad = 0u32
+        for j in 0..4 {
+            let c = bytes[i + j]
+            if c == 61 {
+                pad += 1
+                v <<= 6
+            } else {
+                let d = base64_value(c)?
+                v = v << 6 | d
+            }
+        }
+        if pad > 2 { fail std.NotFound {} }
+        out.push_byte((v >> 16).to_u8())
+        if pad < 2 { out.push_byte((v >> 8).to_u8()) }
+        if pad < 1 { out.push_byte(v.to_u8()) }
+        i += 4
+    }
+    out
+}
+
+priv fn base64_value(c: u8) -> u32 fails { std.NotFound } {
+    if c >= 65 && c <= 90 { return (c - 65).to_u32() }
+    if c >= 97 && c <= 122 { return (c - 97 + 26).to_u32() }
+    if c >= 48 && c <= 57 { return (c - 48 + 52).to_u32() }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    fail std.NotFound {}
 }

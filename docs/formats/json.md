@@ -24,6 +24,7 @@ single JSON object; anything else is an error naming the file and line.
 |---|---|---|
 | `sample_rows` | 100 | Lines sampled for schema inference |
 | `batch_rows` | 2048 | Most rows in one batch |
+| `schema` | none | Use this schema instead of inferring it; values are cast to the column types |
 
 ## Type inference
 
@@ -34,7 +35,7 @@ single JSON object; anything else is an error naming the file and line.
 | number with fraction or exponent, or integer overflowing 64 bits | Float64 |
 | string | Utf8 |
 | `null` | null in any column |
-| object, array | Utf8 (raw JSON text; Struct and List come later) |
+| object, array | Struct and List columns when `schema` says so, otherwise Utf8 (raw JSON text) |
 
 When a column sees mixed types across the sample, the type widens: int + float becomes Float64,
 and any other conflict becomes Utf8. A field missing from a line reads as null.
@@ -56,3 +57,9 @@ w.finish(mut out)
 `Format.Ndjson` writes one JSON object per line. `Format.Array` writes a single JSON array.
 Boolean, integer, float and string columns are supported; NaN and Infinity are rejected because
 JSON has no representation for them. Strings are escaped per RFC 8259.
+
+Dates and timestamps are written as ISO 8601 text, decimals as bare JSON numbers, binary as
+base64 strings, and dictionaries, lists, fixed-size lists, maps and structs as nested JSON.
+Time, duration and timestamp-with-time-zone columns are rejected with an error that says to cast
+them to text first. Read such a file back with `ReadOptions { schema: ..., .. }` to round-trip
+the types.

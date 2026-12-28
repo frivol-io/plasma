@@ -26,10 +26,12 @@ pub fn Writer.new(move schema: plasma.columnar.Schema, format: Format) -> Writer
 
 priv fn check_type(t: plasma.columnar.DataType, name: str) fails { WriteError } {
     match t {
-        .Boolean | .Int64 | .Float64 | .Utf8 | .LargeUtf8 | .Utf8View => {},
+        .Boolean | .Int64 | .Float64 | .Utf8 | .LargeUtf8 | .Utf8View | .Binary | .LargeBinary | .BinaryView => {},
         .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Float32 => {},
-        .Struct { .. } | .List { .. } => {},
-        _ => fail WriteError { message: "writing column `${name}` of type ${t} as JSON is not supported yet" },
+        .Date32 | .Date64 | .Decimal128 { .. } => {},
+        .Timestamp { timezone: .None, .. } => {},
+        .Struct { .. } | .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Map { .. } | .Dictionary { .. } => {},
+        _ => fail WriteError { message: "writing column `${name}` of type ${t} as JSON is not supported yet; cast it to text first" },
     }
 }
 
@@ -38,6 +40,27 @@ pub fn Writer.write_batch(mut w: Writer, batch: plasma.columnar.RecordBatch, mut
         fail WriteError { message: "batch has ${batch.column_count()} columns, writer expects ${w.schema.len()}" }
     }
     let width = batch.column_count()
+    // Types that JSON has no literal for are written as text (dates, timestamps, decimals as bare
+    // numbers) or decoded first (dictionaries); cast once per batch, not per row.
+    let cols: Vec<plasma.columnar.Array> = []
+    let bare_number: Vec<bool> = []
+    for col in 0..width {
+        let c = batch.column(col)
+        let dt = c.data_type()
+        if dt is .Dictionary { value, .. } {
+            cols.push(plasma.kernels.cast(c.clone(), value.view().clone()) catch { plasma.kernels.CastError { message } => fail WriteError { message } })
+            bare_number.push(false)
+        } else if dt is .Date32 | .Date64 | .Timestamp { timezone: .None, .. } {
+            cols.push(plasma.kernels.cast(c.clone(), .Utf8) catch { plasma.kernels.CastError { message } => fail WriteError { message } })
+            bare_number.push(false)
+        } else if dt is .Decimal128 { .. } {
+            cols.push(plasma.kernels.cast(c.clone(), .Utf8) catch { plasma.kernels.CastError { message } => fail WriteError { message } })
+            bare_number.push(true)
+        } else {
+            cols.push(c.to_owned())
+            bare_number.push(false)
+        }
+    }
     for row in 0..batch.rows() {
         if w.format == .Array && w.rows_written > 0 {
             out.push_byte(44)
@@ -53,7 +76,11 @@ pub fn Writer.write_batch(mut w: Writer, batch: plasma.columnar.RecordBatch, mut
             let name = w.schema.fields[col].name
             push_json_string(mut out, name)
             out.push_byte(58)
-            push_value(batch.column(col), row, mut out)?
+            if bare_number[col] {
+                push_bare_text(cols[col].clone(), row, mut out)?
+            } else {
+                push_value(cols[col].clone(), row, mut out)?
+            }
         }
         out.push_byte(125)
         if w.format == .Ndjson {
@@ -124,24 +151,21 @@ priv fn push_value(col: view plasma.columnar.Array, row: u64, mut out: std.bytes
         .F64 { array } => push_float(array.view().get(row), mut out)?,
         .Offsets32 { array } => {
             if array.get(row) is .Some(bytes) {
-                let s = std.text.from_utf8_lossy(bytes)
-                push_json_string(mut out, s)
+                if col.data_type() is .Binary { push_base64(bytes, mut out) } else { push_json_string(mut out, std.text.from_utf8_lossy(bytes)) }
             } else {
                 push_null(mut out)
             }
         },
         .Offsets64 { array } => {
             if array.get(row) is .Some(bytes) {
-                let s = std.text.from_utf8_lossy(bytes)
-                push_json_string(mut out, s)
+                if col.data_type() is .LargeBinary { push_base64(bytes, mut out) } else { push_json_string(mut out, std.text.from_utf8_lossy(bytes)) }
             } else {
                 push_null(mut out)
             }
         },
         .Views { array } => {
             if array.get(row) is .Some(bytes) {
-                let s = std.text.from_utf8_lossy(bytes)
-                push_json_string(mut out, s)
+                if col.data_type() is .BinaryView { push_base64(bytes, mut out) } else { push_json_string(mut out, std.text.from_utf8_lossy(bytes)) }
             } else {
                 push_null(mut out)
             }
@@ -164,18 +188,47 @@ priv fn push_value(col: view plasma.columnar.Array, row: u64, mut out: std.bytes
                 out.push_byte(125)
             }
         },
-        .List { array } => {
+        .List { array } => push_list(array, row, mut out)?,
+        .LargeList { array } => push_list(array, row, mut out)?,
+        .FixedSizeList { array } => {
+            if !plasma.columnar.FixedSizeListArray.is_valid(array, row) {
+                push_null(mut out)
+            } else {
+                let size = plasma.columnar.FixedSizeListArray.size(array)
+                let values = plasma.columnar.FixedSizeListArray.values(array)
+                out.push_byte(91)
+                for vi in row * size..(row + 1) * size {
+                    if vi > row * size { out.push_byte(44) }
+                    push_value(values, vi, mut out)?
+                }
+                out.push_byte(93)
+            }
+        },
+        .Map { array } => {
+            // A map is a list of key/value structs, which JSON writes as an object.
             if !plasma.columnar.ListArray.is_valid(array, row) {
                 push_null(mut out)
             } else {
                 let (start, end) = plasma.columnar.ListArray.value_range(array, row)
-                let values = plasma.columnar.ListArray.values(array)
-                out.push_byte(91)
+                let entries = plasma.columnar.ListArray.values(array)
+                out.push_byte(123)
                 for vi in start..end {
                     if vi > start { out.push_byte(44) }
-                    push_value(values, vi, mut out)?
+                    if entries is .Struct(sa) && plasma.columnar.StructArray.data_type(sa) is .Struct { fields } && fields.len() == 2 {
+                        let key = plasma.columnar.StructArray.child(sa, 0)
+                        let value = plasma.columnar.StructArray.child(sa, 1)
+                        if key.data_type().is_utf8() && key is .Offsets32(ka) {
+                            if ka.get(vi) is .Some(kb) { push_json_string(mut out, std.text.from_utf8_lossy(kb)) } else { push_null(mut out) }
+                        } else {
+                            push_value(key, vi, mut out)?
+                        }
+                        out.push_byte(58)
+                        push_value(value, vi, mut out)?
+                    } else {
+                        push_value(entries, vi, mut out)?
+                    }
                 }
-                out.push_byte(93)
+                out.push_byte(125)
             }
         },
         _ => fail WriteError { message: "writing this type as JSON is not supported yet" },
@@ -223,4 +276,61 @@ priv fn push_float(v: Option<f64>, mut out: std.bytes.Bytes) fails { WriteError 
     } else {
         push_null(mut out)
     }
+}
+
+priv fn push_list<O: plasma.columnar.Offset + Copy>(array: plasma.columnar.ListArray<O>, row: u64, mut out: std.bytes.Bytes) -> () fails { WriteError } {
+    if !plasma.columnar.ListArray.is_valid(array, row) {
+        push_null(mut out)
+    } else {
+        let (start, end) = plasma.columnar.ListArray.value_range(array, row)
+        let values = plasma.columnar.ListArray.values(array)
+        out.push_byte(91)
+        for vi in start..end {
+            if vi > start { out.push_byte(44) }
+            push_value(values, vi, mut out)?
+        }
+        out.push_byte(93)
+    }
+}
+
+priv fn push_bare_text(col: plasma.columnar.Array, row: u64, mut out: std.bytes.Bytes) fails { WriteError } {
+    match col {
+        .Offsets32 { array } => if array.get(row) is .Some(bytes) { push_bytes(bytes, mut out) } else { push_null(mut out) },
+        .Offsets64 { array } => if array.get(row) is .Some(bytes) { push_bytes(bytes, mut out) } else { push_null(mut out) },
+        .Views { array } => if array.get(row) is .Some(bytes) { push_bytes(bytes, mut out) } else { push_null(mut out) },
+        _ => fail WriteError { message: "cannot write a decimal as a bare number" },
+    }
+}
+
+priv fn push_bytes(bytes: [u8], mut out: std.bytes.Bytes) {
+    for b in bytes { out.push_byte(b) }
+}
+
+priv fn push_base64(bytes: [u8], mut out: std.bytes.Bytes) {
+    let ALPHABET: [u8; 64] = [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 43, 47]
+    out.push_byte(34)
+    let n = bytes.len()
+    let i = 0u64
+    while i + 3 <= n {
+        let v = bytes[i].to_u32() << 16 | bytes[i + 1].to_u32() << 8 | bytes[i + 2].to_u32()
+        out.push_byte(ALPHABET[(v >> 18) & 63])
+        out.push_byte(ALPHABET[(v >> 12) & 63])
+        out.push_byte(ALPHABET[(v >> 6) & 63])
+        out.push_byte(ALPHABET[v & 63])
+        i += 3
+    }
+    if i + 1 == n {
+        let v = bytes[i].to_u32() << 16
+        out.push_byte(ALPHABET[(v >> 18) & 63])
+        out.push_byte(ALPHABET[(v >> 12) & 63])
+        out.push_byte(61)
+        out.push_byte(61)
+    } else if i + 2 == n {
+        let v = bytes[i].to_u32() << 16 | bytes[i + 1].to_u32() << 8
+        out.push_byte(ALPHABET[(v >> 18) & 63])
+        out.push_byte(ALPHABET[(v >> 12) & 63])
+        out.push_byte(ALPHABET[(v >> 6) & 63])
+        out.push_byte(61)
+    }
+    out.push_byte(34)
 }

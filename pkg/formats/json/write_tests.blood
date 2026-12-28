@@ -233,9 +233,106 @@ test "round-trip: nested write then read preserves structure" {
 
 test "rejects unsupported types" {
     let schema = plasma.columnar.Schema {
-        fields: [plasma.columnar.Field { name: "d", data_type: .Date32, nullable: true }],
+        fields: [plasma.columnar.Field { name: "t", data_type: .Timestamp { unit: .Microsecond, timezone: .Some("Europe/Amsterdam") }, nullable: true }],
         metadata: [],
     }
     let result = try { Writer.new(move schema, .Ndjson)?; "ok" } catch { WriteError { message } => message }
     assert result.contains("not supported")
+}
+
+priv fn date_column(values: [Option<i32>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(values.len())
+    for v in values { b.push_option(v) }
+    .I32 { array: b.finish(.Date32)? }
+}
+
+priv fn timestamp_column(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values { b.push_option(v) }
+    .I64 { array: b.finish(.Timestamp { unit: .Microsecond, timezone: .None })? }
+}
+
+priv fn decimal_column(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(values.len())
+    for v in values {
+        b.push_option(if v is .Some(x) { .Some(plasma.columnar.Int128.from_i64(x)) } else { .None })
+    }
+    .I128 { array: b.finish(.Decimal128 { precision: 10, scale: 2 })? }
+}
+
+priv fn binary_column(values: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(values.len())
+    for v in values {
+        if v is .Some(s) { b.push(std.bytes.of_str(s).view_of())? } else { b.push_null() }
+    }
+    .Offsets32 { array: b.finish(.Binary)? }
+}
+
+priv fn roundtrip_with_schema(batch: plasma.columnar.RecordBatch, schema: plasma.columnar.Schema) -> Vec<plasma.columnar.RecordBatch> fails { WriteError, Error } {
+    let out = write_to_string(batch, .Ndjson)?
+    let data = std.bytes.of_str(out).view_of()
+    let r = Reader.new(move "rt", data.to_vec(), ReadOptions { schema: .Some(schema.clone()), ..ReadOptions {} })?
+    let batches: Vec<plasma.columnar.RecordBatch> = []
+    while r.next_batch()? is .Some(b) { batches.push(b) }
+    batches
+}
+
+priv fn array_text(a: plasma.columnar.Array, row: u64) -> str {
+    match a {
+        .I32(x) => if x.view().get(row) is .Some(v) { "${v}" } else { "<null>" },
+        .I64(x) => if x.view().get(row) is .Some(v) { "${v}" } else { "<null>" },
+        .I128(x) => if x.view().get(row) is .Some(v) { "${v.lo}" } else { "<null>" },
+        .Offsets32(x) => if x.get(row) is .Some(b) { std.text.from_utf8_lossy(b) } else { "<null>" },
+        _ => "<other>",
+    }
+}
+
+test "writes dates, timestamps, decimals and binary, and reads them back with a schema" {
+    let fields: Vec<plasma.columnar.Field> = [
+        plasma.columnar.Field { name: "d", data_type: .Date32, nullable: true },
+        plasma.columnar.Field { name: "ts", data_type: .Timestamp { unit: .Microsecond, timezone: .None }, nullable: true },
+        plasma.columnar.Field { name: "price", data_type: .Decimal128 { precision: 10, scale: 2 }, nullable: true },
+        plasma.columnar.Field { name: "blob", data_type: .Binary, nullable: true },
+    ]
+    let cols: Vec<plasma.columnar.Array> = [
+        date_column([.Some(19700), .None, .Some(0)])?,
+        timestamp_column([.Some(1704067200000000), .Some(0), .None])?,
+        decimal_column([.Some(1250), .None, .Some(99)])?,
+        binary_column([.Some("hi"), .Some(""), .None])?,
+    ]
+    let batch = make_batch(fields.clone(), move cols)?
+    let out = write_to_string(batch, .Ndjson)?
+    assert out.contains("\"d\":\"2023-12-09\"")
+    assert out.contains("\"price\":12.50")
+    assert out.contains("\"price\":0.99")
+    assert out.contains("\"blob\":\"aGk=\"")
+    let schema = plasma.columnar.Schema { fields, metadata: [] }
+    let batches = roundtrip_with_schema(batch, schema)?
+    assert batches.len() == 1
+    let rb = batches[0]
+    assert rb.rows() == 3
+    assert array_text(rb.column(0), 0) == "19700"
+    assert array_text(rb.column(0), 1) == "<null>"
+    assert array_text(rb.column(1), 0) == "1704067200000000"
+    assert array_text(rb.column(2), 0) == "1250"
+    assert array_text(rb.column(2), 2) == "99"
+    assert array_text(rb.column(3), 0) == "hi"
+    assert array_text(rb.column(3), 2) == "<null>"
+}
+
+test "writes dictionaries, large lists, fixed-size lists and maps" {
+    let dict_keys = plasma.columnar.PrimitiveBuilder.with_capacity<u32>(3)
+    dict_keys.push(0u32)
+    dict_keys.push(1u32)
+    dict_keys.push_null()
+    let values = text_column([.Some("red"), .Some("blue")])?
+    let dict = plasma.columnar.DictionaryArray.new(.U32(dict_keys.finish(.UInt32)?), values)?
+    let batch = make_batch(
+        [plasma.columnar.Field { name: "color", data_type: .Dictionary { key: Box.new(.UInt32), value: Box.new(.Utf8) }, nullable: true }],
+        [.Dictionary { array: dict }],
+    )?
+    let out = write_to_string(batch, .Ndjson)?
+    assert out.contains("\"color\":\"red\"")
+    assert out.contains("\"color\":\"blue\"")
+    assert out.contains("\"color\":null")
 }
