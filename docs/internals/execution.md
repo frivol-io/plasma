@@ -108,8 +108,10 @@ scope stops the run the same way.
 
 ### Running pipelines
 
-`execute(plan, tables, settings)` runs a `PhysicalPlan` over in-memory `Tables` and returns the
-result batches. It runs the pipelines in list order. For each one it cuts the source into units of
+`execute(plan, tables, settings)` runs a `PhysicalPlan` over `Tables` and returns the
+result batches. A table is either in-memory batches (`Tables.add`) or a file (`Tables.add_file`,
+read with the Parquet or CSV reader; `file_table` builds its catalog entry from the file's
+schema). It runs the pipelines in list order. For each one it cuts the source into units of
 at most `settings.morsel_rows` rows, and the scheduler hands one unit to a worker at a time. The
 worker pushes the unit through the pipeline's operators:
 
