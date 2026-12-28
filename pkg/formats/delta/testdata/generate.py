@@ -71,6 +71,12 @@ write("v2", [{"checkpointMetadata": {"version": 2}}, protocol, metadata, {"sidec
 write("side_1", added[:1] + removed)
 write("side_2", added[1:])
 
+features = {"protocol": {"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": ["deletionVectors"], "writerFeatures": ["deletionVectors"]}}
+# The rows 3, 4, 7, 11, 18 and 29.
+inline = {"storageType": "i", "pathOrInlineDv": "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L", "sizeInBytes": 44, "cardinality": 6}
+in_file = {"storageType": "u", "pathOrInlineDv": "ab^-aqEH.-t@S}K{vb[*k^", "offset": 4, "sizeInBytes": 36, "cardinality": 2}
+write("vectors", [features, metadata, {"add": added[0]["add"] | {"deletionVector": inline}}, {"add": added[1]["add"] | {"deletionVector": in_file}}, added[2]])
+
 item = pa.struct([("a", pa.int32()), ("b", text)])
 rows = pa.table(
     {

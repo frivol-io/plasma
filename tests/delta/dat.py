@@ -30,7 +30,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 # Tables that Plasma has to refuse, with a part of the error.
 REFUSED = {
     "column_mapping": "column mapping by name",
-    "deletion_vectors": "has a deletion vector",
     "iceberg_compat_v1": "column mapping by name",
 }
 

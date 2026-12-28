@@ -1,0 +1,291 @@
+namespace plasma.formats.delta
+
+priv const MAX_VECTOR: i64 = 1 << 28
+priv const VECTOR_MAGIC: u32 = 1681511377
+priv const VECTOR_FILE_VERSION: u8 = 1
+priv const COOKIE: u32 = 12347
+priv const COOKIE_NO_RUNS: u32 = 12346
+priv const OFFSETS_FROM: u64 = 4
+priv const MAX_ARRAY: u64 = 4096
+priv const BITSET_BYTES: u64 = 8192
+
+/// Where the log says that the deleted rows of a file are.
+priv struct VectorSource {
+    storage: str,
+    place: str,
+    offset: Option<i64>,
+    size: i64,
+    rows: i64,
+}
+
+// Identifies the deletion vector in the log.
+priv fn vector_id(v: VectorSource) -> str {
+    if v.offset is .Some(n) { "${v.storage}${v.place}@$n" } else { "${v.storage}${v.place}" }
+}
+
+priv fn check_vector(v: VectorSource, path: str) fails { Error } {
+    if v.storage == "p" {
+        fail unsupported("the deletion vector of `$path` has an absolute path; Plasma only reads files in the table folder")
+    }
+    if v.storage != "u" && v.storage != "i" { fail damaged("the deletion vector of `$path` has the unknown storage type `${v.storage}`") }
+    if v.rows < 0 || v.size < 0 || v.size > MAX_VECTOR || v.offset is .Some(n) && n < 0 {
+        fail damaged("the deletion vector of `$path` has ${v.rows} rows in ${v.size} bytes at offset ${v.offset ?? 0}; Plasma reads up to $MAX_VECTOR bytes")
+    }
+}
+
+/// Decodes Z85, which writes 4 bytes as 5 characters.
+priv fn z85_decoded(text: str) -> Option<Vec<u8>> {
+    let from: [u8] = text
+    if from.len() % 5 != 0 { return .None }
+    let digits: [u8] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$$#"
+    let value = Vec.filled<u8>(256, 255)
+    for i in 0..digits.len() { value[digits[i].to_u64()] = i.to_u8() }
+    let out = Vec.with_capacity<u8>(from.len() / 5 * 4)
+    for group in 0..from.len() / 5 {
+        let word: u64 = 0
+        for k in 0..5u64 {
+            let digit = value[from[group * 5 + k].to_u64()]
+            if digit == 255 { return .None }
+            word = word * 85 + digit.to_u64()
+        }
+        if word > std.u32.MAX.to_u64() { return .None }
+        for shift in [24u64, 16, 8, 0] { out.push(((word >> shift) & 255).to_u8()) }
+    }
+    .Some(out)
+}
+
+// The path of a deletion vector file: an optional folder, then a UUID of 20 characters.
+priv fn vector_path(place: str) -> Option<str> {
+    if place.len() < 20 { return .None }
+    let bytes: [u8] = place
+    for b in bytes { if b >= 128 { return .None } }
+    let uuid = z85_decoded(place[place.len() - 20..]) ?? return .None
+    let name = "deletion_vector_"
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { name.push("-") }
+        let digits = "0123456789abcdef"
+        let (high, low) = ((uuid[i] / 16).to_u64(), (uuid[i] % 16).to_u64())
+        name.push(digits[high..high + 1])
+        name.push(digits[low..low + 1])
+    }
+    .Some(in_folder(place[..place.len() - 20], "$name.bin"))
+}
+
+priv fn read_vector(v: VectorSource, table: str, path: str) -> DeletedRows needs { objstore.ObjectStore } fails { Error } {
+    let place = "the deletion vector of `$path`"
+    if v.storage == "i" {
+        let data = z85_decoded(v.place) ?? fail damaged("$place is not valid Base85 text")
+        let size = v.size.to_u64()
+        if data.len() < size || data.len() - size > 3 { fail damaged("$place has ${data.len()} bytes, but the log says $size") }
+        data.truncate(size)
+        return parse_vector(data, v.rows, place)?
+    }
+    let name = vector_path(v.place) ?? fail damaged("$place has the name `${v.place}`, which does not end in a UUID in Base85")
+    check_inside(name)?
+    let key = in_folder(table, name)
+    let version = objstore.ObjectStore.get_range(key, 0, 1) catch { e => fail storage_error(e) }
+    if version[0] != VECTOR_FILE_VERSION { fail unsupported("$key has the format version ${version[0]}; Plasma reads version $VECTOR_FILE_VERSION") }
+    let size = v.size.to_u64()
+    let data = objstore.ObjectStore.get_range(key, (v.offset ?? 1).to_u64(), size + 8) catch { e => fail storage_error(e) }
+    let stored = big_endian(data, 0)
+    if stored != size { fail damaged("$key has a deletion vector of $stored bytes, but the log says $size") }
+    let want = big_endian(data, size + 4)
+    let got = std.hash.crc32(data[4..4 + size]).to_u64()
+    if want != got { fail damaged("$key: the checksum of a deletion vector is $want, but its data gives $got; the file is damaged") }
+    parse_vector(data[4..4 + size].to_vec(), v.rows, place)?
+}
+
+priv fn big_endian(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64()
+}
+
+@derive(Copy)
+priv enum Container { Array, Bitset, Runs }
+
+// Up to 65,536 rows from `base` on. Its values start at `at`.
+@derive(Copy)
+priv struct Block {
+    base: u64,
+    kind: Container,
+    at: u64,
+    // Values of an array, or runs.
+    count: u64,
+}
+
+// A Roaring bitmap in its stored form. It is only read where rows are, because a small one can stand
+// for billions of rows.
+priv struct DeletedRows {
+    data: Vec<u8>,
+    blocks: Vec<Block>,
+    last: Option<u64>,
+}
+
+priv struct Bytes {
+    data: [u8],
+    at: u64,
+    place: str,
+}
+
+priv fn take_bytes(mut b: Bytes, n: u64) -> u64 fails { Error } {
+    if n > b.data.len() - b.at { fail damaged("${b.place} ends too early") }
+    b.at += n
+    b.at - n
+}
+
+priv fn take_u16(mut b: Bytes) -> u64 fails { Error } {
+    let at = take_bytes(mut b, 2)?
+    pair_at(b.data, at)
+}
+
+priv fn take_u32(mut b: Bytes) -> u32 fails { Error } {
+    let at = take_bytes(mut b, 4)?
+    std.bytes.load_u32_le(b.data, at)
+}
+
+@inline
+priv fn pair_at(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | data[at + 1].to_u64() << 8
+}
+
+priv fn parse_vector(move data: Vec<u8>, rows: i64, place: str) -> DeletedRows fails { Error } {
+    let blocks: Vec<Block> = []
+    let (found, last) = parse_buckets(data, place, mut blocks)?
+    if found != rows.to_u64() { fail damaged("$place has $found rows, but the log says $rows") }
+    DeletedRows { data, blocks, last }
+}
+
+// Gives the number of rows, and the last one.
+priv fn parse_buckets(data: [u8], place: str, mut blocks: Vec<Block>) -> (u64, Option<u64>) fails { Error } {
+    let b = Bytes { data, at: 0, place: place.clone() }
+    let magic = take_u32(mut b)?
+    if magic != VECTOR_MAGIC { fail unsupported("$place starts with $magic; Plasma only reads the format $VECTOR_MAGIC") }
+    let at = take_bytes(mut b, 8)?
+    let buckets = std.bytes.load_u64_le(data, at)
+    let found: u64 = 0
+    let last: Option<u64> = .None
+    let previous: Option<u32> = .None
+    let done: u64 = 0
+    while done < buckets {
+        done += 1
+        let key = take_u32(mut b)?
+        if key > std.i32.MAX.to_u32() || previous is .Some(p) && p >= key { fail damaged("$place has its parts in the wrong order") }
+        previous = .Some(key)
+        found += parse_bitmap(mut b, key.to_u64() << 32, mut blocks, mut last)?
+    }
+    if b.at != data.len() { fail damaged("$place has ${data.len() - b.at} bytes too many") }
+    (found, last)
+}
+
+priv fn parse_bitmap(mut b: Bytes, base: u64, mut blocks: Vec<Block>, mut last: Option<u64>) -> u64 fails { Error } {
+    let start = b.at
+    let cookie = take_u32(mut b)?
+    let runs: Option<u64> = .None
+    let count: u64 = 0
+    if cookie & 0xffff == COOKIE {
+        count = (cookie >> 16).to_u64() + 1
+        runs = .Some(take_bytes(mut b, (count + 7) / 8)?)
+    } else if cookie == COOKIE_NO_RUNS {
+        count = take_u32(mut b)?.to_u64()
+        if count > 65536 { fail damaged("${b.place} has a bitmap of $count parts; 65536 is the most") }
+    } else {
+        fail damaged("${b.place} has a bitmap with the unknown header $cookie")
+    }
+    let header = take_bytes(mut b, 4 * count)?
+    let offsets: Option<u64> = if runs.is_none() || count >= OFFSETS_FROM { .Some(take_bytes(mut b, 4 * count)?) } else { .None }
+    let found: u64 = 0
+    for i in 0..count {
+        let key = pair_at(b.data, header + 4 * i)
+        if i > 0 && key <= pair_at(b.data, header + 4 * i - 4) { fail damaged("${b.place} has its parts in the wrong order") }
+        let values = pair_at(b.data, header + 4 * i + 2) + 1
+        if offsets is .Some(o) && std.bytes.load_u32_le(b.data, o + 4 * i).to_u64() != b.at - start {
+            fail damaged("${b.place} names a wrong position for a part")
+        }
+        let is_runs = runs is .Some(r) && b.data[r + i / 8] >> (i % 8).to_u8() & 1 == 1
+        let block = if is_runs { runs_block(mut b, values)? } else if values <= MAX_ARRAY { array_block(mut b, values)? } else { bitset_block(mut b, values)? }
+        block.0.base = base + (key << 16)
+        last = .Some(block.0.base + block.1)
+        blocks.push(block.0)
+        found += values
+    }
+    found
+}
+
+priv fn array_block(mut b: Bytes, values: u64) -> (Block, u64) fails { Error } {
+    let at = take_bytes(mut b, 2 * values)?
+    for i in 1..values {
+        if pair_at(b.data, at + 2 * i) <= pair_at(b.data, at + 2 * i - 2) { fail damaged("${b.place} has rows in the wrong order") }
+    }
+    (Block { base: 0, kind: .Array, at, count: values }, pair_at(b.data, at + 2 * values - 2))
+}
+
+priv fn runs_block(mut b: Bytes, values: u64) -> (Block, u64) fails { Error } {
+    let runs = take_u16(mut b)?
+    let at = take_bytes(mut b, 4 * runs)?
+    let found: u64 = 0
+    let next: u64 = 0
+    for i in 0..runs {
+        let first = pair_at(b.data, at + 4 * i)
+        let more = pair_at(b.data, at + 4 * i + 2)
+        if first < next || first + more > 65535 { fail damaged("${b.place} has rows in the wrong order") }
+        next = first + more + 1
+        found += more + 1
+    }
+    if found != values { fail damaged("${b.place} has a part with $found rows that says it has $values") }
+    (Block { base: 0, kind: .Runs, at, count: runs }, next - 1)
+}
+
+priv fn bitset_block(mut b: Bytes, values: u64) -> (Block, u64) fails { Error } {
+    let at = take_bytes(mut b, BITSET_BYTES)?
+    let found: u64 = 0
+    let last: u64 = 0
+    for i in 0..BITSET_BYTES / 8 {
+        let word = std.bytes.load_u64_le(b.data, at + 8 * i)
+        if word == 0 { continue }
+        found += std.u64.popcount(word)
+        last = 64 * i + 63 - std.u64.leading_zeros(word)
+    }
+    if found != values { fail damaged("${b.place} has a part with $found rows that says it has $values") }
+    (Block { base: 0, kind: .Bitset, at, count: 0 }, last)
+}
+
+// The rows of `from..from + rows` that are not deleted, counted from `from`. `block` is the first block
+// that can matter; it moves on with the rows.
+priv fn kept_rows(d: DeletedRows, from: u64, rows: u64, mut block: u64) -> Vec<u32> requires rows < 1 << 32 {
+    let deleted = Vec.filled<bool>(rows, false)
+    while block < d.blocks.len() && d.blocks[block].base + 65536 <= from { block += 1 }
+    let i = block
+    while i < d.blocks.len() && d.blocks[i].base < from + rows {
+        mark_deleted(d.data, d.blocks[i], from, mut deleted)
+        i += 1
+    }
+    let out = Vec.with_capacity<u32>(rows)
+    for k in 0..rows { if !deleted[k] { out.push(k.to_u32()) } }
+    out
+}
+
+priv fn mark_deleted(data: [u8], b: Block, from: u64, mut deleted: Vec<bool>) {
+    let end = from + deleted.len()
+    match b.kind {
+        .Array => {
+            for i in 0..b.count {
+                let row = b.base + pair_at(data, b.at + 2 * i)
+                if row >= end { return }
+                if row >= from { deleted[row - from] = true }
+            }
+        },
+        .Runs => {
+            for i in 0..b.count {
+                let first = b.base + pair_at(data, b.at + 4 * i)
+                if first >= end { return }
+                let after = first + pair_at(data, b.at + 4 * i + 2) + 1
+                for row in std.num.max(first, from)..std.num.max(std.num.min(after, end), std.num.max(first, from)) { deleted[row - from] = true }
+            }
+        },
+        .Bitset => {
+            for row in std.num.max(b.base, from)..std.num.min(b.base + 65536, end) {
+                let bit = row - b.base
+                if data[b.at + bit / 8] >> (bit % 8).to_u8() & 1 == 1 { deleted[row - from] = true }
+            }
+        },
+    }
+}

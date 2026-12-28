@@ -2,7 +2,7 @@
 
 :::{note}
 Status: `pkg/formats/delta` finds the newest version of a table and reads its rows.
-Deletion vectors, column mapping, older versions and writing are not supported yet, and there is no SQL or
+Column mapping, older versions and writing are not supported yet, and there is no SQL or
 Python API.
 :::
 
@@ -19,11 +19,13 @@ provide { objstore.Local(objstore.LocalRoot.open("/data")?) } {
 
 `Snapshot.open` takes the folder of the table in the [object store](storage.md); `""` is the root of the
 store. The snapshot has the version, protocol, schema, partition columns, table properties and active files.
-Each file has its path in the table folder, size, modification time and partition values.
+Each file has its path in the table folder, size, modification time, partition values and number of deleted
+rows.
 
 `statistics(i)` gives what the log says about `files[i]`: the number of rows, and the null count, minimum and
 maximum of each column. A value that does not fit the type of its column is left out. Writers may cut long
 texts and round timestamps down to milliseconds, so a `max` of these can be smaller than the largest value.
+The number of rows includes the deleted ones.
 
 ## How the log is read
 
@@ -65,15 +67,22 @@ system used another time zone.
 
 The whole file is read into memory. It can have up to 4 GiB.
 
+### Deletion vectors
+
+A deletion vector lists the deleted rows of a file. `read_file` leaves these rows out. The vector can be in
+the log or in a file of the table folder, and can have up to 256 MiB. Plasma checks its size, its number of
+rows and, for a file, its checksum. It is an error if one of them differs from the log, or if the vector
+deletes a row that the data file does not have.
+
 ## Tables that give an error
 
 Plasma refuses a table if it could give wrong rows. The error names the reason.
 
-- An active file has a deletion vector. The table feature alone is fine.
 - The table uses column mapping, or a reader feature other than `columnMapping`, `deletionVectors`,
   `timestampNtz`, `v2Checkpoint` and `vacuumProtocolCheck`.
 - The reader version is above 3, or the files are not Parquet.
-- A file has an absolute path, or a path that leads out of the table folder. A removed file with an absolute
-  path is also an error, unless the log shows that it was added with the same path.
+- A data file or deletion vector has an absolute path, or a path that leads out of the table folder. A
+  removed file with an absolute path is also an error, unless the log shows that it was added with the same
+  path.
 
 A file of the log can have up to 4 GiB.
