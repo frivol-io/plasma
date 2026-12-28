@@ -3,7 +3,9 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyarrow==27.0.0"]
 # ///
-"""Read the reader tables of Delta Acceptance Testing (DAT) and compare them with their expected rows."""
+"""Read the reader tables of Delta Acceptance Testing (DAT) and compare them with their expected rows.
+
+Then let Plasma write a table with the same rows, and compare what it reads from that one."""
 
 import argparse
 import decimal
@@ -16,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 
 import pyarrow as pa
@@ -82,24 +85,49 @@ def read_expected(folder: pathlib.Path, columns: list[str]) -> list[str]:
     return sorted(rows)
 
 
+def run(*command: object) -> str:
+    done = subprocess.run([str(c) for c in command], capture_output=True, text=True, timeout=120)
+    if done.returncode != 0:
+        raise RuntimeError(f"exit code {done.returncode}: {done.stderr.strip()}")
+    return done.stdout
+
+
+def compare_rows(head: dict, lines: list, expected: pathlib.Path) -> str | None:
+    rows = sorted(json.dumps(line) for line in lines)
+    wanted = read_expected(expected / "table_content", head["columns"])
+    if rows != wanted:
+        return f"the rows differ\n  Plasma:   {rows[:5]}\n  expected: {wanted[:5]}"
+    if head["rows"] not in (None, len(wanted)):
+        return f"the statistics count {head['rows']} rows, expected {len(wanted)}"
+    return None
+
+
 def compare(program: pathlib.Path, table: pathlib.Path, name: str) -> str | None:
     """What is wrong with the way Plasma reads `latest` or a version such as `v1` of this table, if anything."""
-    command = [program, table / "delta"] + ([] if name == "latest" else [name.removeprefix("v")])
-    run = subprocess.run(command, capture_output=True, text=True, timeout=120)
-    if run.returncode != 0:
-        return f"exit code {run.returncode}: {run.stderr.strip()}"
-    lines = [json.loads(line) for line in run.stdout.splitlines()]
-    head, rows = lines[0], sorted(json.dumps(line) for line in lines[1:])
+    try:
+        text = run(program, "read", table / "delta", *([] if name == "latest" else [name.removeprefix("v")]))
+    except RuntimeError as error:
+        return str(error)
+    head, *lines = [json.loads(line) for line in text.splitlines()]
     wanted = json.loads((table / "expected" / name / "table_version_metadata.json").read_text())
     for key, want in [("version", "version"), ("reader", "min_reader_version"), ("writer", "min_writer_version"), ("properties", "properties")]:
         if head[key] != wanted[want]:
             return f"{key} is {head[key]}, expected {wanted[want]}"
-    expected = read_expected(table / "expected" / name / "table_content", head["columns"])
-    if rows != expected:
-        return f"the rows differ\n  Plasma:   {rows[:5]}\n  expected: {expected[:5]}"
-    if head["rows"] not in (None, len(expected)):
-        return f"the statistics count {head['rows']} rows, expected {len(expected)}"
-    return None
+    return compare_rows(head, lines, table / "expected" / name)
+
+
+def compare_copy(program: pathlib.Path, table: pathlib.Path) -> str | None:
+    """What is wrong with a table that Plasma writes with the rows of this one, if anything."""
+    properties = ["delta.checkpointInterval=2", "delta.checkpoint.writeStatsAsStruct=true", "delta.enableInCommitTimestamps=true"]
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            run(program, "copy", table / "delta", folder, *properties)
+            head, *lines = [json.loads(line) for line in run(program, "read", folder).splitlines()]
+        except RuntimeError as error:
+            return str(error)
+        if head["rows"] is None:
+            return "a file has no statistics"
+        return compare_rows(head, lines, table / "expected/latest")
 
 
 def main() -> None:
@@ -120,8 +148,12 @@ def main() -> None:
         problem = compare(program, table, version)
         print(f"{table.name} {version}: {'ok' if problem is None else 'WRONG: ' + problem}")
         wrong += problem is not None
+    for table in tables:
+        problem = compare_copy(program, table)
+        print(f"{table.name} written by Plasma: {'ok' if problem is None else 'WRONG: ' + problem}")
+        wrong += problem is not None
     if wrong:
-        sys.exit(f"{wrong} of {len(versions)} table versions are wrong")
+        sys.exit(f"{wrong} of {len(versions) + len(tables)} comparisons are wrong")
 
 
 if __name__ == "__main__":

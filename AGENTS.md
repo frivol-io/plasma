@@ -139,7 +139,7 @@ Reviewers ask for comments like these to be removed.
 | Golden files | `tests/golden/`, checked by Blood tests; update with `just golden-update` | `blood-test` |
 | C API | `pkg/bindings/capi`, `scripts/capi_smoke.py` | `capi` |
 | SQL conformance | `tests/sqllogictest/**/*.test` | `pytest` |
-| Delta Lake tables | `tests/delta/`; downloads the reader tables of Delta Acceptance Testing | none; run `just dat` |
+| Delta Lake tables | `tests/delta/`; downloads the reader tables of Delta Acceptance Testing | none; run `just dat` and `just delta-race` |
 | Python | `python/tests/` | `pytest` |
 | Benchmarks | `bench/`, `bench_*` functions | none; `ci:bench` label |
 

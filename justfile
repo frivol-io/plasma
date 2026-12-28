@@ -38,9 +38,14 @@ py-test:
     prek run pytest --all-files --stage pre-push
 
 [group('check')]
-[doc('Read the reader tables of Delta Acceptance Testing (a download of 70 kB) and compare their rows')]
+[doc('Read the reader tables of Delta Acceptance Testing (a download of 70 kB) and compare their rows, also after Plasma wrote them')]
 dat:
     uv run --script tests/delta/dat.py
+
+[group('check')]
+[doc('Let several processes write to one Delta table, stop some of them, and check the table')]
+delta-race *args:
+    uv run --script tests/delta/concurrent.py {{args}}
 
 [group('check')]
 [doc('Everything CI runs, except the commit checks')]
