@@ -6,6 +6,9 @@
 lists, in data page v1, v2 and dictionary-encoded) are written by `uv run generate_nested.py`, and
 the test in `file_tests.blood` checks them against DuckDB's reading of the same files.
 
+`maps_v10.parquet` and `maps_v20.parquet` are written by `uv run generate_maps.py`. The expected values
+in `file_tests.blood` are the rows in that script, which DuckDB reads the same way.
+
 `page_index.parquet` has small pages, a page index and Bloom filters, and is written by
 `uv run generate_index.py`.
 
