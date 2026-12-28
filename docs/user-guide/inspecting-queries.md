@@ -28,6 +28,21 @@ It has three parts:
   waiting for the rest. A line marked `[breaker]` has to see all its rows before a later pipeline can use
   them, so this is where memory goes. `after 1` means that pipeline 1 must finish first.
 
+If something is known about the tables, each line of the optimized plan ends with how many rows Plasma expects:
+
+```{literalinclude} ../../tests/golden/explain_rows/filter_group.txt
+:language: text
+:lines: 8-12
+```
+
+- `[1000 rows]` was counted.
+- `[about 375 rows]` is an estimate. It assumes that values are spread evenly and that columns have nothing to do
+  with each other, so the real number can be very different.
+- `[at most 1000 rows]` means that Plasma cannot tell how many rows a condition keeps, for example with `LIKE`.
+- `[rows unknown]` means that nothing is known about a table.
+
+Estimates never change the result of a query.
+
 Expressions are written as SQL. A name after `AS` is the name of the column in the lines above.
 
 If a plan cannot be made, its part has the reason instead.

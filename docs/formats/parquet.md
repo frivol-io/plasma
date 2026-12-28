@@ -95,8 +95,9 @@ does not check data that it skips.
 ## Table statistics
 
 `table_statistics(file, metadata)` returns what is known about a table without reading its rows, for the
-optimizer: the number of rows, and for each column
-its nulls, its lowest and highest number, and how many different values it has. Dates and times count as numbers.
+[optimizer's estimates](../internals/optimizer.md#estimating-rows): the number of rows, and for each column
+its nulls, its lowest and highest number, and how many different values it has. Dates and times count as
+numbers.
 
 The number of different values comes from the statistics of a column chunk, or from the size of its
 dictionary if every page uses that. Few writers fill in the first, and a chunk with many different values often has
