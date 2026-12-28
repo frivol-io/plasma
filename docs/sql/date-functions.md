@@ -1,11 +1,7 @@
 # Date and time functions
 
-:::{note}
-Status: Plasma checks and plans calls to `EXTRACT`, but cannot run SQL yet.
-:::
-
-`EXTRACT(field FROM value)` takes one part of a `date` or a `timestamp`. The result is a decimal, and null if
-the value is null.
+`EXTRACT(field FROM value)` takes one part of a `date` or a `timestamp`; `DATE_PART(field, value)` is the
+same function under its other name. The result is a decimal, and null if the value is null.
 
 | Expression | Result |
 |---|---|
@@ -39,6 +35,29 @@ and `microseconds` have three more digits after the point.
 A condition such as `extract(year FROM day) = 2024` is checked on every row. To
 [skip data](../user-guide/optimizing.md), compare the column itself.
 
+## DATE_TRUNC
+
+`DATE_TRUNC(field, value)` cuts a `date` or a `timestamp` to the start of `field`, and returns a
+`timestamp`: the same unit as the value, or microseconds for a `date`. Null gives null.
+
+| Field | Cuts to |
+|---|---|
+| `millennium`, `century`, `decade` | the first of January of the period; 2024 is in millennium 3 (2001–3000), century 21 (1901–2000) and decade 2020–2029 |
+| `year`, `quarter`, `month` | the first of the period |
+| `week` | Monday of the ISO 8601 week |
+| `day`, `hour`, `minute`, `second` | the start of the day, hour, minute or second |
+| `milliseconds`, `microseconds` | the start of the millisecond or microsecond |
+
+| Expression | Result |
+|---|---|
+| `date_trunc('month', DATE '2024-02-29')` | `2024-02-01 00:00:00` |
+| `date_trunc('week', TIMESTAMP '2024-02-29 10:30:15')` | `2024-02-26 00:00:00` |
+| `date_trunc('hour', TIMESTAMP '2024-02-29 10:30:15')` | `2024-02-29 10:00:00` |
+| `date_trunc('second', TIMESTAMP '2024-02-28 23:59:59.5')` | `2024-02-28 23:59:59` |
+
+The field must be a word or a string, in upper or lower case, fixed when the query is written. Fields that
+measure rather than cut, such as `epoch` and `dow`, are refused.
+
 ## Differences from PostgreSQL
 
 The values are those of PostgreSQL 16. The differences are:
@@ -48,3 +67,5 @@ The values are those of PostgreSQL 16. The differences are:
 - PostgreSQL also accepts other spellings of the fields, such as `years` and `yr`.
 - `time`, `interval` and `timestamp with time zone` do not work yet, and neither do the fields `timezone`,
   `timezone_hour` and `timezone_minute`.
+- `date_trunc` of a `date` returns a microsecond `timestamp`. PostgreSQL returns a `timestamp`, which is the
+  same thing at microsecond precision.
