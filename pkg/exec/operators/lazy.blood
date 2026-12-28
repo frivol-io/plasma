@@ -1,0 +1,196 @@
+namespace plasma.exec.operators
+
+/// A query that has run every pipeline but the last. When the last one only streams rows into the result, it runs
+/// a few units at a time as the rows are taken with `Running.next`, so the whole result is never in memory.
+pub struct Running {
+    priv plan: PhysicalPlan,
+    priv tables: Tables,
+    priv settings: plasma.exec.scheduler.Settings,
+    priv memory: plasma.memory.Manager,
+    priv done: Progress,
+    priv names: Vec<plasma.plan.Field>,
+    priv tail: Option<Tail>,
+    // Batches made and not taken yet, the next one last.
+    priv ready: Vec<plasma.columnar.RecordBatch>,
+    priv taken: bool,
+}
+
+@derive(Copy)
+priv enum TailInput {
+    Groups,
+    Scan,
+    Batches,
+}
+
+// The last pipeline, of which units `next` to `count` have not run.
+priv struct Tail {
+    pipeline: u64,
+    input: TailInput,
+    read: Vec<ParquetScan>,
+    units: Vec<plasma.columnar.RecordBatch>,
+    next: u64,
+    count: u64,
+    round: u64,
+}
+
+// Units of a scan that one round of the last pipeline runs on each worker.
+priv const TAIL_UNITS_PER_WORKER: u64 = 4
+
+/// Runs every pipeline of `plan` but the last, and the last one too if it does more than stream rows into the
+/// result: a `LIMIT` or a nested loop join in it, or a sort, aggregate or window above it, makes it run whole.
+pub fn start_query(move plan: PhysicalPlan, move tables: Tables, settings: plasma.exec.scheduler.Settings) -> Running needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let names = result_names(plan) ?? fail Error { message: "the plan has no pipeline that returns its result" }
+    let memory = query_memory(plan, settings)?
+    let done = new_progress(plan)
+    let last = plan.pipelines.len() - 1
+    for i in 0..last {
+        run_pipeline_at(plan, i, tables, settings, memory, mut done)?
+    }
+    let tail: Option<Tail> = .None
+    if streams_result(plan.pipelines[last]) {
+        tail = .Some(start_tail(plan, last, tables, settings, memory, mut done)?)
+    } else {
+        run_pipeline_at(plan, last, tables, settings, memory, mut done)?
+    }
+    let ready = Vec.new<plasma.columnar.RecordBatch>()
+    for b in move std.mem.take(mut done.result) {
+        ready.push(named(names, move b)?)
+    }
+    ready.reverse()
+    Running { plan, tables, settings, memory, done, names, tail, ready, taken: false }
+}
+
+/// The next batch of the result, with the names of the plan's result, or `None` after the last one. Batches have
+/// rows, except the one batch of a result without rows, which still has the columns.
+pub fn Running.next(mut r: Running) -> Option<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    loop {
+        if !r.ready.is_empty() {
+            let b = r.ready.pop() catch { std.NotFound { .. } => fail Error { message: "a ready batch is missing" } }
+            if b.rows() == 0 { continue }
+            r.taken = true
+            return .Some(b)
+        }
+        let left = if r.tail is .Some(t) { t.next < t.count } else { false }
+        if !left {
+            if r.taken { return .None }
+            r.taken = true
+            return .Some(empty_result(r.names)?)
+        }
+        let tail = std.mem.take(mut r.tail) ?? fail Error { message: "the last pipeline is missing" }
+        let joins = std.mem.take(mut r.done.joins)
+        let made = try { run_tail_round(r.plan, r.tables, r.memory, r.settings, mut tail, mut joins)? } catch {
+            Error { message } => {
+                r.done.joins = move joins
+                fail Error { message }
+            },
+        }
+        r.done.joins = move joins
+        r.tail = .Some(move tail)
+        for b in move made {
+            r.ready.push(named(r.names, move b)?)
+        }
+        r.ready.reverse()
+    }
+}
+
+priv fn streams_result(p: Pipeline) -> bool {
+    if !(p.sink is .Result) || has_nested_loop(p.operators) { return false }
+    for op in p.operators {
+        if op is .Limit { .. } { return false }
+    }
+    true
+}
+
+priv fn start_tail(plan: PhysicalPlan, last: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager, mut done: Progress) -> Tail needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let p = plan.pipelines[last]
+    let read = eager_scan(p, last, tables, settings, memory, mut done)?
+    let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    if read.is_empty() && p.source is .Scan { source, table, columns, filter } && find_table(tables, source) is .Some(t) && tables.files[t] is .Some(file) {
+        if group_source(file, table, columns, filter, settings)? is .Some(src) {
+            return Tail { pipeline: last, input: .Groups, read, units: [], next: 0, count: src.groups.len(), round: GROUPS_PER_WORKER * workers }
+        }
+    }
+    if p.source is .Scan { source, table, columns, .. } {
+        let count = scan_source(tables, read, source, table, columns, settings)?.slices.len()
+        return Tail { pipeline: last, input: .Scan, read, units: [], next: 0, count, round: TAIL_UNITS_PER_WORKER * workers }
+    }
+    let units = cut_for_pairs(source_units(p, tables, read, mut done.outputs, done.joins, settings)?, p.operators, done.joins)?
+    let count = units.len()
+    Tail { pipeline: last, input: .Batches, read: [], units, next: 0, count, round: TAIL_UNITS_PER_WORKER * workers }
+}
+
+// Runs the next round of units of the last pipeline and returns their rows in order.
+priv fn run_tail_round(plan: PhysicalPlan, tables: Tables, memory: plasma.memory.Manager, settings: plasma.exec.scheduler.Settings, mut tail: Tail, mut joins: Vec<Option<BuiltJoin>>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let p = plan.pipelines[tail.pipeline]
+    let from = tail.next
+    let to = std.num.min(tail.count, from + std.num.max(tail.round, 1))
+    let job = PhaseJob { units: std.mem.take(mut tail.units), scan: .None, groups: .None, first_operator: 0, first_index: 0, operators: clone_operators(p.operators), morsel_rows: settings.morsel_rows, needed: std.u64.MAX, emitted: std.sync.Atomic.new(0u64), sink: .Collect, joins: std.mem.take(mut joins), agg_partitions: 1, memory, start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: from, range_to: to }
+    if p.source is .Scan { source, table, columns, filter } {
+        match tail.input {
+            .Groups => {
+                let t = find_table(tables, source) ?? fail Error { message: "the table `$source` is gone" }
+                if tables.files[t] is .Some(file) { job.groups = group_source(file, table, columns, filter, settings)? }
+            },
+            .Scan => job.scan = .Some(scan_source(tables, tail.read, source, table, columns, settings)?),
+            .Batches => {},
+        }
+    }
+    let states = Vec.new<PhaseState>()
+    let files = Vec.new_linear<plasma.memory.SpillFile>()
+    let ran = try { run_units(mut job, mut states, settings, mut files)?; true } catch {
+        Error { message } => {
+            remove_spills(move files)
+            joins = std.mem.take(mut job.joins)
+            fail Error { message }
+        },
+    }
+    remove_spills(move files)
+    joins = std.mem.take(mut job.joins)
+    tail.units = std.mem.take(mut job.units)
+    tail.next = to
+    let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(to - from)
+    for _ in from..to {
+        slots.push(Vec.new<plasma.columnar.RecordBatch>())
+    }
+    let held: u64 = 0
+    for s in 0..states.len() {
+        if states[s].error is .Some(message) {
+            fail Error { message: message.clone() }
+        }
+        let pieces = std.mem.take(mut states[s].pieces)
+        for piece in move pieces {
+            let Piece { index, batch } = move piece
+            held += batch.byte_size()
+            slots[index - from].push(move batch)
+        }
+    }
+    memory.free(held)
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    if ran {
+        for batches in move slots {
+            out.append_move(move batches)
+        }
+    }
+    out
+}
+
+priv fn named(names: [plasma.plan.Field], move b: plasma.columnar.RecordBatch) -> plasma.columnar.RecordBatch fails { Error } {
+    let rows = b.rows()
+    let columns = b.into_columns()
+    if columns.len() != names.len() {
+        fail Error { message: "the query returned ${columns.len()} columns, but its plan names ${names.len()}" }
+    }
+    let fields = [plasma.columnar.Field { name: names[c].name.name.clone(), data_type: columns[c].data_type().clone(), nullable: names[c].nullable } for c in 0..names.len()]
+    new_batch(move fields, move columns, rows)?
+}
+
+priv fn empty_result(names: [plasma.plan.Field]) -> plasma.columnar.RecordBatch fails { Error } {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(names.len())
+    let columns = Vec.with_capacity<plasma.columnar.Array>(names.len())
+    for f in names {
+        let t = f.data_type.to_arrow()
+        columns.push(null_array(t, 0)?)
+        fields.push(plasma.columnar.Field { name: f.name.name.clone(), data_type: t, nullable: f.nullable })
+    }
+    new_batch(move fields, move columns, 0)?
+}

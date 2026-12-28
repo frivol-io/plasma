@@ -235,6 +235,19 @@ of a unit are therefore never in memory together, also with several nested loops
 What the pairs become can still be large: a result, a full sort, a hash table and the inputs of a union
 are held in memory. A sort with `first` keeps at most about twice that many rows per unit.
 
+### Results taken one batch at a time
+
+`start_query(plan, tables, settings)` runs every pipeline but the last and returns a `Running` query.
+`Running.next` returns the next result batch. When the last pipeline streams, it runs only as batches are
+taken: its sink is the result, and it has no `Limit` and no nested loop. Each `next` runs one round of
+about four units per worker, hands out the batches of that round in unit order and frees what the round held,
+so the result never has to fit in memory at once. Rows come out in the same order as with `execute`.
+
+Any other last pipeline runs whole in `start_query`, and `next` hands out its batches. The hash tables of
+the joins a streaming pipeline probes stay in memory until the query is dropped. A result without rows
+gives one batch without rows. The C API keeps the `Running` query behind a result handle (see
+[results that stay in the engine](interop.md#results-that-stay-in-the-engine)).
+
 ### Window functions
 
 `window_rows` computes the calls of one `Window` node in these steps. Each runs on all workers, also if there is
