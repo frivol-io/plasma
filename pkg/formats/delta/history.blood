@@ -1,0 +1,120 @@
+namespace plasma.formats.delta
+
+// The newest version that was committed at `time` or before it, in milliseconds since 1970-01-01.
+priv fn version_at(folder: str, log: Listing, time: i64) -> u64 needs { objstore.ObjectStore } fails { Error } {
+    let table = table_name(folder)
+    let newest = choose_files(log.names, log.hint, .None, table)?
+    let parts = log_parts(log.names)
+    let oldest = oldest_version(parts) ?? 0
+    let commits = [v for v in parts.commits if v >= oldest]
+    let rule = clock_of(folder, newest)?
+    let found: Option<(u64, i64)> = .None
+    let first: Option<(u64, i64)> = .None
+    if rule is .Some(c) && time >= c.time {
+        let inside = [v for v in commits if v >= c.version]
+        let (low, high) = (0u64, inside.len())
+        if high > 0 { first = .Some((inside[0], commit_time(folder, inside[0])?)) }
+        while low < high {
+            let middle = low + (high - low) / 2
+            let t = commit_time(folder, inside[middle])?
+            if t <= time {
+                found = .Some((inside[middle], t))
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+    } else {
+        let before = if rule is .Some(c) { c.version } else { std.u64.MAX }
+        let times: Vec<(u64, i64)> = []
+        for v in commits {
+            if v >= before { break }
+            let t = log.commit_times.get_cloned(v) ?? fail Error { kind: .Storage, message: "the store does not say when `${commit_name(v)}` of $table was written" }
+            times.push((v, t))
+        }
+        times = increasing(times)
+        if !times.is_empty() { first = .Some(times[0]) }
+        for t in times { if t.1 <= time { found = .Some(t) } }
+    }
+    let (version, _) = found ?? fail too_old(table, time, first)
+    // The version that is missing could be the right one.
+    if version < newest.version && !commits.contains(version + 1) {
+        fail damaged("the log of $table is incomplete: `${commit_name(version + 1)}` is missing")
+    }
+    version
+}
+
+priv fn too_old(table: str, time: i64, first: Option<(u64, i64)>) -> Error {
+    let known = if first is .Some(f) { "the oldest commit that can be used is version ${f.0} of ${time_text(f.1)}" } else { "the log files of that time were deleted" }
+    Error { kind: .InvalidRequest, message: "$table has no version from ${time_text(time)} or before; $known" }
+}
+
+priv fn time_text(time: i64) -> str {
+    let ns = std.i64.checked_mul(time, 1_000_000) catch { std.Overflow { .. } => return "$time ms since 1970-01-01" }
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+// A copied file or a clock that is wrong can make a commit look older than the one before it. Like Delta Lake
+// itself, count such a commit as one millisecond later than that one.
+priv fn increasing(times: [(u64, i64)]) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = []
+    for (v, t) in times {
+        let from = if out.is_empty() { std.i64.MIN } else { out[out.len() - 1].1 }
+        out.push((v, if t > from { t } else { from + 1 }))
+    }
+    out
+}
+
+// From this version and time on, commits hold their own time.
+@derive(Copy)
+priv struct CommitClock {
+    version: u64,
+    time: i64,
+}
+
+priv fn clock_of(folder: str, log: LogFiles) -> Option<CommitClock> needs { objstore.ObjectStore } fails { Error } {
+    let protocol: Option<Protocol> = .None
+    let table: Option<TableDescription> = .None
+    let i = log.commits.len()
+    while i > 0 && (protocol.is_none() || table.is_none()) {
+        i -= 1
+        let Actions { protocol: p, table: t, .. } = read_commit(folder, log.commits[i])?
+        if protocol.is_none() { protocol = move p }
+        if table.is_none() { table = move t }
+    }
+    if log.checkpoint is .Some(c) && (protocol.is_none() || table.is_none()) {
+        let Actions { protocol: p, table: t, .. } = read_checkpoint(folder, c)?
+        if protocol.is_none() { protocol = move p }
+        if table.is_none() { table = move t }
+    }
+    let .Some(p) = protocol else { fail no_action("protocol", folder) }
+    let .Some(t) = table else { fail no_action("metaData", folder) }
+    commit_clock(p, t.configuration)?
+}
+
+priv fn commit_clock(p: Protocol, configuration: [(str, Option<str>)]) -> Option<CommitClock> fails { Error } {
+    if p.writer_version != 7 || !p.writer_features.contains("inCommitTimestamp") { return .None }
+    if property(configuration, "delta.enableInCommitTimestamps") != .Some("true") { return .None }
+    let version = property(configuration, "delta.inCommitTimestampEnablementVersion")
+    let time = property(configuration, "delta.inCommitTimestampEnablementTimestamp")
+    if version.is_none() && time.is_none() { return .Some(CommitClock { version: 0, time: std.i64.MIN }) }
+    let (.Some(v), .Some(t)) = (count_of(whole_number_of(version)), whole_number_of(time)) else {
+        fail damaged("the table properties `delta.inCommitTimestampEnablementVersion` and `delta.inCommitTimestampEnablementTimestamp` must both be whole numbers")
+    }
+    .Some(CommitClock { version: v, time: t })
+}
+
+priv fn property(configuration: [(str, Option<str>)], name: str) -> Option<str> {
+    let i = configuration.find_index({ p => p.0 == name }) ?? return .None
+    configuration[i].1.clone()
+}
+
+priv fn whole_number_of(text: Option<str>) -> Option<i64> {
+    let digits = text ?? return .None
+    .Some(std.num.parse_i64(digits) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+
+priv fn commit_time(folder: str, version: u64) -> i64 needs { objstore.ObjectStore } fails { Error } {
+    let actions = read_commit(folder, version)?
+    actions.commit_time ?? fail damaged("${actions.key} has no `inCommitTimestamp`, which the table requires")
+}

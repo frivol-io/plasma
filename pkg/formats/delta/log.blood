@@ -6,7 +6,7 @@ priv const VERSION_DIGITS: u64 = 20
 priv const MAX_LOG_FILE: u64 = 1 << 32
 priv const MAX_HINT: u64 = 1 << 20
 
-// The files of the log that build the newest version.
+// The files of the log that build one version.
 priv struct LogFiles {
     version: u64,
     checkpoint: Option<Checkpoint>,
@@ -66,24 +66,36 @@ priv fn storage_error(e: objstore.Error) -> Error {
     Error { kind: .Storage, message: "$e" }
 }
 
-priv fn list_log(table: str) -> Vec<str> needs { objstore.ObjectStore } fails { Error } {
+priv struct Listing {
+    names: Vec<str>,
+    // When the store wrote each commit, in milliseconds since 1970-01-01.
+    commit_times: Map<u64, i64>,
+    // The version in `_last_checkpoint`.
+    hint: Option<u64>,
+}
+
+priv fn list_log(table: str) -> Listing needs { objstore.ObjectStore } fails { Error } {
     let prefix = in_folder(table, "$LOG_FOLDER/")
     let names: Vec<str> = []
+    let commit_times = Map.new<u64, i64>()
     let cursor: Option<str> = .None
     while true {
         let page = objstore.ObjectStore.list(prefix, .Shallow, cursor, std.u64.MAX) catch { e => fail storage_error(e) }
-        for o in page.objects { names.push(last_segment(o.key)) }
+        for o in page.objects {
+            let name = last_segment(o.key)
+            if log_name(name) is .Commit(v) && o.modified is .Some(t) { commit_times.insert(v, milliseconds(t)) }
+            names.push(name)
+        }
         if page.next is .None { break }
         if page.next == cursor { fail Error { kind: .Storage, message: "the store returned the same page of `$prefix` twice" } }
         cursor = page.next.clone()
     }
-    names
+    let hint: Option<u64> = if names.contains("_last_checkpoint") { read_hint(table)? } else { .None }
+    Listing { names, commit_times, hint }
 }
 
-priv fn find_log(table: str) -> LogFiles needs { objstore.ObjectStore } fails { Error } {
-    let names = list_log(table)?
-    let hint: Option<u64> = if names.contains("_last_checkpoint") { read_hint(table)? } else { .None }
-    choose_files(names, hint, table_name(table))?
+priv fn milliseconds(t: std.time.Timestamp) -> i64 {
+    std.i64.div_floor(t.ns, 1_000_000)
 }
 
 // `_last_checkpoint` only helps to find the newest checkpoint, and it can be half written. So it is
@@ -99,16 +111,21 @@ priv fn read_hint(table: str) -> Option<u64> needs { objstore.ObjectStore } fail
     count_of(integer_member(root, "version") catch { Error { .. } => return .None })
 }
 
-priv fn choose_files(names: [str], hint: Option<u64>, table: str) -> LogFiles fails { Error } {
+// The versions with a commit, and the complete checkpoints. Both are sorted.
+priv struct LogParts {
+    commits: Vec<u64>,
+    checkpoints: Vec<Checkpoint>,
+}
+
+priv fn log_parts(names: [str]) -> LogParts {
     let commits: Vec<u64> = []
-    let best: Option<Checkpoint> = .None
+    let checkpoints: Vec<Checkpoint> = []
     let sets = Map.new<(u64, u64), Vec<(u64, str)>>()
     for name in names {
-        let found: Option<Checkpoint> = .None
         match log_name(name) {
             .Commit(v) => commits.push(v),
-            .Whole(version) => found = .Some(Checkpoint { version, names: [name.clone()], has_uuid: false }),
-            .Named(version) => found = .Some(Checkpoint { version, names: [name.clone()], has_uuid: true }),
+            .Whole(version) => checkpoints.push(Checkpoint { version, names: [name.clone()], has_uuid: false }),
+            .Named(version) => checkpoints.push(Checkpoint { version, names: [name.clone()], has_uuid: true }),
             .Part { version, part, parts } => {
                 let set = sets.get_cloned((version, parts)) ?? []
                 set.push((part, name.clone()))
@@ -116,38 +133,56 @@ priv fn choose_files(names: [str], hint: Option<u64>, table: str) -> LogFiles fa
             },
             .Other => {},
         }
-        keep_newest(mut best, move found)
     }
     for ((version, parts), set) in sets.entries() {
         if set.len() != parts { continue }
         let sorted = set.clone()
         sorted.sort_by_key { p => p.0 }
-        keep_newest(mut best, .Some(Checkpoint { version, names: [p.1.clone() for p in sorted], has_uuid: false }))
+        checkpoints.push(Checkpoint { version, names: [p.1.clone() for p in sorted], has_uuid: false })
     }
     commits.sort()
-    if commits.is_empty() && best.is_none() { fail damaged("$table is not a Delta table: its folder `$LOG_FOLDER` has no commits and no complete checkpoint") }
+    checkpoints.sort_by_key { c => c.version }
+    LogParts { commits, checkpoints }
+}
+
+// The oldest version whose files are all there.
+priv fn oldest_version(p: LogParts) -> Option<u64> {
+    if !p.commits.is_empty() && p.commits[0] == 0 { return .Some(0) }
+    if p.checkpoints.is_empty() { .None } else { .Some(p.checkpoints[0].version) }
+}
+
+// The files for the version `target`, or for the newest one.
+priv fn choose_files(names: [str], hint: Option<u64>, target: Option<u64>, table: str) -> LogFiles fails { Error } {
+    let p = log_parts(names)
+    let newest: u64 = 0
+    if !p.commits.is_empty() { newest = p.commits[p.commits.len() - 1] }
+    if !p.checkpoints.is_empty() { newest = std.num.max(newest, p.checkpoints[p.checkpoints.len() - 1].version) }
+    if p.commits.is_empty() && p.checkpoints.is_empty() { fail damaged("$table is not a Delta table: its folder `$LOG_FOLDER` has no commits and no complete checkpoint") }
+    let version = target ?? newest
+    if version > newest || target.is_none() {
+        if hint is .Some(h) && h > newest {
+            fail damaged("the log of $table is incomplete: `_last_checkpoint` names version $h, but the newest version found is $newest")
+        }
+    }
+    if version > newest { fail Error { kind: .InvalidRequest, message: "$table has no version $version; the newest one is $newest" } }
+    let best: Option<Checkpoint> = .None
+    for c in p.checkpoints { if c.version <= version { best = .Some(c.clone()) } }
+    if best.is_none() && target.is_some() && oldest_version(p) is .Some(oldest) && oldest > version {
+        fail Error { kind: .InvalidRequest, message: "version $version of $table cannot be read any more, because older files of its log were deleted; the oldest version that can be read is $oldest" }
+    }
     let next: u64 = if best is .Some(c) { c.version + 1 } else { 0 }
     let after: Vec<u64> = []
-    for v in commits {
-        if v < next { continue }
-        if v != next {
-            let start = if best is .Some(c) { "after the checkpoint of version ${c.version}" } else { "and there is no complete checkpoint" }
-            fail damaged("the log of $table is incomplete: `${commit_name(next)}` is missing, $start")
-        }
+    for v in p.commits {
+        if v < next || v > version { continue }
+        if v != next { break }
         after.push(v)
         next += 1
     }
-    let version = next - 1
-    if hint is .Some(h) && h > version {
-        fail damaged("the log of $table is incomplete: `_last_checkpoint` names version $h, but the newest version found is $version")
+    if next <= version {
+        let start = if best is .Some(c) { "after the checkpoint of version ${c.version}" } else { "and there is no complete checkpoint" }
+        fail damaged("the log of $table is incomplete: `${commit_name(next)}` is missing, $start")
     }
     LogFiles { version, checkpoint: best, commits: after }
-}
-
-priv fn keep_newest(mut best: Option<Checkpoint>, move found: Option<Checkpoint>) {
-    let .Some(c) = found else { return }
-    if best is .Some(b) && b.version >= c.version { return }
-    best = .Some(c)
 }
 
 priv fn read_log_file(key: str) -> Vec<u8> needs { objstore.ObjectStore } fails { Error } {

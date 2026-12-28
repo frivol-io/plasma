@@ -1,9 +1,8 @@
 # Delta Lake
 
 :::{note}
-Status: `pkg/formats/delta` finds the newest version of a table and reads its rows.
-Older versions and writing are not supported yet, and there is no SQL or
-Python API.
+Status: `pkg/formats/delta` finds a version of a table and reads its rows. Writing is not supported yet, and
+there is no SQL or Python API.
 :::
 
 ## Open a table
@@ -27,11 +26,26 @@ maximum of each column. A value that does not fit the type of its column is left
 texts and round timestamps down to milliseconds, so a `max` of these can be smaller than the largest value.
 The number of rows includes the deleted ones.
 
+## Older versions
+
+`Snapshot.open_version(table, 5)` opens the table as it was after commit 5, with the schema, protocol and
+properties of that version. Writers delete old log files after some time. If the files for a version are gone,
+the error names the oldest version that can still be read.
+
+`Snapshot.open_at(table, time)` opens the newest version that was committed at that time or before. A time
+after the last commit gives the newest version. It is an error if no commit is old enough.
+
+The time of a commit comes from the log if the table has in-commit timestamps. Otherwise it is the time at
+which the store wrote the log file, so it changes if the table is copied. A commit that looks as old as the one
+before it, or older, counts as one millisecond later than that one.
+
 ## How the log is read
 
-Plasma starts at the newest complete checkpoint and applies the commits after it. It reads classic
-checkpoints in one or more files, and v2 checkpoints in Parquet or JSON with their sidecar files. If a part
-of the newest checkpoint is missing, Plasma uses an older one or the commits.
+Plasma starts at the newest complete checkpoint and applies the commits after it. For an older version, it uses
+the newest checkpoint that is not newer than that version.
+
+It reads classic checkpoints in one or more files, and v2 checkpoints in Parquet or JSON with their sidecar
+files. If a part of the newest checkpoint is missing, Plasma uses an older one or the commits.
 
 It is an error if a commit is missing, or if `_last_checkpoint` names a newer version than the log has. The
 table would otherwise look older than it is. A `_last_checkpoint` that is not valid is ignored. Compacted
@@ -88,8 +102,8 @@ deletes a row that the data file does not have.
 
 Plasma refuses a table if it could give wrong rows. The error names the reason.
 
-- The table uses a reader feature other than `columnMapping`, `deletionVectors`,
-  `timestampNtz`, `v2Checkpoint` and `vacuumProtocolCheck`.
+- The table uses a reader feature other than `columnMapping`, `deletionVectors`, `timestampNtz`,
+  `v2Checkpoint` and `vacuumProtocolCheck`.
 - The reader version is above 3, or the files are not Parquet.
 - A data file or deletion vector has an absolute path, or a path that leads out of the table folder. A
   removed file with an absolute path is also an error, unless the log shows that it was added with the same
