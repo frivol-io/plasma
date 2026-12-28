@@ -2,7 +2,8 @@
 
 :::{note}
 Status: `pkg/formats/parquet` reads columns into record batches and writes them. It has no
-Python or SQL API yet and reads a file that is already in memory.
+Python or SQL API yet. It reads bytes that are already in memory: the whole file, or the parts of it
+that a read needs.
 :::
 
 ## Reading a file
@@ -37,6 +38,26 @@ groups become lists (the standard 3-level encoding and two-level repeated fields
 become maps, and definition and repetition levels rebuild nulls, empty lists and nesting. Other encodings
 of lists and maps, and maps whose keys are optional, are rejected with an error that names the column. So
 are columns nested more than 100 levels deep.
+
+### Parts of a file
+
+A reader does not need the whole file. `FileBytes.parts(first, first_at, second, second_at, len)` describes two
+pieces of a file of `len` bytes, each with its offset in the file, and `read_metadata_from`, `Reader.over` and
+`table_statistics_from` take one in place of the whole file. To read one row group, keep the tail of the file in
+memory and load the row group's bytes:
+
+```text
+let start = plasma.formats.parquet.footer_start(last_8_bytes, len)?
+let metadata = plasma.formats.parquet.read_metadata_from(FileBytes.parts(first_4_bytes, 0, footer, start, len), max)?
+let tail_at = metadata.tail_start(start)
+let (group_at, group_end) = metadata.group_span(g, len)
+let r = plasma.formats.parquet.Reader.over(FileBytes.parts(group, group_at, tail, tail_at, len), metadata,
+    plasma.formats.parquet.ReadOptions { row_groups: .Some([g]) })?
+```
+
+`tail_start` is where the page indexes and Bloom filters written after the data start; the tail from there to the
+end holds them and the footer. `group_span` is the range of bytes that holds all column chunks of row group `g`.
+A read that needs bytes that are in neither piece fails with an error.
 
 ### On all cores
 

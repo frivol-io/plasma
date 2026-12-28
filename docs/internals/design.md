@@ -63,8 +63,8 @@ The proof of concept is multi-core from the start, then adds streaming and out-o
 
 Pipelines hold only the morsels in flight, so scans, filters and projections stream data larger
 than memory. A Parquet scan decodes one row group per unit inside its pipeline (see
-[execution](execution.md#scans-of-parquet-files)); the file's bytes are still read whole until the reader
-can fetch byte ranges. A memory manager (`pkg/core/memory`) enforces a budget per query (`memory_limit`
+[execution](execution.md#scans-of-parquet-files)). The driver reads the bytes of a few row groups from disk
+before each round, so only the footer, the page indexes and the row groups of one round are in memory. A memory manager (`pkg/core/memory`) enforces a budget per query (`memory_limit`
 or `PLASMA_MEMORY_LIMIT`). The default will be 80% of RAM; until Blood can report the machine's memory
 ([anomalyco/blood#10990](https://github.com/anomalyco/blood/issues/10990)) there is no limit unless one is set.
 Hash join, hash aggregate, sort and window reserve memory from it and spill partitions to
