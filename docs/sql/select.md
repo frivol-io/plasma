@@ -140,9 +140,21 @@ level. A chain such as `a + b + c + ...` or `a OR b OR ...` does not count, so i
 
 `UNION`, `INTERSECT` and `EXCEPT` combine queries. See [set operations](set-operations.md).
 
+## Common table expressions
+
+`WITH name [(column, ...)] AS (query), ...` before a query defines a named subquery that the query can
+use like a table. Each reference inlines the query, so use it for clarity, not to avoid work.
+A common table expression can refer to the ones defined before it, but not to itself:
+`WITH RECURSIVE` is not supported yet.
+
+```sql
+WITH big AS (SELECT a, b FROM t WHERE a > 1), pair(a, b) AS (SELECT big.a, big.b FROM big JOIN u ON big.a = u.id)
+SELECT a FROM pair ORDER BY a LIMIT 10
+```
+
 ## Not supported yet
 
-These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); `WITH`; window functions; `GROUPING SETS`, `ROLLUP`
+These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); window functions; `GROUPING SETS`, `ROLLUP`
 and `CUBE`; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words; and some functions with their own syntax,
