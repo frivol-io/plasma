@@ -39,6 +39,8 @@ single JSON object; anything else is an error naming the file and line.
 When a column sees mixed types across the sample, the type widens: int + float becomes Float64,
 and any other conflict becomes Utf8. A field missing from a line reads as null.
 
+Objects and arrays can be nested 512 levels deep. Anything deeper is an error.
+
 ## Damaged lines
 
 A line that is not valid JSON, is not an object, or has trailing bytes after the value gives an
