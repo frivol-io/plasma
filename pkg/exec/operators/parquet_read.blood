@@ -1,0 +1,103 @@
+namespace plasma.exec.operators
+
+pub struct ParquetRead {
+    pub batches: Vec<plasma.columnar.RecordBatch>,
+    pub counts: plasma.formats.parquet.ReadCounts,
+}
+
+priv struct GroupPiece {
+    index: u64,
+    batches: Vec<plasma.columnar.RecordBatch>,
+}
+
+priv struct GroupJob {
+    file: [u8],
+    metadata: view plasma.formats.parquet.FileMetadata,
+    options: view plasma.formats.parquet.ReadOptions,
+    groups: Vec<u64>,
+}
+
+priv struct GroupState {
+    pieces: Vec<GroupPiece>,
+    counts: plasma.formats.parquet.ReadCounts,
+    error: Option<plasma.formats.parquet.Error>,
+}
+
+impl plasma.exec.scheduler.MorselWork<GroupState> for GroupJob {
+    fn start(job: GroupJob, worker: u64) -> GroupState {
+        GroupState { pieces: Vec.new<GroupPiece>(), counts: plasma.formats.parquet.ReadCounts {}, error: .None }
+    }
+
+    fn step(job: GroupJob, mut state: GroupState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let batches: Vec<plasma.columnar.RecordBatch> = []
+        try {
+            let r = plasma.formats.parquet.Reader.new(job.file, job.metadata, one_group(job.options, job.groups[m.index]))?
+            while r.next_batch()? is .Some(b) {
+                batches.push(b)
+            }
+            add_counts(mut state.counts, r.counts())
+        } catch {
+            plasma.formats.parquet.Error { kind, message } => {
+                state.error = .Some(plasma.formats.parquet.Error { kind, message })
+                return .Stop
+            },
+        }
+        state.pieces.push(GroupPiece { index: m.index, batches })
+        .Continue
+    }
+}
+
+/// Reads a Parquet file with one row group per morsel, so every worker decodes. The batches come
+/// back in row group order, as one `Reader` would return them. Each worker's reader has its own
+/// `max_memory`.
+pub fn read_row_groups(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, settings: plasma.exec.scheduler.Settings) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.parquet.Error, plasma.exec.scheduler.SettingsError } {
+    let _ = plasma.formats.parquet.Reader.new(file, metadata, options)?
+    let groups: Vec<u64> = if options.row_groups is .Some(chosen) { chosen.clone() } else { [g for g in 0..metadata.row_groups.len()] }
+    let out = ParquetRead { batches: [], counts: plasma.formats.parquet.ReadCounts {} }
+    let count = groups.len()
+    if count == 0 {
+        return out
+    }
+    let job = GroupJob { file, metadata, options, groups }
+    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count)?
+    let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(count)
+    for _ in 0..count {
+        slots.push(Vec.new<plasma.columnar.RecordBatch>())
+    }
+    for s in 0..states.len() {
+        if std.mem.take(mut states[s].error) is .Some(e) {
+            fail e
+        }
+        add_counts(mut out.counts, states[s].counts)
+        let pieces = std.mem.take(mut states[s].pieces)
+        for piece in move pieces {
+            let GroupPiece { index, batches } = move piece
+            slots[index] = move batches
+        }
+    }
+    for batches in move slots {
+        out.batches.append_move(move batches)
+    }
+    out
+}
+
+priv fn one_group(options: plasma.formats.parquet.ReadOptions, group: u64) -> plasma.formats.parquet.ReadOptions {
+    plasma.formats.parquet.ReadOptions {
+        columns: options.columns.clone(),
+        row_groups: .Some([group]),
+        batch_rows: options.batch_rows,
+        verify_checksums: options.verify_checksums,
+        max_memory: options.max_memory,
+        wide_timestamp_unit: options.wide_timestamp_unit,
+        condition: options.condition.clone(),
+    }
+}
+
+priv fn add_counts(mut total: plasma.formats.parquet.ReadCounts, c: plasma.formats.parquet.ReadCounts) {
+    total.row_groups_read += c.row_groups_read
+    total.row_groups_skipped_by_statistics += c.row_groups_skipped_by_statistics
+    total.row_groups_skipped_by_bloom_filter += c.row_groups_skipped_by_bloom_filter
+    total.row_groups_skipped_by_page_index += c.row_groups_skipped_by_page_index
+    total.pages_read += c.pages_read
+    total.pages_skipped += c.pages_skipped
+}
