@@ -20,8 +20,9 @@ A validity bitmap has one bit per value, least significant bit first: value `i` 
 - `BitmapBuilder` appends bits and fills whole bytes at a time with `push_n`.
 - `BitmapView` is a bitmap plus a bit offset and length, so slicing is free and offsets need not be
   multiples of 8.
-- `count_set`, `and` and `or` read 64 bits at a time from any offset and write a bitmap that starts
-  at offset 0.
+- `count_set`, `and`, `or` and `word` read 64 bits at a time from any offset and write a bitmap that
+  starts at offset 0. The kernels' SQL `AND`, `OR`, `NOT`, `IS NULL` and `IS NOT NULL` use them to
+  combine the value and validity bitmaps of 64 rows with a few bitwise operations.
 
 ## Primitive and Boolean arrays
 
