@@ -17,6 +17,9 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
 | `trim([LEADING \| TRAILING \| BOTH] chars FROM s)` | `s` without the leading or trailing characters that occur in `chars` |
 | `a \|\| b` | `a` followed by `b` |
 | `concat(a, b, ...)` | all arguments joined; a null counts as an empty string |
+| `strpos(s, part)` | where `part` first starts in `s`, counted from 1; 0 if it does not occur |
+| `repeat(s, n)` | `s` `n` times; a negative `n` gives an empty string |
+| `reverse(s)` | `s` backwards, character by character |
 
 - `substring` starts counting at `start` even if that lies before the string, so
   `substring('hello' FROM 0 FOR 3)` is `'he'`. A negative count is an error.
