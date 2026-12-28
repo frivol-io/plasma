@@ -80,6 +80,12 @@ operation. The parser allows 50 levels of both together, because a deeper query 
 text: the innermost query around the name that has a `WITH` entry of that name, and that entry must come first.
 `lower_ctes` then lowers each entry once, and each reference gets a copy of its plan.
 
+With `RECURSIVE`, `lowering_order` in `recursive.blood` puts the entries in an order in which each one comes after
+those it uses, and refuses entries that refer to each other. An entry that refers to itself goes through
+`recursive_query`. It splits the set operations at the last `UNION`, lowers the part before it, and then the
+part after it, where the name stands for a `LastRound` node. Both become the inputs of a `Recursive` node. `refused_place`
+checks where the reference is.
+
 ## Subqueries in expressions
 
 Binding an expression with a subquery lowers the subquery and puts a *placeholder* in its place: an outer column with

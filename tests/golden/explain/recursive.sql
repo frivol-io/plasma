@@ -1,0 +1,1 @@
+EXPLAIN WITH RECURSIVE reach(id) AS (SELECT id FROM t WHERE name = 'a' UNION SELECT u.y FROM u JOIN reach ON u.id = reach.id WHERE u.city <> 'b') SELECT reach.id, t.name FROM reach JOIN t ON t.id = reach.id;

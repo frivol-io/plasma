@@ -11,7 +11,8 @@ the query that reads them.
 
 What a query must keep, it counts against a memory limit: the groups and rows of a `GROUP BY`, the rows it
 sorts, the rows a join builds its table from, the rows it returns, the row groups and CSV chunks it has read from disk, and the
-columns of a small Parquet file that it decodes whole. By default there is no limit.
+columns of a small Parquet file that it decodes whole. By default there is no limit, except 1 GiB for the rounds of
+a [recursive query](../sql/select.md#recursive-queries).
 
 To set one, set `PLASMA_MEMORY_LIMIT` before starting Python:
 

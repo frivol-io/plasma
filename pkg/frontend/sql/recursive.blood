@@ -1,0 +1,162 @@
+namespace plasma.sql
+
+// The positions of the WITH list in an order in which each query comes after those it uses.
+priv fn lowering_order(ast: Ast, query: Query, state: Lowering) -> Vec<u64> fails { BindError } {
+    let count = query.ctes.len()
+    if !query.recursive { return [i for i in 0..count] }
+    let uses: Vec<Vec<u64>> = Vec.filled(count, [])
+    for t in 0..ast.tables.len() {
+        let .Common(key) = state.targets[t] else { continue }
+        let .Some(used) = query.ctes.find_index({ c => c.span.start == key }) else { continue }
+        for i in 0..count { if i != used && lies_in(ast.tables[t].span, query.ctes[i].span) { uses[i].push(used) } }
+    }
+    let out: Vec<u64> = []
+    let started: Vec<bool> = Vec.filled(count, false)
+    let done: Vec<bool> = Vec.filled(count, false)
+    for first in 0..count {
+        let stack: Vec<u64> = [first]
+        while !stack.is_empty() {
+            let i = stack[stack.len() - 1]
+            started[i] = true
+            let next: Option<u64> = .None
+            for u in uses[i] { if !done[u] { next = .Some(u) } }
+            if next is .Some(u) {
+                if started[u] {
+                    fail BindError { message: "the queries ${quoted_name(query.ctes[u])} and ${quoted_name(query.ctes[i])} in this WITH list refer to each other, which is not supported; combine them into one recursive query", span: query.ctes[u].name.span }
+                }
+                stack.push(u)
+                continue
+            }
+            stack.truncate(stack.len() - 1)
+            if !done[i] { out.push(i) }
+            done[i] = true
+        }
+    }
+    out
+}
+
+priv fn quoted_name(cte: Cte) -> str {
+    plasma.plan.quote_identifier(cte.name.text)
+}
+
+priv fn own_references(ast: Ast, cte: Cte, state: Lowering) -> Vec<Span> {
+    [ast.tables[t].span for t in 0..ast.tables.len() if state.targets[t] is .Common(key) && key == cte.span.start && lies_in(ast.tables[t].span, cte.span)]
+}
+
+// A query `first UNION [ALL] step` that refers to itself in `step`.
+priv fn recursive_query(ast: Ast, cte: Cte, references: [Span], outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+    let query = cte.query
+    let (name, reference) = (quoted_name(cte), references[0])
+    let split = query.set_ops.len()
+    for i in 0..query.set_ops.len() { if !(query.set_ops[i].0 is .Intersect { .. }) { split = i } }
+    if split == query.set_ops.len() || !(query.set_ops[split].0 is .Union { .. }) {
+        fail BindError { message: "the recursive query $name must have the form: first query UNION [ALL] a query that reads $name", span: query.span }
+    }
+    if !query.order_by.is_empty() || query.limit.is_some() || query.offset.is_some() {
+        fail BindError { message: "ORDER BY, LIMIT and OFFSET cannot apply to the whole recursive query $name; write them in the query that reads $name", span: query.span }
+    }
+    let (op, last) = query.set_ops[split].clone()
+    let step_start = operand_span(ast, last).start
+    for r in references {
+        if query.ctes.any({ c => lies_in(r, c.span) }) {
+            fail BindError { message: "the recursive query $name cannot read itself in the WITH list in front of its first part; write (WITH ... SELECT ...) after the UNION", span: r }
+        }
+        if r.start < step_start {
+            fail BindError { message: "the recursive query $name reads itself before its last UNION; only the part after that can do this", span: r }
+        }
+    }
+    if references.len() > 1 {
+        fail BindError { message: "the recursive query $name can read itself only once; read it in a WITH query inside the recursive part, and use that twice", span: references[1] }
+    }
+    let step = Query { ctes: [], recursive: false, first: move last, set_ops: query.set_ops[split + 1..query.set_ops.len()].to_vec(), order_by: [], limit: .None, offset: .None, span: Span { start: step_start, end: query.span.end } }
+    if refused_place(ast, step, reference) is .Some(place) {
+        fail BindError { message: "the recursive query $name cannot read itself $place", span: reference }
+    }
+    let start = Query { ctes: [], recursive: false, first: query.first.clone(), set_ops: query.set_ops[0..split].to_vec(), order_by: [], limit: .None, offset: .None, span: Span { start: operand_span(ast, query.first).start, end: step_start } }
+
+    lower_ctes(ast, query, outer, mut state)?
+    let first = with_known_types(lower_query(ast, start, false, outer, mut state)?, query.span)?
+    check_column_names(cte, first.schema().len())?
+    first = with_type_span(try plasma.plan.Plan.rename(move first, cte.name.text, texts(cte.columns)), cte.span)?
+    let id = new_id(mut state)
+    let last_round = with_type_span(try plasma.plan.Plan.last_round(first, id, cte.name.text), cte.span)?
+    let known = state.ctes.len()
+    add_common_table(cte, move last_round, mut state)?
+    state.recursive.push(cte.span.start)
+    let rounds = lower_query(ast, step, true, outer, mut state)?
+    state.recursive.truncate(state.recursive.len() - 1)
+    state.ctes.truncate(known)
+    let distinct = op is .Union { distinct: true }
+    with_type_span(try plasma.plan.Plan.recursive(move first, move rounds, id, cte.name.text, distinct), step.span)?
+}
+
+priv fn with_known_types(move plan: plasma.plan.Plan, span: Span) -> plasma.plan.Plan fails { BindError } {
+    if !plan.schema().fields.any({ f => f.data_type is .Unknown }) { return plan }
+    let exprs: Vec<plasma.plan.NamedExpr> = []
+    for i in 0..plan.schema().len() {
+        let expr = typed(with_type_span(try plan.schema().column(i), span)?, span)?
+        exprs.push(plasma.plan.NamedExpr { expr, name: plan.schema().fields[i].name.clone() })
+    }
+    with_type_span(try plasma.plan.Plan.from_parts(.Project { exprs: move exprs }, [move plan]), span)?
+}
+
+// Why the table at `reference` may not be the recursive query that `step` belongs to, if there is a reason. It is one if
+// a row of the last round could then remove rows from the result of the next. The rules are those of PostgreSQL.
+priv fn refused_place(ast: Ast, step: Query, reference: Span) -> Option<str> {
+    if step.ctes.find({ c => lies_in(reference, c.span) }) is .Some(cte) { return refused_place(ast, cte.query, reference) }
+    // The operand that holds it.
+    let at: u64 = 0
+    while !lies_in(reference, operand_span(ast, if at == 0 { step.first } else { step.set_ops[at - 1].1 })) {
+        if at == step.set_ops.len() { return .Some("in a subquery in an expression; join with it in FROM instead") }
+        at += 1
+    }
+    if at > 0 && step.set_ops[at - 1].0 == (SetOp.Intersect { distinct: false }) { return .Some("in INTERSECT ALL; use INTERSECT") }
+    // INTERSECT binds tighter, so what is before the operands that it joins applies to all of them.
+    let before = at
+    while before > 0 && step.set_ops[before - 1].0 is .Intersect { .. } { before -= 1 }
+    if before > 0 && step.set_ops[before - 1].0 is .Except { .. } { return .Some("on the right side of EXCEPT; join with it in FROM instead") }
+    let joined = true
+    for (op, _) in step.set_ops[at..step.set_ops.len()] {
+        match op {
+            .Intersect { distinct } => if joined && !distinct { return .Some("in INTERSECT ALL; use INTERSECT") },
+            .Except { distinct: false } => return .Some("in EXCEPT ALL; use EXCEPT"),
+            _ => joined = false,
+        }
+    }
+    let operand: view SetOperand = if at == 0 { step.first } else { step.set_ops[at - 1].1 }
+    let select = match operand {
+        .Query(id) => return refused_place(ast, ast.subquery(id), reference),
+        .Select(s) => s,
+        .Values { .. } => return .Some("in a subquery in an expression; join with it in FROM instead"),
+    }
+    let .Some(top) = select.from.find({ id => lies_in(reference, ast.table(id).span) }) else { return .Some("in a subquery in an expression; join with it in FROM instead") }
+    let id = top
+    loop {
+        match ast.table(id).kind {
+            .Named(_) => return .None,
+            .Subquery(query) => return refused_place(ast, ast.subquery(query), reference),
+            .Join { op, left, right } => {
+                let kind = join_kind(op)
+                if lies_in(reference, ast.table(left).span) {
+                    if kind is .Right | .Full { return .Some("on the optional side of an outer join; put it on the side that keeps all its rows, or use an inner join") }
+                    id = left
+                } else if lies_in(reference, ast.table(right).span) {
+                    if kind is .Left | .Full { return .Some("on the optional side of an outer join; put it on the side that keeps all its rows, or use an inner join") }
+                    id = right
+                } else {
+                    return .Some("in a subquery in an expression; join with it in FROM instead")
+                }
+            },
+        }
+    }
+}
+
+priv fn check_recursive_aggregates(ast: Ast, from: [TableId], outs: [Output], having: Option<plasma.plan.BoundExpr>, state: Lowering) fails { BindError } {
+    if state.recursive.is_empty() { return }
+    if !outs.any({ o => has_aggregate(o.expr) }) && !(having is .Some(h) && has_aggregate(h)) { return }
+    for id in tables_below(ast, from) {
+        if state.targets[id.index] is .Common(key) && state.recursive.contains(key) {
+            fail BindError { message: "a query that reads the last round of a recursive query cannot use aggregate functions; aggregate in the query that reads the whole recursive query", span: ast.table(id).span }
+        }
+    }
+}
