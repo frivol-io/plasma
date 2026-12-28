@@ -1,0 +1,93 @@
+namespace plasma.exec.operators
+
+// The rows of `source` over the file at `path`, taken one batch at a time, and how many batches there were.
+priv fn lazily(path: str, source: str, settings: plasma.exec.scheduler.Settings) -> (str, u64) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("t", path)?)?
+        let tables = Tables.new()
+        tables.add_file("t", path)?
+        let running = start_query(plan_pipelines(plasma.sql.plan_query(source, catalog)?)?, move tables, settings)?
+        let batches = Vec.new<plasma.columnar.RecordBatch>()
+        while running.next()? is .Some(b) {
+            batches.push(b)
+        }
+        (file_text(batches.view_of()), batches.len())
+    } catch {
+        Error { message } => ("error: $message", 0),
+        plasma.types.TypeError { message } => ("type: $message", 0),
+        plasma.sql.BindError { message, .. } => ("bind: $message", 0),
+        plasma.plan.NameError { message, .. } => ("name: $message", 0),
+        plasma.sql.SyntaxError { message, .. } => ("syntax: $message", 0),
+        std.sys.IoError { .. } => ("io error", 0),
+    }
+}
+
+test "a result taken one batch at a time has the rows of a whole run" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-lazy")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let queries = [
+            "SELECT id, grp FROM t",
+            "SELECT id * 2 AS twice FROM t WHERE grp = 1",
+            "SELECT id FROM t WHERE id > 1000",
+            "SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp",
+            "SELECT id FROM t ORDER BY id DESC LIMIT 4",
+            "SELECT id FROM t LIMIT 3",
+            "SELECT a.id FROM t a JOIN t b ON a.id = b.id + 1 WHERE b.grp = 2",
+            "SELECT id FROM t WHERE grp = 0 UNION ALL SELECT id FROM t WHERE grp = 2",
+        ]
+        for q in queries {
+            for workers in [1u64, 4] {
+                let settings = plasma.exec.scheduler.Settings { workers, morsel_rows: 4 }
+                let whole = limited_query(path, q, settings)
+                assert !whole.starts_with("error")
+                std.test.assert_eq("$q on $workers workers", lazily(path, q, settings).0, whole)
+            }
+        }
+    }
+}
+
+test "the last pipeline runs a round at a time" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-lazy")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("t", path)?)?
+        let tables = Tables.new()
+        tables.add_file("t", path)?
+        let running = start_query(plan_pipelines(plasma.sql.plan_query("SELECT id FROM t", catalog)?)?, move tables, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4 })?
+        if running.tail is .Some(t) { assert t.next == 0 && t.count == 20 && t.round == 4 } else { assert false }
+        assert running.next()? is .Some(_)
+        if running.tail is .Some(t) { assert t.next == 4 } else { assert false }
+        let (_, batches) = lazily(path, "SELECT id FROM t", plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4 })
+        assert batches > 5
+    }
+}
+
+test "a result larger than memory_limit can be taken one batch at a time" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-lazy")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let tight = plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4, memory_limit: 2048 }
+        assert over_limit(limited_query(path, "SELECT id, grp FROM t", tight), "2048 bytes")
+        let (rows, _) = lazily(path, "SELECT id, grp FROM t", tight)
+        assert rows == limited_query(path, "SELECT id, grp FROM t", plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4 })
+    }
+}
+
+test "a result without rows has one empty batch" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-lazy")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        assert lazily(path, "SELECT id FROM t WHERE id < 0", plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4 }) == ("", 1)
+    }
+}
