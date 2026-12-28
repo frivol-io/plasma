@@ -1,7 +1,8 @@
 # Optimizer
 
 `optimize(plan, rules, trace)` (`pkg/planner/optimizer`) applies rules to a [logical plan](logical-plan.md)
-until none of them changes it. `default_rules()` lists the rules Plasma runs.
+until none of them changes it. `default_rules()` lists the rules Plasma runs. `optimize_with(plan, statistics, trace)`
+runs those, and also [orders joins](#ordering-joins). Queries should go through that one.
 
 ## Adding a rule
 
@@ -133,8 +134,9 @@ nulls. A side whose rows are returned without a match accepts nothing from the j
 the condition only decides what matches.
 
 `FROM a, b WHERE a.x = b.x` therefore becomes a join on `a.x = b.x`, and each equality ends up in the lowest
-join that has both sides. The order of the tables does not change. `FROM a, b, c WHERE a.x = c.x AND b.y = c.y`
-still joins `a` and `b` without a condition, which compares every row of `a` with every row of `b`.
+join that has both sides. These rules do not change the order of the
+tables. `FROM a, b, c WHERE a.x = c.x AND b.y = c.y` still joins `a` and `b` without a condition until the joins
+are [ordered](#ordering-joins).
 
 ### Conditions that can raise an error
 
@@ -181,8 +183,8 @@ so it keeps one aggregate even if nobody uses it: a plan cannot have an `Aggrega
 
 `estimate(plan, statistics)` returns how many rows each node of a plan returns. `Statistics` holds what the caller
 knows about the tables, under the `source` of their scans. `plasma.formats.parquet.table_statistics` makes
-that for a [Parquet file](../formats/parquet.md#table-statistics). No rule uses estimates yet. They may only
-decide between plans that return the same rows, because they can be far off.
+that for a [Parquet file](../formats/parquet.md#table-statistics). [Ordering joins](#ordering-joins) uses them. They may
+only decide between plans that return the same rows, because they can be far off.
 
 A `RowEstimate` says what its number is worth:
 
@@ -218,6 +220,65 @@ values that are far apart.
 
 The largest errors come from columns that are not independent, and from values that are much more common than others.
 Results of expressions, aggregates and `Union` have no column estimates.
+
+## Ordering joins
+
+`order_joins` chooses the order of inner joins and which side of a join gets the hash table. It is not a `Rule`,
+because a rule may not look at statistics. `optimize_with` runs it after the rules, and then the rules again,
+because the new joins return columns that nothing uses.
+
+Inner joins directly above each other are taken apart into their inputs and the parts of their conditions.
+Projections of plain columns between them do not matter. Each part goes to the lowest join that has all its
+columns. A `Project` on top returns the columns in the order they were written. The rows are the same, but they
+can come in another order.
+
+### What does not move
+
+- **Joins with a condition that may raise an error**, because it would see other pairs of rows.
+- **Outer, semi and anti joins**, and any other kind. They are inputs of the joins around them, and joins below them
+  are ordered on their own. A full join may swap its sides. Left and right joins keep the optional side in memory
+  whichever way they are written, so a swap gains nothing.
+- **Joins with an input of which nothing is known.** Without statistics for every table, all orders are guesses, so
+  the order stays as written.
+
+The new order must also be at least 1% cheaper by the estimates, so an ordered plan does not change again.
+
+### Cost
+
+The cost of a join is the rows of its left side, twice the rows of its right side, which gets the hash table, and
+the rows it returns. A join without an equality adds half of all pairs. The cost of a plan is the sum. These
+weights are choices, not measurements.
+
+An order needs a number even where `estimate` only knows a limit. So here only:
+
+- An input that returns `at most` some number of rows counts as half of that. This puts `p_name LIKE '%green%'`
+  ahead of the same table without a filter, but behind a filter known to keep less.
+- An equality of which nothing is known finds one match for each row of the larger side, as if the
+  smaller one has a key. Any other unknown condition keeps half.
+
+### Search
+
+Up to 12 inputs that conditions link together, every order is considered: the cheapest plan of each set of inputs is
+built from the cheapest plans of its parts. With more, the two inputs whose join returns the fewest rows are joined first,
+and so on. Inputs that no condition links are joined last, the smallest first, so a join without
+a condition is only used if there is no other way.
+
+The time to search if every input is linked to every other one, which is the worst case (`blood bench`, 4 cores of a
+2.3 GHz Xeon that other work shared):
+
+| Inputs | Every order | Greedy |
+|---|---|---|
+| 8 | 0.01 ms | |
+| 10 | 0.2 ms | |
+| 12 | 1.2 ms | 0.02 ms |
+| 14 | 6.5 ms | |
+| 100, with few links | | 0.1 ms |
+
+### Limits
+
+- `a.x = b.x AND b.x = c.x` does not link `a` and `c`.
+- Orders with a join without a condition are not considered if there is another way, also not between two tiny tables.
+- Inner joins do not move past an outer, semi or anti join.
 
 ## Order
 

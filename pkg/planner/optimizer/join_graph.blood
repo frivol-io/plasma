@@ -1,0 +1,207 @@
+namespace plasma.optimizer
+
+// What an unknown condition is taken to keep when join orders are compared. It must be less than everything, so
+// that inputs with such a filter are joined early, but not so little that they beat an input known to be small.
+priv const UNKNOWN_KEEPS: f64 = 0.5
+
+// The time to put a row in a hash table, compared with looking one up or returning one.
+priv const BUILD_COST: f64 = 2.0
+
+// The time to compare a pair of rows in a nested loop, compared with looking up a row.
+priv const PAIR_COST: f64 = 0.5
+
+// An inner join of two or more inputs, whatever the order. Columns are numbered over all inputs together.
+priv struct JoinGraph {
+    // Of each input.
+    rows: Vec<f64>,
+    // False if nothing is known about some input. The numbers then mean nothing.
+    known: bool,
+    links: Vec<Link>,
+}
+
+// A part of the join conditions.
+priv struct Link {
+    // The inputs it reads, in ascending order.
+    inputs: Vec<u64>,
+    // For an equality that a hash join can use: the inputs that its two sides read.
+    sides: Option<(Vec<u64>, Vec<u64>)>,
+    // The part of the pairs that it keeps. Links that read the same inputs are estimated together, and the
+    // first of them has the result.
+    share: f64,
+}
+
+// The joins of a tree, each with its left and right input, and after the joins below it. Inputs of the graph
+// count from 0 and joins go on from there. The right side is the one that gets a hash table.
+priv struct JoinTree {
+    joins: Vec<(u64, u64)>,
+}
+
+priv fn join_graph(parts: [plasma.plan.BoundExpr], inputs: [Relation]) -> JoinGraph {
+    let rows: Vec<f64> = []
+    let known = true
+    let columns: Vec<ColumnEstimate> = []
+    let owner: Vec<u64> = []
+    for i in 0..inputs.len() {
+        known = known && inputs[i].rows.is_some()
+        rows.push(rows_to_compare(inputs[i]))
+        for c in inputs[i].columns {
+            columns.push(c.clone())
+            owner.push(i)
+        }
+    }
+    let links: Vec<Link> = []
+    let same_inputs = Map.new<Vec<u64>, Vec<u64>>()
+    for i in 0..parts.len() {
+        let read = inputs_read(parts[i], owner)
+        let sides: Option<(Vec<u64>, Vec<u64>)> = .None
+        if parts[i].op() is .Binary(.Comparison(.Eq | .IsNotDistinctFrom)) {
+            let left = inputs_read(parts[i].args()[0], owner)
+            let right = inputs_read(parts[i].args()[1], owner)
+            if !left.is_empty() && !right.is_empty() && !have_common(left, right) { sides = .Some((left, right)) }
+        }
+        let group = same_inputs.lookup(read) ?? []
+        group.push(i)
+        same_inputs.insert(read.clone(), move group)
+        links.push(Link { inputs: move read, sides, share: 1.0 })
+    }
+    if known { same_inputs.for_each { _, group => links[group[0]].share = ranked_share(parts, group, columns, owner, rows, links) } }
+    JoinGraph { rows, known, links }
+}
+
+priv fn rows_to_compare(input: Relation) -> f64 {
+    let r = input.rows ?? return 0.0
+    if r.at_most { r.rows * UNKNOWN_KEEPS } else { r.rows }
+}
+
+priv fn inputs_read(e: plasma.plan.BoundExpr, owner: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Column(c) && !out.contains(owner[c.index]) { out.push(owner[c.index]) }
+        .Continue
+    }
+    out.sort()
+    out
+}
+
+priv fn have_common(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for x in a { if b.contains(x) { return true } }
+    false
+}
+
+// The share of conditions that read the same inputs. To compare orders there has to be a number. So here an
+// equality of which nothing is known finds one match for each row of the larger side, as if the smaller side were a
+// key, and any other unknown condition keeps `UNKNOWN_KEEPS`.
+priv fn ranked_share(parts: [plasma.plan.BoundExpr], group: [u64], columns: [ColumnEstimate], owner: [u64], rows: [f64], links: [Link]) -> f64 {
+    let changed = Map.new<u64, ColumnEstimate>()
+    let out: f64 = 1.0
+    let pairs: Vec<(u64, u64)> = []
+    for i in group {
+        let share = share_of_all(parts[i], columns, mut changed, 0)
+        out *= share.of
+        if equal_columns_of(parts[i], owner) is .Some(pair) { pairs.push(pair) }
+        if share.complete { continue }
+        if links[i].sides is .Some((a, b)) {
+            if !share.estimated { out /= std.num.max(std.num.min(most_rows(a, rows), most_rows(b, rows)), 1.0) }
+        } else {
+            out *= UNKNOWN_KEEPS
+        }
+    }
+    if pairs.len() > 1 { std.num.min(out * key_correction(pairs, columns), 1.0) } else { out }
+}
+
+priv fn most_rows(inputs: [u64], rows: [f64]) -> f64 {
+    let out: f64 = 0.0
+    for i in inputs { out = std.num.max(out, rows[i]) }
+    out
+}
+
+// The columns of an equality between two inputs, the one of the first input first.
+priv fn equal_columns_of(e: plasma.plan.BoundExpr, owner: [u64]) -> Option<(u64, u64)> {
+    if !(e.op() is .Binary(.Comparison(.Eq))) { return .None }
+    let a = column_in(e.args()[0]) ?? return .None
+    let b = column_in(e.args()[1]) ?? return .None
+    if owner[a] < owner[b] { .Some((a, b)) } else if owner[b] < owner[a] { .Some((b, a)) } else { .None }
+}
+
+// The cost of a join, not of its inputs. The right side is kept in memory.
+priv fn cost_of_join(left: f64, right: f64, out: f64, has_key: bool) -> f64 {
+    let work = if has_key { left + BUILD_COST * right } else { left + BUILD_COST * right + PAIR_COST * left * right }
+    std.num.min(work + out, MOST_ROWS)
+}
+
+priv fn combined_rows(left: f64, right: f64, share: f64) -> f64 {
+    std.num.min(std.num.min(left * right, MOST_ROWS) * share, MOST_ROWS)
+}
+
+// The join at which each link first has all the inputs it reads.
+priv fn places_of_links(g: JoinGraph, t: JoinTree) -> Vec<u64> {
+    let count = g.rows.len()
+    let (above, depth) = parents(count, t)
+    let out = Vec.with_capacity<u64>(g.links.len())
+    for link in g.links {
+        // A link that reads no input can be anywhere.
+        let at = if link.inputs.is_empty() { count + t.joins.len() - 1 } else { link.inputs[0] }
+        for i in link.inputs {
+            let other = i
+            while at != other {
+                if depth[at] >= depth[other] { at = above[at] } else { other = above[other] }
+            }
+        }
+        out.push(if at < count { above[at] } else { at })
+    }
+    out
+}
+
+// The join above each node, and how far each node is from the last join.
+priv fn parents(inputs: u64, t: JoinTree) -> (Vec<u64>, Vec<u64>) {
+    let above: Vec<u64> = Vec.filled(inputs + t.joins.len(), 0)
+    let depth: Vec<u64> = Vec.filled(inputs + t.joins.len(), 0)
+    let i = t.joins.len()
+    while i > 0 {
+        i -= 1
+        let (left, right) = t.joins[i]
+        for side in [left, right] {
+            above[side] = inputs + i
+            depth[side] = depth[inputs + i] + 1
+        }
+    }
+    (above, depth)
+}
+
+priv fn is_below(node: u64, join: u64, above: [u64]) -> bool {
+    let at = node
+    // A node comes before the join above it.
+    while at < join { at = above[at] }
+    at == join
+}
+
+// The estimated cost of all joins of a tree.
+priv fn cost_of_tree(g: JoinGraph, t: JoinTree) -> f64 {
+    let count = g.rows.len()
+    let places = places_of_links(g, t)
+    let (above, _) = parents(count, t)
+    let shares: Vec<f64> = Vec.filled(t.joins.len(), 1.0)
+    let keys: Vec<bool> = Vec.filled(t.joins.len(), false)
+    for i in 0..g.links.len() {
+        let at = places[i] - count
+        shares[at] *= g.links[i].share
+        if g.links[i].sides is .Some((a, b)) && !keys[at] {
+            let (left, right) = t.joins[at]
+            keys[at] = all_below(a, left, above) && all_below(b, right, above) || all_below(a, right, above) && all_below(b, left, above)
+        }
+    }
+    let rows = g.rows.clone()
+    let cost: f64 = 0.0
+    for i in 0..t.joins.len() {
+        let (left, right) = t.joins[i]
+        let out = combined_rows(rows[left], rows[right], shares[i])
+        cost = std.num.min(cost + cost_of_join(rows[left], rows[right], out, keys[i]), MOST_ROWS)
+        rows.push(out)
+    }
+    cost
+}
+
+priv fn all_below(nodes: [u64], join: u64, above: [u64]) -> bool {
+    for n in nodes { if !is_below(n, join, above) { return false } }
+    true
+}

@@ -1,0 +1,243 @@
+namespace plasma.optimizer
+
+// A new order has to be at least this much cheaper, so that rounding does not change plans.
+priv const WORTHWHILE: f64 = 0.99
+
+priv enum Piece {
+    // With its number of inputs.
+    Node(plasma.plan.Operation, u64),
+    Joins(JoinedInputs),
+}
+
+// Inner joins directly above each other, without the projections between them. Columns are numbered over all
+// inputs together.
+priv struct JoinedInputs {
+    parts: Vec<plasma.plan.BoundExpr>,
+    // As written.
+    tree: JoinTree,
+    // The columns that the last join returns.
+    output: Vec<u64>,
+    names: Vec<plasma.plan.ColumnName>,
+}
+
+// Chooses the order of inner joins, and which side of a join gets the hash table. The rows stay the same, but
+// not the order they come in.
+priv fn order_joins(move p: plasma.plan.Plan, statistics: Statistics) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    if !plasma.plan.contains(p, { n => n.op() is .Join { .. } }) { return .Unchanged(move p) }
+    let pieces: Vec<Piece> = []
+    let pending: Vec<plasma.plan.Plan> = [p.clone()]
+    while !pending.is_empty() {
+        let next = pending.pop() catch { NotFound => break }
+        let inputs: Vec<plasma.plan.Plan> = []
+        if is_free_join(next) {
+            pieces.push(.Joins(taken_apart(move next, mut inputs)?))
+        } else {
+            let (op, below) = next.into_parts()
+            pieces.push(.Node(move op, below.len()))
+            inputs = move below
+        }
+        inputs.reverse()
+        pending.append_move(move inputs)
+    }
+    let changed = false
+    let done: Vec<plasma.plan.Plan> = []
+    let relations: Vec<Relation> = []
+    while !pieces.is_empty() {
+        let id = pieces.len()
+        match move (pieces.pop() catch { NotFound => break }) {
+            .Node(op, count) => {
+                let swap = has_smaller_other_side(op, relations)
+                let node = plasma.plan.Plan.from_parts(move op, last_ones(mut done, count))?
+                relations.push(relation_of(node, mut relations, statistics, id))
+                changed = changed || swap
+                done.push(if swap { with_sides_swapped(move node)? } else { move node })
+            },
+            .Joins(joins) => {
+                let count = joins.tree.joins.len() + 1
+                let inputs = last_ones(mut done, count)
+                let below = last_ones(mut relations, count)
+                let graph = join_graph(joins.parts, below)
+                if graph.known {
+                    let best = best_tree(graph)
+                    if cost_of_tree(graph, best) < WORTHWHILE * cost_of_tree(graph, joins.tree) {
+                        joins.tree = move best
+                        changed = true
+                    }
+                }
+                let (plan, relation) = joined_again(move joins, graph, move inputs, move below)?
+                done.push(move plan)
+                relations.push(move relation)
+            },
+        }
+    }
+    if changed { .Changed(taken(mut done, 0)?) } else { .Unchanged(move p) }
+}
+
+// The first input is the last one in `done`.
+priv fn last_ones<T>(mut done: Vec<T>, count: u64) -> Vec<T> {
+    let out = Vec.with_capacity<T>(count)
+    for _ in 0..count { out.push(done.pop() catch { NotFound => break }) }
+    out
+}
+
+// An inner join can move if its condition gives no error for pairs of rows that it did not see before.
+priv fn is_free_join(p: plasma.plan.Plan) -> bool {
+    let .Join { kind: .Inner, condition } = p.op() else { return false }
+    condition is .None || condition is .Some(c) && !may_fail_in_part(c)
+}
+
+priv fn is_projection_of_free_join(p: plasma.plan.Plan) -> bool {
+    let .Project { exprs } = p.op() else { return false }
+    for e in exprs { if !(e.expr.op() is .Column(_)) { return false } }
+    is_free_join(p.inputs()[0])
+}
+
+priv enum Visit {
+    Enter(plasma.plan.Plan),
+    Join(Option<plasma.plan.BoundExpr>),
+    Project(Vec<u64>),
+}
+
+// Before the number of inputs is known, input `i` is node `2 * i` and join `i` is node `2 * i + 1`.
+priv fn taken_apart(move root: plasma.plan.Plan, mut inputs: Vec<plasma.plan.Plan>) -> JoinedInputs fails { plasma.types.TypeError } {
+    let names = [f.name.clone() for f in root.schema().fields]
+    let parts: Vec<plasma.plan.BoundExpr> = []
+    let joins: Vec<(u64, u64)> = []
+    let width: u64 = 0
+    // The nodes finished so far, with the columns they return.
+    let done: Vec<(u64, Vec<u64>)> = []
+    let visits: Vec<Visit> = [.Enter(move root)]
+    while !visits.is_empty() {
+        match move (visits.pop() catch { NotFound => break }) {
+            .Enter(p) => {
+                if is_free_join(p) {
+                    let (op, sides) = p.into_parts()
+                    if move op is .Join { condition, .. } { visits.push(.Join(move condition)) }
+                    let right = taken(mut sides, 1)?
+                    let left = taken(mut sides, 0)?
+                    visits.push(.Enter(move right))
+                    visits.push(.Enter(move left))
+                } else if is_projection_of_free_join(p) {
+                    visits.push(.Project(columns_of_projection(p)))
+                    visits.push(.Enter(into_input(move p)?))
+                } else {
+                    let count = p.schema().len()
+                    done.push((2 * inputs.len(), [c for c in width..width + count]))
+                    width += count
+                    inputs.push(move p)
+                }
+            },
+            .Join(condition) => {
+                let (right, more) = done.pop() catch { NotFound => break }
+                let (left, columns) = done.pop() catch { NotFound => break }
+                columns.append_move(move more)
+                if move condition is .Some(e) {
+                    let numbers: Vec<Option<u64>> = [.Some(c) for c in columns]
+                    parts.append_move(conjuncts(follow(move e, numbers)?))
+                }
+                joins.push((left, right))
+                done.push((2 * joins.len() - 1, move columns))
+            },
+            .Project(chosen) => {
+                let (node, columns) = done.pop() catch { NotFound => break }
+                done.push((node, [columns[c] for c in chosen]))
+            },
+        }
+    }
+    let count = inputs.len()
+    let tree = JoinTree { joins: [(node_number(l, count), node_number(r, count)) for (l, r) in joins] }
+    let (_, output) = taken(mut done, 0)?
+    JoinedInputs { parts, tree, output, names }
+}
+
+priv fn node_number(node: u64, inputs: u64) -> u64 {
+    if node % 2 == 0 { node / 2 } else { inputs + node / 2 }
+}
+
+priv fn columns_of_projection(p: plasma.plan.Plan) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if p.op() is .Project { exprs } {
+        for e in exprs { if e.expr.op() is .Column(c) { out.push(c.index) } }
+    }
+    out
+}
+
+// Builds the joins of the tree, and returns the columns as they were written.
+priv fn joined_again(move joins: JoinedInputs, graph: JoinGraph, move inputs: Vec<plasma.plan.Plan>, move relations: Vec<Relation>) -> (plasma.plan.Plan, Relation) fails { plasma.types.TypeError } {
+    let JoinedInputs { parts, tree, output, names } = move joins
+    let count = inputs.len()
+    let conditions: Vec<Vec<plasma.plan.BoundExpr>> = [[] for _ in tree.joins]
+    let places = places_of_links(graph, tree)
+    let at: u64 = 0
+    for e in move parts {
+        conditions[places[at] - count].push(move e)
+        at += 1
+    }
+    let width: u64 = 0
+    let nodes: Vec<Option<(plasma.plan.Plan, Relation, Vec<u64>)>> = []
+    let known_rows: Vec<Option<Relation>> = []
+    for r in move relations { known_rows.push(.Some(move r)) }
+    for p in move inputs {
+        let columns = [c for c in width..width + p.schema().len()]
+        width += columns.len()
+        let .Some(relation) = std.mem.take(mut known_rows[nodes.len()]) else { break }
+        nodes.push(.Some((move p, move relation, move columns)))
+    }
+    let position: Vec<Option<u64>> = Vec.filled(width, .None)
+    for i in 0..tree.joins.len() {
+        let (l, r) = tree.joins[i]
+        let (.Some(left), .Some(right)) = (std.mem.take(mut nodes[l]), std.mem.take(mut nodes[r])) else { fail plasma.types.TypeError { message: "a join tree uses a node twice" } }
+        let (left_plan, left_relation, columns) = move left
+        let (right_plan, right_relation, more) = move right
+        columns.append_move(move more)
+        for c in 0..columns.len() { position[columns[c]] = .Some(c) }
+        let own: Vec<plasma.plan.BoundExpr> = []
+        let conditions_here = std.mem.take(mut conditions[i])
+        for e in move conditions_here { own.push(follow(move e, position)?) }
+        let condition = all_of(move own)?
+        let relation = joined_rows(move left_relation, move right_relation, .Inner, condition)
+        nodes.push(.Some((plasma.plan.Plan.join(move left_plan, move right_plan, .Inner, move condition)?, move relation, move columns)))
+    }
+    let .Some(last) = nodes.pop() catch { NotFound => .None } else { fail plasma.types.TypeError { message: "a join tree is empty" } }
+    let (plan, relation, columns) = move last
+    if columns == output && [f.name.clone() for f in plan.schema().fields] == names { return (move plan, move relation) }
+    let items: Vec<plasma.plan.NamedExpr> = []
+    let estimates: Vec<ColumnEstimate> = []
+    for i in 0..output.len() {
+        let c = position[output[i]] ?? continue
+        items.push(plasma.plan.NamedExpr { expr: plan.schema().column(c)?, name: names[i].clone() })
+        estimates.push(relation.columns[c].clone())
+    }
+    (plasma.plan.Plan.from_parts(.Project { exprs: items }, [move plan])?, Relation { rows: relation.rows, columns: estimates })
+}
+
+// Whether a full join would keep the smaller input in memory if its sides changed places. The two inputs are the
+// last of `relations`, the left one last. Left and right joins always keep the optional side, so they gain nothing.
+priv fn has_smaller_other_side(op: plasma.plan.Operation, relations: [Relation]) -> bool {
+    let .Join { kind: .Full, condition } = op else { return false }
+    if condition is .Some(c) && may_fail_in_part(c) { return false }
+    let left = relations[relations.len() - 1]
+    let right = relations[relations.len() - 2]
+    if left.rows.is_none() || right.rows.is_none() { return false }
+    let (l, r) = (rows_to_compare(left), rows_to_compare(right))
+    cost_of_join(r, l, 0.0, true) < WORTHWHILE * cost_of_join(l, r, 0.0, true)
+}
+
+priv fn with_sides_swapped(move p: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let names = [f.name.clone() for f in p.schema().fields]
+    let (op, inputs) = p.into_parts()
+    let .Join { kind: .Full, condition } = move op else { fail plasma.types.TypeError { message: "only a full join changes sides" } }
+    let right = taken(mut inputs, 1)?
+    let left = taken(mut inputs, 0)?
+    let (l, r) = (left.schema().len(), right.schema().len())
+    let position: Vec<Option<u64>> = []
+    for i in 0..l + r { position.push(.Some(if i < l { r + i } else { i - l })) }
+    let on: Option<plasma.plan.BoundExpr> = .None
+    if move condition is .Some(e) { on = .Some(follow(move e, position)?) }
+    let swapped = plasma.plan.Plan.join(move right, move left, .Full, move on)?
+    let items: Vec<plasma.plan.NamedExpr> = []
+    for i in 0..l + r {
+        items.push(plasma.plan.NamedExpr { expr: swapped.schema().column(position[i] ?? i)?, name: names[i].clone() })
+    }
+    plasma.plan.Plan.from_parts(.Project { exprs: items }, [move swapped])?
+}
