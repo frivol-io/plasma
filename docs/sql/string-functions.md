@@ -20,11 +20,18 @@ in every Arrow layout. A null argument gives null, except in `concat`. Results f
 | `strpos(s, part)` | where `part` first starts in `s`, counted from 1; 0 if it does not occur |
 | `repeat(s, n)` | `s` `n` times; a negative `n` gives an empty string |
 | `reverse(s)` | `s` backwards, character by character |
+| `btrim(s, chars)`, `ltrim(s, chars)`, `rtrim(s, chars)` | `s` without the characters in `chars` at both ends, the start or the end |
+| `left(s, n)`, `right(s, n)` | the first or last `n` characters of `s`; a negative `n` drops that many from the other end |
+| `lpad(s, n [, fill])`, `rpad(s, n [, fill])` | `s` padded on the left or right to `n` characters with `fill` (a space by default), truncated to `n` if it is longer |
 
 - `substring` starts counting at `start` even if that lies before the string, so
   `substring('hello' FROM 0 FOR 3)` is `'he'`. A negative count is an error.
 - `trim` treats `chars` as a set, in any order: `trim(BOTH 'xy' FROM 'xyxabyx')` is `'ab'`. Without
-  `chars` it removes spaces only, not tabs or line ends.
+  `chars` it removes spaces only, not tabs or line ends. `btrim`, `ltrim` and `rtrim` are the same
+  cut as a function: `btrim('xyxabyx', 'xy')` is `'ab'`.
+- `left('hello', 2)` is `'he'` and `left('hello', -3)` is `'he'`; `right('hello', -3)` is `'lo'`.
+- `lpad('hi', 5, 'xy')` is `'xyxhi'` and `lpad('hello', 3)` is `'hel'`. A `fill` of zero characters
+  cannot pad, so `lpad('hi', 5, '')` is `'hi'`; PostgreSQL pads with spaces there.
 
 ## LIKE and ILIKE
 
