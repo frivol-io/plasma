@@ -1,6 +1,6 @@
 # `plasma.memory`
 
-Global memory manager, per-query budgets, reservations and spill files (Arrow IPC).
+Global memory manager, per-query budgets, reservations and spill files.
 
 - Tracking epic: Memory manager and spilling
 - Root rules apply: see [`/AGENTS.md`](../../../AGENTS.md), including the Definition of Done.
