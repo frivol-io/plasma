@@ -193,14 +193,14 @@ file.append(w.finish()?)
 
 The writer makes bytes and does no I/O. `take_output()` returns the bytes that are ready; store them
 in the order you get them. `finish()` returns the rest of the file, which cannot be read without it.
-`flush()` ends the current row group. After an error the file cannot be finished.
+`flush()` ends the current row group, and `buffered_bytes()` tells how much is in memory. After an error the file cannot be finished.
 
 | `WriteOptions` | Default | Meaning |
 |---|---|---|
 | `compression` | `.Snappy` | `.Uncompressed`, `.Snappy`, `.Gzip`, `.Zstd` or `.Lz4Raw` |
 | `row_group_rows` | 1,048,576 | Most rows in a row group |
 | `row_group_bytes` | 128 MiB | End the row group when this much of it is waiting in memory |
-| `page_rows` | 20,480 | Most rows in a page |
+| `page_rows` | 20,480 | Most rows in a page. In a nested column, list items count as rows |
 | `page_bytes` | 1 MiB | Most plain bytes in a page. A larger value gets a page of its own |
 | `dictionary_bytes` | 1 MiB | Most bytes in the dictionary of a column chunk. 0 turns dictionaries off |
 | `statistics` | true | Write statistics for each column chunk |
@@ -229,9 +229,14 @@ Arrow types are written as the [table above](#types) pairs them, with these addi
 - Date64 becomes DATE. A value that is not a whole day is an error.
 - A timestamp with a time zone is stored in UTC. The name of the zone is not stored.
 - Duration columns are refused, because Parquet has no type for them.
-- Two columns with the same name are refused.
+- Two columns with the same name are refused, and so are two fields of a struct.
+- Lists of all layouts become groups with the annotation LIST, in the standard 3-level encoding. The items are
+  called `element`. Maps become groups with the annotation MAP. Lists of a fixed size read back as lists.
+- A struct without fields is refused, because Parquet cannot store it. So are columns nested more than 100
+  levels deep and dictionary-encoded columns.
 
-A column that is nullable in the schema is OPTIONAL, and others are REQUIRED. The field metadata
+A column that is nullable in the schema is OPTIONAL, and others are REQUIRED. The same goes for list items, map
+values and struct fields. A null where the schema does not allow it is an error. The field metadata
 `PARQUET:field_id` becomes the field ID, and schema metadata becomes key-value metadata, except
 `ARROW:schema`.
 

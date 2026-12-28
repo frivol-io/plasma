@@ -1,0 +1,241 @@
+namespace plasma.formats.parquet
+
+/// One entry of a nested column: a value, or a place where a list is empty or something is null.
+@derive(Copy)
+priv struct Entry {
+    def: u32,
+    rep: u32,
+    /// Position of the value in its array, or `NO_SLOT`.
+    slot: u64,
+}
+
+priv const NO_SLOT: u64 = std.u64.MAX
+
+/// The levels of one leaf.
+priv struct Levels {
+    /// Whether the leaf is below a list, map or struct. The other fields are only used if it is.
+    nested: bool = false,
+    max_def: u32 = 0,
+    max_rep: u32 = 0,
+    /// Entries that are not in a page yet, from `next` on.
+    waiting: Vec<Entry> = [],
+    next: u64 = 0,
+    /// The levels of the current page.
+    defs: Vec<u32> = [],
+    reps: Vec<u32> = [],
+}
+
+/// An entry of the schema in the footer.
+priv struct SchemaItem {
+    name: str,
+    repetition: i32,
+    shape: ItemShape,
+    children: u64,
+    id: Option<i32>,
+}
+
+@derive(Copy)
+priv enum ItemShape {
+    Group,
+    List,
+    Map,
+    Value { leaf: Leaf },
+}
+
+/// What a schema becomes in a file: its entries, and one writer for each leaf.
+priv struct FilePlan {
+    items: Vec<SchemaItem> = [],
+    columns: Vec<ColumnWriter> = [],
+    interning: bool,
+}
+
+priv fn plan_fields(fields: [plasma.columnar.Field], path: Vec<str>, def: u32, rep: u32, mut out: FilePlan) fails { Error } {
+    let names: std.Set<str> = std.Set.new<str>()
+    for field in fields {
+        if !names.insert(field.name.clone()) {
+            let place = if path.is_empty() { "two columns" } else { "two fields of `${std.text.join(path, ".")}`" }
+            fail invalid_request("$place are called `${field.name}`; most readers cannot tell them apart, so rename one")
+        }
+        plan_field(field, field.name, path, def, rep, mut out)?
+    }
+}
+
+/// `name` is what the file calls the field. `def` and `rep` are the levels above it.
+priv fn plan_field(field: plasma.columnar.Field, name: str, path: Vec<str>, def: u32, rep: u32, mut out: FilePlan) fails { Error } {
+    let here = path.clone()
+    here.push(name.clone())
+    if here.len() > MAX_SCHEMA_DEPTH { fail unsupported("the column `${here[0]}` is nested more than $MAX_SCHEMA_DEPTH levels deep") }
+    let id = field_id(field)?
+    let repetition = if field.nullable { OPTIONAL } else { REQUIRED }
+    let own = def + if field.nullable { 1 } else { 0 }
+    match field.data_type {
+        .Struct { fields } => {
+            if fields.is_empty() { fail unsupported("the struct `${std.text.join(here, ".")}` has no fields; Parquet cannot store it") }
+            out.items.push(SchemaItem { name: name.clone(), repetition, shape: .Group, children: fields.len(), id })
+            plan_fields(fields, here, own, rep, mut out)?
+        },
+        .List { field: item } | .LargeList { field: item } | .FixedSizeList { field: item, .. } => {
+            out.items.push(SchemaItem { name: name.clone(), repetition, shape: .List, children: 1, id })
+            out.items.push(SchemaItem { name: "list", repetition: REPEATED, shape: .Group, children: 1, id: .None })
+            here.push("list")
+            plan_field(item.view(), "element", here, own + 1, rep + 1, mut out)?
+        },
+        .Map { field: entries, .. } => {
+            let .Struct { fields } = entries.view().data_type else { fail unsupported("the map `${std.text.join(here, ".")}` has no keys and values") }
+            out.items.push(SchemaItem { name: name.clone(), repetition, shape: .Map, children: 1, id })
+            out.items.push(SchemaItem { name: "key_value", repetition: REPEATED, shape: .Group, children: 2, id: .None })
+            here.push("key_value")
+            plan_field(fields[0], "key", here, own + 1, rep + 1, mut out)?
+            plan_field(fields[1], "value", here, own + 1, rep + 1, mut out)?
+        },
+        _ => {
+            let layout = layout_of(field)?
+            out.items.push(SchemaItem { name: name.clone(), repetition, shape: .Value { leaf: layout.leaf }, children: 0, id })
+            out.columns.push(ColumnWriter { layout, path: here, nesting: Levels { nested: !path.is_empty(), max_def: own, max_rep: rep }, interning: out.interning })
+        },
+    }
+}
+
+priv fn null_not_allowed(name: str) -> Error {
+    invalid_request("`$name` has a null but the schema of the file does not allow it")
+}
+
+/// Adds the values of `entries` to the writers of the leaves of `field`, the first of which is `leaf`.
+/// `rep` is the number of lists around the field.
+priv fn append_entries(mut columns: Vec<ColumnWriter>, mut leaf: u64, array: plasma.columnar.Array, field: plasma.columnar.Field, entries: [Entry], rep: u32, limits: PageLimits, mut s: Scratch) fails { Error } {
+    match (array, field.data_type) {
+        (.Struct(x), .Struct { fields }) => {
+            let own = present(entries, x.validity(), field)?
+            for i in 0..x.child_count() {
+                append_entries(mut columns, mut leaf, x.child(i), fields[i], own, rep, limits, mut s)?
+            }
+        },
+        (.List(x), .List { field: item }) => {
+            let below = items_of(x, present(entries, x.validity(), field)?, rep + 1)
+            append_entries(mut columns, mut leaf, x.values(), item.view(), below, rep + 1, limits, mut s)?
+        },
+        (.LargeList(x), .LargeList { field: item }) => {
+            let below = items_of(x, present(entries, x.validity(), field)?, rep + 1)
+            append_entries(mut columns, mut leaf, x.values(), item.view(), below, rep + 1, limits, mut s)?
+        },
+        (.Map(x), .Map { field: pairs, .. }) => {
+            // Pairs are always there; the key and the value have their own rules.
+            let below = items_of(x, present(entries, x.validity(), field)?, rep + 1)
+            let .Struct { fields } = pairs.view().data_type else { return }
+            let .Struct(both) = x.values() else { return }
+            for i in 0..both.child_count() {
+                append_entries(mut columns, mut leaf, both.child(i), fields[i], below, rep + 1, limits, mut s)?
+            }
+        },
+        (.FixedSizeList(x), .FixedSizeList { field: item, .. }) => {
+            let below: Vec<Entry> = []
+            for e in present(entries, x.validity(), field)? {
+                if e.slot == NO_SLOT { below.push(e) } else { push_items(e, e.slot * x.size(), x.size(), rep + 1, mut below) }
+            }
+            append_entries(mut columns, mut leaf, x.values(), item.view(), below, rep + 1, limits, mut s)?
+        },
+        _ => {
+            if !field.nullable {
+                for e in entries { if e.slot != NO_SLOT && !array.is_valid(e.slot) { fail null_not_allowed(field.name) } }
+            }
+            append_leaf(mut columns[leaf], array, entries, limits, mut s)?
+            leaf += 1
+        },
+    }
+}
+
+/// The entries once the nulls of `field` are taken out.
+priv fn present(entries: [Entry], validity: Option<plasma.columnar.BitmapView>, field: plasma.columnar.Field) -> Vec<Entry> fails { Error } {
+    let out = Vec.with_capacity<Entry>(entries.len())
+    let step: u32 = if field.nullable { 1 } else { 0 }
+    for e in entries {
+        if e.slot == NO_SLOT {
+            out.push(e)
+            continue
+        }
+        if validity is .Some(v) && !v.get(e.slot) {
+            if !field.nullable { fail null_not_allowed(field.name) }
+            out.push(Entry { def: e.def, rep: e.rep, slot: NO_SLOT })
+            continue
+        }
+        out.push(Entry { def: e.def + step, rep: e.rep, slot: e.slot })
+    }
+    out
+}
+
+priv fn items_of<O: plasma.columnar.Offset + Copy>(x: plasma.columnar.ListArray<O>, lists: [Entry], rep: u32) -> Vec<Entry> {
+    let out = Vec.with_capacity<Entry>(lists.len())
+    for e in lists {
+        let (from, to) = if e.slot == NO_SLOT { (0u64, 0u64) } else { x.value_range(e.slot) }
+        push_items(e, from, to - from, rep, mut out)
+    }
+    out
+}
+
+/// A list without items keeps one entry, which says that it is empty or null.
+priv fn push_items(list: Entry, from: u64, n: u64, rep: u32, mut out: Vec<Entry>) {
+    if n == 0 {
+        out.push(Entry { def: list.def, rep: list.rep, slot: NO_SLOT })
+        return
+    }
+    out.push(Entry { def: list.def + 1, rep: list.rep, slot: from })
+    for i in 1..n { out.push(Entry { def: list.def + 1, rep, slot: from + i }) }
+}
+
+priv fn append_leaf(mut c: ColumnWriter, array: plasma.columnar.Array, entries: [Entry], limits: PageLimits, mut s: Scratch) fails { Error } {
+    c.nesting.waiting = entries.to_vec()
+    c.nesting.next = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let from = entries[i].slot
+        i += 1
+        if from == NO_SLOT { continue }
+        let to = from + 1
+        while i < entries.len() && (entries[i].slot == NO_SLOT || entries[i].slot == to) {
+            if entries[i].slot == to { to += 1 }
+            i += 1
+        }
+        append_rows(mut c, array, from, to, limits, mut s)?
+    }
+    for k in c.nesting.next..entries.len() { push_levels(mut c, entries[k].def, entries[k].rep, true) }
+    c.nesting.waiting = []
+}
+
+/// Adds the levels of `n` values, and of the entries without a value before them. `valid` says from bit `at`
+/// on which of the values are not null.
+priv fn append_value_levels(mut c: ColumnWriter, valid: Bits, at: u64, n: u64) {
+    let done: u64 = 0
+    let step: u32 = if c.layout.leaf.optional { 1 } else { 0 }
+    while done < n {
+        let e = c.nesting.waiting[c.nesting.next]
+        c.nesting.next += 1
+        if e.slot == NO_SLOT {
+            push_levels(mut c, e.def, e.rep, true)
+            continue
+        }
+        let there = load_bits(valid.bytes, at + done, 1) == 1
+        push_levels(mut c, if there { e.def + step } else { e.def }, e.rep, !there)
+        done += 1
+    }
+}
+
+@inline
+priv fn push_levels(mut c: ColumnWriter, def: u32, rep: u32, missing: bool) {
+    c.nesting.defs.push(def)
+    if c.nesting.max_rep > 0 { c.nesting.reps.push(rep) }
+    if missing { c.bounds.nulls += 1 }
+    c.page_rows += 1
+}
+
+/// Appends the levels of the current page and starts new ones.
+priv fn take_levels(mut l: Levels, mut out: Vec<u8>) {
+    for (levels, highest) in [(l.reps.view_of(), l.max_rep), (l.defs.view_of(), l.max_def)] {
+        if highest == 0 { continue }
+        let at = out.len()
+        out.push_u32_le(0)
+        encode_runs(levels, index_width(highest.to_u64() + 1), mut out)
+        out.put_u32_le(at, (out.len() - at - 4).to_u32())
+    }
+    l.reps.clear()
+    l.defs.clear()
+}

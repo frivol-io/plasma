@@ -2,7 +2,8 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyarrow==27.0.0", "duckdb==2.0.1"]
 # ///
-"""Checks written_by_plasma.parquet, which the writer tests compare with what Plasma writes."""
+"""Checks written_by_plasma.parquet, nested_by_plasma.parquet and maps_by_plasma.parquet, which the writer
+tests compare with what Plasma writes."""
 
 import datetime
 import decimal
@@ -94,4 +95,19 @@ for nans, low_exact, high_exact, name, group in bounds:
         assert nans == sum(1 for i in range(group * 200, 200 + group * 100) if i % 7 == 1)
     if name == "label" and group == 0:
         assert (low_exact, high_exact) == (True, False)
+
+# The nested files hold the rows of files that pyarrow wrote.
+for name, source in [("nested_by_plasma", "nested_v10"), ("maps_by_plasma", "maps_v10")]:
+    path, original = FILE.with_name(f"{name}.parquet"), FILE.with_name(f"{source}.parquet")
+    file = pq.ParquetFile(path, page_checksum_verification=True)
+    assert file.read().to_pylist() == pq.read_table(original).to_pylist(), name
+    file.read().validate(full=True)
+    ours, theirs = (pq.ParquetFile(p).metadata for p in (path, original))
+    for c in range(theirs.num_columns):
+        ours_column, theirs_column = ours.row_group(0).column(c), theirs.row_group(0).column(c)
+        assert ours_column.path_in_schema == theirs_column.path_in_schema
+        assert ours_column.num_values == theirs_column.num_values, ours_column.path_in_schema
+        assert ours_column.statistics.null_count == theirs_column.statistics.null_count, ours_column.path_in_schema
+    rows = [connection.sql(f"SELECT * FROM read_parquet('{p}')").fetchall() for p in (path, original)]
+    assert rows[0] == rows[1], name
 print("ok")

@@ -7,7 +7,7 @@ pub struct WriteOptions {
     pub row_group_rows: u64 = 1_048_576,
     /// Ends a row group when this many bytes of it are waiting in memory.
     pub row_group_bytes: u64 = 134_217_728,
-    /// Most rows in a page.
+    /// Most rows in a page. In a nested column, list items count as rows.
     pub page_rows: u64 = 20_480,
     /// Most bytes of plain values in a page before compression. A page holds at least one value.
     pub page_bytes: u64 = 1_048_576,
@@ -24,7 +24,8 @@ pub struct WriteOptions {
 pub struct Writer {
     priv schema: plasma.columnar.Schema,
     priv options: WriteOptions,
-    priv field_ids: Vec<Option<i32>>,
+    priv items: Vec<SchemaItem>,
+    /// One for each leaf of the schema.
     priv columns: Vec<ColumnWriter>,
     priv scratch: Scratch,
     priv output: Vec<u8>,
@@ -55,20 +56,12 @@ pub fn Writer.new(move schema: plasma.columnar.Schema, options: WriteOptions) ->
     if options.page_bytes > MAX_PAGE_BYTES || options.dictionary_bytes > MAX_PAGE_BYTES {
         fail invalid_request("page_bytes and dictionary_bytes can be at most $MAX_PAGE_BYTES")
     }
-    let columns = Vec.with_capacity<ColumnWriter>(schema.fields.len())
-    let field_ids: Vec<Option<i32>> = []
-    let names: std.Set<str> = std.Set.new<str>()
-    for field in schema.fields {
-        if !names.insert(field.name.clone()) {
-            fail invalid_request("two columns are called `${field.name}`; most readers cannot tell them apart, so rename one")
-        }
-        columns.push(ColumnWriter { layout: layout_of(field)?, interning: options.dictionary_bytes > 0 })
-        field_ids.push(field_id(field)?)
-    }
+    let plan = FilePlan { interning: options.dictionary_bytes > 0 }
+    plan_fields(schema.fields, [], 0, 0, mut plan)?
     let scratch = Scratch { compressor: Compressor { codec: options.compression } }
     let output: Vec<u8> = []
     output.push_bytes(MAGIC)
-    Writer { schema, options, field_ids, columns, scratch, output, taken: 0, group_rows: 0, groups: [], failed: false }
+    Writer { schema, options, items: plan.items, columns: plan.columns, scratch, output, taken: 0, group_rows: 0, groups: [], failed: false }
 }
 
 /// Adds the rows of `batch`, whose columns must have the names and types of the schema. After a
@@ -77,22 +70,33 @@ pub fn Writer.write(mut w: Writer, batch: plasma.columnar.RecordBatch) fails { E
     w.check_usable()?
     w.check_batch(batch)?
     w.failed = true
-    let limits = page_limits(w.options)
     let at: u64 = 0
     while at < batch.rows() {
         let n = std.num.min(std.num.min(STEP_ROWS, batch.rows() - at), w.options.row_group_rows - w.group_rows)
-        let waiting: u64 = 0
-        for i in 0..w.columns.len() {
-            append_rows(mut w.columns[i], batch.column(i), at, at + n, limits, mut w.scratch) catch {
+        let leaf: u64 = 0
+        for i in 0..w.schema.fields.len() {
+            w.append_column(i, mut leaf, batch.column(i), at, n) catch {
                 Error { kind, message } => fail Error { kind, message: "column `${w.schema.fields[i].name}`: $message" }
             }
-            waiting += buffered(w.columns[i])
         }
+        let waiting: u64 = 0
+        for c in w.columns { waiting += buffered(c) }
         w.group_rows += n
         at += n
         if w.group_rows == w.options.row_group_rows || waiting >= w.options.row_group_bytes { w.end_row_group()? }
     }
     w.failed = false
+}
+
+priv fn Writer.append_column(mut w: Writer, i: u64, mut leaf: u64, array: plasma.columnar.Array, at: u64, n: u64) fails { Error } {
+    let limits = page_limits(w.options)
+    if !w.columns[leaf].nesting.nested {
+        append_rows(mut w.columns[leaf], array, at, at + n, limits, mut w.scratch)?
+        leaf += 1
+        return
+    }
+    let entries: Vec<Entry> = [Entry { def: 0, rep: 0, slot: row } for row in at..at + n]
+    append_entries(mut w.columns, mut leaf, array, w.schema.fields[i], entries, 0, limits, mut w.scratch)?
 }
 
 /// Ends the current row group. Does nothing if it has no rows.
@@ -107,6 +111,13 @@ pub fn Writer.flush(mut w: Writer) fails { Error } {
 pub fn Writer.take_output(mut w: Writer) -> Vec<u8> {
     w.taken += w.output.len()
     std.mem.take(mut w.output)
+}
+
+/// The bytes of the current row group and of the output that was not taken.
+pub fn Writer.buffered_bytes(w: Writer) -> u64 {
+    let n = w.output.len()
+    for c in w.columns { n += buffered(c) }
+    n
 }
 
 /// Ends the last row group and returns the rest of the file, footer included.
@@ -176,15 +187,15 @@ priv fn write_footer(mut t: thrift.Writer, w: Writer) fails { thrift.Error } {
     t.field(1)?
     t.write_i32(1)?
     t.field(2)?
-    t.begin_list(.Struct, w.schema.fields.len() + 1)?
+    t.begin_list(.Struct, w.items.len() + 1)?
     t.begin_struct()?
     t.field(4)?
     t.write_string("schema")?
     t.field(5)?
     t.write_i32(w.schema.fields.len().to_i32())?
     t.end_struct()?
-    for i in 0..w.schema.fields.len() {
-        write_column_schema(mut t, w.schema.fields[i], w.field_ids[i], w.columns[i].layout.leaf)?
+    for item in w.items {
+        write_schema_item(mut t, item)?
     }
     t.field(3)?
     t.write_i64(rows.to_i64())?
@@ -239,7 +250,7 @@ priv fn write_row_group(mut t: thrift.Writer, w: Writer, g: GroupSummary) fails 
         t.field(2)?
         t.write_i64(0)?
         t.field(3)?
-        write_chunk(mut t, w.schema.fields[i].name, w.columns[i].layout.leaf, compression_code(w.options.compression), c)?
+        write_chunk(mut t, w.columns[i], compression_code(w.options.compression), c)?
         t.end_struct()?
     }
     t.field(2)?
@@ -253,10 +264,12 @@ priv fn write_row_group(mut t: thrift.Writer, w: Writer, g: GroupSummary) fails 
     t.end_struct()?
 }
 
-priv fn write_chunk(mut t: thrift.Writer, name: str, leaf: Leaf, codec: i32, c: ChunkSummary) fails { thrift.Error } {
+priv fn write_chunk(mut t: thrift.Writer, column: ColumnWriter, codec: i32, c: ChunkSummary) fails { thrift.Error } {
+    let leaf = column.layout.leaf
+    let levels = if column.nesting.nested { column.nesting.max_def + column.nesting.max_rep > 0 } else { leaf.optional }
     let encodings: Vec<i32> = []
     if c.plain_pages > 0 || c.dictionary_pages > 0 { encodings.push(PLAIN) }
-    if leaf.optional { encodings.push(RLE) }
+    if levels { encodings.push(RLE) }
     if c.dictionary_pages > 0 { encodings.push(RLE_DICTIONARY) }
     t.begin_struct()?
     t.field(1)?
@@ -267,8 +280,10 @@ priv fn write_chunk(mut t: thrift.Writer, name: str, leaf: Leaf, codec: i32, c: 
         t.write_i32(e)?
     }
     t.field(3)?
-    t.begin_list(.Binary, 1)?
-    t.write_string(name)?
+    t.begin_list(.Binary, column.path.len())?
+    for name in column.path {
+        t.write_string(name)?
+    }
     t.field(4)?
     t.write_i32(codec)?
     t.field(5)?
