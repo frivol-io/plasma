@@ -136,9 +136,10 @@ table was made for, so decimal keys always share one scale. The table hashes and
 an open-addressing table that doubles when it is half full. A warm table reuses its buffers, so
 inserting a batch doesn't allocate. `keys()` decodes the groups back into columns of the original
 types. `merge(other, ids)` adds another table's groups, so each worker of the morsel scheduler can
-build its own table and the results are merged at the end. `merge_partition(other, p, partitions, ids)`
-adds only the groups whose hash falls in partition `p` and gives the rest the id `NOT_IN_PARTITION`.
-Partitions use the high 32 bits of the hash, and the table's slots use the low bits.
+build its own table and the results are merged at the end. `partition_groups(partitions)` lists a
+table's groups by the partition their hash falls in, in one pass. `merge_groups(other, groups, ids)`
+then adds only the listed groups of another table, so merging partition `p` costs only the groups in
+`p`. Partitions use the high 32 bits of the hash, and the table's slots use the low bits.
 
 ## Hash join
 
@@ -184,7 +185,8 @@ the exact sum by the count and rounds once, half away from zero, so it can succe
 rows is an error. A merge adds the 192-bit sums, so the number of workers changes neither.
 
 `merge(other, ids, group_count)` folds another worker's accumulator into this one, using the ids
-from `GroupTable.merge` or `merge_partition`, and skips groups that are `NOT_IN_PARTITION`. Counts
+from `GroupTable.merge`, and skips groups that are `NOT_IN_PARTITION`. `merge_groups(other, groups,
+ids, group_count)` folds only the listed groups, using the ids from `GroupTable.merge_groups`. Counts
 and sums add, minimums and maximums compare, and `COUNT(DISTINCT)` inserts the other worker's
 (group, value) pairs, so a value counted by two workers counts once. Float sums can differ in the
 last bits between 1 and N workers, because the additions happen in a different order.

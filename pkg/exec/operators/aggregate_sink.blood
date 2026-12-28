@@ -27,8 +27,25 @@ priv struct MergeState {
 
 priv struct MergeJob {
     workers: Vec<WorkerAgg>,
+    parts: Vec<Vec<Vec<u64>>>,
     plan: AggPlan,
     partitions: u64,
+}
+
+@derive(Copy)
+priv struct SplitJob {
+    workers: view Vec<WorkerAgg>,
+    partitions: u64,
+}
+
+priv struct SplitPiece {
+    index: u64,
+    parts: Vec<Vec<u64>>,
+}
+
+priv struct SplitState {
+    pieces: Vec<SplitPiece>,
+    error: Option<str>,
 }
 
 priv fn agg_plan(groups: [plasma.plan.NamedExpr], aggregates: [plasma.plan.NamedExpr]) -> AggPlan fails { Error } {
@@ -127,7 +144,7 @@ impl plasma.exec.scheduler.MorselWork<MergeState> for MergeJob {
     }
 
     fn step(job: MergeJob, mut state: MergeState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
-        let batch = merge_partition(job.workers, job.plan, m.index, job.partitions) catch {
+        let batch = merge_partition(job.workers, job.parts, job.plan, m.index) catch {
             Error { message } => {
                 state.error = .Some(message)
                 return .Stop
@@ -138,26 +155,54 @@ impl plasma.exec.scheduler.MorselWork<MergeState> for MergeJob {
     }
 }
 
-priv fn merge_partition(workers: [WorkerAgg], plan: AggPlan, p: u64, partitions: u64) -> plasma.columnar.RecordBatch fails { Error } requires p < partitions && partitions <= 0xffffffff {
+impl plasma.exec.scheduler.MorselWork<SplitState> for SplitJob {
+    fn start(job: SplitJob, worker: u64) -> SplitState {
+        SplitState { pieces: Vec.new<SplitPiece>(), error: .None }
+    }
+
+    fn step(job: SplitJob, mut state: SplitState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let parts: Vec<Vec<u64>> = if job.workers[m.index].table is .Some(t) {
+            t.partition_groups(job.partitions) catch {
+                plasma.kernels.GroupError { message } => {
+                    state.error = .Some(message)
+                    return .Stop
+                },
+            }
+        } else {
+            Vec.new<Vec<u64>>()
+        }
+        state.pieces.push(SplitPiece { index: m.index, parts })
+        .Continue
+    }
+}
+
+priv fn merge_partition(workers: [WorkerAgg], parts: [Vec<Vec<u64>>], plan: AggPlan, p: u64) -> plasma.columnar.RecordBatch fails { Error } {
     let merged = new_worker_agg(plan)?
-    let group_count: u64 = 1
     let ids = Vec.new<u64>()
-    if std.mem.take(mut merged.table) is .Some(t) {
-        for w in workers {
-            if w.table is .Some(other) {
-                t.merge_partition(other, p, partitions, mut ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
-                merge_accs(mut merged.accs, w.accs, ids.view_of(), t.len())?
+    let t = std.mem.take(mut merged.table) ?? fail Error { message: "a grouped aggregate has no group table" }
+    for w in 0..workers.len() {
+        if workers[w].table is .Some(other) {
+            let groups = parts[w][p]
+            t.merge_groups(other, groups.view_of(), mut ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
+            for k in 0..merged.accs.len() {
+                merged.accs[k].merge_groups(workers[w].accs[k], groups.view_of(), ids.view_of(), t.len()) catch {
+                    plasma.kernels.AggregateError { message } => fail Error { message },
+                }
             }
         }
-        group_count = t.len()
-        merged.table = .Some(t)
-    } else {
-        ids.push(0)
-        for w in workers {
-            merge_accs(mut merged.accs, w.accs, ids.view_of(), 1)?
-        }
     }
+    let group_count = t.len()
+    merged.table = .Some(t)
     finish_groups(mut merged, plan, group_count)?
+}
+
+priv fn merge_totals(workers: [WorkerAgg], plan: AggPlan) -> plasma.columnar.RecordBatch fails { Error } {
+    let merged = new_worker_agg(plan)?
+    let ids: Vec<u64> = [0]
+    for w in workers {
+        merge_accs(mut merged.accs, w.accs, ids.view_of(), 1)?
+    }
+    finish_groups(mut merged, plan, 1)?
 }
 
 priv fn merge_accs(mut accs: Vec<plasma.kernels.Accumulator>, others: [plasma.kernels.Accumulator], ids: [u64], group_count: u64) fails { Error } {
@@ -190,11 +235,12 @@ priv fn finish_groups(mut w: WorkerAgg, plan: AggPlan, group_count: u64) -> plas
 
 priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     if plan.groups.len() == 0 {
-        let out: Vec<plasma.columnar.RecordBatch> = [merge_partition(workers.view_of(), plan, 0, 1)?]
+        let out: Vec<plasma.columnar.RecordBatch> = [merge_totals(workers.view_of(), plan)?]
         return out
     }
     let partitions = if workers.len() == 0 { 1 } else { workers.len() }
-    let job = MergeJob { workers, plan: clone_plan(plan), partitions }
+    let parts = split_groups(workers, partitions, settings)?
+    let job = MergeJob { workers, parts, plan: clone_plan(plan), partitions }
     let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, partitions) catch {
         plasma.exec.scheduler.SettingsError { message } => fail Error { message },
     }
@@ -219,6 +265,30 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
             if b.rows() > 0 {
                 out.push(b)
             }
+        }
+    }
+    out
+}
+
+priv fn split_groups(workers: view Vec<WorkerAgg>, partitions: u64, settings: plasma.exec.scheduler.Settings) -> Vec<Vec<Vec<u64>>> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let count = workers.len()
+    let job = SplitJob { workers, partitions }
+    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let out = Vec.with_capacity<Vec<Vec<u64>>>(count)
+    for _ in 0..count {
+        out.push(Vec.new<Vec<u64>>())
+    }
+    for s in 0..states.len() {
+        if states[s].error is .Some(message) {
+            fail Error { message: message.clone() }
+        }
+        let pieces = std.mem.take(mut states[s].pieces)
+        while pieces.len() > 0 {
+            let piece = pieces.pop() catch { std.NotFound { .. } => break }
+            let SplitPiece { index, parts } = move piece
+            out[index] = move parts
         }
     }
     out

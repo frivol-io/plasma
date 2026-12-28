@@ -223,9 +223,12 @@ Aggregates and sorts collect all their input before they emit anything, so each 
 own state while the morsels stream through, and the states are merged at the end:
 
 - **Hash aggregate.** Each worker builds its own `GroupTable` and accumulators without locks. The
-  merge is split into as many hash partitions as there are workers. Worker `p` merges partition `p`
-  of every worker's table with `GroupTable.merge_partition` and `Accumulator.merge`, so the merge
-  runs on all cores too and no group is merged twice. The output is the partitions one after another.
+  merge is split into as many hash partitions as there are workers. First each worker's table lists
+  its groups by partition with `GroupTable.partition_groups`, one table per morsel. Worker `p` then
+  merges the groups listed for partition `p` of every table with `GroupTable.merge_groups` and
+  `Accumulator.merge_groups`, so the merge runs on all cores, no group is merged twice, and no worker
+  walks the other partitions' groups.
+  The output is the partitions one after another.
 - **Hash join build.** Each worker inserts some of the build side's batches into its own
   `JoinBuilder`. Worker `p` then builds partition `p` of the hash table with `JoinTable.build`.
   Probing is a streaming step: every worker probes its morsels against all partitions, read-only.
