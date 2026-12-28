@@ -76,5 +76,4 @@ The values are those of PostgreSQL 16. The differences are:
 - PostgreSQL also accepts other spellings of the fields, such as `years` and `yr`.
 - `time`, `interval` and `timestamp with time zone` do not work yet, and neither do the fields `timezone`,
   `timezone_hour` and `timezone_minute`.
-- `date_trunc` of a `date` returns a microsecond `timestamp`. PostgreSQL returns a `timestamp`, which is the
-  same thing at microsecond precision.
+- `date_trunc` of a `date` returns a microsecond `timestamp`. PostgreSQL returns a `timestamp with time zone`.

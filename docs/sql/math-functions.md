@@ -1,13 +1,12 @@
 # Math functions
 
 Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `double precision` and
-`decimal`. A null argument gives null. Results follow PostgreSQL 16: `ln` and `log` of a negative number
-are `NaN`, of zero `-Infinity`, and `sqrt` of a negative number is `NaN`.
+`decimal`. A null argument gives null. Results follow PostgreSQL 16.
 
 | Function | Result |
 |---|---|
 | `abs(x)` | the absolute value, of the type of `x` |
-| `sign(x)` | -1, 0 or 1, of the type of `x` |
+| `sign(x)` | -1, 0 or 1, of the type of `x`, or `double precision` for a `decimal` |
 | `ceil(x)`, `floor(x)`, `trunc(x)` | `x` rounded up, down or towards zero, as `double precision` |
 | `round(x)` | `x` rounded to the nearest integer, as `double precision` |
 | `round(x, digits)` | `x` rounded to `digits` decimal places, as `double precision` |
@@ -15,10 +14,13 @@ are `NaN`, of zero `-Infinity`, and `sqrt` of a negative number is `NaN`.
 | `log(x)` | the base-10 logarithm of `x`, as `double precision` |
 | `log(base, x)` | the logarithm of `x` to base `base`, as `double precision` |
 | `power(a, b)`, `pow(a, b)` | `a` raised to the power `b`, as `double precision` |
-| `mod(a, b)` | the remainder of `a / b`, with the sign of `b`; null when `b` is 0 |
+| `mod(a, b)` | the remainder of `a / b`, with the sign of `a`: the same as `a % b`, but null when `b` is 0 |
 
-`mod` has the [common type](data-types.md#common-type) of its arguments. PostgreSQL raises an error for
-`mod(a, 0)` on integers; here it is null.
+`round` moves a half away from zero. Only `round(x)` of a `real` or `double precision` takes the nearest even
+number: `round(2.5)` is `3`, but `round(CAST(2.5 AS double precision))` is `2`.
+
+`mod` has the type of [`a % b`](data-types.md#decimal). PostgreSQL raises an error for `mod(a, 0)`;
+here it is null.
 
 ## More functions
 
@@ -47,8 +49,10 @@ These compute with `double precision` and return it. Angles are in radians.
 | `acosh(x)` | the inverse of `cosh` | `acosh(1)` | `0` |
 | `atanh(x)` | the inverse of `tanh` | `atanh(0)` | `0` |
 
-These are errors: `log10` of zero or a negative number, `sin`, `cos`, `tan` and `cot` of infinity, `asin`, `acos`
-and `atanh` of a number outside -1 to 1, and `acosh` of a number below 1.
+These are errors, as in PostgreSQL: `sqrt` of a negative number, `ln`, `log` and `log10` of zero or a negative
+number, `log` to base 1, `power` of zero to a negative power or of a negative number to a power that is not whole,
+and a result of `exp` or `power` that is too large or too small for `double precision`. So are `sin`, `cos`,
+`tan` and `cot` of infinity, `asin`, `acos` and `atanh` of a number outside -1 to 1, and `acosh` of a number below 1.
 
 ## Differences from PostgreSQL
 
@@ -57,4 +61,4 @@ and `atanh` of a number outside -1 to 1, and `acosh` of a number below 1.
 - `sind`, `cosd` and the other functions with angles in degrees do not exist yet.
 - `ceil`, `floor`, `trunc` and `round` return `double precision` for every input. PostgreSQL keeps
   `numeric` and `real` as they are.
-- `abs` and `sign` of a `decimal` go through `double precision`. PostgreSQL keeps `decimal`.
+- `sign` of a `decimal` is `double precision`. PostgreSQL keeps `decimal`.
