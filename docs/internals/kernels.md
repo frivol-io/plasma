@@ -42,6 +42,10 @@ variants) do the same for strings, byte by byte. A null on either side gives nul
 `DISTINCT` forms, which treat two nulls as equal. Floats follow PostgreSQL: `NaN` equals `NaN` and
 sorts above every other value.
 
+`compare_views_scalar` with `=` or `<>` builds a `ViewKey` from the constant once. Each row then
+compares the first 8 bytes of its view (the length and up to 4 bytes), and the next 8 for a value of
+at most 12 bytes. Only a longer value with the same length and first bytes reads its data buffer.
+
 `compare_decimals` and `compare_decimals_scalar` take the `DecimalType` of each side and compare the
 numbers. Different scales are brought together in 256 bits, so the answer is exact even when no
 `decimal(38, s)` holds both sides. The planner casts both sides to one decimal type before it compares,
