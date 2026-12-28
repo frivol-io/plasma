@@ -73,6 +73,8 @@ priv struct PhaseState {
     unit_start: u64,
     scratch: ProbeScratch,
     counts: plasma.formats.parquet.ReadCounts,
+    // One past the last morsel this worker ran in the current round.
+    last: u64,
 }
 
 priv struct PhaseJob {
@@ -90,11 +92,13 @@ priv struct PhaseJob {
     joins: Vec<Option<BuiltJoin>>,
     agg_partitions: u64,
     memory: view plasma.memory.Manager,
+    // A round that stops to spill resumes with the morsel at `start_at`.
+    start_at: u64,
 }
 
 impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
     fn start(job: PhaseJob, worker: u64) -> PhaseState {
-        let state = PhaseState { pieces: Vec.new<Piece>(), error: .None, agg: .None, sorted: Vec.new<SortedPiece>(), unit_rows: 0, unit_start: 0, scratch: new_scratch(job.operators), counts: plasma.formats.parquet.ReadCounts {} }
+        let state = PhaseState { pieces: Vec.new<Piece>(), error: .None, agg: .None, sorted: Vec.new<SortedPiece>(), unit_rows: 0, unit_start: 0, scratch: new_scratch(job.operators), counts: plasma.formats.parquet.ReadCounts {}, last: 0 }
         if job.sink is .Aggregate(plan) {
             let w = new_worker_agg(plan) catch {
                 Error { message } => {
@@ -106,6 +110,7 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
                 w.partitions = job.agg_partitions
                 w.scatter_after = if job.morsel_rows > std.u64.MAX / 2 { std.u64.MAX } else { 2 * job.morsel_rows }
             }
+            w.limited = job.memory.budget() != std.u64.MAX
             state.agg = .Some(w)
         }
         state
@@ -117,12 +122,14 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
         }
         state.unit_rows = 0
         state.unit_start = state.sorted.len()
+        state.last = m.index + 1
+        let at = job.start_at + m.index
         try {
             if job.groups is .Some(src) {
-                run_group(job, mut state, src, m.index)?
+                run_group(job, mut state, src, at)?
             } else {
-                let input = if job.scan is .Some(src) { read_slice(src, m.index)? } else { copy_batch(job.units[m.index])? }
-                run_unit(job, mut state, move input, job.first_index + m.index)?
+                let input = if job.scan is .Some(src) { read_slice(src, at)? } else { copy_batch(job.units[at])? }
+                run_unit(job, mut state, move input, job.first_index + at)?
             }
         } catch {
             Error { message } => {
@@ -139,6 +146,9 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
             }
         }
         if job.needed != std.u64.MAX && job.emitted.fetch_add(state.unit_rows, .AcqRel) + state.unit_rows >= job.needed {
+            return .Stop
+        }
+        if state.agg is .Some(w) && w.paused {
             return .Stop
         }
         .Continue
@@ -217,6 +227,7 @@ priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.colu
         .Aggregate(plan) => {
             if std.mem.take(mut state.agg) is .Some(w) {
                 aggregate_into(mut w, plan, batch)?
+                if w.limited { account_agg(mut w, job.memory, plan.specs.len()) }
                 state.agg = .Some(w)
             }
         },
@@ -236,14 +247,16 @@ pub struct Executed {
     pub batches: Vec<plasma.columnar.RecordBatch>,
     /// One for each scan of a Parquet file, in the order they ran.
     pub scans: Vec<ScanCounts>,
+    /// Bytes written to spill files.
+    pub spilled: u64,
 }
 
-pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let Executed { batches, .. } = execute_with_counts(plan, tables, settings)?
     batches
 }
 
-pub fn execute_with_counts(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> Executed needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+pub fn execute_with_counts(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> Executed needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     if settings.morsel_rows == 0 {
         fail Error { message: "morsel_rows must be above 0" }
     }
@@ -311,12 +324,12 @@ pub fn execute_with_counts(plan: PhysicalPlan, tables: Tables, settings: plasma.
         }
         joins.push(.None)
     }
-    Executed { batches: move result, scans }
+    Executed { batches: move result, scans, spilled: memory.spilled() }
 }
 
 /// Runs `plan` and returns its rows as one batch with the names of the plan's result. A query without
 /// rows still has its columns.
-pub fn execute_into_batch(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+pub fn execute_into_batch(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let names = result_names(plan) ?? fail Error { message: "the plan has no pipeline that returns its result" }
     let batches = execute(plan, tables, settings)?
     if batches.is_empty() {
@@ -387,7 +400,7 @@ priv fn check_expressions(plan: PhysicalPlan) fails { Error } {
     }
 }
 
-priv fn run_pipeline(operators: [Operator], move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+priv fn run_pipeline(operators: [Operator], move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let start: u64 = 0
     for i in 0..operators.len() {
         if operators[i] is .Limit { count, offset } {
@@ -401,12 +414,30 @@ priv fn run_pipeline(operators: [Operator], move input: Input, settings: plasma.
     run_phase(clone_operators(operators[start..operators.len()]), move input, std.u64.MAX, settings, move sink, mut joins, mut counts, memory)?
 }
 
-priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+// Spill files live only as long as the phase that writes them; they are removed however it ends.
+priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let files = Vec.new_linear<plasma.memory.SpillFile>()
+    let out = try { phase_with(move operators, move input, needed, settings, move sink, mut joins, mut counts, memory, mut files)? } catch {
+        Error { message } => {
+            remove_spills(move files)
+            fail Error { message }
+        },
+    }
+    remove_spills(move files)
+    out
+}
+
+priv fn remove_spills(move files: Vec<plasma.memory.SpillFile>) needs { std.sys.Fs } {
+    files.drain_with { move f => f.remove() }
+}
+
+priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, mut files: Vec<plasma.memory.SpillFile>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let plan_copy: Option<AggPlan> = if sink is .Aggregate(plan) { .Some(clone_plan(plan)) } else { .None }
     let sort_copy: Option<SortPlan> = if sink is .Sort(plan) { .Some(clone_sort_plan(plan)) } else { .None }
-    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory }
+    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, start_at: 0 }
     if plan_copy is .Some(_) {
         job.agg_partitions = plasma.exec.scheduler.worker_count(settings, 0xffffffff) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+        if memory.budget() != std.u64.MAX { job.agg_partitions = job.agg_partitions * SPILL_PARTITIONS_PER_WORKER }
     }
     let states = Vec.new<PhaseState>()
     match move input {
@@ -414,7 +445,7 @@ priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64,
         .Scan(source) => job.scan = .Some(move source),
         .Groups(source) => job.groups = .Some(move source),
     }
-    run_units(mut job, mut states, settings)?
+    run_units(mut job, mut states, settings, mut files)?
     for s in states {
         add_counts(mut counts, s.counts)
     }
@@ -426,7 +457,7 @@ priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64,
             let unmatched = unmatched_units(spec.output, built_join(job.joins, spec.build)?, settings.morsel_rows)?
             job.units = cut_for_pairs(move unmatched, job.operators[i + 1..job.operators.len()], job.joins)?
             job.first_operator = i + 1
-            run_units(mut job, mut states, settings)?
+            run_units(mut job, mut states, settings, mut files)?
         }
     }
     joins.append_move(std.mem.take(mut job.joins))
@@ -441,7 +472,7 @@ priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64,
                 workers.push(w)
             }
         }
-        return merge_workers(move workers, plan, settings)?
+        return merge_workers(move workers, plan, settings, mut files)?
     }
     if sort_copy is .Some(plan) {
         let sorted_slots = Vec.with_capacity<Vec<SortedPiece>>(count)
@@ -485,35 +516,63 @@ priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64,
     out
 }
 
-// Runs the units of `job` and records which rows of full joins they matched.
-priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings) needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+// Runs the units of `job` and records which rows of full joins they matched. When aggregating workers pause
+// because their memory is used up, their scattered rows are spilled and the rest of the units run in another round.
+priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let count = if job.groups is .Some(src) { src.groups.len() } else if job.scan is .Some(src) { src.slices.len() } else { job.units.len() }
     if count == 0 {
         job.scan = .None
         job.groups = .None
         return
     }
-    let done = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count) catch {
-        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    job.start_at = 0
+    while job.start_at < count {
+        let done = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count - job.start_at) catch {
+            plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+        }
+        for i in 0..job.operators.len() {
+            let build = match job.operators[i] {
+                .HashProbe(probe) if probe.kind == .Full => probe.build,
+                .NestedLoop(spec) if spec.kind == .Full => spec.build,
+                _ => continue,
+            }
+            if std.mem.take(mut job.joins[build]) is .Some(built) {
+                for s in 0..done.len() {
+                    merge_marks(mut built, done[s].scratch.marks[i])
+                }
+                job.joins[build] = .Some(built)
+            }
+        }
+        let reached = job.start_at
+        let paused = false
+        for s in done {
+            reached = std.num.max(reached, job.start_at + s.last)
+            if s.agg is .Some(w) && w.paused { paused = true }
+        }
+        let failed = has_error(done)
+        if paused && !failed {
+            for s in 0..done.len() {
+                if std.mem.take(mut done[s].agg) is .Some(w) {
+                    spill_chunks(mut w, mut files, job.memory)?
+                    done[s].agg = .Some(w)
+                }
+            }
+        }
+        states.append_move(move done)
+        if !paused || failed {
+            break
+        }
+        job.start_at = reached
     }
+    job.start_at = 0
     job.first_index += count
     job.scan = .None
     job.groups = .None
-    for i in 0..job.operators.len() {
-        let build = match job.operators[i] {
-            .HashProbe(probe) if probe.kind == .Full => probe.build,
-            .NestedLoop(spec) if spec.kind == .Full => spec.build,
-            _ => continue,
-        }
-        if std.mem.take(mut job.joins[build]) is .Some(built) {
-            for s in 0..done.len() {
-                merge_marks(mut built, done[s].scratch.marks[i])
-            }
-            job.joins[build] = .Some(built)
-        }
-    }
-    states.append_move(move done)
 }
+
+// Under a memory limit, a grouped aggregate scatters its rows over this many partitions per worker, so that one
+// worker's share of a spilled partition is read back at a time.
+priv const SPILL_PARTITIONS_PER_WORKER: u64 = 8
 
 // Nothing is released before the query ends: what a pipeline collects stays in memory until then.
 priv fn hold(memory: plasma.memory.Manager, bytes: u64) fails { Error } {

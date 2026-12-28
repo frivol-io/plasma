@@ -57,3 +57,64 @@ test "byte counts in errors use the largest unit that keeps four digits" {
     assert show_bytes(512 * 1024 * 1024) == "512 MiB"
     assert show_bytes(std.u64.MAX) == "16777215 TiB"
 }
+
+priv fn spilled_query(path: str, source: str, limit: u64, workers: u64) -> (str, u64) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("t", path)?)?
+        let plan = plasma.sql.plan_query(source, catalog)?
+        let tables = Tables.new()
+        tables.add_file("t", path)?
+        let done = execute_with_counts(plan_pipelines(plan)?, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 4, memory_limit: limit })?
+        (file_text(done.batches.view_of()), done.spilled)
+    } catch {
+        Error { message } => ("error: $message", 0),
+        plasma.types.TypeError { message } => ("type: $message", 0),
+        plasma.sql.BindError { message, .. } => ("bind: $message", 0),
+        plasma.plan.NameError { message, .. } => ("name: $message", 0),
+        plasma.sql.SyntaxError { message, .. } => ("syntax: $message", 0),
+        std.sys.IoError { .. } => ("io error", 0),
+    }
+}
+
+// Spill files go to the shared TMPDIR, so the check that none are left runs in the same test as every other query that spills.
+test "a grouped aggregate over its memory limit spills, gives the same answer and leaves no files" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-agg")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let queries = [
+            "SELECT count(*), sum(n), sum(s), min(lo), max(hi) FROM (SELECT id, count(*) AS n, sum(grp) AS s, min(id) AS lo, max(id) AS hi FROM t GROUP BY id) x",
+            "SELECT count(*), sum(n) FROM (SELECT grp, id % 50 AS k, count(*) AS n FROM t GROUP BY grp, id % 50) x",
+            "SELECT grp, count(DISTINCT id), avg(id) FROM t GROUP BY grp ORDER BY grp",
+        ]
+        for q in queries {
+            let (free, none) = spilled_query(path, q, 0, 2)
+            assert none == 0
+            assert !free.starts_with("error")
+            for workers in [1u64, 2, 3] {
+                let (tight, spilled) = spilled_query(path, q, 2048, workers)
+                std.test.assert_eq("$q on $workers workers: got $tight, want $free", tight, free)
+                if q.starts_with("SELECT count(*), sum(n), sum(s)") { assert spilled > 0 }
+            }
+        }
+        let (first, _) = spilled_query(path, queries[0], 0, 2)
+        assert first == "200,200,199,0,199"
+        let before = spill_files()
+        let (_, spilled) = spilled_query(path, "SELECT count(*) FROM (SELECT id, count(*) FROM t GROUP BY id) x", 2048, 2)
+        assert spilled > 0
+        let (failed, _) = spilled_query(path, "SELECT id, count(*) FROM t GROUP BY id ORDER BY id", 2048, 2)
+        assert over_limit(failed, "2048 bytes")
+        assert spill_files() == before
+    }
+}
+
+priv fn spill_files() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.os.env("TMPDIR") ?? "/tmp"
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return 0 }
+    let n: u64 = 0
+    let mine = ".plasma-spill.blood-tmp-${std.os.current_pid()}-"
+    for e in entries { if e.name.starts_with(mine) { n += 1 } }
+    n
+}
