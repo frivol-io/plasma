@@ -1,0 +1,100 @@
+namespace plasma.capi
+
+priv fn people(ids: [i64], names: [str]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let id = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(ids.len())
+    for v in ids { id.push(v) }
+    let name = plasma.columnar.ViewBuilder.with_capacity(names.len())
+    for n in names { name.push(std.bytes.of_str(n).view_of()) }
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "id", data_type: .Int64 }, plasma.columnar.Field { name: "name", data_type: .Utf8View }]
+    let columns: Vec<plasma.columnar.Array> = [.I64(id.finish(.Int64)?), .Views(name.finish(.Utf8View)?)]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+priv fn rows_text(b: plasma.columnar.RecordBatch) -> str {
+    let rows: Vec<str> = []
+    for r in 0..b.rows() {
+        let cells: Vec<str> = []
+        for c in 0..b.column_count() {
+            let a = b.column(c)
+            cells.push(if !a.is_valid(r) { "null" } else {
+                match a {
+                    .I64(x) => "${x.values()[r]}",
+                    .Views(x) => std.text.from_utf8_lossy(x.get(r) ?? b""),
+                    _ => "?",
+                }
+            })
+        }
+        rows.push(std.text.join(cells, ","))
+    }
+    std.text.join(rows, ";")
+}
+
+priv fn names_text(b: plasma.columnar.RecordBatch) -> str {
+    std.text.join([f.name.clone() for f in b.schema().fields], ",")
+}
+
+priv fn answer(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    let b = run_sql(query, files, names, move batches) catch { QueryError { message } => return "error: $message" }
+    "${names_text(b)}|${rows_text(b)}"
+}
+
+test "a query reads every batch of a table in memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let batches: Vec<plasma.columnar.RecordBatch> = [people([1, 2], ["ann", "bob"])?, people([3], ["cy"])?]
+        assert answer("SELECT count(*) AS n, max(name) AS last FROM people", [], ["people", "people"], move batches) == "n,last|3,cy"
+    }
+}
+
+test "a query joins a CSV file with a table in memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi")?
+        defer tmp.close_quiet()
+        let path = tmp.join("pets.csv")?
+        std.sys.Fs.write(path, std.bytes.of_str("owner,pet\n1,cat\n3,dog\n3,eel\n"))?
+        let files = [FileSource { name: "pets", path: path.clone() }]
+        let batches: Vec<plasma.columnar.RecordBatch> = [people([1, 2, 3], ["ann", "bob", "cy"])?]
+        let text = answer("SELECT name, pet FROM people JOIN pets ON id = owner ORDER BY pet", files, ["people"], move batches)
+        assert text == "name,pet|ann,cat;cy,dog;cy,eel"
+    }
+}
+
+test "a query without rows still has its columns" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let batches: Vec<plasma.columnar.RecordBatch> = [people([1], ["ann"])?]
+        let b = run_sql("SELECT id, name AS who FROM people WHERE id > 5", [], ["people"], move batches)?
+        assert b.rows() == 0
+        assert names_text(b) == "id,who"
+        assert b.column(1).data_type() == .Utf8View
+    }
+}
+
+test "query errors come back as messages" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert answer("SELEC 1", [], [], []).starts_with("error: syntax error: ")
+        assert answer("SELECT * FROM nowhere", [], [], []).starts_with("error: ")
+        let mixed: Vec<plasma.columnar.RecordBatch> = [people([1], ["ann"])?, people([2], ["bob"])?]
+        assert answer("SELECT 1", [], ["people"], move mixed) == "error: 1 table names for 2 batches; name the table of every batch"
+        let missing = [FileSource { name: "gone", path: "/nonexistent/plasma/gone.csv" }]
+        assert answer("SELECT 1", missing, [], []) == "error: cannot read /nonexistent/plasma/gone.csv for table `gone`; check that the file exists and is readable"
+    }
+}
+
+test "a table in memory cannot share a file's name" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t.csv")?
+        std.sys.Fs.write(path, std.bytes.of_str("a\n1\n"))?
+        let batches: Vec<plasma.columnar.RecordBatch> = [people([1], ["ann"])?]
+        assert answer("SELECT 1", [FileSource { name: "t", path: path.clone() }], ["t"], move batches) == "error: `t` names both a file and a table in memory; give them different names"
+    }
+}
+
+test "the request is JSON with the query, files and table names" {
+    let r = parse_request(std.bytes.of_str("{\"query\": \"SELECT 1\", \"files\": [{\"name\": \"t\", \"path\": \"t.csv\"}], \"tables\": [\"a\", \"a\"]}").view_of())?
+    assert r.query == "SELECT 1"
+    assert r.files.len() == 1 && r.files[0].path == "t.csv"
+    assert r.tables.len() == 2
+    let bad = try { parse_request(std.bytes.of_str("not json").view_of())? ; "parsed" } catch { QueryError { message } => message }
+    assert bad.starts_with("the request is not JSON")
+}

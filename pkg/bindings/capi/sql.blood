@@ -1,0 +1,156 @@
+namespace plasma.capi
+
+@derive(std.Json)
+priv struct SqlRequest {
+    query: str,
+    files: Vec<FileSource>,
+    tables: Vec<str>,
+}
+
+/// A table read from a Parquet file (`.parquet`) or a CSV file (anything else).
+@derive(std.Json)
+pub struct FileSource {
+    pub name: str,
+    pub path: str,
+}
+
+pub struct QueryError {
+    message: str,
+}
+
+/// Runs one SQL query on all cores and writes its rows into `out_schema` and `out_array` as one record
+/// batch. `request` is JSON: `{"query": "...", "files": [{"name": "...", "path": "..."}], "tables": [...]}`.
+/// `tables` names the table of each record batch in `schemas` and `arrays`; a table may have several.
+/// Returns 0, or the length of the message written into `error`.
+@export("plasma_sql")
+pub fn sql(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_array: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let cb = Callbacks { release_schema, release_array }
+        let result = try {
+            let batch = answer_request(request, schemas, arrays)?
+            export_batch_schema(batch.schema(), out_schema, cb)?
+            export_batch(batch, out_array, cb)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+priv fn answer_request(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.columnar.RecordBatch needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
+    let r = parse_request(request)?
+    if r.tables.len() != schemas.len() || r.tables.len() != arrays.len() {
+        fail QueryError { message: "the request names ${r.tables.len()} input batches but passes ${schemas.len()} schemas and ${arrays.len()} arrays; pass one schema and one array for each name in `tables`" }
+    }
+    let batches = Vec.with_capacity<plasma.columnar.RecordBatch>(schemas.len())
+    for i in 0..schemas.len() {
+        if !is_batch(schemas[i]) {
+            fail QueryError { message: "input ${i + 1}, for table `${r.tables[i]}`, is not a record batch; pass a struct array without nulls" }
+        }
+        batches.push(import_batch(schemas[i], arrays[i])?)
+    }
+    run_sql(r.query, r.files, r.tables, move batches)?
+}
+
+priv fn parse_request(request: [u8]) -> SqlRequest fails { QueryError } {
+    std.json.decode_bytes<SqlRequest>(request) catch {
+        std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"query\": \"...\", \"files\": [{\"name\": \"...\", \"path\": \"...\"}], \"tables\": [\"...\"]}" },
+    }
+}
+
+/// Runs one SQL query on all cores and returns its rows as one record batch. `names[i]` is the table of
+/// `batches[i]`, and a table may have several batches with the same columns.
+pub fn run_sql(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    if names.len() != batches.len() {
+        fail QueryError { message: "${names.len()} table names for ${batches.len()} batches; name the table of every batch" }
+    }
+    let catalog = plasma.plan.MemoryCatalog.new()
+    let tables = plasma.exec.operators.Tables.new()
+    let sources: Vec<str> = []
+    for f in files {
+        add_file(mut catalog, mut tables, f)?
+        sources.push(f.name.clone())
+    }
+    let grouped: Vec<Vec<plasma.columnar.RecordBatch>> = []
+    let first = sources.len()
+    let i: u64 = 0
+    for b in move batches {
+        let at = sources.find_index { n => n == names[i] } ?? sources.len()
+        if at < first {
+            fail QueryError { message: "`${names[i]}` names both a file and a table in memory; give them different names" }
+        }
+        if at == sources.len() {
+            sources.push(names[i].clone())
+            grouped.push(Vec.new<plasma.columnar.RecordBatch>())
+        }
+        grouped[at - first].push(b)
+        i += 1
+    }
+    for g in 0..grouped.len() {
+        let name = sources[first + g]
+        let table = memory_table(name, grouped[g])?
+        catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+        tables.add(name, std.mem.take(mut grouped[g]))
+    }
+    let plan = plasma.sql.plan_query(query, catalog) catch {
+        plasma.sql.SyntaxError { message, .. } => fail QueryError { message: "syntax error: $message" },
+        plasma.sql.BindError { message, .. } => fail QueryError { message },
+    }
+    let statistics = plasma.optimizer.Statistics.new()
+    for s in sources {
+        if tables.statistics_of(s) is .Some(known) {
+            statistics.add(s, known)
+        }
+    }
+    let optimized = plasma.optimizer.optimize_with(move plan, statistics, false) catch { plasma.optimizer.Error { message } => fail QueryError { message } }
+    let plasma.optimizer.Optimized { plan: better, .. } = move optimized
+    try {
+        let physical = plasma.exec.operators.plan_pipelines(move better)?
+        plasma.exec.operators.execute_into_batch(physical, tables, plasma.exec.scheduler.Settings {})?
+    } catch {
+        plasma.exec.operators.Error { message } => fail QueryError { message },
+    }
+}
+
+priv fn add_file(mut catalog: plasma.plan.MemoryCatalog, mut tables: plasma.exec.operators.Tables, f: FileSource) needs { std.sys.Fs } fails { QueryError } {
+    try {
+        catalog.add(plasma.exec.operators.file_table(f.name.clone(), f.path)?)?
+        tables.add_file(f.name, f.path)?
+    } catch {
+        plasma.exec.operators.Error { message } => fail QueryError { message: "table `${f.name}`: $message" },
+        plasma.types.TypeError { message } => fail QueryError { message: "table `${f.name}`: $message" },
+        plasma.plan.NameError { message, .. } => fail QueryError { message },
+        std.sys.IoError { .. } => fail QueryError { message: "cannot read ${f.path} for table `${f.name}`; check that the file exists and is readable" },
+    }
+}
+
+priv fn memory_table(name: str, batches: [plasma.columnar.RecordBatch]) -> plasma.plan.Table fails { QueryError } {
+    let schema = batches[0].schema()
+    for b in batches {
+        if !same_columns(b.schema(), schema) {
+            fail QueryError { message: "the batches of table `$name` have different columns; pass batches with one schema" }
+        }
+    }
+    let columns = Vec.with_capacity<plasma.plan.TableColumn>(schema.fields.len())
+    for f in schema.fields {
+        let t = plasma.types.SqlType.from_arrow(f.data_type) catch {
+            plasma.types.TypeError { message } => fail QueryError { message: "table `$name`, column `${f.name}`: $message" },
+        }
+        columns.push(plasma.plan.TableColumn { name: f.name.clone(), data_type: t, nullable: f.nullable })
+    }
+    plasma.plan.Table { name: [name.clone()], source: name.clone(), columns }
+}
+
+priv fn same_columns(a: plasma.columnar.Schema, b: plasma.columnar.Schema) -> bool {
+    if a.fields.len() != b.fields.len() {
+        return false
+    }
+    for i in 0..a.fields.len() {
+        if a.fields[i].name != b.fields[i].name || a.fields[i].data_type != b.fields[i].data_type {
+            return false
+        }
+    }
+    true
+}
