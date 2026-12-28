@@ -89,9 +89,10 @@ workload. On an Apple M4 (4 performance and 6 efficiency cores), macOS 15, at co
 | COUNT(DISTINCT), 1M keys | 1045963 | 1514.3 | 351.0 | 4.3× |
 | Hash join, 1M build rows | 1 | 1364.1 | 263.8 | 5.1× |
 | ORDER BY | 8388608 | 3929.8 | 3312.2 | 1.1× |
+| ORDER BY, after #290 | 8388608 | 4055.9 | 660.1 | 6.1× |
 | ORDER BY with LIMIT | 100 | 218.0 | 44.7 | 4.8× |
 
-A full `ORDER BY` hardly scales yet (#290).
+Until #290, one worker merged all sorted runs of a full `ORDER BY`.
 
 ## Kernel baseline
 

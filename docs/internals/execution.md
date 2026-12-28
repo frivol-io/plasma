@@ -286,5 +286,5 @@ own state while the morsels stream through, and the states are merged at the end
 These kernels are described on the [kernels page](kernels.md). Tests run them on real worker
 threads and check that the result matches one worker.
 
-Blood benchmarks can't use threads yet ([#201](https://github.com/frivol-io/plasma/issues/201)),
-so scaling is measured end to end.
+Blood benchmarks can't use threads yet (anomalyco/blood#9150), so scaling is measured end to end by
+`bench/scaling`, which times SQL workloads on one worker and on all cores; see `bench/README.md`.
