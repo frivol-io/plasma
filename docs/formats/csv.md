@@ -49,7 +49,9 @@ every row, no header and no quotes.
 With `detect: true` the reader scores each candidate delimiter (`,`, `;`, tab, `|`) by how consistently it
 splits the sample into the same number of fields — ignoring delimiters inside quoted fields — picks the
 quote character if one occurs, and reads the first row as a header when it is all text and the next row has
-a number. The corpus under `tests/data/csv/` covers semicolons, tabs, quotes and headerless files.
+a number. CRLF line endings, a byte order mark and quoted line breaks are handled. The corpus under
+`tests/data/csv/` covers semicolons, tabs, quotes, headerless, CRLF, multi-line quoted fields and
+ISO dates, timestamps and zoned timestamps (inferred as `date`, `timestamp` and `timestamptz`).
 
 ## Rows and fields
 
