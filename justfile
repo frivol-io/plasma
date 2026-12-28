@@ -59,6 +59,11 @@ clean:
 bench *args:
     blood bench {{args}}
 
+[group('perf')]
+[doc('Time SQL workloads on one worker and on all cores; see bench/README.md')]
+bench-scaling *args:
+    bench/scaling/run.py {{args}}
+
 [group('docs')]
 [doc('Build the docs with warnings as errors, then run the doc examples')]
 docs:

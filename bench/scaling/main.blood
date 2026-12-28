@@ -1,0 +1,201 @@
+namespace plasma.bench.scaling
+
+@derive(cli.Command, Copy)
+priv struct Arguments {
+    @cli.Command(help: "Rows in the facts table; dims has a row per distinct key", default: "8388608")
+    rows: u64,
+    @cli.Command(help: "Timed runs per workload and worker count, after one that is not timed", default: "5")
+    runs: u64,
+    @cli.Command(help: "Worker threads to compare with one; 0 uses every core", default: "0")
+    workers: u64,
+}
+
+priv struct Failure {
+    message: str,
+}
+
+priv struct Workload {
+    name: str,
+    sql: str,
+}
+
+priv const MANY_KEYS: u64 = 1048576
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    try {
+        let a = cli.parse<Arguments>(std.os.args())?
+        provide { std.tasks.PoolTasks } { run(a)? }
+        0
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1
+        },
+        std.sys.IoError { .. } => 1,
+        usage => cli.report(usage),
+    }
+}
+
+priv fn workloads() -> Vec<Workload> {
+    [
+        Workload { name: "Filter and sum", sql: "SELECT sum(v * 2) FROM facts WHERE d < 0.5" },
+        Workload { name: "GROUP BY, 1,000 keys", sql: "SELECT few, count(*), sum(v), avg(d) FROM facts GROUP BY few" },
+        Workload { name: "GROUP BY, 1M keys", sql: "SELECT many, count(*), sum(v) FROM facts GROUP BY many" },
+        Workload { name: "COUNT(DISTINCT), 1M keys", sql: "SELECT many, count(DISTINCT v) FROM facts GROUP BY many" },
+        Workload { name: "Hash join, 1M build rows", sql: "SELECT sum(f.v + d.w) FROM facts f JOIN dims d ON f.many = d.id" },
+        Workload { name: "ORDER BY", sql: "SELECT id, d FROM facts ORDER BY d, id" },
+        Workload { name: "ORDER BY with LIMIT", sql: "SELECT id, d FROM facts ORDER BY d, id LIMIT 100" },
+    ]
+}
+
+priv fn run(a: Arguments) needs { std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    if a.runs == 0 { fail Failure { message: "--runs is 0; use at least 1" } }
+    let workers = plasma.exec.scheduler.worker_count(plasma.exec.scheduler.Settings { workers: a.workers, morsel_rows: plasma.exec.scheduler.DEFAULT_MORSEL_ROWS }, std.u64.MAX) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Failure { message },
+    }
+    let started = std.perf.now_ns()
+    let tables = make_tables(a.rows)?
+    std.sys.Stdio.write_out("Made ${a.rows} rows of facts and ${std.num.min(a.rows, MANY_KEYS)} of dims in ${milliseconds(std.perf.now_ns() - started)} ms. This time is not part of the results.\n\n")?
+    std.sys.Stdio.write_out("| Workload | Rows out | 1 worker (ms) | $workers workers (ms) | Speedup |\n|---|---|---|---|---|\n")?
+    let catalog = catalog()?
+    for w in workloads() {
+        std.sys.Stdio.write_out("| ${w.name} ")?
+        let one = timed(w.sql, catalog, tables, 1, a.runs)?
+        let all = timed(w.sql, catalog, tables, workers, a.runs)?
+        if one.rows != all.rows {
+            fail Failure { message: "${w.name} returned ${one.rows} rows on 1 worker but ${all.rows} on $workers" }
+        }
+        std.sys.Stdio.write_out("| ${one.rows} | ${milliseconds(one.median)} | ${milliseconds(all.median)} | ${ratio(one.median, all.median)}× |\n")?
+    }
+    std.sys.Stdio.write_out("\nSQL of each workload:\n\n")?
+    for w in workloads() {
+        std.sys.Stdio.write_out("- ${w.name}: `${w.sql}`\n")?
+    }
+}
+
+@derive(Copy)
+priv struct Timing {
+    median: u64,
+    rows: u64,
+}
+
+priv fn timed(sql: str, catalog: plasma.plan.MemoryCatalog, tables: plasma.exec.operators.Tables, workers: u64, runs: u64) -> Timing needs { std.sys.Env, std.tasks.Tasks } fails { Failure } {
+    let settings = plasma.exec.scheduler.Settings { workers, morsel_rows: plasma.exec.scheduler.DEFAULT_MORSEL_ROWS }
+    let times: Vec<u64> = []
+    let rows: u64 = 0
+    for run in 0..runs + 1 {
+        let started = std.perf.now_ns()
+        let batches = answered(sql, catalog, tables, settings)?
+        let elapsed = std.perf.now_ns() - started
+        rows = 0
+        for b in batches { rows += b.rows() }
+        if run > 0 { times.push(elapsed) }
+    }
+    times.sort()
+    Timing { median: times[times.len() / 2], rows }
+}
+
+priv fn answered(sql: str, catalog: plasma.plan.MemoryCatalog, tables: plasma.exec.operators.Tables, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.sys.Env, std.tasks.Tasks } fails { Failure } {
+    let plan = plasma.sql.plan_query(sql, catalog) catch {
+        plasma.sql.SyntaxError { message, .. } => fail Failure { message },
+        plasma.sql.BindError { message, .. } => fail Failure { message },
+    }
+    let better = plasma.optimizer.optimize_with(move plan, plasma.optimizer.Statistics.new(), false) catch { plasma.optimizer.Error { message } => fail Failure { message } }
+    try {
+        plasma.exec.operators.execute(plasma.exec.operators.plan_pipelines(better.plan.clone())?, tables, settings)?
+    } catch { plasma.exec.operators.Error { message } => fail Failure { message } }
+}
+
+priv fn catalog() -> plasma.plan.MemoryCatalog fails { Failure } {
+    let c = plasma.plan.MemoryCatalog.new()
+    try {
+        c.add(plasma.plan.Table { name: ["facts"], source: "facts", columns: [
+            plasma.plan.TableColumn { name: "id", data_type: .BigInt, nullable: false },
+            plasma.plan.TableColumn { name: "few", data_type: .BigInt, nullable: false },
+            plasma.plan.TableColumn { name: "many", data_type: .BigInt, nullable: false },
+            plasma.plan.TableColumn { name: "v", data_type: .BigInt, nullable: false },
+            plasma.plan.TableColumn { name: "d", data_type: .Double, nullable: false },
+        ] })?
+        c.add(plasma.plan.Table { name: ["dims"], source: "dims", columns: [
+            plasma.plan.TableColumn { name: "id", data_type: .BigInt, nullable: false },
+            plasma.plan.TableColumn { name: "w", data_type: .BigInt, nullable: false },
+        ] })?
+    } catch { plasma.plan.NameError { message, .. } => fail Failure { message } }
+    c
+}
+
+@overflow(wrap)
+priv fn mix(i: u64) -> u64 {
+    let x = (i + 0x9e3779b97f4a7c15) * 0xbf58476d1ce4e5b9
+    x ^ (x >> 31)
+}
+
+priv fn make_tables(rows: u64) -> plasma.exec.operators.Tables fails { Failure } {
+    let t = plasma.exec.operators.Tables.new()
+    try {
+        let facts = Vec.new<plasma.columnar.RecordBatch>()
+        let start: u64 = 0
+        while start < rows {
+            let end = std.num.min(start + plasma.exec.scheduler.DEFAULT_MORSEL_ROWS, rows)
+            let n = end - start
+            let id = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+            let few = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+            let many = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+            let v = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+            let d = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            for i in start..end {
+                let h = mix(i)
+                id.push(i.to_i64())
+                few.push((h % 1000).to_i64())
+                many.push(((h >> 20) % MANY_KEYS).to_i64())
+                v.push((i % 100).to_i64())
+                d.push(((h >> 40) % 1000000).to_f64() / 1000000.0f64)
+            }
+            let fields: Vec<plasma.columnar.Field> = [
+                plasma.columnar.Field { name: "id", data_type: .Int64 },
+                plasma.columnar.Field { name: "few", data_type: .Int64 },
+                plasma.columnar.Field { name: "many", data_type: .Int64 },
+                plasma.columnar.Field { name: "v", data_type: .Int64 },
+                plasma.columnar.Field { name: "d", data_type: .Float64 },
+            ]
+            let columns: Vec<plasma.columnar.Array> = [.I64(id.finish(.Int64)?), .I64(few.finish(.Int64)?), .I64(many.finish(.Int64)?), .I64(v.finish(.Int64)?), .F64(d.finish(.Float64)?)]
+            facts.push(plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?)
+            start = end
+        }
+        t.add("facts", move facts)
+        let dims = Vec.new<plasma.columnar.RecordBatch>()
+        let keys = std.num.min(rows, MANY_KEYS)
+        start = 0
+        while start < keys {
+            let end = std.num.min(start + plasma.exec.scheduler.DEFAULT_MORSEL_ROWS, keys)
+            let id = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - start)
+            let w = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - start)
+            for i in start..end {
+                id.push(i.to_i64())
+                w.push((i % 7).to_i64())
+            }
+            let fields: Vec<plasma.columnar.Field> = [
+                plasma.columnar.Field { name: "id", data_type: .Int64 },
+                plasma.columnar.Field { name: "w", data_type: .Int64 },
+            ]
+            let columns: Vec<plasma.columnar.Array> = [.I64(id.finish(.Int64)?), .I64(w.finish(.Int64)?)]
+            dims.push(plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?)
+            start = end
+        }
+        t.add("dims", move dims)
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail Failure { message },
+        plasma.columnar.InvalidBatch { message } => fail Failure { message },
+    }
+    t
+}
+
+priv fn milliseconds(ns: u64) -> str {
+    "${ns / 1000000}.${ns / 100000 % 10}"
+}
+
+priv fn ratio(slow: u64, fast: u64) -> str {
+    if fast == 0 { return "n/a" }
+    let tenths = slow * 10 / fast
+    "${tenths / 10}.${tenths % 10}"
+}

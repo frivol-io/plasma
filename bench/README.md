@@ -6,6 +6,7 @@ Plasma is measured against other leading engines on the same machine, with the s
 |---|---|---|
 | Micro-benchmarks (`bench_*` in `pkg/**`) | n/a | `blood bench` |
 | [TPC-H](#tpc-h) | SF1, SF10, SF100 | runs; queries Plasma cannot run yet are listed as failed |
+| [Scaling](#scaling) | 8M rows, made in memory | runs; one worker against all cores |
 | ClickBench | full | planned (M2) |
 | H2O db-benchmark (groupby, join) | 0.5 GB to 50 GB | planned (M2) |
 
@@ -64,6 +65,33 @@ Plasma, and git ignores everything they write to `bench/data`:
 
 The query texts and answers are not in this repository, because their terms have not been checked. These runs are
 not audited TPC results.
+
+## Scaling
+
+`bench/scaling` times SQL workloads on one worker and on all cores, so a path that does not use every core
+shows up as a low speedup. It needs no files: it makes a `facts` table (8,388,608 rows by default) and a
+`dims` table with a row per distinct key in memory, and that time is not part of the results.
+
+```sh
+bench/scaling/run.py              # or: just bench-scaling
+bench/scaling/run.py --rows 1000000 --workers 4
+```
+
+`--workers` is the count compared with one; 0, the default, uses every core and `PLASMA_MAX_THREADS` caps it.
+Every workload must return as many rows on all cores as on one worker. The output ends with the SQL of each
+workload. On an Apple M4 (4 performance and 6 efficiency cores), macOS 15, at commit `18e772c`, median of 3, ms:
+
+| Workload | Rows out | 1 worker | 10 workers | Speedup |
+|---|---|---|---|---|
+| Filter and sum | 1 | 42.1 | 8.8 | 4.7× |
+| GROUP BY, 1,000 keys | 1000 | 173.5 | 32.2 | 5.3× |
+| GROUP BY, 1M keys | 1045963 | 723.7 | 157.2 | 4.6× |
+| COUNT(DISTINCT), 1M keys | 1045963 | 1514.3 | 351.0 | 4.3× |
+| Hash join, 1M build rows | 1 | 1364.1 | 263.8 | 5.1× |
+| ORDER BY | 8388608 | 3929.8 | 3312.2 | 1.1× |
+| ORDER BY with LIMIT | 100 | 218.0 | 44.7 | 4.8× |
+
+A full `ORDER BY` hardly scales yet (#290).
 
 ## Kernel baseline
 
