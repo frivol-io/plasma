@@ -1,0 +1,456 @@
+namespace plasma.formats.delta
+
+priv const WRITTEN: str = "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":false},{\"name\":\"letter\",\"type\":\"string\",\"nullable\":true}]}"
+
+priv fn letters(rows: [(i64, str)]) -> plasma.columnar.RecordBatch fails { Error } {
+    typed_rows(WRITTEN, [[.Integer(r.0) for r in rows], [.Text(r.1.clone()) for r in rows]])?
+}
+
+// Null stands for null.
+priv fn typed_rows(schema: str, columns: [Vec<Value>]) -> plasma.columnar.RecordBatch fails { Error } {
+    let s = parse_schema(schema, .None)?.schema
+    try {
+        let arrays: Vec<plasma.columnar.Array> = []
+        for i in 0..columns.len() { arrays.push(value_array([if v == .Null { .None } else { .Some(v.clone()) } for v in columns[i]], s.fields[i].data_type)?) }
+        plasma.columnar.RecordBatch.new(s, arrays)?
+    } catch {
+        plasma.columnar.InvalidArray { message } | plasma.columnar.InvalidBatch { message } => fail invalid_request(message),
+        Error { kind, message } => fail Error { kind, message },
+    }
+}
+
+priv fn new_letters(table: str, options: TableOptions) -> Snapshot needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    create_table(table, parse_schema(WRITTEN, .None)?.schema, options)?
+}
+
+priv fn written(move s: Snapshot, mode: WriteMode, rows: [(i64, str)]) -> u64 needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w = TableWriter.new(move s, WriteOptions { mode })?
+    w.add(letters(rows)?)?
+    let Commit { version, checkpoint_error } = w.commit()?
+    if checkpoint_error is .Some(e) { fail Error { kind: e.kind, message: e.message.clone() } }
+    version
+}
+
+priv fn write_failure(r: Result<u64, Error>) -> str {
+    match r {
+        .Ok(v) => "version $v",
+        .Err(e) => "${e.kind}: ${e.message}",
+    }
+}
+
+priv fn sorted_rows(s: Snapshot) -> str needs { objstore.ObjectStore } fails { Error } {
+    let out: Vec<str> = []
+    for i in 0..s.files.len() { for line in row_text(s.read_file(i)?).split("\n") { out.push(line.clone()) } }
+    out.sort()
+    std.text.join(out, ", ")
+}
+
+priv fn log_text(table: str, version: u64) -> str needs { objstore.ObjectStore } fails { objstore.Error } {
+    std.text.from_utf8_lossy(objstore.ObjectStore.get("$table/_delta_log/${commit_name(version)}", 1_000_000)?)
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { objstore.ObjectStore } fails { objstore.Error } {
+    [o.key.clone() for o in objstore.ObjectStore.list(folder, .Recursive, .None, 1000)?.objects]
+}
+
+test "create, append and overwrite" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t/", TableOptions { name: .Some("a \"name\"\n"), properties: [("mine", "1")] })?
+            assert first.version == 0 && first.files.is_empty() && first.name == .Some("a \"name\"\n") && first.configuration == [("mine", .Some("1"))]
+            assert first.protocol.reader_version == 1 && first.protocol.writer_version == 2 && !first.schema.fields[0].nullable
+            assert (try new_letters("t", TableOptions {})).err() is .Some(e) && e.message == "`t` is a Delta table already; open it to write to it"
+
+            assert written(move first, .Append, [(1, "a"), (2, "b")])? == 1
+            // This writer does not know about version 1 yet.
+            assert written(Snapshot.open_version("t", 0)?, .Append, [(3, "c")])? == 2
+            let s = Snapshot.open("t")?
+            assert sorted_rows(s)? == "1 a, 2 b, 3 c"
+            assert s.files.len() == 2 && s.files[0].path.starts_with("part-") && s.files[0].path.ends_with(".snappy.parquet")
+
+            assert written(move s, .Overwrite, [(4, "d")])? == 3
+            assert sorted_rows(Snapshot.open("t")?)? == "4 d"
+            assert sorted_rows(Snapshot.open_version("t", 2)?)? == "1 a, 2 b, 3 c"
+            let log = log_text("t", 3)?
+            assert log.split("{\"remove\":").len() == 3 && log.split("{\"add\":").len() == 2
+            assert log.contains("\"mode\":\"Overwrite\"") && log.contains("\"numRemovedFiles\":\"2\"") && log.contains("\"readVersion\":2")
+
+            // Without rows, a write is a commit without files.
+            let w = TableWriter.new(Snapshot.open("t")?, WriteOptions { mode: .Overwrite })?
+            assert w.commit()?.version == 4
+            assert Snapshot.open("t")?.files.is_empty()
+        }
+    }
+}
+
+test "a write that lost a race" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let _ = written(new_letters("t", TableOptions {})?, .Append, [(1, "a")])?
+            assert written(Snapshot.open("t")?, .Append, [(2, "b")])? == 2
+            let late = try written(Snapshot.open_version("t", 1)?, .Overwrite, [(3, "c")])
+            assert write_failure(late) == "ErrorKind.Conflict: version 2 of `t` changed the files that this write replaces; open the table again and repeat the write"
+            assert sorted_rows(Snapshot.open("t")?)? == "1 a, 2 b"
+            // A commit without files changes nothing that an overwrite has read.
+            store("t/_delta_log/${commit_name(3)}", "{\"commitInfo\":{}}\n{\"txn\":{\"appId\":\"x\",\"version\":1}}\n")?
+            assert written(Snapshot.open_version("t", 2)?, .Overwrite, [(4, "d")])? == 4
+            // Rows that are added after an overwrite stay.
+            assert written(Snapshot.open_version("t", 2)?, .Append, [(5, "e")])? == 5
+            assert sorted_rows(Snapshot.open("t")?)? == "4 d, 5 e"
+
+            store("t/_delta_log/${commit_name(6)}", PROTOCOL)?
+            assert write_failure(try written(Snapshot.open_version("t", 5)?, .Append, [])).starts_with("ErrorKind.Conflict: version 6 of `t` changed the protocol of the table;")
+            let table = log_text("t", 0)?.split("\n")[2].clone()
+            store("t/_delta_log/${commit_name(7)}", table)?
+            assert write_failure(try written(Snapshot.open_version("t", 6)?, .Append, [])).starts_with("ErrorKind.Conflict: version 7 of `t` changed the schema or the properties of the table;")
+
+            // Without version 6, a writer that starts at 5 must not fill the gap.
+            let old = Snapshot.open_version("t", 5)?
+            objstore.ObjectStore.delete("t/_delta_log/${commit_name(6)}")?
+            assert write_failure(try written(move old, .Append, [])).contains("the log of `t` has no commit 6 any more, but the write is based on version 5")
+            for name in names_in("t/_delta_log/")? { objstore.ObjectStore.delete(name)? }
+            assert (try names_in("t/_delta_log/")) == .Ok([])
+        }
+    }
+}
+
+// Keeps a new commit and then says that it failed, like a store with a broken connection.
+priv layer Unsure(error: objstore.Error, keeps: bool): objstore.ObjectStore needs { objstore.ObjectStore } {
+    fn put(key: str, bytes: [u8], mode: objstore.PutMode) fails { objstore.Error } {
+        if !key.contains("_delta_log") { return objstore.ObjectStore.put(key, bytes, mode)? }
+        if keeps { objstore.ObjectStore.put(key, bytes, mode)? }
+        fail error.clone()
+    }
+    ..
+}
+
+test "a commit of which the store does not know whether it was kept" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let _ = new_letters("t", TableOptions {})?
+            provide { Unsure(.Failed { key: "k", reason: "timeout" }, true) } { assert written(Snapshot.open("t")?, .Append, [(1, "a")])? == 1 }
+            provide { Unsure(.AlreadyExists { key: "k" }, true) } {
+                assert written(Snapshot.open("t")?, .Append, [(2, "b")])? == 2
+                assert new_letters("u", TableOptions {})?.version == 0
+            }
+            assert sorted_rows(Snapshot.open("t")?)? == "1 a, 2 b"
+            provide { Unsure(.Failed { key: "k", reason: "timeout" }, false) } {
+                assert write_failure(try written(Snapshot.open("t")?, .Append, [(3, "c")])).contains("timeout")
+                assert (try new_letters("v", TableOptions {})).err() is .Some(e) && e.message.contains("timeout")
+            }
+            // Only a data file that the log does not mention is left.
+            assert Snapshot.open("t")?.version == 2 && sorted_rows(Snapshot.open("t")?)? == "1 a, 2 b"
+            assert names_in("t/")?.len() == 6
+        }
+    }
+}
+
+test "rows that do not fit the table" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let _ = new_letters("t", TableOptions {})?
+            let id = "{\"name\":\"id\",\"type\":\"long\",\"nullable\":true}"
+            let letter = "{\"name\":\"letter\",\"type\":\"string\",\"nullable\":true}"
+            let cases: Vec<(str, Vec<Vec<Value>>, str)> = [
+                ("$id", [[.Integer(1)]], "the rows have no column `letter`, which `t` has"),
+                ("$id,$letter,{\"name\":\"more\",\"type\":\"long\"}", [[.Null], [.Null], [.Null]], "cannot be null"),
+                ("$id,$letter,{\"name\":\"more\",\"type\":\"long\"}", [[.Integer(1)], [.Null], [.Null]], "the rows have a column `more`, which `t` does not have"),
+                ("$letter,$id", [[.Null], [.Null]], "column 1 of the rows is `letter`, but it is `id` in `t`"),
+                ("${id.replace("long", "integer")},$letter", [[.Integer(1)], [.Null]], "it is DataType.Int64 in `t`; cast it first"),
+                ("$id,$letter", [[.Integer(1), .Null], [.Null, .Null]], "the column `id` of `t` cannot be null, but a row has a null in it"),
+            ]
+            for (fields, values, want) in cases {
+                let w = TableWriter.new(Snapshot.open("t")?, WriteOptions {})?
+                let e = (try w.add(typed_rows(columns_text(fields), values)?)).err() ?? fail invalid_request("no error, but expected: $want")
+                std.test.assert_msg(e.kind == .InvalidRequest && e.message.contains(want), "$want: ${e.message}")
+                assert (try w.commit()).err() is .Some(later) && later.message == "an earlier part of this write failed; start a new one"
+            }
+            // A column that says it can have nulls is fine as long as it has none.
+            let w = TableWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            w.add(typed_rows(columns_text("$id,$letter"), [[.Integer(1)], [.Null]])?)?
+            assert w.commit()?.version == 1 && sorted_rows(Snapshot.open("t")?)? == "1 -"
+            assert (try TableWriter.new(Snapshot.open("t")?, WriteOptions { file_bytes: 0 })).err() is .Some(e) && e.message.contains("file_bytes")
+        }
+    }
+}
+
+priv const NESTED: str = "{\"name\":\"n\",\"type\":{\"type\":\"struct\",\"fields\":[{\"name\":\"x\",\"type\":\"long\",\"nullable\":false}]},\"nullable\":true}"
+
+priv fn nested_batch(inner: [Option<i64>], outer: [bool]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let valid = plasma.columnar.BitmapBuilder.with_capacity(outer.len())
+    for v in outer { valid.push(v) }
+    let a = group([part("x", long_array(inner)?)], inner.len(), .Some(valid.finish()))?
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "n", data_type: a.data_type() }] }, [a])?
+}
+
+test "nulls inside of a struct" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let _ = create_table("t", parse_schema(columns_text(NESTED), .None)?.schema, TableOptions {})?
+            let w = TableWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            w.add(nested_batch([.Some(4), .None, .Some(-2)], [true, false, true])?)?
+            let _ = w.commit()?
+            let s = Snapshot.open("t")?
+            assert row_text(s.read_file(0)?) == "{4}\n-\n{-2}"
+            assert s.statistics(0)? is .Some(f) && column_of(f, ["n", "x"]) is .Some(c) && c.nulls == .Some(1) && c.min == .Some(.Integer(-2)) && c.max == .Some(.Integer(4))
+            let bad = TableWriter.new(move s, WriteOptions {})?
+            assert (try bad.add(nested_batch([.Some(4), .None], [true, true])?)).err() is .Some(e) && e.kind == .InvalidRequest && e.message.contains("null")
+        }
+    }
+}
+
+test "partitioned tables" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let s = new_letters("t", TableOptions { partition_columns: ["letter"] })?
+            let w = TableWriter.new(move s, WriteOptions {})?
+            w.add(typed_rows(WRITTEN, [[.Integer(1), .Integer(2), .Integer(3), .Integer(4)], [.Text("a/b =%\""), .Null, .Text("é"), .Text("a/b =%\"")]])?)?
+            w.add(letters([(5, "é"), (6, "new")])?)?
+            let _ = w.commit()?
+            let s = Snapshot.open("t")?
+            assert s.files.len() == 4
+            assert sorted_rows(s)? == "1 a/b =%\", 2 -, 3 é, 4 a/b =%\", 5 é, 6 new"
+            for i in 0..4u64 { assert s.statistics(i)? is .Some(f) && f.columns.len() == 1 && f.columns[0].path == ["id"] }
+            let bad = TableWriter.new(move s, WriteOptions {})?
+            assert (try bad.add(letters([(7, "")])?)).err() is .Some(e) && e.message == "the partition column `letter` has an empty value; Delta Lake would read it as null"
+
+            for (columns, want) in [("no", "the partition column `no` is not in the schema"), ("id id", "given twice"), ("id letter", "every column is a partition column")] {
+                let e = (try new_letters("u", TableOptions { partition_columns: [c.clone() for c in columns.split(" ")] })).err() ?? fail invalid_request("no error: $want")
+                std.test.assert_msg(e.message.contains(want), e.message)
+            }
+        }
+    }
+}
+
+test "many small files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let w = TableWriter.new(new_letters("t", TableOptions {})?, WriteOptions { file_bytes: 1 })?
+            for i in 0..3i64 { w.add(letters([(i, "a")])?)? }
+            let _ = w.commit()?
+            assert Snapshot.open("t")?.files.len() == 3
+            // Without memory, no file stays open.
+            let p = TableWriter.new(new_letters("p", TableOptions { partition_columns: ["letter"] })?, WriteOptions { memory_bytes: 0 })?
+            for i in 0..3i64 { p.add(letters([(i, "a"), (i, "b")])?)? }
+            let _ = p.commit()?
+            assert Snapshot.open("p")?.files.len() == 6
+            assert sorted_rows(Snapshot.open("p")?)? == "0 a, 0 b, 1 a, 1 b, 2 a, 2 b"
+        }
+    }
+}
+
+test "partition values come back from the log" {
+    let decimal: plasma.columnar.DataType = .Decimal128 { precision: 38, scale: 2 }
+    let local: plasma.columnar.DataType = .Timestamp { unit: .Microsecond, timezone: .None }
+    let cases: Vec<(Value, plasma.columnar.DataType, str)> = [
+        (.Boolean(true), .Boolean, "true"),
+        (.Integer(std.i64.MIN), .Int64, "-9223372036854775808"),
+        (.Double(-std.f64.INFINITY), .Float64, "-Infinity"),
+        (.Decimal(plasma.columnar.Int128.from_i64(-5)), decimal.clone(), "-0.05"),
+        (.Decimal(plasma.columnar.Int128.from_i64(120)), decimal.clone(), "1.20"),
+        (.Decimal(plasma.columnar.Int128 { hi: 1, lo: 0 }), decimal, "184467440737095516.16"),
+        (.Date(-719_162), .Date32, "0001-01-01"),
+        (.Timestamp(-1), utc(), "1969-12-31T23:59:59.999999Z"),
+        (.Timestamp(0), local, "1970-01-01 00:00:00.000000"),
+        (.Text("x\ny"), .Utf8, "x\ny"),
+        (.Binary(b"xy".to_vec()), .Binary, "xy"),
+    ]
+    for (v, t, want) in cases { std.test.assert_eq("$v", text_of_value(v, t) ?? "none", want) }
+    assert text_of_value(.Double(0.0 / 0.0), .Float64) == .Some("NaN")
+    assert text_of_value(.Date(std.i32.MAX), .Date32) == .None && text_of_value(.Timestamp(std.i64.MIN), utc()) == .None
+    assert text_of_value(.Binary([0xff]), .Binary) == .None
+}
+
+priv fn facts_text(data_type: str, values: [Value]) -> str fails { Error } {
+    let batch = typed_rows(columns_text("{\"name\":\"c\",\"type\":\"$data_type\"}"), [values.to_vec()])?
+    let fields = batch.schema().fields.clone()
+    let g = Gathered { most: 32 }
+    observe(mut g, batch.into_columns(), values.len())
+    gathered_text(g, fields)
+}
+
+test "statistics are true for every row" {
+    let long = "é".repeat(31)
+    let cases: Vec<(str, Vec<Value>, str)> = [
+        ("long", [.Integer(3), .Null, .Integer(-3)], r#"{"numRecords":3,"minValues":{"c":-3},"maxValues":{"c":3},"nullCount":{"c":1}}"#),
+        ("long", [.Null], r#"{"numRecords":1,"nullCount":{"c":1}}"#),
+        ("long", [], r#"{"numRecords":0,"nullCount":{"c":0}}"#),
+        ("boolean", [.Boolean(true), .Null], r#"{"numRecords":2,"nullCount":{"c":1}}"#),
+        // A maximum is unknown with NaN, and infinity is not JSON.
+        ("double", [.Double(1.5), .Double(0.0 / 0.0)], r#"{"numRecords":2,"minValues":{"c":1.5},"nullCount":{"c":0}}"#),
+        ("double", [.Double(1.5), .Double(-std.f64.INFINITY)], r#"{"numRecords":2,"maxValues":{"c":1.5},"nullCount":{"c":0}}"#),
+        ("double", [.Double(0.0)], r#"{"numRecords":1,"minValues":{"c":-0.0},"maxValues":{"c":0.0},"nullCount":{"c":0}}"#),
+        ("float", [.Float(0.1)], r#"{"numRecords":1,"minValues":{"c":0.10000000149011612},"maxValues":{"c":0.10000000149011612},"nullCount":{"c":0}}"#),
+        ("decimal(5,2)", [.Decimal(plasma.columnar.Int128.from_i64(-1)), .Decimal(plasma.columnar.Int128.from_i64(1234))], r#"{"numRecords":2,"minValues":{"c":-0.01},"maxValues":{"c":12.34},"nullCount":{"c":0}}"#),
+        ("date", [.Date(0), .Date(std.i32.MAX)], r#"{"numRecords":2,"minValues":{"c":"1970-01-01"},"nullCount":{"c":0}}"#),
+        // Less precise than the values: down for the minimum, up for the maximum.
+        ("timestamp", [.Timestamp(1), .Timestamp(1001)], r#"{"numRecords":2,"minValues":{"c":"1970-01-01T00:00:00.000Z"},"maxValues":{"c":"1970-01-01T00:00:00.002Z"},"nullCount":{"c":0}}"#),
+        ("timestamp", [.Timestamp(-1001), .Timestamp(-1000)], r#"{"numRecords":2,"minValues":{"c":"1969-12-31T23:59:59.998Z"},"maxValues":{"c":"1969-12-31T23:59:59.999Z"},"nullCount":{"c":0}}"#),
+        ("string", [.Text(""), .Text("a\"\u{1}")], r#"{"numRecords":2,"minValues":{"c":""},"maxValues":{"c":"a\"\u0001"},"nullCount":{"c":0}}"#),
+        ("string", [.Text("${long}ab"), .Text("${long}aa")], "{\"numRecords\":2,\"minValues\":{\"c\":\"${long}a\"},\"maxValues\":{\"c\":\"${long}b\"},\"nullCount\":{\"c\":0}}"),
+    ]
+    for (t, values, want) in cases { std.test.assert_eq(t, facts_text(t, values)?, want) }
+}
+
+test "the upper bound of a cut text" {
+    let head = "a".repeat(31)
+    assert upper_text("${head}b") == .Some("${head}b")
+    assert upper_text("${head}bc") == .Some("${head}c")
+    assert upper_text("$head\u{7f}c") == .Some("$head\u{80}")
+    assert upper_text("$head\u{d7ff}c") == .Some("$head\u{e000}")
+    assert upper_text("$head\u{10ffff}c") == .Some("${"a".repeat(30)}b")
+    assert upper_text("\u{10ffff}".repeat(33)) == .None
+}
+
+test "only the first columns have statistics" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            for (n, want) in [("0", 0u64), ("1", 1), ("-1", 2)] {
+                let _ = written(new_letters("t$n", TableOptions { properties: [("delta.dataSkippingNumIndexedCols", n.clone())] })?, .Append, [(1, "a")])?
+                assert Snapshot.open("t$n")?.statistics(0)? is .Some(f) && f.rows == .Some(1) && f.columns.len() == want
+            }
+        }
+    }
+}
+
+priv fn refusal(protocol: Protocol, configuration: [(str, Option<str>)], schema: str, mapping: ColumnMapping = .None) -> str {
+    match try check_writable(protocol, configuration, mapping, schema, "`t`") {
+        .Ok(_) => "fine",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn with_features(names: [str]) -> Protocol {
+    Protocol { reader_version: 1, writer_version: 7, reader_features: [], writer_features: names.to_vec() }
+}
+
+test "tables that ask for more than Plasma writes" {
+    let plain = Protocol { reader_version: 1, writer_version: 2, reader_features: [], writer_features: [] }
+    for (name, value, want) in [
+        ("delta.constraints.positive", "id > 0", "the CHECK constraint `positive`"),
+        ("delta.enableChangeDataFeed", "true", "the change data feed"),
+        ("delta.enableRowTracking", "true", "row tracking"),
+        ("delta.enableIcebergCompatV2", "TRUE", "Iceberg compatibility"),
+        ("delta.universalFormat.enabledFormats", "iceberg", "the universal format"),
+        ("delta.columnMapping.mode", "name", "column mapping"),
+        ("delta.enableTypeWidening", "true", "type widening"),
+    ] {
+        let text = refusal(plain, [(name.clone(), .Some(value.clone()))], WRITTEN)
+        std.test.assert_msg(text.contains(want) && text.ends_with("which Plasma cannot write; use another writer for this table"), "$name: $text")
+    }
+    assert refusal(plain, [("delta.enableChangeDataFeed", .Some("false")), ("delta.columnMapping.mode", .Some("none"))], WRITTEN) == "fine"
+    assert refusal(plain, [], WRITTEN, .Name).contains("column mapping")
+
+    for (metadata, want) in [("delta.invariants", "column invariants (`x`)"), ("delta.generationExpression", "generated columns (`x`)"), ("delta.identity.start", "identity columns (`x`)")] {
+        let field = "{\"name\":\"x\",\"type\":\"long\",\"nullable\":true,\"metadata\":{\"$metadata\":\"1\"}}"
+        let inside = columns_text(field)
+        for schema in [inside.clone(), columns_text("{\"name\":\"l\",\"type\":{\"type\":\"array\",\"elementType\":$inside,\"containsNull\":true},\"nullable\":true}")] {
+            std.test.assert_msg(refusal(plain, [], schema).contains("`t` uses $want"), refusal(plain, [], schema))
+        }
+    }
+    assert refusal(plain, [], columns_text("{\"name\":\"x\",\"type\":\"void\",\"nullable\":true}")).contains("type `void`")
+
+    assert refusal(with_features(["appendOnly", "checkConstraints", "changeDataFeed", "inCommitTimestamp"]), [], WRITTEN) == "fine"
+    assert refusal(with_features(["appendOnly", "rowTracking", "clustering", "new"]), [], WRITTEN) == "`t` uses table features that Plasma cannot write: rowTracking, clustering, new"
+    assert refusal(Protocol { reader_version: 1, writer_version: 8, reader_features: [], writer_features: [] }, [], WRITTEN) == "`t` needs a writer of version 8; Plasma supports version 7 and older"
+}
+
+test "an append-only table" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let _ = written(new_letters("t", TableOptions { properties: [("delta.appendOnly", "true")] })?, .Append, [(1, "a")])?
+            assert write_failure(try written(Snapshot.open("t")?, .Overwrite, [])) == "ErrorKind.InvalidRequest: `t` only allows appends (`delta.appendOnly`), so its rows cannot be replaced"
+        }
+    }
+}
+
+test "tables that cannot be created" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            for (name, value, want) in [
+                ("delta.enableChangeDataFeed", "true", "cannot create a table with the property `delta.enableChangeDataFeed`"),
+                ("delta.appendOnly", "maybe", "`delta.appendOnly` is `maybe`; it must be `true` or `false`"),
+                ("delta.checkpointInterval", "0", "a number above 0"),
+                ("delta.parquet.compression.codec", "brotli", "`snappy`"),
+            ] {
+                let e = (try new_letters("t", TableOptions { properties: [(name.clone(), value.clone())] })).err() ?? fail invalid_request("no error: $name")
+                std.test.assert_msg(e.message.contains(want), e.message)
+            }
+            for (data_type, want) in [(plasma.columnar.DataType.UInt8, "which Delta Lake does not have"), (.Timestamp { unit: .Nanosecond, timezone: .None }, "which Delta Lake does not have"), (.Decimal128 { precision: 5, scale: -1 }, "a scale from 0")] {
+                let schema = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "c", data_type: data_type.clone() }] }
+                let e = (try create_table("t", schema, TableOptions {})).err() ?? fail invalid_request("no error: $want")
+                std.test.assert_msg(e.message.contains("the column `c`") && e.message.contains(want), e.message)
+            }
+            assert names_in("")?.is_empty()
+        }
+    }
+}
+
+test "commits that keep their own time" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let s = new_letters("t", TableOptions { properties: [("delta.enableInCommitTimestamps", "true")] })?
+            assert s.protocol.writer_version == 7 && s.protocol.writer_features == ["appendOnly", "invariants", "inCommitTimestamp"]
+            // The clock of the writer before was far ahead.
+            store("t/_delta_log/${commit_name(1)}", "{\"commitInfo\":{\"inCommitTimestamp\":99999999999999}}\n")?
+            assert written(move s, .Append, [(1, "a")])? == 2
+            assert log_text("t", 2)?.contains("\"inCommitTimestamp\":100000000000000,")
+            assert written(Snapshot.open("t")?, .Append, [(2, "b")])? == 3
+            assert log_text("t", 3)?.contains("\"inCommitTimestamp\":100000000000001,")
+        }
+    }
+}
+
+test "checkpoints keep what the log says" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            for (json, parsed) in [("true", "false"), ("true", "true"), ("false", "true")] {
+                let folder = "t-$json-$parsed"
+                let properties: Vec<(str, str)> = [("delta.checkpointInterval", "4"), ("delta.checkpoint.writeStatsAsJson", json.clone()), ("delta.checkpoint.writeStatsAsStruct", parsed.clone())]
+                let _ = written(new_letters(folder, TableOptions { partition_columns: ["letter"], properties })?, .Append, [(1, "a"), (2, "b")])?
+                assert written(Snapshot.open(folder)?, .Overwrite, [(3, "c"), (4, "d")])? == 2
+                store("$folder/_delta_log/${commit_name(3)}", "{\"txn\":{\"appId\":\"app\",\"version\":7,\"lastUpdated\":8}}\n{\"domainMetadata\":{\"domain\":\"mine\",\"configuration\":\"{}\",\"removed\":false}}\n{\"remove\":{\"path\":\"old\",\"deletionTimestamp\":1,\"dataChange\":true}}\n")?
+                assert written(Snapshot.open(folder)?, .Append, [(5, "e")])? == 4
+                let hint = std.text.from_utf8_lossy(objstore.ObjectStore.get("$folder/_delta_log/_last_checkpoint", 1000)?)
+                // Protocol, metaData, txn, domainMetadata, three added and two removed files. `old` is past its time.
+                assert hint.starts_with("{\"version\":4,\"size\":9,") && hint.contains("\"numOfAddFiles\":3")
+                for v in 0..5u64 { objstore.ObjectStore.delete("$folder/_delta_log/${commit_name(v)}")? }
+                let s = Snapshot.open(folder)?
+                assert s.version == 4 && sorted_rows(s)? == "3 c, 4 d, 5 e"
+                for i in 0..3u64 { assert s.statistics(i)? is .Some(f) && f.rows == .Some(1) && f.columns.len() == 1 && f.columns[0].nulls == .Some(0) && f.columns[0].min == f.columns[0].max && f.columns[0].min is .Some(.Integer(_)) }
+                let log = list_log(folder)?
+                let r = replay_log(folder, choose_files(log.names, log.hint, .None, "t")?, .Everything)?
+                assert r.tombstones.len() == 2 && r.tombstones[0].partition_values.is_some()
+                assert r.applications.get_cloned("app") is .Some(a) && a.version == 7 && a.updated == .Some(8)
+                assert r.domains.get_cloned("mine") is .Some(d) && d.configuration == "{}"
+                // The next write starts from the checkpoint alone.
+                assert written(move s, .Append, [(6, "f")])? == 5
+                assert sorted_rows(Snapshot.open(folder)?)? == "3 c, 4 d, 5 e, 6 f"
+            }
+        }
+    }
+}

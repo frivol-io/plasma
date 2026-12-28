@@ -1,0 +1,97 @@
+namespace plasma.formats.delta
+
+/// What came of a write.
+pub struct Commit {
+    /// The version that the write made.
+    pub version: u64,
+    /// Why the checkpoint after this commit could not be written. The commit itself is fine without it.
+    pub checkpoint_error: Option<Error>,
+}
+
+priv const ENGINE: str = "plasma/0.0.0"
+
+// A commit before its version and time are known.
+priv struct PreparedCommit {
+    folder: str,
+    // The version that the write is based on.
+    base: u64,
+    // Whether the write replaces the files of `base`. If not, it only adds files.
+    replaces: bool,
+    // Names this commit, to find it again.
+    transaction: str,
+    // The members of commitInfo without the times.
+    info: str,
+    // The lines after commitInfo.
+    actions: str,
+    has_clock: bool,
+}
+
+priv fn now_milliseconds() -> i64 needs { std.sys.Clock } {
+    milliseconds(std.sys.Clock.wall())
+}
+
+priv fn commit_text(c: PreparedCommit, time: i64) -> str {
+    let clock = if c.has_clock { ",\"inCommitTimestamp\":$time" } else { "" }
+    "{\"commitInfo\":{\"timestamp\":$time$clock,${c.info},\"engineInfo\":${quoted(ENGINE)},\"txnId\":${quoted(c.transaction)}}}\n${c.actions}"
+}
+
+// Writes the commit as the version after the newest one. A commit file is never written over, so every version
+// has one winner. After a lost race, the commit that won decides whether to go on.
+priv fn commit(c: PreparedCommit) -> u64 needs { objstore.ObjectStore, std.sys.Clock } fails { Error } {
+    let place = table_name(c.folder)
+    check_newest(log_parts(list_log(c.folder)?.names), c.base, place)?
+    let previous = if c.has_clock { commit_time(c.folder, c.base)? } else { std.i64.MIN }
+    let version = c.base + 1
+    while true {
+        let now = now_milliseconds()
+        let time = if now > previous { now } else { previous + 1 }
+        let key = in_folder(c.folder, "$LOG_FOLDER/${commit_name(version)}")
+        let failure: Option<objstore.Error> = match try objstore.ObjectStore.put(key, commit_text(c, time), .Create) {
+            .Ok(_) => return version,
+            .Err(objstore.Error.AlreadyExists { .. }) => .None,
+            .Err(e) => .Some(e),
+        }
+        // The store can fail after it kept the file, or try again by itself and find its own file.
+        let data = objstore.ObjectStore.get(key, MAX_LOG_FILE) catch {
+            objstore.Error.NotFound { .. } => fail storage_error(failure ?? .Failed { key: key.clone(), reason: "the store says that the file exists, but does not find it" }),
+            e => fail if failure is .Some(first) {
+                Error { kind: .Storage, message: "it is not known whether version $version of $place was written, so look at the table before you write again: $first, and then: $e" }
+            } else {
+                storage_error(e)
+            },
+        }
+        let winner = read_json_actions(data, key, .Reading)?
+        if winner.transaction == .Some(c.transaction.clone()) { return version }
+        check_conflict(c, winner, version, place)?
+        if c.has_clock { previous = winner.commit_time ?? fail damaged("$key has no `inCommitTimestamp`, which the table requires") }
+        version += 1
+    }
+    version
+}
+
+// The next version may only be written if every version before it is there. If old commits were deleted, a new
+// one among them would be lost.
+priv fn check_newest(p: LogParts, base: u64, place: str) fails { Error } {
+    let newest: Option<u64> = .None
+    if !p.commits.is_empty() { newest = .Some(p.commits[p.commits.len() - 1]) }
+    if !p.checkpoints.is_empty() {
+        let last = p.checkpoints[p.checkpoints.len() - 1].version
+        if newest.is_none() || newest is .Some(n) && n < last { newest = .Some(last) }
+    }
+    let last = newest ?? fail conflict("$place is not there any more")
+    if last < base { fail conflict("$place was replaced: its newest version is $last, but the write is based on version $base") }
+    let next = base + 1
+    for v in p.commits { if v == next { next += 1 } }
+    if next <= last {
+        fail conflict("the log of $place has no commit $next any more, but the write is based on version $base; open the table again and repeat the write")
+    }
+}
+
+priv fn check_conflict(c: PreparedCommit, winner: Actions, version: u64, place: str) fails { Error } {
+    let again = "; open the table again and repeat the write"
+    if winner.protocol.is_some() { fail conflict("version $version of $place changed the protocol of the table$again") }
+    if winner.table.is_some() { fail conflict("version $version of $place changed the schema or the properties of the table$again") }
+    if c.replaces && !(winner.added.is_empty() && winner.removed.is_empty()) {
+        fail conflict("version $version of $place changed the files that this write replaces$again")
+    }
+}

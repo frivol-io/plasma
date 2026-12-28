@@ -1,0 +1,432 @@
+namespace plasma.formats.delta
+
+priv const CHECKPOINT_ROWS: u64 = 65_536
+
+// Writes a classic checkpoint of a version, and then `_last_checkpoint`.
+priv fn write_checkpoint(folder: str, version: u64, rules: WriteRules) needs { objstore.ObjectStore, std.sys.Clock } fails { Error } {
+    let log = list_log(folder)?
+    let replay = replay_log(folder, choose_files(log.names, log.hint, .Some(version), table_name(folder))?, .Everything)?
+    let expired = if rules.retention is .Some(r) { now_milliseconds() - r } else { std.i64.MIN }
+    replay.tombstones = [t.clone() for t in replay.tombstones if (t.deleted ?? std.i64.MAX) >= expired]
+    let (file, actions) = checkpoint_file(replay, rules, folder)?
+    let name = "${commit_name(version)[..VERSION_DIGITS]}.checkpoint.parquet"
+    objstore.ObjectStore.put(in_folder(folder, "$LOG_FOLDER/$name"), file, .Create) catch {
+        // Another writer made the checkpoint of this version.
+        objstore.Error.AlreadyExists { .. } => return,
+        e => fail storage_error(e),
+    }
+    let hint = "{\"version\":$version,\"size\":$actions,\"sizeInBytes\":${file.len()},\"numOfAddFiles\":${replay.active.len()}}"
+    objstore.ObjectStore.put(in_folder(folder, "$LOG_FOLDER/_last_checkpoint"), hint, .Overwrite) catch { e => fail storage_error(e) }
+}
+
+// One column of a group: its name, its values and whether a row must have one.
+priv struct Part {
+    name: str,
+    needed: bool,
+    values: plasma.columnar.Array,
+}
+
+priv fn part(name: str, move values: plasma.columnar.Array) -> Part { Part { name: name.clone(), needed: false, values } }
+priv fn needed_part(name: str, move values: plasma.columnar.Array) -> Part { Part { name: name.clone(), needed: true, values } }
+
+priv fn group(move parts: Vec<Part>, rows: u64, move valid: Option<plasma.columnar.Bitmap>) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(parts.len())
+    let children = Vec.with_capacity<plasma.columnar.Array>(parts.len())
+    for p in move parts {
+        let Part { name, needed, values } = move p
+        fields.push(plasma.columnar.Field { name, data_type: values.data_type(), nullable: !needed })
+        children.push(values)
+    }
+    .Struct(plasma.columnar.StructArray.new(.Struct { fields }, rows, children, move valid)?)
+}
+
+priv fn text_array(values: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(values.len())
+    for v in values { if v is .Some(x) { b.push(x)? } else { b.push_null() } }
+    .Offsets32(b.finish(.Utf8)?)
+}
+
+priv fn long_array(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values { b.push_option(v) }
+    .I64(b.finish(.Int64)?)
+}
+
+priv fn int_array(value: i64) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    .I32(plasma.columnar.PrimitiveArray.new(.Int32, plasma.columnar.Buffer.from_vec([value.to_i32()]), .None)?)
+}
+
+priv fn bool_array(values: [Option<bool>]) -> plasma.columnar.Array {
+    let b = plasma.columnar.BooleanBuilder.with_capacity(values.len())
+    for v in values { b.push_option(v) }
+    .Boolean(b.finish())
+}
+
+// The offsets of lists with these lengths; a list without a length is null.
+priv struct Lengths {
+    offsets: Vec<i32>,
+    valid: plasma.columnar.Bitmap,
+}
+
+priv fn lengths(sizes: [Option<u64>]) -> Lengths fails { plasma.columnar.InvalidArray } {
+    let offsets: Vec<i32> = [0]
+    let valid = plasma.columnar.BitmapBuilder.with_capacity(sizes.len())
+    let at: u64 = 0
+    for s in sizes {
+        at += s ?? 0
+        if at > std.i32.MAX.to_u64() { fail plasma.columnar.InvalidArray { message: "too many entries for one checkpoint batch" } }
+        offsets.push(at.to_i32())
+        valid.push(s.is_some())
+    }
+    Lengths { offsets, valid: valid.finish() }
+}
+
+priv fn list_array(values: [Option<Vec<str>>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let items: Vec<Option<str>> = []
+    let sizes: Vec<Option<u64>> = []
+    for v in values {
+        if v is .Some(list) {
+            for x in list { items.push(.Some(x.clone())) }
+            sizes.push(.Some(list.len()))
+        } else {
+            sizes.push(.None)
+        }
+    }
+    let Lengths { offsets, valid } = lengths(sizes)?
+    let t: plasma.columnar.DataType = .List { field: Box.new(plasma.columnar.Field { name: "element", data_type: .Utf8 }) }
+    .List(plasma.columnar.ListArray.new(move t, plasma.columnar.Buffer.from_vec(offsets), text_array(items)?, .Some(valid))?)
+}
+
+priv fn map_array(values: [Option<Vec<(str, Option<str>)>>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let keys: Vec<Option<str>> = []
+    let items: Vec<Option<str>> = []
+    let sizes: Vec<Option<u64>> = []
+    for v in values {
+        if v is .Some(pairs) {
+            for (key, value) in pairs {
+                keys.push(.Some(key.clone()))
+                items.push(value.clone())
+            }
+            sizes.push(.Some(pairs.len()))
+        } else {
+            sizes.push(.None)
+        }
+    }
+    let Lengths { offsets, valid } = lengths(sizes)?
+    let entries = group([needed_part("key", text_array(keys)?), part("value", text_array(items)?)], keys.len(), .None)?
+    let t: plasma.columnar.DataType = .Map { field: Box.new(plasma.columnar.Field { name: "key_value", data_type: entries.data_type(), nullable: false }), keys_sorted: false }
+    .Map(plasma.columnar.ListArray.new(move t, plasma.columnar.Buffer.from_vec(offsets), entries, .Some(valid))?)
+}
+
+priv fn vector_group(vectors: [Option<VectorSource>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let valid = plasma.columnar.BitmapBuilder.with_capacity(vectors.len())
+    let (storage, places): (Vec<Option<str>>, Vec<Option<str>>) = ([], [])
+    let (offsets, sizes, rows): (Vec<Option<i64>>, Vec<Option<i64>>, Vec<Option<i64>>) = ([], [], [])
+    for v in vectors {
+        valid.push(v.is_some())
+        if v is .Some(x) {
+            storage.push(.Some(x.storage.clone()))
+            places.push(.Some(x.place.clone()))
+            offsets.push(x.offset)
+            sizes.push(.Some(x.size))
+            rows.push(.Some(x.rows))
+        } else {
+            storage.push(.None)
+            places.push(.None)
+            offsets.push(.None)
+            sizes.push(.None)
+            rows.push(.None)
+        }
+    }
+    let bits: Option<plasma.columnar.Bitmap> = .Some(valid.finish())
+    // The protocol wants 32 bits for `offset` and `sizeInBytes`.
+    group([part("storageType", text_array(storage)?), part("pathOrInlineDv", text_array(places)?), part("offset", narrow_array(offsets)?), part("sizeInBytes", narrow_array(sizes)?), part("cardinality", long_array(rows)?)], vectors.len(), move bits)?
+}
+
+priv fn narrow_array(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(values.len())
+    for v in values {
+        if v is .Some(x) && (x > std.i32.MAX.to_i64() || x < std.i32.MIN.to_i64()) { fail plasma.columnar.InvalidArray { message: "the deletion vector position $x does not fit in 32 bits" } }
+        if v is .Some(x) { b.push(x.to_i32()) } else { b.push_null() }
+    }
+    .I32(b.finish(.Int32)?)
+}
+
+priv fn protocol_group(p: Protocol) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let readers: Option<Vec<str>> = if p.reader_version == READER_VERSION { .Some(p.reader_features.clone()) } else { .None }
+    let writers: Option<Vec<str>> = if p.writer_version == WRITER_VERSION { .Some(p.writer_features.clone()) } else { .None }
+    group([part("minReaderVersion", int_array(p.reader_version)?), part("minWriterVersion", int_array(p.writer_version)?), part("readerFeatures", list_array([readers])?), part("writerFeatures", list_array([writers])?)], 1, .None)?
+}
+
+priv fn table_group(t: TableDescription) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let format = group([part("provider", text_array([.Some(t.provider.clone())])?), part("options", map_array([.Some(t.format_options.clone())])?)], 1, .None)?
+    group([
+        part("id", text_array([.Some(t.id.clone())])?),
+        part("name", text_array([t.name.clone()])?),
+        part("description", text_array([t.description.clone()])?),
+        part("format", format),
+        part("schemaString", text_array([.Some(t.schema.clone())])?),
+        part("partitionColumns", list_array([.Some(t.partition_columns.clone())])?),
+        part("configuration", map_array([.Some(t.configuration.clone())])?),
+        part("createdTime", long_array([t.created])?),
+    ], 1, .None)?
+}
+
+priv fn application_group(items: [AppTransaction]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    group([part("appId", text_array([.Some(t.app.clone()) for t in items])?), part("version", long_array([.Some(t.version) for t in items])?), part("lastUpdated", long_array([t.updated for t in items])?)], items.len(), .None)?
+}
+
+priv fn domain_group(items: [DomainMetadata]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    group([part("domain", text_array([.Some(d.domain.clone()) for d in items])?), part("configuration", text_array([.Some(d.configuration.clone()) for d in items])?), part("removed", bool_array([.Some(d.removed) for d in items]))], items.len(), .None)?
+}
+
+priv fn removed_group(items: [RemovedFile]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    group([
+        part("path", text_array([.Some(f.path.clone()) for f in items])?),
+        part("deletionTimestamp", long_array([f.deleted for f in items])?),
+        part("dataChange", bool_array([.Some(false) for _ in items])),
+        part("extendedFileMetadata", bool_array([f.extended for f in items])),
+        part("partitionValues", map_array([f.partition_values.clone() for f in items])?),
+        part("size", long_array([f.size for f in items])?),
+        part("deletionVector", vector_group([f.deletion_vector.clone() for f in items])?),
+        part("baseRowId", long_array([f.base_row_id for f in items])?),
+        part("defaultRowCommitVersion", long_array([f.row_commit_version for f in items])?),
+    ], items.len(), .None)?
+}
+
+// What the statistics of a checkpoint need to know about the table.
+priv struct StatisticsShape {
+    schema: plasma.columnar.Schema,
+    stored: Vec<StoredField>,
+    // The columns that are in the data files.
+    fields: Vec<plasma.columnar.Field>,
+    partitions: Vec<plasma.columnar.Field>,
+    json: bool,
+    parsed: bool,
+}
+
+priv fn added_group(items: [AddedFile], shape: StatisticsShape) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray, Error } {
+    let parts: Vec<Part> = [
+        part("path", text_array([.Some(f.path.clone()) for f in items])?),
+        part("partitionValues", map_array([.Some(f.partition_values.clone()) for f in items])?),
+        part("size", long_array([.Some(f.size) for f in items])?),
+        part("modificationTime", long_array([.Some(f.modified) for f in items])?),
+        part("dataChange", bool_array([.Some(false) for _ in items])),
+        part("tags", map_array([f.tags.clone() for f in items])?),
+        part("deletionVector", vector_group([f.deletion_vector.clone() for f in items])?),
+        part("baseRowId", long_array([f.base_row_id for f in items])?),
+        part("defaultRowCommitVersion", long_array([f.row_commit_version for f in items])?),
+        part("clusteringProvider", text_array([f.clustering.clone() for f in items])?),
+    ]
+    if shape.json {
+        let texts: Vec<Option<str>> = []
+        for f in items { texts.push(statistics_text(f.statistics, shape)) }
+        parts.push(part("stats", text_array(texts)?))
+    }
+    if shape.parsed {
+        if !shape.partitions.is_empty() { parts.push(part("partitionValues_parsed", parsed_partitions(items, shape.partitions)?)) }
+        parts.push(part("stats_parsed", parsed_group(items, shape)?))
+    }
+    group(move parts, items.len(), .None)?
+}
+
+priv fn statistics_text(s: StoredStatistics, shape: StatisticsShape) -> Option<str> {
+    match s {
+        .Missing => .None,
+        .Json(text) => .Some(text.clone()),
+        .Parsed(p) => {
+            let g = Gathered { rows: p.rows ?? return .None, most: std.u64.MAX, tight: p.tight_bounds }
+            for path in leaf_paths(shape.fields, []) {
+                let leaf = LeafFacts { nulls_known: false }
+                if p.columns.find_index({ c => c.path == path }) is .Some(i) {
+                    let c = p.columns[i]
+                    leaf = LeafFacts { nulls: c.nulls ?? 0, nulls_known: c.nulls.is_some(), low: c.min.clone(), high: c.max.clone() }
+                }
+                g.leaves.push(leaf)
+            }
+            .Some(gathered_text(g, shape.fields))
+        },
+    }
+}
+
+priv fn leaf_paths(fields: [plasma.columnar.Field], above: [str]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for f in fields {
+        let here = above.to_vec()
+        here.push(f.name.clone())
+        if f.data_type is .Struct { fields: inner } { for p in leaf_paths(inner, here) { out.push(p.clone()) } } else { out.push(here) }
+    }
+    out
+}
+
+priv fn parsed_partitions(items: [AddedFile], partitions: [plasma.columnar.Field]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray, Error } {
+    let parts: Vec<Part> = []
+    for p in partitions {
+        let values: Vec<Option<Value>> = []
+        for f in items {
+            let text = if f.partition_values.find_index({ v => v.0 == p.name }) is .Some(i) { f.partition_values[i].1.clone() ?? "" } else { "" }
+            values.push(if text.is_empty() { .None } else { value_of_text(text, p.data_type) })
+        }
+        parts.push(part(p.name, value_array(values, p.data_type)?))
+    }
+    group(move parts, items.len(), .None)?
+}
+
+priv fn parsed_group(items: [AddedFile], shape: StatisticsShape) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray, Error } {
+    let all: Vec<Option<FileStatistics>> = []
+    let valid = plasma.columnar.BitmapBuilder.with_capacity(items.len())
+    for f in items {
+        let s: Option<FileStatistics> = match f.statistics {
+            .Missing => .None,
+            .Json(text) => try { .Some(statistics_of_json(text, shape.schema, shape.stored, "the statistics of `${f.path}`")?) } catch { Error { .. } => .None },
+            .Parsed(p) => .Some(p.clone()),
+        }
+        valid.push(s.is_some())
+        all.push(s)
+    }
+    // Where the statistics of each column are in each file.
+    let places: Vec<Map<Vec<str>, u64>> = []
+    for s in all {
+        let m = Map.new<Vec<str>, u64>()
+        if s is .Some(f) { for i in 0..f.columns.len() { m.insert(f.columns[i].path.clone(), i) } }
+        places.push(m)
+    }
+    let rows: Vec<Option<i64>> = []
+    let tight: Vec<Option<bool>> = []
+    for s in all {
+        let n: Option<u64> = if s is .Some(f) { f.rows } else { .None }
+        rows.push(if n is .Some(x) { .Some(x.to_i64()) } else { .None })
+        tight.push(if s is .Some(f) { .Some(f.tight_bounds) } else { .None })
+    }
+    let parts: Vec<Part> = [part("numRecords", long_array(rows)?), part("tightBounds", bool_array(tight))]
+    for (name, which) in [("minValues", Statistic.Low), ("maxValues", .High), ("nullCount", .Nulls)] {
+        if bound_group(all, places, shape.fields, [], which)? is .Some(a) { parts.push(part(name, a)) }
+    }
+    group(move parts, items.len(), .Some(valid.finish()))?
+}
+
+// One column for each column of the table that can have this statistic.
+priv fn bound_group(files: [Option<FileStatistics>], places: [Map<Vec<str>, u64>], fields: [plasma.columnar.Field], above: [str], which: Statistic) -> Option<plasma.columnar.Array> fails { plasma.columnar.InvalidArray, Error } {
+    let parts: Vec<Part> = []
+    for f in fields {
+        let here = above.to_vec()
+        here.push(f.name.clone())
+        if f.data_type is .Struct { fields: inner } {
+            if bound_group(files, places, inner, here, which)? is .Some(a) { parts.push(part(f.name, a)) }
+            continue
+        }
+        if !(which is .Nulls) && f.data_type is .List { .. } | .Map { .. } | .Boolean | .Binary { continue }
+        let values: Vec<Option<Value>> = []
+        for k in 0..files.len() {
+            let v: Option<Value> = .None
+            if files[k] is .Some(s) && places[k].get_cloned(here) is .Some(i) {
+                let c = s.columns[i]
+                v = match which {
+                    .Low => c.min.clone(),
+                    .High => c.max.clone(),
+                    .Nulls => if c.nulls is .Some(n) { .Some(.Integer(n.to_i64())) } else { .None },
+                }
+            }
+            values.push(v)
+        }
+        parts.push(part(f.name, if which is .Nulls { value_array(values, .Int64)? } else { value_array(values, f.data_type)? }))
+    }
+    if parts.is_empty() { return .None }
+    .Some(group(move parts, files.len(), .None)?)
+}
+
+// A column of type `t`. Values of another type become null.
+priv fn value_array(values: [Option<Value>], t: plasma.columnar.DataType) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray, Error } {
+    match t {
+        .Boolean => {
+            let b = plasma.columnar.BooleanBuilder.with_capacity(values.len())
+            for v in values { if v is .Some(.Boolean(x)) { b.push(x) } else { b.push_null() } }
+            .Boolean(b.finish())
+        },
+        .Int8 => .I8(numbers_of([if v is .Some(.Integer(x)) { .Some(x.to_i8()) } else { .None } for v in values], t)?),
+        .Int16 => .I16(numbers_of([if v is .Some(.Integer(x)) { .Some(x.to_i16()) } else { .None } for v in values], t)?),
+        .Int32 => .I32(numbers_of([if v is .Some(.Integer(x)) { .Some(x.to_i32()) } else { .None } for v in values], t)?),
+        .Int64 => .I64(numbers_of([if v is .Some(.Integer(x)) { .Some(x) } else { .None } for v in values], t)?),
+        .Date32 => .I32(numbers_of([if v is .Some(.Date(x)) { .Some(x) } else { .None } for v in values], t)?),
+        .Timestamp { .. } => .I64(numbers_of([if v is .Some(.Timestamp(x)) { .Some(x) } else { .None } for v in values], t)?),
+        .Float32 => .F32(numbers_of([if v is .Some(.Float(x)) { .Some(x) } else { .None } for v in values], t)?),
+        .Float64 => .F64(numbers_of([if v is .Some(.Double(x)) { .Some(x) } else { .None } for v in values], t)?),
+        .Decimal128 { .. } => .I128(numbers_of([if v is .Some(.Decimal(x)) { .Some(x) } else { .None } for v in values], t)?),
+        .Utf8 => text_array([if v is .Some(.Text(x)) { .Some(x.clone()) } else { .None } for v in values])?,
+        .Binary => {
+            let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(values.len())
+            for v in values { if v is .Some(.Binary(x)) { b.push(x)? } else { b.push_null() } }
+            .Offsets32(b.finish(.Binary)?)
+        },
+        _ => fail unsupported("Plasma cannot put statistics of type $t in a checkpoint"),
+    }
+}
+
+priv fn numbers_of<T: plasma.columnar.Native + Copy>(values: [Option<T>], t: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<T> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<T>(values.len())
+    for v in values { b.push_option(v) }
+    b.finish(t.clone())?
+}
+
+// The bytes of a checkpoint and how many actions it has.
+priv fn checkpoint_file(r: Replay, rules: WriteRules, folder: str) -> (Vec<u8>, u64) fails { Error } {
+    let .Some(protocol) = r.protocol else { fail no_action("protocol", folder) }
+    let .Some(t) = r.table else { fail no_action("metaData", folder) }
+    let TableSchema { schema, stored } = parse_schema(t.schema, .None)?
+    let shape = StatisticsShape {
+        fields: [f.clone() for f in schema.fields if !t.partition_columns.contains(f.name)],
+        partitions: [f.clone() for f in schema.fields if t.partition_columns.contains(f.name)],
+        schema,
+        stored,
+        json: rules.json_statistics,
+        parsed: rules.parsed_statistics,
+    }
+    let applications = [a.clone() for (_, a) in r.applications.entries()]
+    let domains = [d.clone() for (_, d) in r.domains.entries() if !d.removed]
+    try {
+        // An empty group of each kind gives the schema.
+        let empty = [
+            part("txn", application_group([])?),
+            part("add", added_group([], shape)?),
+            part("remove", removed_group([])?),
+            part("metaData", table_group(t)?),
+            part("protocol", protocol_group(protocol)?),
+            part("domainMetadata", domain_group([])?),
+        ]
+        let fields = [plasma.columnar.Field { name: p.name.clone(), data_type: p.values.data_type() } for p in empty]
+        let w = plasma.formats.parquet.Writer.new(plasma.columnar.Schema { fields: fields.clone() }, plasma.formats.parquet.WriteOptions {})?
+        w.write(one_kind(fields, "protocol", protocol_group(protocol)?)?)?
+        w.write(one_kind(fields, "metaData", table_group(t)?)?)?
+        if !applications.is_empty() { w.write(one_kind(fields, "txn", application_group(applications)?)?)? }
+        if !domains.is_empty() { w.write(one_kind(fields, "domainMetadata", domain_group(domains)?)?)? }
+        let at: u64 = 0
+        while at < r.active.len() {
+            let end = std.num.min(at + CHECKPOINT_ROWS, r.active.len())
+            w.write(one_kind(fields, "add", added_group(r.active.view_of()[at..end], shape)?)?)?
+            at = end
+        }
+        at = 0
+        while at < r.tombstones.len() {
+            let end = std.num.min(at + CHECKPOINT_ROWS, r.tombstones.len())
+            w.write(one_kind(fields, "remove", removed_group(r.tombstones.view_of()[at..end])?)?)?
+            at = end
+        }
+        (w.finish()?, 2 + applications.len() + domains.len() + r.active.len() + r.tombstones.len())
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail unsupported("the checkpoint cannot be made: $message"),
+        plasma.columnar.InvalidBatch { message } => fail unsupported("the checkpoint cannot be made: $message"),
+        plasma.formats.parquet.Error { kind, message } => fail unsupported("the checkpoint cannot be made: $message"),
+        Error { kind, message } => fail Error { kind, message },
+    }
+}
+
+// Rows that only have an action of one kind.
+priv fn one_kind(fields: [plasma.columnar.Field], name: str, move values: plasma.columnar.Array) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidBatch, Error } {
+    let rows = values.len()
+    let given: Option<plasma.columnar.Array> = .Some(values)
+    let columns: Vec<plasma.columnar.Array> = []
+    for f in fields {
+        columns.push(if f.name == name { std.mem.replace(mut given, .None) ?? constant(.Null, f.data_type, rows)? } else { constant(.Null, f.data_type, rows)? })
+    }
+    plasma.columnar.RecordBatch.with_rows(plasma.columnar.Schema { fields: fields.to_vec() }, columns, rows)?
+}
