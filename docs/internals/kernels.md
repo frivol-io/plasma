@@ -147,8 +147,11 @@ key columns and numbers its rows from `first_row`, so rows from different morsel
 numbers. `JoinBuilder.new(types, nulls_equal)` takes one flag per key. A row with a null in a key
 whose flag is false is left out, because `=` never matches null. A key with the flag set treats
 null as a value, as `IS NOT DISTINCT FROM` does.
-`JoinTable.build(builders, p, partitions)` merges partition `p` of every builder with
-`GroupTable.merge_partition` and stores each key's build rows contiguously.
+`JoinBuilder.new(types, nulls_equal, partitions)` also takes the number of hash partitions, and
+`insert` files every new key and every build row under its partition as it goes.
+`JoinTable.build(builders, p, partitions)` then merges only partition `p`'s keys and rows of every
+builder and stores each key's build rows contiguously, so building all partitions reads each row
+once in total, not once per partition. With one partition the builder skips the filing.
 
 `probe(parts, keys, matches)` encodes the probe keys like `GroupTable` does, picks the partition
 from the key's hash, and writes one `(probe row, build row)` pair to `JoinMatches` for every match.
