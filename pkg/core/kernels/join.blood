@@ -6,8 +6,14 @@ pub struct JoinError {
 
 pub struct JoinBuilder {
     priv groups: GroupTable,
-    priv row_groups: Vec<u64>,
-    priv rows: Vec<u64>,
+    priv partitions: u64,
+    // Per partition: its groups, and its rows with the position of their group in that list. With
+    // one partition the list would hold every group in order, so it stays empty and rows keep group ids.
+    priv part_groups: Vec<Vec<u64>>,
+    priv part_rows: Vec<Vec<u64>>,
+    priv part_row_groups: Vec<Vec<u64>>,
+    // Per group: its partition in the high 32 bits, its position in that partition's list below.
+    priv group_place: Vec<u64>,
     priv ids: Vec<u64>,
     priv nulls_equal: Vec<bool>,
 }
@@ -26,21 +32,57 @@ pub struct JoinMatches {
     priv scratch: Vec<u8>,
 }
 
-/// A key with `nulls_equal` set matches null to null, as `IS NOT DISTINCT FROM` does.
-pub fn JoinBuilder.new(move types: Vec<plasma.columnar.DataType>, move nulls_equal: Vec<bool>) -> JoinBuilder fails { JoinError } {
+/// A key with `nulls_equal` set matches null to null, as `IS NOT DISTINCT FROM` does. Rows are
+/// filed by hash partition as they come in, so building partition `p` reads only its own share.
+pub fn JoinBuilder.new(move types: Vec<plasma.columnar.DataType>, move nulls_equal: Vec<bool>, partitions: u64) -> JoinBuilder fails { JoinError } {
     if types.len() != nulls_equal.len() {
         fail JoinError { message: "expected ${types.len()} nulls_equal flags, got ${nulls_equal.len()}" }
     }
+    if partitions == 0 || partitions > 0xffffffff {
+        fail JoinError { message: "a hash table needs between 1 and 4294967295 partitions, got $partitions" }
+    }
     let groups = GroupTable.new(move types) catch { GroupError { message } => fail JoinError { message } }
-    JoinBuilder { groups, row_groups: Vec.new<u64>(), rows: Vec.new<u64>(), ids: Vec.new<u64>(), nulls_equal }
+    JoinBuilder {
+        groups,
+        partitions,
+        part_groups: [Vec.new<u64>() for _ in 0..partitions],
+        part_rows: [Vec.new<u64>() for _ in 0..partitions],
+        part_row_groups: [Vec.new<u64>() for _ in 0..partitions],
+        group_place: Vec.new<u64>(),
+        ids: Vec.new<u64>(),
+        nulls_equal,
+    }
 }
 
 pub fn JoinBuilder.insert(mut b: JoinBuilder, keys: [plasma.columnar.Array], first_row: u64) fails { JoinError } {
+    let known = b.groups.len()
     b.groups.insert(keys, mut b.ids) catch { GroupError { message } => fail JoinError { message } }
+    if b.partitions > 0xffffffff {
+        fail JoinError { message: "a hash table needs at most 4294967295 partitions" }
+    }
+    if b.groups.len() > 0xffffffff {
+        fail JoinError { message: "a hash table holds at most 4294967295 distinct keys" }
+    }
+    if b.partitions == 1 {
+        for r in 0..b.ids.len() {
+            if !has_null_key(keys, b.nulls_equal, r) {
+                b.part_rows[0].push(first_row + r)
+                b.part_row_groups[0].push(b.ids[r])
+            }
+        }
+        return
+    }
+    for g in known..b.groups.len() {
+        let p = partition_of(b.groups.hashes[g], b.partitions)
+        b.group_place.push((p << 32) | b.part_groups[p].len())
+        b.part_groups[p].push(g)
+    }
     for r in 0..b.ids.len() {
         if !has_null_key(keys, b.nulls_equal, r) {
-            b.row_groups.push(b.ids[r])
-            b.rows.push(first_row + r)
+            let place = b.group_place[b.ids[r]]
+            let p = place >> 32
+            b.part_rows[p].push(first_row + r)
+            b.part_row_groups[p].push(place & 0xffffffff)
         }
     }
 }
@@ -55,13 +97,19 @@ pub fn JoinTable.build(builders: [JoinBuilder], partition: u64, partitions: u64)
     let pair_groups = Vec.new<u64>()
     let pair_rows = Vec.new<u64>()
     for b in builders {
-        groups.merge_partition(b.groups, partition, partitions, mut ids) catch { GroupError { message } => fail JoinError { message } }
-        for i in 0..b.rows.len() {
-            let g = ids[b.row_groups[i]]
-            if g != NOT_IN_PARTITION {
-                pair_groups.push(g)
-                pair_rows.push(b.rows[i])
-            }
+        if b.partitions != partitions {
+            fail JoinError { message: "a builder filed its rows into ${b.partitions} partitions, but the table is built from $partitions" }
+        }
+        if partitions == 1 {
+            groups.merge(b.groups, mut ids) catch { GroupError { message } => fail JoinError { message } }
+        } else {
+            merge_groups(mut groups, b.groups, b.part_groups[partition], mut ids) catch { GroupError { message } => fail JoinError { message } }
+        }
+        let rows = b.part_rows[partition]
+        let slots = b.part_row_groups[partition]
+        for i in 0..rows.len() {
+            pair_groups.push(ids[slots[i]])
+            pair_rows.push(rows[i])
         }
     }
     let offsets = Vec.filled<u64>(groups.len() + 1, 0)
