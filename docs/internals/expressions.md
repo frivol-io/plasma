@@ -29,6 +29,7 @@ arguments:
 | `Case` | the operand if `has_operand`, then each `WHEN` and its `THEN`, then `ELSE` if `has_else` |
 | `Function` | the arguments |
 | `Aggregate` | the arguments, then the filter if `has_filter`; no arguments prints as `*` |
+| `Window` | what its `WindowShape` says, in this order: the inputs, the filter if `has_filter`, the partition keys, the order keys, and the offsets of the frame |
 
 `Cast` with `or_null` is `TRY_CAST`.
 

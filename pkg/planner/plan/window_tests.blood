@@ -1,0 +1,91 @@
+namespace plasma.plan
+
+// The two inputs, partition keys, order keys and offsets of a call are given one after the other in `args`.
+priv fn windowed(name: str, inputs: u64, partitions: u64, orders: [WindowOrder], frame: WindowFrame, has_filter: bool, move args: Vec<BoundExpr>) -> str {
+    let shape = WindowShape { inputs, has_filter, partitions, orders: orders.to_vec(), frame }
+    let e = bind_window(name, move shape, move args) catch {
+        NameError { message, .. } => return message,
+        plasma.types.TypeError { message } => return message,
+    }
+    "${e.data_type().name()}${if e.nullable() { "" } else { " not null" }}: ${e.to_sql()}"
+}
+
+priv fn over_all(name: str, move args: Vec<BoundExpr>) -> str {
+    windowed(name, args.len(), 0, [], WindowFrame.standard(), false, move args)
+}
+
+priv const UP: WindowOrder = WindowOrder { descending: false, nulls_first: false }
+
+test "window functions take and return the types of PostgreSQL" {
+    assert over_all("row_number", []) == "bigint not null: row_number() OVER ()"
+    assert over_all("ntile", [required("s", .SmallInt)]) == "integer not null: ntile(CAST(s AS integer)) OVER ()"
+    assert over_all("ntile", [maybe()]) == "integer: ntile(n) OVER ()"
+    assert over_all("lag", [int()]) == "integer: lag(i) OVER ()"
+    assert over_all("lead", [int(), maybe(), required("b", .BigInt)]) == "bigint: lead(CAST(i AS bigint), n, b) OVER ()"
+    assert over_all("lag", [int(), required("b", .BigInt)]).starts_with("lag takes")
+    assert over_all("lag", [int(), int(), flag()]).contains("no common type")
+    assert over_all("first_value", [required("t", .Text)]) == "text: first_value(t) OVER ()"
+    assert over_all("nth_value", [required("d", .Date), int()]) == "date: nth_value(d, i) OVER ()"
+    assert over_all("nth_value", [int()]).starts_with("nth_value takes")
+    assert over_all("rank", [int()]).starts_with("rank takes no arguments")
+    assert over_all("sum", [int()]) == "bigint: sum(i) OVER ()"
+    assert over_all("count", []) == "bigint not null: count(*) OVER ()"
+    assert over_all("lower", [required("t", .Text)]) == "lower is not a window function or an aggregate, so it cannot have OVER; remove the OVER clause"
+    assert over_all("ranks", []) == "function ranks does not exist; did you mean rank?"
+    assert called("rank", []) == "rank is a window function; add an OVER clause, for example rank(...) OVER (ORDER BY ...)"
+}
+
+test "a window prints with its parts" {
+    let frame = WindowFrame { units: .Rows, start: .Preceding, end: .Following, exclude: .Ties }
+    let down = WindowOrder { descending: true, nulls_first: false }
+    assert windowed("sum", 1, 1, [UP, down], frame, true, [int(), flag(), maybe(), int(), maybe(), untyped("1"), int_constant("2")?])
+        == "bigint: sum(i) FILTER (WHERE ok) OVER (PARTITION BY n ORDER BY i, n DESC NULLS LAST ROWS BETWEEN CAST('1' AS bigint) PRECEDING AND CAST(2 AS bigint) FOLLOWING EXCLUDE TIES)"
+    // The result of rank does not depend on the frame.
+    assert windowed("rank", 0, 0, [UP], frame, false, [int(), int_constant("1")?, int_constant("2")?]) == "bigint not null: rank() OVER (ORDER BY i)"
+}
+
+test "RANGE offsets fit the type of the key" {
+    let frame = WindowFrame { units: .Range, start: .Preceding, end: .CurrentRow, exclude: .Nothing }
+    let numeric = plasma.types.SqlType.decimal(10, 2)?
+    let day: plasma.types.SqlType = .Interval { unit: .Microsecond }
+    let cases: Vec<(plasma.types.SqlType, BoundExpr, str)> = [
+        (.BigInt, int_constant("1")?, "BETWEEN 1 PRECEDING"),
+        (.Real, int_constant("1")?, "BETWEEN CAST(1 AS double precision) PRECEDING"),
+        (numeric.clone(), int_constant("1")?, "BETWEEN CAST(1 AS decimal(20, 0)) PRECEDING"),
+        (.Date, constant_of(day), "BETWEEN CAST(NULL AS interval day to second(6)) PRECEDING"),
+        (.Date, int_constant("1")?, "RANGE with an offset of type integer does not work for ORDER BY on date; write an interval such as INTERVAL '1' DAY"),
+        (.Integer, constant_of(numeric), "RANGE with an offset of type decimal(10, 2) does not work for ORDER BY on integer; use ROWS or GROUPS, or cast one of them"),
+        (.Date, untyped("1 day"), "write an interval such as INTERVAL '1' DAY"),
+        (.Text, int_constant("1")?, "does not work for ORDER BY on text"),
+        (.BigInt, required("b", .BigInt), "the offset of a RANGE frame must be the same for every row"),
+    ]
+    for (key, offset, wanted) in move cases {
+        let got = windowed("count", 0, 0, [UP], frame, false, [required("k", key), move offset])
+        if !got.contains(wanted) { return std.test.fail_msg("$got has no $wanted") }
+    }
+}
+
+priv fn int_constant(digits: str) -> BoundExpr fails { plasma.types.TypeError } {
+    BoundExpr.literal(Literal.number(digits)?)
+}
+
+priv fn constant_of(t: plasma.types.SqlType) -> BoundExpr {
+    BoundExpr.literal(Literal.null(t))
+}
+
+test "a window node adds a column for each call and keeps the input" {
+    let p = other()?
+    let id = p.schema().column(0)?
+    let shape = WindowShape { inputs: 0, has_filter: false, partitions: 0, orders: [UP], frame: WindowFrame.standard() }
+    let rank = bind_window("rank", shape.clone(), [id.clone()]) catch { NameError { message, .. } => return std.test.fail_msg(message), _ => ? }
+    let node = Plan.window(p.clone(), [rank.clone(), rank.clone()])?
+    assert node.schema().len() == p.schema().len() + 2
+    assert node.outline(9).starts_with("Window rank() OVER (ORDER BY u.id) AS rank, rank() OVER (ORDER BY u.id) AS rank\n  Scan")
+    assert rank.window_order().len() == 1 && rank.window_partition().is_empty()
+    let split = rank.clone().with_partition([id.clone()])?
+    assert split.to_sql() == "rank() OVER (PARTITION BY u.id ORDER BY u.id)"
+    assert !same_window(rank, split) && same_window(rank, rank)
+    assert (try Plan.window(p.clone(), [rank, split])) is .Err(plasma.types.TypeError { message }) && message.contains("the same partitions and order")
+    assert (try Plan.window(p.clone(), [])) is .Err(_)
+    assert (try Plan.window(move p, [move id])) is .Err(_)
+}
