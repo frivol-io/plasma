@@ -155,7 +155,7 @@ These give an error that names the feature: some [subqueries](subqueries.md#not-
 and `CUBE`; `DISTINCT ON`; `VALUES`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words; and functions with their own syntax, such as
-`EXTRACT(year FROM d)` and `SUBSTRING(s FROM 1 FOR 2)`.
+`EXTRACT(year FROM d)` and `TRIM(BOTH 'x' FROM s)`.
 
 ## Differences from PostgreSQL
 

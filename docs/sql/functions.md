@@ -34,7 +34,7 @@ Aggregates cannot be nested, and can only be used in `SELECT`, `HAVING` and `ORD
 | `greatest(x, ...)`, `least(x, ...)` | the largest or smallest value; nulls are skipped | every input is null |
 | `length(text)` | the number of characters, as `integer` | the input is null |
 | `lower(text)`, `upper(text)` | the text in lower or upper case | the input is null |
-| `substring(text, start [, length])` | the characters from position `start`, counting from 1 | any input is null |
+| `substring(text, start [, length])` | the characters from position `start`, counting from 1; also written `substring(text FROM start FOR length)` | any input is null |
 | `trim(text)` | the text without spaces at both ends | the input is null |
 
 `coalesce`, `greatest` and `least` return the [common type](data-types.md#common-type) of their
