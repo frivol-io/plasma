@@ -1,0 +1,95 @@
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import plasma as pm
+
+cities = pa.table({"city": ["Oslo", "Paris"], "country": ["NO", "FR"]})
+
+
+def test_finds_a_local_table():
+    orders = pa.table({"id": [1, 2, 3], "qty": [4, 5, 6]})
+    assert pm.sql("SELECT sum(qty) AS total FROM orders").to_arrow().to_pydict() == {"total": [15]}
+
+
+def test_finds_a_global_table():
+    assert pm.sql("SELECT count(*) AS n FROM cities").to_arrow().to_pydict() == {"n": [2]}
+
+
+def test_a_local_wins_over_a_global():
+    cities = pa.table({"city": ["Lima"], "country": ["PE"]})
+    assert pm.sql("SELECT city FROM cities").to_arrow().column("city").to_pylist() == ["Lima"]
+
+
+def test_an_argument_wins_over_variables():
+    orders = pa.table({"qty": [1]})
+    other = pa.table({"qty": [10, 20]})
+    assert pm.sql("SELECT sum(qty) AS total FROM orders", orders=other).to_arrow().to_pydict() == {"total": [30]}
+
+
+def test_a_missing_table_names_the_places_searched():
+    with pytest.raises(pm.SqlError, match="looked for `nowhere` in the keyword arguments"):
+        pm.sql("SELECT * FROM nowhere")
+
+
+def test_names_in_strings_and_comments_are_not_tables():
+    orders = pa.table({"qty": [1, 2]})
+    out = pm.sql("SELECT 'cities' AS word, count(*) AS n FROM orders -- cities\n/* cities */")
+    assert out.to_arrow().to_pydict() == {"word": ["cities"], "n": [2]}
+
+
+def test_a_quoted_name_finds_a_variable_with_capitals():
+    Orders = pa.table({"qty": [3]})
+    assert pm.sql('SELECT qty FROM "Orders"').to_arrow().to_pydict() == {"qty": [3]}
+
+
+def test_pandas_frames_and_record_batches_are_tables():
+    people = pd.DataFrame({"name": ["ann", "bob"], "age": [31, 42]})
+    pets = pa.record_batch({"owner": ["bob"], "pet": ["cat"]})
+    out = pm.sql("SELECT name, pet FROM people JOIN pets ON name = owner")
+    assert out.to_pandas().to_dict("list") == {"name": ["bob"], "pet": ["cat"]}
+
+
+def test_a_table_with_several_batches():
+    chunked = pa.Table.from_batches([pa.record_batch({"x": [1, 2]}), pa.record_batch({"x": [3]})])
+    assert pm.sql("SELECT sum(x) AS s FROM chunked").to_arrow().to_pydict() == {"s": [6]}
+
+
+def test_a_result_is_a_table_for_the_next_query():
+    orders = pa.table({"city": ["Oslo", "Oslo", "Lima"], "qty": [1, 2, 3]})
+    totals = pm.sql("SELECT city, sum(qty) AS total FROM orders GROUP BY city")
+    assert pm.sql("SELECT city FROM totals WHERE total > 2 ORDER BY city").to_arrow().column("city").to_pylist() == ["Lima", "Oslo"]
+    totals.to_arrow()
+    assert pm.sql("SELECT count(*) AS n FROM totals").to_arrow().to_pydict() == {"n": [2]}
+
+
+def test_files_by_path(tmp_path):
+    parquet = tmp_path / "sales.parquet"
+    pq.write_table(pa.table({"item": ["a", "b", "a"], "qty": [2, 5, 3]}), parquet)
+    csv = tmp_path / "items.csv"
+    csv.write_text("item,label\na,Apple\nb,Banana\n")
+    out = pm.sql(
+        "SELECT label, sum(qty) AS total FROM sales JOIN items USING (item) GROUP BY label ORDER BY label",
+        sales=parquet,
+        items=str(csv),
+    )
+    assert out.to_arrow().to_pydict() == {"label": ["Apple", "Banana"], "total": [5, 5]}
+
+
+def test_empty_results_keep_their_columns():
+    orders = pa.table({"id": [1]})
+    out = pm.sql("SELECT id FROM orders WHERE id > 5")
+    assert out.num_rows == 0
+    assert out.columns == ["id"]
+    assert out.to_arrow().num_rows == 0
+
+
+def test_a_wrong_argument_type_is_refused():
+    with pytest.raises(TypeError, match="table `orders` is a int"):
+        pm.sql("SELECT 1 FROM orders", orders=5)
+
+
+def test_engine_errors_are_sql_errors():
+    with pytest.raises(pm.SqlError, match="syntax error"):
+        pm.sql("SELEC 1")

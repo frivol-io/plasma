@@ -16,13 +16,17 @@ and import it as `plasma`:
 import plasma as pm
 ```
 
-Today you can check the installed version:
+Run SQL over pyarrow tables, pandas DataFrames or files:
 
 ```{doctest}
->>> import plasma
->>> plasma.__version__
-'0.0.0'
+>>> import pyarrow as pa
+>>> import plasma as pm
+>>> orders = pa.table({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
+>>> pm.sql("SELECT city, sum(qty) AS total FROM orders GROUP BY city ORDER BY city").to_arrow().to_pydict()
+{'city': ['Lima', 'Oslo'], 'total': [5, 5]}
 ```
+
+See [SQL from Python](user-guide/sql-from-python.md) for how tables are found.
 
 To build from source, follow the commands in
 [`AGENTS.md`](https://github.com/frivol-io/plasma/blob/main/AGENTS.md#commands).

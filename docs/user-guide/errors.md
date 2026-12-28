@@ -1,10 +1,5 @@
 # Errors in queries
 
-:::{note}
-Status: Plasma finds these errors, but there is no way to run a query from Python yet. The messages
-below are the ones the SQL front end produces today.
-:::
-
 Plasma checks the names and types of a whole query before it reads any data. An error says what is
 wrong and what to do about it, and carries the position of the text it is about. Plasma reports the
 first error it finds; fix it and run the query again.
