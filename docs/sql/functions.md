@@ -31,6 +31,7 @@ Aggregates cannot be nested, and can only be used in `SELECT`, `HAVING` and `ORD
 | Function | Result | Null if |
 |---|---|---|
 | `coalesce(x, ...)` | the first value that is not null | every input is null |
+| `extract(field FROM value)` | one part of a [date or timestamp](date-functions.md), as a decimal | the value is null |
 | `greatest(x, ...)`, `least(x, ...)` | the largest or smallest value; nulls are skipped | every input is null |
 | `length(text)` | the number of characters, as `integer` | the input is null |
 | `lower(text)`, `upper(text)` | the text in lower or upper case | the input is null |
