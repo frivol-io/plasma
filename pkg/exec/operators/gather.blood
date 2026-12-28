@@ -59,6 +59,88 @@ impl plasma.exec.scheduler.MorselWork<ScanState> for GatherJob {
     }
 }
 
+@derive(Copy)
+priv struct RangeJob {
+    all: view plasma.columnar.RecordBatch,
+    runs: view Vec<plasma.kernels.SortedRun>,
+    cuts: view Vec<Vec<u64>>,
+    starts: view Vec<u64>,
+    chunk: u64,
+}
+
+priv struct RangePiece {
+    part: u64,
+    batches: Vec<plasma.columnar.RecordBatch>,
+}
+
+priv struct RangeState {
+    pieces: Vec<RangePiece>,
+    error: Option<str>,
+}
+
+impl plasma.exec.scheduler.MorselWork<RangeState> for RangeJob {
+    fn start(job: RangeJob, worker: u64) -> RangeState {
+        RangeState { pieces: Vec.new<RangePiece>(), error: .None }
+    }
+
+    fn step(job: RangeJob, mut state: RangeState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let batches = try {
+            let order = plasma.kernels.merge_run_range(job.runs.view_of(), job.cuts.view_of(), m.index) catch {
+                plasma.kernels.SortError { message } => fail Error { message },
+            }
+            let out = Vec.new<plasma.columnar.RecordBatch>()
+            let at: u64 = 0
+            while at < order.len() {
+                let len = std.num.min(order.len() - at, job.chunk)
+                out.push(gather_sorted(job.all, order.view_of(), job.starts.view_of(), at, len)?)
+                at = at + len
+            }
+            out
+        } catch {
+            Error { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        state.pieces.push(RangePiece { part: m.index, batches })
+        .Continue
+    }
+}
+
+// Each range of keys is merged and gathered by one worker; there are more ranges than workers, so
+// a range with many equal keys does not hold up the others.
+priv fn merge_ranges(move pieces: Vec<SortedPiece>, workers: u64, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let (batches, starts, runs) = split_pieces(move pieces)?
+    let parts = 4 * workers
+    let cuts = plasma.kernels.split_runs(runs.view_of(), parts) catch {
+        plasma.kernels.SortError { message } => fail Error { message },
+    }
+    let all = concat_parallel(move batches, settings)?
+    let job = RangeJob { all, runs, cuts, starts, chunk: settings.morsel_rows }
+    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, parts) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(parts)
+    for _ in 0..parts {
+        slots.push(Vec.new<plasma.columnar.RecordBatch>())
+    }
+    for s in 0..states.len() {
+        if states[s].error is .Some(message) {
+            fail Error { message: message.clone() }
+        }
+        let ranges = std.mem.take(mut states[s].pieces)
+        for piece in move ranges {
+            let RangePiece { part, batches } = move piece
+            slots[part] = move batches
+        }
+    }
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    for part in move slots {
+        out.append_move(move part)
+    }
+    out
+}
+
 // One worker per column, so joining the batches of a large input does not wait on one core.
 priv fn concat_parallel(move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     if batches.len() == 0 {
@@ -111,6 +193,12 @@ priv fn concat_parallel(move batches: Vec<plasma.columnar.RecordBatch>, settings
 priv fn merge_sorted_parallel(move pieces: Vec<SortedPiece>, plan: SortPlan, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     if pieces.len() == 0 {
         return Vec.new<plasma.columnar.RecordBatch>()
+    }
+    let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    if plan.first is .None && workers > 1 && pieces.len() > 1 {
+        return merge_ranges(move pieces, workers, settings)?
     }
     let (batches, starts, order) = sorted_order(move pieces, plan)?
     if order.len() == 0 {
