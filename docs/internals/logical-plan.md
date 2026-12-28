@@ -21,6 +21,8 @@ columns, each with a name, a type and whether it can be null.
 | `Apply` | 2 | as the `Join` of its kind |
 | `Union` | 1 or more | names from the first input, at the common type of all inputs |
 | `Intersect`, `Except` | 2 | the same as for `Union` |
+| `Recursive` | 2 | those of the first input |
+| `LastRound` | none | those of the first input of its `Recursive` |
 
 A scan names its table with a string, `source`. Whoever builds the plan decides what that string means.
 
@@ -31,6 +33,12 @@ position in `table`, not in `columns`. The optimizer [fills it in](optimizer.md#
 `Union` keeps duplicates. `Intersect` and `Except` return a row once if `distinct` is set. Otherwise they
 return `min(m, n)` and `max(m - n, 0)` copies of a row that is `m` times in the first input and `n` times in
 the second. Rows are equal if `GROUP BY` puts them in one group, so nulls equal each other.
+
+A `Recursive` returns the rows of its first input. Then it runs its second input in rounds. In each round the `LastRound`
+nodes with the same `id` inside the second input return the rows of the round before, and the new rows are part of the
+result. It ends after a round without rows, and there is at least one, as in PostgreSQL. With `distinct`, a row that is equal to an earlier one is dropped and the
+next round does not see it. The first input decides the types: if the common type of both inputs is another one, the
+node is refused.
 
 All calls of a `Window` have the same partition keys and order. Their frames can differ. Calls with another window need a
 `Window` node of their own.
@@ -63,6 +71,7 @@ A `Single` join is a left join that raises an error when a left row has more tha
 - `Left` and `Single` make the right columns nullable, `Right` the left ones, and `Full` both.
 - A `Union` or `Values` column is nullable if it is in any input or row, an `Intersect` column if it is in
   both inputs, and an `Except` column if it is in the first.
+- Every column of a `Recursive` and its `LastRound` is nullable.
 - An `Aggregate` without groups returns one row even if its input is empty. Its aggregates are
   therefore nullable, except those with the null rule `Never`, such as `count`. With groups, every group
   has at least one row. A rule that removes the last constant group must not leave an `Aggregate`
@@ -83,7 +92,7 @@ Every constructor goes through `Plan.from_parts`, which works out the schema and
 - aggregate calls outside `Aggregate`, and anything but an aggregate call as an aggregate
 - inputs or rows with different numbers of columns, or without a common type
 
-`Union`, `Intersect`, `Except` and `Values` cast to the common type, so the executor always sees equal types.
+`Union`, `Intersect`, `Except`, `Recursive` and `Values` cast to the common type, so the executor always sees equal types.
 References take their nullability from the input.
 
 A column can have the type `unknown`, as in `SELECT NULL`. `Union`, `Intersect` and `Except` give it a type from
