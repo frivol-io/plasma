@@ -1,0 +1,524 @@
+namespace plasma.sql
+
+// Conditions that say when a subquery runs repeat parts of the expression around it.
+priv const MAX_GUARD_NODES: u64 = 2000000
+
+// A subquery in an expression. The bound expression has an outer column with this `id` in its place, until
+// the plan has a column for the value.
+priv struct Found {
+    id: u64,
+    kind: FoundKind,
+    plan: plasma.plan.Plan,
+    params: Vec<plasma.plan.ApplyParam>,
+    span: Span,
+}
+
+priv enum FoundKind {
+    Value,
+    Exists,
+    /// `operand op ANY (subquery)`. `IN` is `= ANY`, and `x < ALL (...)` is `NOT x >= ANY (...)`.
+    Any { operand: plasma.plan.BoundExpr, op: plasma.plan.Comparison, negated: bool },
+}
+
+// The columns of the outer queries that a subquery uses, one of these for each outer query.
+priv struct OuterColumns {
+    exprs: plasma.plan.ExprSet,
+    params: Vec<plasma.plan.ApplyParam>,
+}
+
+// A subquery that returns at most one row. The columns of its plan get these `ids`. It only has to run for
+// rows where `guard` is true.
+priv struct Request {
+    ids: Vec<u64>,
+    plan: plasma.plan.Plan,
+    params: Vec<plasma.plan.ApplyParam>,
+    guard: Option<plasma.plan.BoundExpr>,
+    span: Span,
+}
+
+// What stands for an outer column with this index.
+priv struct Known {
+    values: std.BTreeMap<u64, plasma.plan.BoundExpr>,
+}
+
+priv fn new_id(mut state: Lowering) -> u64 {
+    state.next += 1
+    state.next
+}
+
+priv fn placeholder(id: u64, name: str, data_type: plasma.types.SqlType, nullable: bool) -> plasma.plan.BoundExpr {
+    plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: id, name: plasma.plan.ColumnName.new(name), data_type: data_type.clone(), nullable, outer: true })
+}
+
+// Looks a column up in the outer queries, starting with the closest one that has the table or the name.
+priv fn outer_column(name: plasma.plan.ColumnName, outer: [view plasma.plan.Scope], mut state: Lowering) -> Option<plasma.plan.BoundExpr> fails { plasma.plan.NameError } {
+    for back in 0..outer.len() {
+        let level = outer.len() - 1 - back
+        let known = if name.qualifier.is_empty() { outer[level].has_column(name.name) } else { outer[level].has_table(name.qualifier) }
+        if !known { continue }
+        let value = outer[level].column(name)?
+        let (shown, data_type, nullable) = (name.clone(), value.data_type().to_owned(), value.nullable())
+        if value.op() is .Column(c) { shown = c.name.clone() }
+        let at = state.outer[level].exprs.add(value)
+        if at == state.outer[level].params.len() {
+            let id = new_id(mut state)
+            state.used.insert(id)
+            state.outer[level].params.push(plasma.plan.ApplyParam { id, value })
+        }
+        let id = state.outer[level].params[at].id
+        return .Some(plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: id, name: shown, data_type, nullable, outer: true }))
+    }
+    .None
+}
+
+priv fn bind_subquery(ast: Ast, e: Expr, move args: Vec<plasma.plan.BoundExpr>, scope: plasma.plan.Scope, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.BoundExpr fails { BindError } {
+    let query: QueryId = match e.kind {
+        .Subquery(q) | .Exists(q) => q,
+        .InSubquery { query, .. } | .Quantified { query, .. } => query,
+        _ => fail unsupported_at("this expression is not a subquery; simplify it", e.span),
+    }
+    let inside = with_scope(outer, scope)
+    let before = std.mem.take(mut state.found)
+    state.outer.push(OuterColumns { exprs: plasma.plan.ExprSet.new(), params: [] })
+    let plan = lower_query(ast, ast.subquery(query), inside, mut state)?
+    state.found = move before
+    let own = state.outer.pop() catch { NotFound => fail unsupported_at("a subquery has no outer query; parse the query again", e.span) }
+    let OuterColumns { params, .. } = move own
+    if !(e.kind is .Exists(_)) && plan.schema().len() != 1 {
+        fail BindError { message: "a subquery used as a value must return one column, not ${plan.schema().len()}; select only the column that you need", span: e.span }
+    }
+    let id = new_id(mut state)
+    let (kind, value): (FoundKind, plasma.plan.BoundExpr) = match e.kind {
+        .Exists(_) => {
+            plan = with_type_span(try rows_only(move plan), e.span)?
+            (.Exists, placeholder(id, "exists", .Boolean, false))
+        },
+        .InSubquery { negated, .. } => compared(id, move args, .Eq, negated, plan, e.span)?,
+        .Quantified { op, all, .. } => {
+            let .Comparison(comparison) = binary_op(op, e.span)? else { fail unsupported_at("ANY and ALL need a comparison; use one such as =", e.span) }
+            compared(id, move args, if all { opposite(comparison) } else { comparison }, all, plan, e.span)?
+        },
+        _ => {
+            let field = plan.schema().fields[0]
+            (.Value, placeholder(id, field.name.name, field.data_type, true))
+        },
+    }
+    state.found.push(Found { id, kind, plan, params, span: e.span })
+    value
+}
+
+priv fn with_scope(outer: [view plasma.plan.Scope], scope: plasma.plan.Scope) -> Vec<view plasma.plan.Scope> {
+    let out: Vec<view plasma.plan.Scope> = []
+    for i in 0..outer.len() {
+        let around: view plasma.plan.Scope = outer[i]
+        out.push(around)
+    }
+    let own: view plasma.plan.Scope = scope
+    out.push(own)
+    out
+}
+
+priv fn compared(id: u64, move args: Vec<plasma.plan.BoundExpr>, op: plasma.plan.Comparison, negated: bool, plan: plasma.plan.Plan, span: Span) -> (FoundKind, plasma.plan.BoundExpr) fails { BindError } {
+    let left = args.pop() catch { NotFound => fail unsupported_at("a comparison with a subquery needs a value on its left; add one", span) }
+    let column = with_type_span(try plan.schema().column(0), span)?
+    let nullable = left.nullable() || column.nullable()
+    // This converts both sides to the type that they are compared at.
+    let sides = with_type_span(try plasma.plan.BoundExpr.binary(.Comparison(op), move left, move column), span)?.into_args()
+    let operand = with_type_span(try first_of(move sides), span)?
+    (.Any { operand, op, negated }, placeholder(id, "?column?", .Boolean, nullable))
+}
+
+priv fn first_of(move args: Vec<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    args.reverse()
+    args.pop() catch { NotFound => fail plasma.types.TypeError { message: "an operator has no operands" } }
+}
+
+priv fn opposite(c: plasma.plan.Comparison) -> plasma.plan.Comparison {
+    match c {
+        .Eq => .NotEq,
+        .NotEq => .Eq,
+        .Lt => .GtEq,
+        .LtEq => .Gt,
+        .Gt => .LtEq,
+        .GtEq => .Lt,
+        .IsDistinctFrom => .IsNotDistinctFrom,
+        .IsNotDistinctFrom => .IsDistinctFrom,
+    }
+}
+
+// Leaves out what does not decide whether there is a row: the select list, the order and duplicates.
+priv fn rows_only(move plan: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let out = move plan
+    while true {
+        let skipped = match out.op() {
+            .Project { .. } | .Sort { .. } => true,
+            .Limit { count, offset } => offset == 0 && (count ?? 1) > 0,
+            .Aggregate { groups, .. } => !groups.is_empty(),
+            _ => false,
+        }
+        if !skipped { break }
+        let (_, inputs) = out.into_parts()
+        out = first_input(move inputs)?
+    }
+    out
+}
+
+priv fn first_input(move inputs: Vec<plasma.plan.Plan>) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    inputs.reverse()
+    inputs.pop() catch { NotFound => fail plasma.types.TypeError { message: "a plan node has no input" } }
+}
+
+priv fn substituted(move e: plasma.plan.BoundExpr, known: Known) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.rewrite(move e) { move n =>
+        if n.op() is .Column(c) && c.outer && known.values.get_cloned(c.index) is .Some(value) { value } else { move n }
+    }?
+}
+
+// The parts joined by AND, from left to right.
+priv fn split_and(move e: plasma.plan.BoundExpr) -> Vec<plasma.plan.BoundExpr> {
+    let out: Vec<plasma.plan.BoundExpr> = []
+    let pending: Vec<plasma.plan.BoundExpr> = [move e]
+    while !pending.is_empty() {
+        let next = pending.pop() catch { NotFound => break }
+        if next.op() is .Binary(.And) {
+            let args = next.into_args()
+            args.reverse()
+            pending.append_move(move args)
+        } else {
+            out.push(move next)
+        }
+    }
+    out
+}
+
+priv fn position_in(found: [Found], id: u64) -> Option<u64> {
+    let (low, high) = (0u64, found.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if found[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < found.len() && found[low].id == id { .Some(low) } else { .None }
+}
+
+priv fn uses_any(e: plasma.plan.BoundExpr, found: [Found]) -> bool {
+    plasma.plan.contains(e, { n => n.op() is .Column(c) && c.outer && position_in(found, c.index).is_some() })
+}
+
+// Keeps the rows for which `condition` is true. A part that is only a subquery needs a semi or anti join; the
+// others need its value.
+priv fn filtered_by(move input: plasma.plan.Plan, move condition: plasma.plan.BoundExpr, found: [Found], span: Span, mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+    let plan = move input
+    if found.is_empty() { return with_type_span(try plasma.plan.Plan.filter(move plan, move condition), span)? }
+    let plain: Vec<plasma.plan.BoundExpr> = []
+    let parts = split_and(move condition)
+    for part in move parts {
+        if !uses_any(part, found) {
+            plain.push(move part)
+            continue
+        }
+        plan = with_type_span(try kept_rows(move plan, std.mem.take(mut plain)), span)?
+        if whole_subquery(part, found) is .Some((at, wanted)) {
+            plan = joined_to(move plan, found[at], wanted)?
+            continue
+        }
+        let resolved = requests_for([part.clone()], found, mut state)?
+        let (requests, known) = move resolved
+        let placed = Known { values: std.BTreeMap.new() }
+        plan = with_requests(move plan, move requests, mut placed, mut state)?
+        let value = with_type_span(try substituted(with_type_span(try substituted(move part, known), span)?, placed), span)?
+        plan = with_type_span(try plasma.plan.Plan.filter(move plan, move value), span)?
+    }
+    with_type_span(try kept_rows(move plan, move plain), span)?
+}
+
+priv fn kept_rows(move plan: plasma.plan.Plan, move parts: Vec<plasma.plan.BoundExpr>) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    if move both_of(move parts)? is .Some(condition) { plasma.plan.Plan.filter(move plan, move condition)? } else { plan }
+}
+
+priv fn both_of(move parts: Vec<plasma.plan.BoundExpr>) -> Option<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let out: Option<plasma.plan.BoundExpr> = .None
+    for c in move parts {
+        out = match std.mem.take(mut out) {
+            .Some(before) => .Some(plasma.plan.BoundExpr.binary(.And, move before, move c)?),
+            .None => .Some(move c),
+        }
+    }
+    out
+}
+
+// Whether a condition is only `EXISTS` or `IN`, or `NOT` of one, and which rows it wants: those with a match or
+// those without. Where a null makes NOT IN unknown an anti join would keep the row, so that needs the value.
+priv fn whole_subquery(part: plasma.plan.BoundExpr, found: [Found]) -> Option<(u64, bool)> {
+    let wanted = true
+    let outer: Option<plasma.plan.BoundColumn> = .None
+    plasma.plan.walk(part) { e =>
+        if e.op() is .Not {
+            wanted = !wanted
+            return .Continue
+        }
+        if e.op() is .Column(c) && c.outer { outer = .Some(c.clone()) }
+        .Stop
+    }
+    let c = outer ?? return .None
+    let at = position_in(found, c.index) ?? return .None
+    match found[at].kind {
+        .Value => .None,
+        .Exists => .Some((at, wanted)),
+        .Any { operand, negated, .. } => {
+            if negated { wanted = !wanted }
+            if uses_any(operand, found) || (!wanted && c.nullable) { .None } else { .Some((at, wanted)) }
+        },
+    }
+}
+
+priv fn joined_to(move plan: plasma.plan.Plan, sub: Found, wanted: bool) -> plasma.plan.Plan fails { BindError } {
+    let condition: Option<plasma.plan.BoundExpr> = .None
+    if sub.kind is .Any { operand, op, .. } {
+        condition = .Some(with_type_span(try compared_with(operand, op, sub.plan, plan.schema().len()), sub.span)?)
+    }
+    let kind: plasma.plan.JoinKind = if wanted { .Semi } else { .Anti }
+    with_type_span(try plasma.plan.Plan.apply(move plan, sub.plan.clone(), kind, sub.params.clone(), move condition), sub.span)?
+}
+
+// Compares with the only column of the subquery, which is at `from` in the node that does this.
+priv fn compared_with(operand: plasma.plan.BoundExpr, op: plasma.plan.Comparison, plan: plasma.plan.Plan, from: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let field = plan.schema().fields[0].clone()
+    let column = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: from, name: field.name, data_type: field.data_type, nullable: field.nullable })
+    plasma.plan.BoundExpr.binary(.Comparison(op), operand.clone(), move column)?
+}
+
+// The subqueries that these expressions need as values, and what their placeholders stand for.
+priv fn requests_for(exprs: [plasma.plan.BoundExpr], found: [Found], mut state: Lowering) -> (Vec<Request>, Known) fails { BindError } {
+    let guards = guards_of(exprs, found, mut state)?
+    let known = Known { values: std.BTreeMap.new() }
+    let requests: Vec<Request> = []
+    let i: u64 = 0
+    for g in move guards {
+        if move g is .Some(guard) { request(found[i], move guard, mut known, mut requests, mut state)? }
+        i += 1
+    }
+    (move requests, move known)
+}
+
+priv fn request(sub: Found, move written: Option<plasma.plan.BoundExpr>, mut known: Known, mut requests: Vec<Request>, mut state: Lowering) fails { BindError } {
+    let Found { id, kind, plan, params, span } = sub.clone()
+    // Without outer columns the subquery runs once in any case, and an aggregate returns one row.
+    let guard: Option<plasma.plan.BoundExpr> = .None
+    if (kind is .Value || !params.is_empty()) && move written is .Some(g) { guard = .Some(with_type_span(try substituted(move g, known), span)?) }
+    match move kind {
+        .Value => {
+            if params.is_empty() && one_row(plan) { guard = .None }
+            requests.push(Request { ids: [id], plan, params, guard, span })
+        },
+        .Exists => {
+            let count = new_id(mut state)
+            let counted = with_type_span(try counts(move plan, false), span)?
+            requests.push(Request { ids: [count], plan: move counted, params, guard, span })
+            known.values.insert(id, with_type_span(try positive(count), span)?)
+        },
+        .Any { operand, op, negated } => {
+            let own = with_type_span(try substituted(move operand, known), span)?
+            let constant = !plasma.plan.contains(own, { n => n.op() is .Column(_) | .Aggregate { .. } })
+            let compared_params = params.clone()
+            let inside = own.clone()
+            if !constant {
+                let param = new_id(mut state)
+                inside = placeholder(param, "operand", own.data_type(), own.nullable())
+                compared_params.push(plasma.plan.ApplyParam { id: param, value: own.clone() })
+            }
+            let nullable = plan.schema().fields[0].nullable
+            let condition = with_type_span(try compared_with(inside, op, plan, 0), span)?
+            let matching = with_type_span(try plasma.plan.Plan.filter(plan.clone(), move condition), span)?
+            let matches = new_id(mut state)
+            let value = with_type_span(try positive(matches), span)?
+            requests.push(Request { ids: [matches], plan: with_type_span(try counts(move matching, false), span)?, params: move compared_params, guard: guard.clone(), span })
+            if nullable || own.nullable() {
+                let (total, filled) = (new_id(mut state), new_id(mut state))
+                requests.push(Request { ids: [total, filled], plan: with_type_span(try counts(move plan, true), span)?, params, guard, span })
+                value = with_type_span(try three_valued(move value, own, total, filled), span)?
+            }
+            if negated { value = with_type_span(try plasma.plan.BoundExpr.not(move value), span)? }
+            known.values.insert(id, move value)
+        },
+    }
+}
+
+// `count(*)`, and with `filled` also the count of the values that are not null.
+priv fn counts(move plan: plasma.plan.Plan, filled: bool) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let calls: Vec<plasma.plan.BoundExpr> = [count_of([])?]
+    if filled { calls.push(count_of([plan.schema().column(0)?])?) }
+    plasma.plan.Plan.aggregate(move plan, [], move calls)?
+}
+
+priv fn count_of(move args: Vec<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.aggregate(plasma.plan.BoundFunction { name: "count", returns: .BigInt, nulls: .Never }, move args, false, .None)?
+}
+
+priv fn count_column(id: u64) -> plasma.plan.BoundExpr {
+    placeholder(id, "count", .BigInt, true)
+}
+
+priv fn positive(count: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.binary(.Comparison(.Gt), count_column(count), plasma.plan.BoundExpr.literal(plasma.plan.Literal.number("0")?))?
+}
+
+// True with a match. Without one it is null if a null could have been a match, and otherwise false.
+priv fn three_valued(move matched: plasma.plan.BoundExpr, operand: plasma.plan.BoundExpr, total: u64, filled: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let holes = plasma.plan.BoundExpr.binary(.Comparison(.Gt), count_column(total), count_column(filled))?
+    if operand.nullable() {
+        let missing = plasma.plan.BoundExpr.binary(.And, plasma.plan.BoundExpr.is_null(operand.clone(), false)?, positive(total)?)?
+        holes = plasma.plan.BoundExpr.binary(.Or, move holes, move missing)?
+    }
+    let yes = plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(true))
+    let no = plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(false))
+    let unknown = plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(.Boolean))
+    plasma.plan.BoundExpr.case(.None, [(move matched, move yes), (move holes, move unknown)], .Some(move no))?
+}
+
+priv fn one_row(p: plasma.plan.Plan) -> bool {
+    let one = false
+    plasma.plan.walk(p) { n =>
+        if n.op() is .Project { .. } | .Sort { .. } { return .Continue }
+        one = n.op() is .Aggregate { groups, .. } && groups.is_empty() || n.op() is .Values { rows, .. } && rows.len() == 1
+        .Stop
+    }
+    one
+}
+
+// For each subquery that these expressions use, the condition under which its value matters: `.Some(.None)`
+// means always. In `a OR (SELECT ...)` the subquery matters only if `a` is not true.
+priv fn guards_of(exprs: [plasma.plan.BoundExpr], found: [Found], mut state: Lowering) -> Vec<Option<Option<plasma.plan.BoundExpr>>> fails { BindError } {
+    let out: Vec<Option<Option<plasma.plan.BoundExpr>>> = []
+    for _ in found { out.push(.None) }
+    for e in exprs { note_guards(e, .None, found, mut out, mut state)? }
+    // The left side of IN can have subqueries too. They come before the IN in `found`.
+    for back in 0..found.len() {
+        let at = found.len() - 1 - back
+        let .Any { operand, .. } = found[at].kind else { continue }
+        if out[at].clone() is .Some(guard) { note_guards(operand, move guard, found, mut out, mut state)? }
+    }
+    out
+}
+
+priv fn note_guards(root: plasma.plan.BoundExpr, move whole: Option<plasma.plan.BoundExpr>, found: [Found], mut out: Vec<Option<Option<plasma.plan.BoundExpr>>>, mut state: Lowering) fails { BindError } {
+    let pending: Vec<view plasma.plan.BoundExpr> = [root]
+    let guards: Vec<Option<plasma.plan.BoundExpr>> = [move whole]
+    while !pending.is_empty() {
+        let e = pending.pop() catch { NotFound => break }
+        let guard = guards.pop() catch { NotFound => break }
+        if e.op() is .Column(c) && c.outer && position_in(found, c.index) is .Some(at) {
+            out[at] = .Some(with_type_span(try either_guard(std.mem.take(mut out[at]), move guard), found[at].span)?)
+            continue
+        }
+        let args = e.args()
+        for i in 0..args.len() {
+            if !uses_any(args[i], found) { continue }
+            let own = with_type_span(try guard_of(e, i, guard), found[0].span)?
+            if own is .Some(g) {
+                plasma.plan.walk(g) { _ =>
+                    state.guard_nodes += 1
+                    .Continue
+                }
+                if state.guard_nodes > MAX_GUARD_NODES {
+                    fail BindError { message: "this query has too many subqueries below AND, OR and CASE in one expression; split the expression, or join with the subqueries", span: found[0].span }
+                }
+            }
+            let arg: view plasma.plan.BoundExpr = args[i]
+            pending.push(arg)
+            guards.push(move own)
+        }
+    }
+}
+
+priv fn either_guard(move before: Option<Option<plasma.plan.BoundExpr>>, move guard: Option<plasma.plan.BoundExpr>) -> Option<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let .Some(known) = move before else { return guard }
+    let (.Some(a), .Some(b)) = (move known, move guard) else { return .None }
+    if a == b { return .Some(move a) }
+    .Some(plasma.plan.BoundExpr.binary(.Or, move a, move b)?)
+}
+
+// When argument `i` of `e` matters, if `e` does under `guard`.
+priv fn guard_of(e: plasma.plan.BoundExpr, i: u64, guard: Option<plasma.plan.BoundExpr>) -> Option<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let args = e.args()
+    let parts: Vec<plasma.plan.BoundExpr> = []
+    if guard is .Some(g) { parts.push(g.clone()) }
+    match e.op() {
+        // Its arguments belong to the rows of the group, and its guard to the group.
+        .Aggregate { has_filter, .. } => {
+            parts.clear()
+            if has_filter && i + 1 < args.len() { parts.push(args[args.len() - 1].clone()) }
+        },
+        .Binary(.And) if i == 1 => parts.push(is_not(args[0].clone(), false)?),
+        .Binary(.Or) if i == 1 => parts.push(is_not(args[0].clone(), true)?),
+        .Function(f) if f.name == "coalesce" => {
+            for before in args[0..i] { parts.push(plasma.plan.BoundExpr.is_null(before.clone(), false)?) }
+        },
+        .Case { has_operand, .. } => {
+            let first: u64 = if has_operand { 1 } else { 0 }
+            let at = first
+            while at < i {
+                let when = if has_operand { plasma.plan.BoundExpr.binary(.Comparison(.Eq), args[0].clone(), args[at].clone())? } else { args[at].clone() }
+                parts.push(if at + 1 == i { move when } else { is_not(move when, true)? })
+                at += 2
+            }
+        },
+        _ => {},
+    }
+    both_of(move parts)?
+}
+
+priv fn is_not(move e: plasma.plan.BoundExpr, value: bool) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.binary(.Comparison(.IsDistinctFrom), move e, plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(value)))?
+}
+
+// Adds the values of the subqueries as columns after those of `input`, and notes where each one is.
+priv fn with_requests(move input: plasma.plan.Plan, move requests: Vec<Request>, mut placed: Known, mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+    let plan = move input
+    for r in move requests {
+        let Request { ids, plan: right, params, guard, span } = move r
+        let own = Vec.with_capacity<plasma.plan.ApplyParam>(params.len())
+        for p in move params {
+            let plasma.plan.ApplyParam { id, value } = move p
+            own.push(plasma.plan.ApplyParam { id, value: with_type_span(try substituted(move value, placed), span)? })
+        }
+        let condition: Option<plasma.plan.BoundExpr> = .None
+        if move guard is .Some(g) { condition = .Some(with_type_span(try substituted(move g, placed), span)?) }
+        let width = plan.schema().len()
+        state.joined_columns += width + ids.len()
+        check_joined_columns(state, span)?
+        plan = with_type_span(try plasma.plan.Plan.apply(move plan, move right, .Single, move own, move condition), span)?
+        for i in 0..ids.len() { placed.values.insert(ids[i], with_type_span(try plan.schema().column(width + i), span)?) }
+    }
+    plan
+}
+
+// Takes out the requests that `exprs` need, with those that they depend on. They stay in order.
+priv fn needed_by(exprs: [plasma.plan.BoundExpr], mut requests: Vec<Request>) -> Vec<Request> {
+    let needed = std.Set.new<u64>()
+    for e in exprs { note_outer(e, mut needed) }
+    let chosen: Vec<Request> = []
+    let rest: Vec<Request> = []
+    while !requests.is_empty() {
+        let r = requests.pop() catch { NotFound => break }
+        let used = false
+        for id in r.ids { used = used || needed.contains(id) }
+        if !used {
+            rest.push(move r)
+            continue
+        }
+        for p in r.params { note_outer(p.value, mut needed) }
+        if r.guard is .Some(g) { note_outer(g, mut needed) }
+        chosen.push(move r)
+    }
+    rest.reverse()
+    chosen.reverse()
+    requests = move rest
+    chosen
+}
+
+priv fn note_outer(e: plasma.plan.BoundExpr, mut out: std.Set<u64>) {
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Column(c) && c.outer { out.insert(c.index) }
+        .Continue
+    }
+}

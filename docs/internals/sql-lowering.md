@@ -52,6 +52,24 @@ Bound expressions do not keep how a column was written, so output names come fro
 `lower_query`, so lowering recurses once per level of nesting. The parser allows 50 levels, because a deeper
 query would run out of stack.
 
+## Subqueries in expressions
+
+Binding an expression with a subquery lowers the subquery and puts a *placeholder* in its place: an outer column with
+a new id. The subquery itself goes to `Lowering.found`. When the whole expression is bound, `subqueries.blood` adds
+an [`Apply`](logical-plan.md#nodes) for each one and replaces the placeholders:
+
+- `WHERE`, and `ON` of an inner join, are split at `AND`. A part that is only `EXISTS`, `IN` or `ANY` becomes a `Semi`
+  apply, and `NOT` of one an `Anti` apply. If a null can make `IN` or `ANY` unknown, `NOT` needs the value instead.
+- Everywhere else the value is a column of a `Single` apply. For `EXISTS` that is `count(*) > 0`. `x IN (query)`
+  counts the matches, and if nulls are possible also the rows and the rows that are not null, and is a
+  `CASE` over these counts. `x op ALL (query)` is `NOT` of `ANY` with the opposite comparison.
+
+A `Single` apply gets a condition if the subquery is below `AND`, `OR`, `CASE` or `coalesce`, so that it cannot raise
+an error for rows where its value does not matter. For `a OR (SELECT ...) > 1` that is `a IS DISTINCT FROM TRUE`.
+
+In a grouped query, the subqueries in groups and in arguments of aggregates run below the `Aggregate`, and the others
+above it. `HAVING` comes before the select list, so subqueries there only run for groups that are kept.
+
 ## Limits
 
 Short text can ask for a large plan, so these are errors:
@@ -60,10 +78,12 @@ Short text can ask for a large plan, so these are errors:
 |---|---|
 | 200,000 columns in the select list and `ORDER BY` | `SELECT *, *, *` multiplies |
 | 2,000,000 nodes in those expressions | a column merged by many `FULL JOIN`s is a long expression |
-| 2,000,000 columns in all joins together | each `Join` holds a description of all its columns |
+| 2,000,000 columns in all joins together, and the same for subqueries | each `Join` and `Apply` holds a description of all its columns |
+| 2,000,000 nodes in the conditions of subqueries | each repeats the expressions before it |
 
 ## TPC-H
 
-`tpch_tests.blood` lowers the queries that need nothing Plasma lacks: 1, 3, 5, 6, 10, 12, 13, 14
-and 19. Queries 5, 6, 10, 12 and 14 add an interval of months or years to a date, which the binder
+`tpch_tests.blood` lowers queries 1, 3, 5, 6, 10, 12, 13, 14 and 19. Those with subqueries are in
+`tests/golden/explain`: 2, 4, 11, 16, 17, 18, 20, 21, and 15 and 22 without `WITH` and `SUBSTRING ... FROM`. Queries 7, 8
+and 9 need `EXTRACT`. Queries 5, 6, 10, 12 and 14 add an interval of months or years to a date, which the binder
 refuses, so the tests write the resulting date.

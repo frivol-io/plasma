@@ -6,7 +6,7 @@ The binder resolves names, picks functions and checks types. It turns what a use
 | Part | Package | Used by |
 |---|---|---|
 | Table lookup, scopes, functions, suggestions, `Expr.bind` | `pkg/planner/plan` | SQL and the DataFrame API |
-| `from_clause`, `bind_expr`, `bind_type`: the same for the SQL syntax tree, with a position for every error | `pkg/frontend/sql` | SQL |
+| `from_clause`, `bind_expr`, `bind_type`, `bind_subquery`: the same for the SQL syntax tree, with a position for every error | `pkg/frontend/sql` | SQL |
 
 Both call `bind_op`, which binds one node whose arguments are bound. The binder does not build plans, and
 does not check that columns outside aggregates are grouped; [lowering](sql-lowering.md) does both for SQL.
@@ -46,6 +46,10 @@ cast.
 `Scope.join` gives the condition a scope of its two sides only, and makes columns nullable for an outer
 join after the condition is bound. Positions in a condition therefore count from the start of that join, as
 `Join` expects.
+
+A column that a subquery does not find in its own scope is looked up in the scopes of the queries around it, from the
+inside out. The first scope that has the table, or the bare name, decides. The result is an *outer* column,
+which the [subquery](sql-lowering.md#subqueries-in-expressions) gets as a parameter.
 
 A scope finds a name in logarithmic time, and joining costs the size of the right side, except for
 `USING` and outer joins, which visit all columns so far. The number of columns and the size of merged

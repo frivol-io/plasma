@@ -8,6 +8,16 @@ priv const MAX_JOINED_COLUMNS: u64 = 2000000
 priv struct Lowering {
     // Matches `Ast.tables`. Only a named table has one.
     tables: Vec<Option<plasma.plan.Table>>,
+    // The last id given to a subquery or to an outer column.
+    next: u64,
+    // The subqueries in the expressions bound last, in the order in which they must run.
+    found: Vec<Found>,
+    outer: Vec<OuterColumns>,
+    // The ids of outer columns.
+    used: std.Set<u64>,
+    guard_nodes: u64,
+    // Columns that subqueries added to plans.
+    joined_columns: u64,
 }
 
 // A table, join or whole FROM clause. `scope` has the names it offers, for the columns of `plan`.
@@ -23,10 +33,10 @@ priv fn start_lowering<C: plasma.plan.Catalog>(ast: Ast, catalog: C) -> Lowering
         if t.kind is .Named(name) { found = .Some(with_span(try plasma.plan.require_table(catalog, texts(name)), whole(name))?) }
         tables.push(move found)
     }
-    Lowering { tables }
+    Lowering { tables, next: 0, found: [], outer: [], used: std.Set.new(), guard_nodes: 0, joined_columns: 0 }
 }
 
-priv fn from_clause(ast: Ast, from: [TableId], span: Span, mut state: Lowering) -> Source fails { BindError } {
+priv fn from_clause(ast: Ast, from: [TableId], span: Span, outer: [view plasma.plan.Scope], mut state: Lowering) -> Source fails { BindError } {
     if from.is_empty() {
         let row: Vec<Vec<plasma.plan.BoundExpr>> = [[]]
         return Source { scope: plasma.plan.Scope.empty(), plan: with_type_span(try plasma.plan.Plan.values(move row), span)? }
@@ -41,11 +51,11 @@ priv fn from_clause(ast: Ast, from: [TableId], span: Span, mut state: Lowering) 
         let t = ast.table(id)
         let source = match t.kind {
             .Named(name) => named_source(ast, id, name, t.alias, state)?,
-            .Subquery(query) => derived_source(ast, query, t, mut state)?,
+            .Subquery(query) => derived_source(ast, query, t, outer, mut state)?,
             .Join { op, left, right } => {
                 let l = std.mem.take(mut ready[left.index - first]) ?? fail used_twice(t)
                 let r = std.mem.take(mut ready[right.index - first]) ?? fail used_twice(t)
-                let joined = joined_source(ast, t, op, right, move l, move r, mut total)?
+                let joined = joined_source(ast, t, op, right, move l, move r, mut total, outer, mut state)?
                 if t.alias is .Some(alias) { joined.scope = renamed(move joined.scope, alias)? }
                 joined
             },
@@ -94,9 +104,9 @@ priv fn named_source(ast: Ast, id: TableId, name: [Name], alias: Option<TableAli
 }
 
 // The subquery cannot use the columns of the tables next to it, which is what LATERAL is for.
-priv fn derived_source(ast: Ast, query: QueryId, t: TableRef, mut state: Lowering) -> Source fails { BindError } {
+priv fn derived_source(ast: Ast, query: QueryId, t: TableRef, outer: [view plasma.plan.Scope], mut state: Lowering) -> Source fails { BindError } {
     let .Some(alias) = t.alias else { fail BindError { message: "a subquery in FROM needs a name; add one, for example AS t", span: t.span } }
-    let plan = lower_query(ast, ast.subquery(query), mut state)?
+    let plan = lower_query(ast, ast.subquery(query), outer, mut state)?
     let columns = [plasma.plan.TableColumn { name: f.name.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable } for f in plan.schema().fields]
     let scope = aliased(plasma.plan.Table { name: [alias.name.text.clone()], source: "", columns }, alias)?
     Source { scope: move scope, plan: with_type_span(try plasma.plan.Plan.rename(move plan, alias.name.text, texts(alias.columns)), t.span)? }
@@ -118,12 +128,36 @@ priv fn alias_part(alias: TableAlias, part: plasma.plan.NamePart) -> Span {
     if part is .Listed(i) && i < alias.columns.len() { alias.columns[i].span } else { alias.name.span }
 }
 
-priv fn joined_source(ast: Ast, t: TableRef, op: JoinOp, right_id: TableId, move left: Source, move right: Source, mut total: u64) -> Source fails { BindError } {
+priv fn joined_source(ast: Ast, t: TableRef, op: JoinOp, right_id: TableId, move left: Source, move right: Source, mut total: u64, outer: [view plasma.plan.Scope], mut state: Lowering) -> Source fails { BindError } {
     let kind = join_kind(op)
     let Source { scope: left_scope, plan: left_plan } = move left
     let Source { scope: right_scope, plan: right_plan } = move right
-    let (scope, condition) = bind_join(ast, op, move left_scope, move right_scope, kind, ast.table(right_id).span)?
+    let (scope, condition) = bind_join(ast, op, move left_scope, move right_scope, kind, ast.table(right_id).span, outer, mut state)?
+    let found = std.mem.take(mut state.found)
+    if !found.is_empty() { return joined_on_subqueries(move scope, move left_plan, move right_plan, kind, move condition, found, mut total, t.span, mut state)? }
     Source { scope: move scope, plan: joined_plan(move left_plan, move right_plan, kind, move condition, mut total, t.span)? }
+}
+
+// The condition of an inner join can as well be a filter above it. Afterwards the plan has the same columns as
+// without subqueries.
+priv fn joined_on_subqueries(move scope: plasma.plan.Scope, move left: plasma.plan.Plan, move right: plasma.plan.Plan, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, found: [Found], mut total: u64, span: Span, mut state: Lowering) -> Source fails { BindError } {
+    if kind != .Inner {
+        fail BindError { message: "a subquery in the ON condition of a LEFT, RIGHT or FULL JOIN is not supported yet; join with the subquery in FROM first, or filter one of the tables in a subquery in FROM", span: found[0].span }
+    }
+    let plan = joined_plan(move left, move right, .Inner, .None, mut total, span)?
+    let width = plan.schema().len()
+    if move condition is .Some(on) { plan = filtered_by(move plan, move on, found, span, mut state)? }
+    if plan.schema().len() > width {
+        let names = [f.name.clone() for f in plan.schema().fields[0..width]]
+        plan = with_type_span(try first_columns(move plan, names), span)?
+    }
+    Source { scope, plan }
+}
+
+priv fn check_joined_columns(state: Lowering, span: Span) fails { BindError } {
+    if state.joined_columns > MAX_JOINED_COLUMNS {
+        fail BindError { message: "the subqueries of this query add more than $MAX_JOINED_COLUMNS columns together, counting each column for every subquery after it; use fewer subqueries, or read narrower tables", span }
+    }
 }
 
 priv fn joined_plan(move left: plasma.plan.Plan, move right: plasma.plan.Plan, kind: plasma.plan.JoinKind, move condition: Option<plasma.plan.BoundExpr>, mut total: u64, span: Span) -> plasma.plan.Plan fails { BindError } {
@@ -148,13 +182,13 @@ priv fn join_kind(op: JoinOp) -> plasma.plan.JoinKind {
     }
 }
 
-priv fn bind_join(ast: Ast, op: JoinOp, move left: plasma.plan.Scope, move right: plasma.plan.Scope, kind: plasma.plan.JoinKind, right_span: Span) -> (plasma.plan.Scope, Option<plasma.plan.BoundExpr>) fails { BindError } {
+priv fn bind_join(ast: Ast, op: JoinOp, move left: plasma.plan.Scope, move right: plasma.plan.Scope, kind: plasma.plan.JoinKind, right_span: Span, outer: [view plasma.plan.Scope], mut state: Lowering) -> (plasma.plan.Scope, Option<plasma.plan.BoundExpr>) fails { BindError } {
     let columns: Vec<Name> = []
     let alias: Option<str> = .None
     match op {
         .Cross => return (with_span(try plasma.plan.Scope.cross(move left, move right), right_span)?, .None),
         .On { condition, .. } => {
-            let (scope, on) = plasma.plan.Scope.join(move left, move right, kind) { both => bind_condition(ast, condition, both, .On)? } catch {
+            let (scope, on) = plasma.plan.Scope.join(move left, move right, kind) { both => bind_condition(ast, condition, both, .On, outer, mut state)? } catch {
                 plasma.plan.NameError { message, .. } => fail BindError { message, span: right_span },
                 BindError { message, span } => fail BindError { message, span },
             }

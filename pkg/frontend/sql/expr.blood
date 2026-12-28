@@ -142,6 +142,9 @@ priv fn parse_infix(mut p: Parser, start: u64, left: ExprId, level: u8, place: E
         SUBSCRIPT => fail unsupported(p, "array subscripts and field selection are not supported yet"),
         _ => {
             let op = take_binary_op(mut p)?
+            if kind(p) is .Keyword(.Any | .All | .Some) && kind_after(p, 1) == .LeftParen {
+                return parse_quantified(mut p, start, left, move op, place)?
+            }
             let right = parse_expr(mut p, level, operand_place(place))?
             push_expr(mut p, start, .Binary { op, left, right })
         }
@@ -180,10 +183,33 @@ priv fn take_binary_op(mut p: Parser) -> BinaryOp fails { SyntaxError } {
         _ => fail unsupported(p, "the OPERATOR(schema.name) syntax is not supported; write the operator by itself"),
     }
     advance(mut p)
-    if kind(p) is .Keyword(.Any | .All | .Some) && kind_after(p, 1) == .LeftParen {
-        fail unsupported(p, "ANY, ALL and SOME are not supported yet; use IN with a list, or AND and OR")
-    }
     op
+}
+
+priv fn parse_quantified(mut p: Parser, start: u64, operand: ExprId, move op: BinaryOp, place: ExprPlace) -> ExprId fails { SyntaxError } {
+    if place == .BetweenLow {
+        fail unsupported(p, "ANY, ALL and SOME cannot be used directly in the lower bound of BETWEEN; put the bound in parentheses")
+    }
+    if binary_level(op) != COMPARE {
+        fail unsupported(p, "ANY, ALL and SOME are only supported after =, <>, <, <=, > and >=; use one of those")
+    }
+    let all = kind(p) == .Keyword(.All)
+    advance(mut p)
+    let query = parse_wrapped_subquery(mut p)? ?? fail SyntaxError { message: "ANY, ALL and SOME are only supported with a subquery; use IN with a list, or AND and OR", span: since(p, start) }
+    push_expr(mut p, start, .Quantified { operand, op, all, query })
+}
+
+// A subquery may have more parentheses around it than it needs.
+priv fn parse_wrapped_subquery(mut p: Parser) -> Option<QueryId> fails { SyntaxError } {
+    if starts_subquery(p) { return .Some(parse_subquery(mut p)?) }
+    let inner = parse_operand(mut p, .Anywhere)?
+    only_subquery(mut p, inner)
+}
+
+priv fn only_subquery(mut p: Parser, id: ExprId) -> Option<QueryId> {
+    let .Subquery(query) = p.exprs[id.index].kind else { return .None }
+    let _ = p.exprs.pop() catch { NotFound => return .None }
+    .Some(query)
 }
 
 priv fn parse_is(mut p: Parser, start: u64, left: ExprId, place: ExprPlace) -> ExprId fails { SyntaxError } {
@@ -238,16 +264,22 @@ priv fn parse_between(mut p: Parser, start: u64, operand: ExprId, negated: bool)
 
 priv fn parse_in(mut p: Parser, start: u64, operand: ExprId, negated: bool) -> ExprId fails { SyntaxError } {
     advance(mut p)
-    refuse_subquery(p)?
-    expect(mut p, .LeftParen, "`(` and a list of values after IN")?
+    if starts_subquery(p) {
+        let query = parse_subquery(mut p)?
+        return push_expr(mut p, start, .InSubquery { operand, query, negated })
+    }
+    expect(mut p, .LeftParen, "`(` and a list of values or a subquery after IN")?
     let items = parse_expr_list(mut p, "`,` or `)` in the IN list")?
+    if items.len() == 1 && only_subquery(mut p, items[0]) is .Some(query) {
+        return push_expr(mut p, start, .InSubquery { operand, query, negated })
+    }
     push_expr(mut p, start, .InList { operand, items, negated })
 }
 
 priv fn parse_like(mut p: Parser, start: u64, operand: ExprId, ignore_case: bool, negated: bool) -> ExprId fails { SyntaxError } {
     advance(mut p)
     if kind(p) is .Keyword(.Any | .All | .Some) && kind_after(p, 1) == .LeftParen {
-        fail unsupported(p, "ANY, ALL and SOME are not supported yet; join LIKE conditions with AND or OR")
+        fail unsupported(p, "ANY, ALL and SOME are not supported after LIKE; join LIKE conditions with AND or OR")
     }
     let pattern = parse_expr(mut p, RANGE, .Anywhere)?
     let escape: Option<ExprId> = .None
@@ -264,12 +296,6 @@ priv fn parse_expr_list(mut p: Parser, what: str) -> Vec<ExprId> fails { SyntaxE
     }
     expect(mut p, .RightParen, what)?
     exprs
-}
-
-priv fn refuse_subquery(p: Parser) fails { SyntaxError } {
-    if starts_subquery(p) {
-        fail unsupported(p, "subqueries are only supported in FROM so far; move it there and join with it")
-    }
 }
 
 priv fn parse_operand(mut p: Parser, place: ExprPlace) -> ExprId fails { SyntaxError } {
@@ -293,8 +319,11 @@ priv fn parse_operand(mut p: Parser, place: ExprPlace) -> ExprId fails { SyntaxE
             take_literal(mut p, .BitString { digits, radix })
         }
         .Parameter { number } => take_literal(mut p, .Parameter(number)),
+        .LeftParen if starts_subquery(p) => {
+            let query = parse_subquery(mut p)?
+            push_expr(mut p, start, .Subquery(query))
+        }
         .LeftParen => {
-            refuse_subquery(p)?
             advance(mut p)
             let inner = parse_expr(mut p, 0, .Anywhere)?
             if kind(p) == .Comma {
@@ -341,7 +370,11 @@ priv fn parse_keyword_operand(mut p: Parser, k: Keyword, start: u64, place: Expr
         .Not => parse_unary(mut p, .Not, place)?,
         .Case => parse_case(mut p)?,
         .Cast => parse_cast(mut p)?,
-        .Exists if called => fail unsupported(p, "EXISTS is not supported yet; run the inner query separately"),
+        .Exists if called => {
+            advance(mut p)
+            let query = parse_wrapped_subquery(mut p)? ?? fail SyntaxError { message: "EXISTS needs a subquery; write one, for example EXISTS (SELECT 1 FROM t)", span: since(p, start) }
+            push_expr(mut p, start, .Exists(query))
+        }
         .Array => fail unsupported(p, "ARRAY is not supported yet"),
         .Row if called => fail unsupported(p, "row values are not supported yet; compare the columns one by one"),
         .Operator if called => fail unsupported(p, "the OPERATOR(schema.name) syntax is not supported; write the operator by itself"),
