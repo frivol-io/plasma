@@ -183,7 +183,7 @@ because it reads no column.
 | `MIN`, `MAX` | numbers, dates, times, strings, binary | the input type |
 
 These follow PostgreSQL: nulls are skipped, and `SUM`, `AVG`, `MIN` and `MAX` of a group with no
-non-null values are null. Integer `SUM` overflow raises an error. `NaN` is the largest float.
+non-null values are null. A `SUM` of only `-0.0` is `-0.0`, but the `AVG` is `0.0`. Integer `SUM` overflow raises an error. `NaN` is the largest float.
 Strings compare byte by byte. Two choices differ from PostgreSQL, which uses exact `numeric`
 results: integer `AVG` is a `Float64`, and `SUM` of `Int64` raises on overflow.
 `COUNT(DISTINCT)` keeps a `GroupTable` of (group, value) pairs.
