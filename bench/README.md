@@ -36,6 +36,22 @@ have not been run yet.
 - A query that Plasma refuses is `failed` and a wrong result is `WRONG`. Both get a line with the reason, and
   `run.py` then exits with 1.
 
+**Join order.** With Parquet, Plasma orders joins by the statistics in the files. CSV has none, so there tables are
+joined as written. Median in ms at SF1 before and after join ordering (#63). Two medians are from two rounds that
+alternated between both. The machine is a 4-core 2.3 GHz Xeon that other work shared, so only large differences
+mean something:
+
+| Query | As written | Ordered | Order, from the first join |
+|---|---|---|---|
+| 3 | 559, 1059 | 392, 372 | `orders`, `customer`, then `lineitem` |
+| 5 | 1297, 2376 | 843, 723 | `lineitem` with `orders`, `supplier` with `nation` and `region`, then both, then `customer` |
+| 10 | 1080, 1606 | 858, 1103 | `customer`, `orders`, `nation`, then `lineitem` |
+| 8, without its subquery | 79046 (one run) | 1162 | starts with `lineitem` |
+| 9, without its subquery | 31356, 38714 | 1945, 2375 | `lineitem`, `part`, `partsupp`, `orders`, then `supplier` with `nation` |
+
+As written, 8 and 9 compare every `part` with every `supplier`. Plasma cannot run their real texts yet, because they
+use `EXTRACT` (#286). There is no TPC-DS suite yet, so its join orders have not been checked.
+
 **Sources.** `prepare.py` downloads two pinned tools into uv's cache. Neither is a dependency of
 Plasma, and git ignores everything they write to `bench/data`:
 
