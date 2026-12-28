@@ -29,6 +29,7 @@ Without a schema, the types are [inferred](#inferring-a-schema).
 | `ReadOptions` | Default | Meaning |
 |---|---|---|
 | `dialect` | see below | How the text is laid out |
+| `detect` | false | Sniff the delimiter, quote and header from the first `sample_rows` rows, ignoring `dialect` |
 | `batch_rows` | 2048 | Most rows in one batch. A batch also ends after 64 MiB of text |
 | `sample_rows` | 1000 | Rows read to infer a schema |
 
@@ -44,6 +45,11 @@ The reader and the writer share `Dialect`:
 
 `Dialect.tpch()` is the layout of the `.tbl` files that TPC-H's `dbgen` writes: `|` as delimiter, one after
 every row, no header and no quotes.
+
+With `detect: true` the reader scores each candidate delimiter (`,`, `;`, tab, `|`) by how consistently it
+splits the sample into the same number of fields — ignoring delimiters inside quoted fields — picks the
+quote character if one occurs, and reads the first row as a header when it is all text and the next row has
+a number. The corpus under `tests/data/csv/` covers semicolons, tabs, quotes and headerless files.
 
 ## Rows and fields
 
