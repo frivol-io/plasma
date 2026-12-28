@@ -120,7 +120,8 @@ Moving a filter down can hide an error, because an expression above it gets fewe
 ### Scans
 
 A filter that reaches a `Scan` stays directly above it. `hand_filters_to_scans` also copies it into the scan, so
-that a source can skip data in which no row meets it. The source decides what it can use. No source uses it yet.
+that a source can skip data in which no row meets it. The source decides what it can use.
+[Parquet files](execution.md#filters-as-parquet-conditions) do; tables in memory and CSV files ignore it.
 
 - Only the parts before the first one that `may_fail` are copied. In `WHERE 1 / a.n > 0 AND a.day = 5` the
   division has to see every row, so a scan may not skip any. Here an expression can have 10,000 nodes instead of 100.

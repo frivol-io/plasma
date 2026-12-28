@@ -3,22 +3,31 @@ namespace plasma.exec.operators
 pub struct Tables {
     priv names: Vec<str>,
     priv data: Vec<Vec<plasma.columnar.RecordBatch>>,
+    // The file that the rows of a table come from, if they are not in `data`.
+    priv files: Vec<Option<ParquetTable>>,
 }
 
 pub fn Tables.new() -> Tables {
-    Tables { names: Vec.new<str>(), data: Vec.new<Vec<plasma.columnar.RecordBatch>>() }
+    Tables { names: Vec.new<str>(), data: Vec.new<Vec<plasma.columnar.RecordBatch>>(), files: Vec.new<Option<ParquetTable>>() }
 }
 
 pub fn Tables.add(mut t: Tables, name: str, move batches: Vec<plasma.columnar.RecordBatch>) {
     t.names.push(name.clone())
     t.data.push(move batches)
+    t.files.push(.None)
 }
 
-/// Registers a file as a table: the file is read into batches with its format reader (Parquet for
-/// `.parquet`, CSV otherwise), and scanned like any other table.
+/// Registers a file as a table. The bytes of a `.parquet` file stay in memory, and each scan decodes only
+/// the columns and row groups it needs. Any other file is read as CSV into batches.
 pub fn Tables.add_file(mut t: Tables, name: str, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let batches = read_file(path)?
-    t.add(name, move batches)
+    if is_parquet(path) {
+        let file = open_parquet(path)?
+        t.names.push(name.clone())
+        t.data.push([])
+        t.files.push(.Some(move file))
+    } else {
+        t.add(name, read_file(path)?)
+    }
 }
 
 priv fn find_table(t: Tables, name: str) -> Option<u64> {
@@ -179,13 +188,25 @@ priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.colu
     .Continue
 }
 
+pub struct Executed {
+    pub batches: Vec<plasma.columnar.RecordBatch>,
+    /// One for each scan of a Parquet file, in the order they ran.
+    pub scans: Vec<ScanCounts>,
+}
+
 pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let Executed { batches, .. } = execute_with_counts(plan, tables, settings)?
+    batches
+}
+
+pub fn execute_with_counts(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> Executed needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     if settings.morsel_rows == 0 {
         fail Error { message: "morsel_rows must be above 0" }
     }
     check_expressions(plan)?
     let outputs = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(plan.pipelines.len())
     let result = Vec.new<plasma.columnar.RecordBatch>()
+    let scans = Vec.new<ScanCounts>()
     let joins = Vec.with_capacity<Option<BuiltJoin>>(plan.pipelines.len())
     for i in 0..plan.pipelines.len() {
         let p = plan.pipelines[i]
@@ -195,12 +216,16 @@ pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.schedul
             .Sort { keys, first } => .Sort(sort_plan(keys, first)),
             .HashTable { .. } | .KeepRows => .Collect,
         }
+        let read: Vec<ParquetScan> = []
+        if p.source is .Scan { source, table, columns, filter } && find_table(tables, source) is .Some(t) && tables.files[t] is .Some(file) {
+            let scan = scan_parquet(file, table, columns, filter, settings)?
+            scans.push(ScanCounts { pipeline: i, counts: scan.counts })
+            read.push(move scan)
+        }
         let batches = if p.source is .Scan { source, table, columns, .. } && !has_nested_loop(p.operators) {
-            let t = find_table(tables, source) ?? fail Error { message: "table \"$source\" is not registered; register it before running the query" }
-            let scan = ScanSource { batches: tables.data[t], slices: scan_slices(tables.data[t], table.len(), settings.morsel_rows)?, table: [f.clone() for f in table], columns: columns.clone() }
-            run_pipeline(p.operators, .Scan(move scan), settings, move sink, mut joins)?
+            run_pipeline(p.operators, .Scan(scan_source(tables, read, source, table, columns, settings.morsel_rows)?), settings, move sink, mut joins)?
         } else {
-            run_pipeline(p.operators, .Batches(source_units(p, tables, mut outputs, joins, settings)?), settings, move sink, mut joins)?
+            run_pipeline(p.operators, .Batches(source_units(p, tables, read, mut outputs, joins, settings)?), settings, move sink, mut joins)?
         }
         if p.sink is .HashTable { keys } {
             joins.push(.Some(build_join(move batches, keys, p.output(), settings)?))
@@ -220,7 +245,7 @@ pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.schedul
         }
         joins.push(.None)
     }
-    result
+    Executed { batches: move result, scans }
 }
 
 // Refuses the plan if any expression in it cannot run, even one that no row would reach.
@@ -451,13 +476,11 @@ priv fn limit_rows(move batches: Vec<plasma.columnar.RecordBatch>, count: Option
 }
 
 // Each output has one reader, so its batches move into the units instead of being copied.
-priv fn source_units(p: Pipeline, tables: Tables, mut outputs: Vec<Vec<plasma.columnar.RecordBatch>>, joins: [Option<BuiltJoin>], settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+priv fn source_units(p: Pipeline, tables: Tables, read: Vec<ParquetScan>, mut outputs: Vec<Vec<plasma.columnar.RecordBatch>>, joins: [Option<BuiltJoin>], settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     let morsel_rows = settings.morsel_rows
     match p.source {
         .Scan { source, table, columns, .. } => {
-            let t = find_table(tables, source) ?? fail Error { message: "table \"$source\" is not registered; register it before running the query" }
-            let scan = ScanSource { batches: tables.data[t], slices: scan_slices(tables.data[t], table.len(), morsel_rows)?, table: [f.clone() for f in table], columns: columns.clone() }
-            scan_units(move scan, settings)?
+            scan_units(scan_source(tables, read, source, table, columns, morsel_rows)?, settings)?
         },
         .Values { rows } => {
             let units = Vec.with_capacity<plasma.columnar.RecordBatch>(rows.len())

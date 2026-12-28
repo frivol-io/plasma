@@ -1,0 +1,95 @@
+namespace plasma.exec.operators
+
+// The most rows a scan without columns takes from a footer. Nothing else in the file is read to confirm them.
+priv const MAX_BARE_ROWS: u64 = 1 << 36
+
+// A Parquet file whose columns are read when a query needs them.
+priv struct ParquetTable {
+    path: str,
+    file: Vec<u8>,
+    metadata: plasma.formats.parquet.FileMetadata,
+    columns: Vec<StoredColumn>,
+    // Whether several columns share a name.
+    repeats: bool,
+}
+
+/// What the scan of a Parquet file read and skipped. `pipeline` is its position in the plan.
+@derive(Copy, Eq, Show)
+pub struct ScanCounts {
+    pub pipeline: u64,
+    pub counts: plasma.formats.parquet.ReadCounts,
+}
+
+// What a scan returns, with fields and positions for the columns of `batches`.
+priv struct ParquetScan {
+    batches: Vec<plasma.columnar.RecordBatch>,
+    table: Vec<plasma.plan.Field>,
+    columns: Vec<u64>,
+    counts: plasma.formats.parquet.ReadCounts,
+}
+
+priv fn open_parquet(path: str) -> ParquetTable needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = std.sys.Fs.read(path)?
+    try {
+        let metadata = plasma.formats.parquet.read_metadata(file, plasma.formats.parquet.DEFAULT_MAX_MEMORY)?
+        let r = plasma.formats.parquet.Reader.new(file, metadata, plasma.formats.parquet.ReadOptions {})?
+        let columns: Vec<StoredColumn> = []
+        for f in r.schema().fields { columns.push(StoredColumn { name: f.name.clone(), data_type: sql_type(f.data_type) }) }
+        let repeats = forget_repeated(mut columns)
+        ParquetTable { path: path.clone(), file, metadata, columns, repeats }
+    } catch {
+        plasma.formats.parquet.Error { message, .. } => fail Error { message: "$path: $message" },
+    }
+}
+
+priv fn sql_type(t: plasma.columnar.DataType) -> Option<plasma.types.SqlType> {
+    let known = plasma.types.SqlType.from_arrow(t) catch { plasma.types.TypeError { .. } => return .None }
+    .Some(known)
+}
+
+// Conditions and selections name a column, so they cannot use one that shares its name.
+priv fn forget_repeated(mut columns: Vec<StoredColumn>) -> bool {
+    let counts = Map.new<str, u64>()
+    for c in columns { counts.insert(c.name.clone(), (counts.get_cloned(c.name) ?? 0) + 1) }
+    let found = false
+    for i in 0..columns.len() {
+        if (counts.get_cloned(columns[i].name) ?? 0) > 1 {
+            columns[i].data_type = .None
+            found = true
+        }
+    }
+    found
+}
+
+// Reads `columns` of the file on all workers. Leaves out some of the rows that do not meet `filter`.
+priv fn scan_parquet(t: ParquetTable, table: [plasma.plan.Field], columns: [u64], filter: Option<plasma.plan.BoundExpr>, settings: plasma.exec.scheduler.Settings) -> ParquetScan needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if table.len() != t.columns.len() {
+        fail Error { message: "${t.path} has ${t.columns.len()} columns but the table has ${table.len()}" }
+    }
+    if columns.is_empty() { return ParquetScan { batches: [bare_rows(t)?], table: [], columns: [], counts: plasma.formats.parquet.ReadCounts {} } }
+    let chosen: Vec<u64> = []
+    if t.repeats { for i in 0..table.len() { chosen.push(i) } }
+    let places: Vec<u64> = []
+    for c in columns {
+        let at = chosen.find_index { i => i == c } ?? chosen.len()
+        if at == chosen.len() { chosen.push(c) }
+        places.push(at)
+    }
+    let options = plasma.formats.parquet.ReadOptions { batch_rows: settings.morsel_rows }
+    if !t.repeats { options.columns = .Some([t.columns[i].name.clone() for i in chosen]) }
+    if filter is .Some(e) { options.condition = condition_for(e, t.columns) }
+    let read = read_row_groups(t.file, t.metadata, options, settings) catch {
+        plasma.formats.parquet.Error { message, .. } => fail Error { message: "${t.path}: $message" },
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let ParquetRead { batches, counts } = move read
+    ParquetScan { batches, table: [table[i].clone() for i in chosen], columns: places, counts }
+}
+
+priv fn bare_rows(t: ParquetTable) -> plasma.columnar.RecordBatch fails { Error } {
+    let rows = t.metadata.rows
+    if rows > MAX_BARE_ROWS {
+        fail Error { message: "${t.path}: the footer claims $rows rows, but Plasma counts at most $MAX_BARE_ROWS in a file; check that the file is not damaged" }
+    }
+    new_batch([], [], rows)?
+}

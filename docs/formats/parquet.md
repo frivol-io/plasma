@@ -2,9 +2,7 @@
 
 :::{note}
 Status: `pkg/formats/parquet` reads columns into record batches and writes them. It has no
-Python or SQL API yet, reads a file that is already in memory, and runs on one thread. It can skip data
-that a condition rules out, but queries do not pass their filters to it yet
-([#60](https://github.com/frivol-io/plasma/issues/60)).
+Python or SQL API yet and reads a file that is already in memory.
 :::
 
 ## Reading a file
@@ -49,6 +47,9 @@ come back in row group order, the same batches one `Reader` returns. It also sum
 hold up to that many times `max_memory`. A file with one row group still reads on one worker.
 
 ## Skipping data
+
+Queries do this [on their own](../user-guide/optimizing.md#data-in-parquet-files-is-skipped). With the reader you
+pass the condition yourself:
 
 ```text
 let r = plasma.formats.parquet.Reader.new(file, metadata, plasma.formats.parquet.ReadOptions {
