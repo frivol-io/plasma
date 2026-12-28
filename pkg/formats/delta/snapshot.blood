@@ -1,0 +1,165 @@
+namespace plasma.formats.delta
+
+priv const READER_VERSION: i64 = 3
+priv const READER_FEATURES: [str; 5] = ["columnMapping", "deletionVectors", "timestampNtz", "v2Checkpoint", "vacuumProtocolCheck"]
+
+/// One version of a table.
+pub struct Snapshot {
+    pub version: u64,
+    pub protocol: Protocol,
+    pub id: str,
+    pub name: Option<str>,
+    pub description: Option<str>,
+    pub schema: plasma.columnar.Schema,
+    pub partition_columns: Vec<str>,
+    /// Table properties such as `delta.appendOnly`.
+    pub configuration: Vec<(str, Option<str>)>,
+    /// Milliseconds since 1970-01-01.
+    pub created: Option<i64>,
+    pub files: Vec<DataFile>,
+    priv table: str,
+}
+
+pub struct DataFile {
+    /// Where the file is in the table folder.
+    pub path: str,
+    /// One value for each partition column of the snapshot, in the same order.
+    pub partition_values: Vec<Value>,
+    pub size: u64,
+    /// Milliseconds since 1970-01-01.
+    pub modified: i64,
+    priv statistics: StoredStatistics,
+}
+
+/// The newest version of the table in the folder `table` of the store. "" is the root of the store.
+pub fn Snapshot.open(table: str) -> Snapshot needs { objstore.ObjectStore } fails { Error } {
+    let folder = if table.ends_with("/") { table[..table.len() - 1].clone() } else { table.clone() }
+    let log = find_log(folder)?
+    let replay = Replay {}
+    let i = log.commits.len()
+    while i > 0 {
+        i -= 1
+        let key = in_folder(folder, "$LOG_FOLDER/${commit_name(log.commits[i])}")
+        let data = read_log_file(key)?
+        replay_actions(mut replay, read_json_actions(data, key)?)?
+    }
+    if log.checkpoint is .Some(c) { replay_actions(mut replay, read_checkpoint(folder, c)?)? }
+    snapshot_of(move replay, log.version, folder)?
+}
+
+/// What the log says about the rows of `files[i]`, or nothing if the writer did not say anything.
+pub fn Snapshot.statistics(s: Snapshot, i: u64) -> Option<FileStatistics> fails { Error } requires i < s.files.len() {
+    match s.files[i].statistics {
+        .Missing => .None,
+        .Json(text) => .Some(statistics_of_json(text, s.schema, "the statistics of `${s.files[i].path}`")?),
+        .Parsed(p) => .Some(p.clone()),
+    }
+}
+
+// Goes through the log from the newest file to the oldest. The first mention of a file is the one that counts.
+priv struct Replay {
+    protocol: Option<Protocol> = .None,
+    table: Option<TableDescription> = .None,
+    seen: Set<(str, str)> = Set.new<(str, str)>(),
+    active: Vec<AddedFile> = [],
+    // Absolute paths of removed files. The same file can have been added under a relative path.
+    removed_absolute: Set<(str, str)> = Set.new<(str, str)>(),
+}
+
+priv fn replay_actions(mut r: Replay, move actions: Actions) fails { Error } {
+    let Actions { key, protocol, table, added, removed, .. } = move actions
+    if r.protocol.is_none() { r.protocol = move protocol }
+    if r.table.is_none() { r.table = move table }
+    let here = Set.new<(str, str)>()
+    for a in removed {
+        let id = file_id(a.path, a.deletion_vector)?
+        here.insert(id.clone())
+        if r.seen.insert(id.clone()) && is_absolute(a.path) { r.removed_absolute.insert(id) }
+    }
+    while (try added.pop()) is .Ok(a) {
+        let id = file_id(a.path, a.deletion_vector)?
+        if here.contains(id) { fail damaged("$key adds and removes the file `${id.0}`") }
+        let _ = r.removed_absolute.remove(id)
+        if r.seen.insert(id) { r.active.push(move a) }
+    }
+}
+
+// A file can come back with another deletion vector, so its path alone does not identify it.
+priv fn file_id(path: str, vector: Option<str>) -> (str, str) fails { Error } {
+    let decoded = percent_decoded(path)?
+    if vector is .Some(id) { (decoded, id.clone()) } else { (decoded, "") }
+}
+
+priv fn snapshot_of(move r: Replay, version: u64, folder: str) -> Snapshot fails { Error } {
+    let Replay { protocol, table, active, removed_absolute, .. } = move r
+    let protocol = protocol ?? fail damaged("the log of ${table_name(folder)} has no protocol action")
+    let t = table ?? fail damaged("the log of ${table_name(folder)} has no metaData action")
+    check_protocol(protocol, folder)?
+    for (name, value) in t.configuration {
+        if name == "delta.columnMapping.mode" && value is .Some(mode) && mode != "none" {
+            fail unsupported("${table_name(folder)} uses column mapping by $mode, which Plasma cannot read yet")
+        }
+    }
+    if t.provider != "parquet" { fail unsupported("the files of ${table_name(folder)} have the format `${t.provider}`; Plasma can only read Parquet files") }
+    for (path, _) in removed_absolute.items_view() {
+        fail unsupported("the log of ${table_name(folder)} removes `$path`, a file outside the table folder; Plasma cannot read such tables")
+    }
+    let schema = parse_schema(t.schema)?
+    let types: Vec<plasma.columnar.DataType> = []
+    for name in t.partition_columns {
+        let i = schema.index_of(name) ?? fail damaged("the partition column `$name` is not in the table schema")
+        let data_type = schema.fields[i].data_type.clone()
+        if data_type is .Struct { .. } | .List { .. } | .Map { .. } { fail damaged("the partition column `$name` is nested") }
+        types.push(data_type)
+    }
+    let files = Vec.with_capacity<DataFile>(active.len())
+    while (try active.pop()) is .Ok(a) { files.push(data_file(move a, t.partition_columns, types)?) }
+    Snapshot {
+        version,
+        protocol,
+        id: t.id,
+        name: t.name,
+        description: t.description,
+        schema,
+        partition_columns: t.partition_columns,
+        configuration: t.configuration,
+        created: t.created,
+        files,
+        table: folder.clone(),
+    }
+}
+
+priv fn check_protocol(p: Protocol, folder: str) fails { Error } {
+    if p.reader_version < 1 { fail damaged("${table_name(folder)} has the reader version ${p.reader_version}") }
+    if p.reader_version > READER_VERSION {
+        fail unsupported("${table_name(folder)} needs a reader of version ${p.reader_version}; Plasma supports version $READER_VERSION and older")
+    }
+    if p.reader_version < READER_VERSION { return }
+    let missing: Vec<str> = []
+    for name in p.reader_features {
+        let known = false
+        for f in READER_FEATURES { if f == name { known = true } }
+        if !known { missing.push(name.clone()) }
+    }
+    if !missing.is_empty() { fail unsupported("${table_name(folder)} uses table features that Plasma cannot read: ${std.text.join(missing, ", ")}") }
+}
+
+priv fn data_file(move a: AddedFile, columns: [str], types: [plasma.columnar.DataType]) -> DataFile fails { Error } {
+    if is_absolute(a.path) { fail unsupported("the data file `${a.path}` has an absolute path; Plasma only reads files in the table folder") }
+    let path = percent_decoded(a.path)?
+    check_inside(path)?
+    if a.deletion_vector.is_some() { fail unsupported("the data file `$path` has a deletion vector, which Plasma cannot read yet") }
+    let size = count_of(.Some(a.size)) ?? fail damaged("the data file `$path` has the size ${a.size}")
+    let values = Vec.with_capacity<Value>(columns.len())
+    for i in 0..columns.len() {
+        let at = a.partition_values.find_index { p => p.0 == columns[i] }
+        let k = at ?? fail damaged("the data file `$path` has no value for the partition column `${columns[i]}`")
+        let text = if a.partition_values[k].1 is .Some(v) { v.clone() } else { "" }
+        if text.is_empty() {
+            values.push(.Null)
+            continue
+        }
+        values.push(value_of_text(text, types[i]) ?? fail damaged("the data file `$path` has the value `$text` for the partition column `${columns[i]}`, which is not a valid ${types[i]}"))
+    }
+    DataFile { path, partition_values: values, size, modified: a.modified, statistics: a.statistics }
+}

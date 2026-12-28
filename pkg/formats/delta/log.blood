@@ -1,0 +1,194 @@
+namespace plasma.formats.delta
+
+priv const LOG_FOLDER: str = "_delta_log"
+priv const SIDECAR_FOLDER: str = "_delta_log/_sidecars"
+priv const VERSION_DIGITS: u64 = 20
+priv const MAX_LOG_FILE: u64 = 1 << 32
+priv const MAX_HINT: u64 = 1 << 20
+
+// The files of the log that build the newest version.
+priv struct LogFiles {
+    version: u64,
+    checkpoint: Option<Checkpoint>,
+    // Versions after the checkpoint, oldest first.
+    commits: Vec<u64>,
+}
+
+priv struct Checkpoint {
+    version: u64,
+    names: Vec<str>,
+    has_uuid: bool,
+}
+
+@derive(Copy)
+priv enum LogName {
+    Commit(u64),
+    Whole(u64),
+    Part { version: u64, part: u64, parts: u64 },
+    Named(u64),
+    Other,
+}
+
+priv fn log_name(name: str) -> LogName {
+    let dots = name.split(".")
+    let version = fixed_number(dots[0], VERSION_DIGITS) ?? return .Other
+    match dots.len() {
+        2 => if dots[1] == "json" { .Commit(version) } else { .Other },
+        3 => if dots[1] == "checkpoint" && dots[2] == "parquet" { .Whole(version) } else { .Other },
+        4 => if dots[1] == "checkpoint" && (dots[3] == "parquet" || dots[3] == "json") && !dots[2].is_empty() { .Named(version) } else { .Other },
+        5 => {
+            if dots[1] != "checkpoint" || dots[4] != "parquet" { return .Other }
+            let part = fixed_number(dots[2], 10) ?? return .Other
+            let parts = fixed_number(dots[3], 10) ?? return .Other
+            if part == 0 || part > parts { .Other } else { .Part { version, part, parts } }
+        },
+        _ => .Other,
+    }
+}
+
+priv fn fixed_number(text: str, digits: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    if bytes.len() != digits { return .None }
+    for b in bytes { if b < '0' || b > '9' { return .None } }
+    .Some(std.num.parse_u64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+
+priv fn commit_name(version: u64) -> str {
+    let digits = "$version"
+    "${"0".repeat(VERSION_DIGITS - digits.len())}$digits.json"
+}
+
+priv fn table_name(table: str) -> str {
+    if table.is_empty() { "the root folder of the store" } else { "`$table`" }
+}
+
+priv fn storage_error(e: objstore.Error) -> Error {
+    Error { kind: .Storage, message: "$e" }
+}
+
+priv fn list_log(table: str) -> Vec<str> needs { objstore.ObjectStore } fails { Error } {
+    let prefix = in_folder(table, "$LOG_FOLDER/")
+    let names: Vec<str> = []
+    let cursor: Option<str> = .None
+    while true {
+        let page = objstore.ObjectStore.list(prefix, .Shallow, cursor, std.u64.MAX) catch { e => fail storage_error(e) }
+        for o in page.objects { names.push(last_segment(o.key)) }
+        if page.next is .None { break }
+        if page.next == cursor { fail Error { kind: .Storage, message: "the store returned the same page of `$prefix` twice" } }
+        cursor = page.next.clone()
+    }
+    names
+}
+
+priv fn find_log(table: str) -> LogFiles needs { objstore.ObjectStore } fails { Error } {
+    let names = list_log(table)?
+    let hint: Option<u64> = if names.contains("_last_checkpoint") { read_hint(table)? } else { .None }
+    choose_files(names, hint, table_name(table))?
+}
+
+// `_last_checkpoint` only helps to find the newest checkpoint, and it can be half written. So it is
+// ignored if it is broken.
+priv fn read_hint(table: str) -> Option<u64> needs { objstore.ObjectStore } fails { Error } {
+    let key = in_folder(table, "$LOG_FOLDER/_last_checkpoint")
+    let data = objstore.ObjectStore.get(key, MAX_HINT) catch {
+        objstore.Error.NotFound { .. } => return .None,
+        objstore.Error.TooLarge { .. } => return .None,
+        e => fail storage_error(e),
+    }
+    let root = whole_object(data, key) catch { Error { .. } => return .None }
+    count_of(integer_member(root, "version") catch { Error { .. } => return .None })
+}
+
+priv fn choose_files(names: [str], hint: Option<u64>, table: str) -> LogFiles fails { Error } {
+    let commits: Vec<u64> = []
+    let best: Option<Checkpoint> = .None
+    let sets = Map.new<(u64, u64), Vec<(u64, str)>>()
+    for name in names {
+        let found: Option<Checkpoint> = .None
+        match log_name(name) {
+            .Commit(v) => commits.push(v),
+            .Whole(version) => found = .Some(Checkpoint { version, names: [name.clone()], has_uuid: false }),
+            .Named(version) => found = .Some(Checkpoint { version, names: [name.clone()], has_uuid: true }),
+            .Part { version, part, parts } => {
+                let set = sets.get_cloned((version, parts)) ?? []
+                set.push((part, name.clone()))
+                sets.insert((version, parts), set)
+            },
+            .Other => {},
+        }
+        keep_newest(mut best, move found)
+    }
+    for ((version, parts), set) in sets.entries() {
+        if set.len() != parts { continue }
+        let sorted = set.clone()
+        sorted.sort_by_key { p => p.0 }
+        keep_newest(mut best, .Some(Checkpoint { version, names: [p.1.clone() for p in sorted], has_uuid: false }))
+    }
+    commits.sort()
+    if commits.is_empty() && best.is_none() { fail damaged("$table is not a Delta table: its folder `$LOG_FOLDER` has no commits and no complete checkpoint") }
+    let next: u64 = if best is .Some(c) { c.version + 1 } else { 0 }
+    let after: Vec<u64> = []
+    for v in commits {
+        if v < next { continue }
+        if v != next {
+            let start = if best is .Some(c) { "after the checkpoint of version ${c.version}" } else { "and there is no complete checkpoint" }
+            fail damaged("the log of $table is incomplete: `${commit_name(next)}` is missing, $start")
+        }
+        after.push(v)
+        next += 1
+    }
+    let version = next - 1
+    if hint is .Some(h) && h > version {
+        fail damaged("the log of $table is incomplete: `_last_checkpoint` names version $h, but the newest version found is $version")
+    }
+    LogFiles { version, checkpoint: best, commits: after }
+}
+
+priv fn keep_newest(mut best: Option<Checkpoint>, move found: Option<Checkpoint>) {
+    let .Some(c) = found else { return }
+    if best is .Some(b) && b.version >= c.version { return }
+    best = .Some(c)
+}
+
+priv fn read_log_file(key: str) -> Vec<u8> needs { objstore.ObjectStore } fails { Error } {
+    objstore.ObjectStore.get(key, MAX_LOG_FILE) catch { e => fail storage_error(e) }
+}
+
+priv fn read_checkpoint(table: str, c: Checkpoint) -> Actions needs { objstore.ObjectStore } fails { Error } {
+    let out = Actions { key: "" }
+    for name in c.names {
+        let key = in_folder(table, "$LOG_FOLDER/$name")
+        let data = read_log_file(key)?
+        if name.ends_with(".json") {
+            out = read_json_actions(data, key)?
+        } else {
+            out.key = key
+            read_parquet_actions(data, mut out)?
+        }
+    }
+    if out.checkpoint_version is .Some(v) {
+        if v != c.version.to_i64() { fail damaged("${out.key} says that it is the checkpoint of version $v") }
+    } else if c.has_uuid || !out.sidecars.is_empty() {
+        fail damaged("${out.key} has no checkpointMetadata action")
+    }
+    if out.protocol.is_none() || out.table.is_none() { fail damaged("${out.key}: the checkpoint has no protocol or no metaData action") }
+    let sidecars = std.mem.replace(mut out.sidecars, [])
+    for path in sidecars {
+        let key = in_folder(table, "$SIDECAR_FOLDER/${sidecar_name(path)?}")
+        let data = read_log_file(key)?
+        out.key = key
+        read_parquet_actions(data, mut out)?
+    }
+    if !out.sidecars.is_empty() { fail damaged("${out.key} is a sidecar file and names other sidecar files") }
+    out
+}
+
+// Writers give the name of a sidecar file or its whole path. It is always in the same folder.
+priv fn sidecar_name(path: str) -> str fails { Error } {
+    let decoded = percent_decoded(path)?
+    let name = last_segment(decoded)
+    let folder = decoded[..decoded.len() - name.len()]
+    let expected = folder.is_empty() || folder.ends_with("$SIDECAR_FOLDER/")
+    if !expected || name.is_empty() || name == "." || name == ".." { fail damaged("the sidecar path `$path` does not name a file in `$SIDECAR_FOLDER`") }
+    name
+}
