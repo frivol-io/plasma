@@ -12,7 +12,7 @@ eight chunks, the chunks are cut smaller so that they fit. Rows that break the C
 reads them.
 
 What a query must keep, it counts against a memory limit: the groups and rows of a `GROUP BY`, the rows it
-sorts, the rows a join builds its table from, the rows it returns, the row groups and CSV chunks it has read from disk, and the
+sorts, the rows a join builds its table from, the rows it returns and the rows a `LIMIT` keeps, the row groups and CSV chunks it has read from disk, and the
 columns of a small Parquet file that it decodes whole. By default there is no limit, except 1 GiB for the rounds of
 a [recursive query](../sql/select.md#recursive-queries).
 
@@ -49,8 +49,7 @@ limit of only a few MiB can still be too small.
 
 A join whose hash table needs more than the limit spills too. Both of its inputs are split by the join key
 into 16 temporary files each, and the join runs one pair of files at a time, so only the rows of one part of
-the hash table are in memory at once. A part that is still too large is split again. A query that returns the
-rows of such a join holds its whole result, so it suits joins that are aggregated or filtered best. A hash
+the hash table are in memory at once. A part that is still too large is split again. A hash
 table that would take more than half of the limit is split the same way, so the rest of the query has room. A
 join where very many rows have the same key stops with an error, because splitting by key can't make their
 part smaller.
@@ -62,3 +61,8 @@ every row, stops with an error when its rows do not fit.
 
 The inputs of a `UNION ALL` write their rows to temporary files too once they don't fit, and what reads the
 union reads them back a few batches at a time, also when the union is the result itself.
+
+The rows a query returns go to temporary files too when they don't fit, and are read back a few batches at
+a time as you read the result, so a query that returns the rows of a large join works under a small limit.
+Read the result with `to_reader()` to keep it out of memory in Python as well. The rows a `LIMIT` keeps
+must fit in the limit.

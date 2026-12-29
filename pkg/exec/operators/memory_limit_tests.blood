@@ -310,3 +310,65 @@ priv fn spill_files() -> u64 needs { std.sys.Env, std.sys.Fs } {
     for e in entries { if e.name.starts_with(mine) { n += 1 } }
     n
 }
+
+// Reads the result of `source` over table `u` as it is made, `take` batches of it at most: the rows, the sums of the
+// first two columns, whether the first column only rose, and whether the query spilled.
+priv fn streamed_query(path: str, source: str, limit: u64, workers: u64, take: u64) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("u", path)?)?
+        let logical = plasma.sql.plan_query(source, catalog)?
+        let optimized = plasma.optimizer.optimize_with(move logical, plasma.optimizer.Statistics.new(), false) catch { plasma.optimizer.Error { message } => fail Error { message } }
+        let plasma.optimizer.Optimized { plan, .. } = move optimized
+        let tables = Tables.new()
+        tables.add_file("u", path)?
+        let running = start_query(plan_pipelines(move plan)?, move tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 256, memory_limit: limit })?
+        let (rows, first, second, batches) = (0u64, 0i64, 0i64, 0u64)
+        let rising = true
+        let last = std.i64.MIN
+        while batches < take {
+            let next = running.next()?
+            let .Some(b) = move next else { break }
+            batches += 1
+            let (.I64(xs), .I64(ys)) = (b.column(0), b.column(1)) else { return "not two Int64 columns" }
+            for i in 0..b.rows() {
+                let x = xs.view().values[i]
+                if x < last { rising = false }
+                last = x
+                first += x
+                second += ys.view().values[i]
+            }
+            rows += b.rows()
+        }
+        let spilled = running.memory.whole.spilled() > 0
+        running.close()
+        "$rows rows, sums $first and $second, rising $rising, spilled $spilled"
+    } catch {
+        Error { message } => "error: $message",
+        plasma.types.TypeError { message } => "type: $message",
+        plasma.sql.BindError { message, .. } => "bind: $message",
+        plasma.plan.NameError { message, .. } => "name: $message",
+        plasma.sql.SyntaxError { message, .. } => "syntax: $message",
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+test "the result of a query that runs whole streams from disk when it does not fit" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-result")?
+        defer tmp.close_quiet()
+        let keys = tmp.join("keys.parquet")?
+        write_keys(keys, 20000)?
+        let before = spill_files()
+        let joined = "SELECT a.k, b.v FROM u a JOIN u b ON a.k = b.k"
+        let ordered = "SELECT a.k, b.v FROM u a JOIN u b ON a.k = b.k ORDER BY a.k LIMIT 1000"
+        std.test.assert_eq("no limit", streamed_query(keys, joined, 0, 3, std.u64.MAX), "20000 rows, sums 199990000 and 119979, rising false, spilled false")
+        for workers in [1u64, 3, 10] {
+            std.test.assert_eq("a spilled join on $workers workers", streamed_query(keys, joined, 64 * 1024, workers, std.u64.MAX), "20000 rows, sums 199990000 and 119979, rising false, spilled true")
+            std.test.assert_eq("in order on $workers workers", streamed_query(keys, ordered, 64 * 1024, workers, std.u64.MAX), "1000 rows, sums 499500 and 5994, rising true, spilled true")
+            let part = streamed_query(keys, joined, 64 * 1024, workers, 2)
+            assert !part.starts_with("error") && !part.starts_with("20000 rows") && !part.starts_with("0 rows")
+        }
+        assert spill_files() == before
+    }
+}

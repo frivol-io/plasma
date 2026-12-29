@@ -167,7 +167,7 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
             },
         }
         if job.sink is .Sort(plan) && state.sorted.len() > state.unit_start {
-            keep_first(plan, mut state.sorted, state.unit_start) catch {
+            keep_first_held(plan, mut state, job.memory) catch {
                 Error { message } => {
                     state.error = .Some(message)
                     return .Stop
@@ -249,16 +249,12 @@ priv fn built_join(joins: [Option<BuiltJoin>], build: u64) -> view BuiltJoin fai
 priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.columnar.RecordBatch, index: u64) -> plasma.exec.scheduler.Flow fails { Error } {
     match job.sink {
         .Sort(plan) => {
-            if plan.first is .None {
-                let bytes = batch.byte_size()
-                let fits = try { let _ = job.memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
-                if fits { state.sink_held += bytes } else { state.sink_paused = true }
-            } else {
-                hold(job.memory, batch.byte_size(), job.advice)?
-            }
+            let bytes = batch.byte_size()
+            let fits = try { let _ = job.memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+            if fits { state.sink_held += bytes } else { state.sink_paused = true }
             let run = sort_unit(plan, batch)?
             state.sorted.push(SortedPiece { index, batch, run })
-            if state.sorted.len() - state.unit_start >= MAX_UNIT_PIECES { keep_first(plan, mut state.sorted, state.unit_start)? }
+            if state.sorted.len() - state.unit_start >= MAX_UNIT_PIECES { keep_first_held(plan, mut state, job.memory)? }
         },
         .Aggregate(plan) => {
             if std.mem.take(mut state.agg) is .Some(w) {
@@ -362,6 +358,9 @@ priv struct Progress {
     spilled: Vec<Option<SpilledBuild>>,
     // The runs that the inputs of each union pipeline spilled.
     spools: Vec<Vec<plasma.memory.SpillRun>>,
+    // Whether the result is read as it is made, so that a last pipeline that runs whole may write it to runs.
+    spool_result: bool,
+    result_runs: Vec<plasma.memory.SpillRun>,
     // Full joins whose probe sent the unmatched rows of each partition on, so their `Unmatched` pipeline has none.
     unmatched_sent: Vec<bool>,
 }
@@ -397,6 +396,8 @@ priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
         run_paths: [],
         spilled,
         spools: [[] for _ in 0..count],
+        spool_result: false,
+        result_runs: [],
         unmatched_sent: Vec.filled(count, false),
     }
 }
@@ -409,6 +410,7 @@ priv fn remove_runs(mut done: Progress) needs { std.sys.Fs } {
     for i in 0..done.merges.len() { done.merges[i] = .None }
     for i in 0..done.spilled.len() { done.spilled[i] = .None }
     for i in 0..done.spools.len() { done.spools[i].clear() }
+    done.result_runs.clear()
 }
 
 priv fn sink_plan(p: Pipeline) -> SinkPlan fails { Error } {
@@ -501,6 +503,9 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
     if p.sink is .Union { into } && manager.budget() != std.u64.MAX {
         sink = .Spool(plan.pipelines[into].input.clone())
     }
+    if p.sink is .Result && done.spool_result && manager.budget() != std.u64.MAX {
+        sink = .Spool(p.output())
+    }
     let batches = run_probes(p.operators, move input, settings, move sink, needed, mut done, i, manager, advice, mut runs)?
     done.held[i] = manager.used() - before
     if !runs.is_empty() {
@@ -512,6 +517,10 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         }
         if p.sink is .Union { into } {
             for r in move runs { done.spools[into].push(r) }
+            return .None
+        }
+        if p.sink is .Result {
+            for r in move runs { done.result_runs.push(r) }
             return .None
         }
         if std.mem.take(mut done.merges[i]) is .Some(old) { remove_merge(old) }
@@ -923,7 +932,7 @@ priv fn spill_all(mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.Spil
             states[s].agg = .Some(w)
         }
     }
-    if job.sink is .Sort(plan) && plan.first is .None {
+    if job.sink is .Sort(plan) {
         spill_sorted(mut states, mut runs, plan, job.morsel_rows, job.memory)?
     }
     if job.sink is .Partition(plan) {
@@ -931,6 +940,20 @@ priv fn spill_all(mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.Spil
     }
     if job.sink is .Spool(schema) {
         spill_spooled(mut states, mut runs, schema, job.memory)?
+    }
+}
+
+// Keeps the first rows of a unit's sorted pieces, and gives back the memory of the rest.
+priv fn keep_first_held(plan: SortPlan, mut state: PhaseState, memory: plasma.memory.Manager) fails { Error } {
+    let before: u64 = 0
+    for p in state.sorted[state.unit_start..state.sorted.len()] { before += p.batch.byte_size() }
+    keep_first(plan, mut state.sorted, state.unit_start)?
+    let after: u64 = 0
+    for p in state.sorted[state.unit_start..state.sorted.len()] { after += p.batch.byte_size() }
+    if after < before {
+        let freed = std.num.min(before - after, state.sink_held)
+        memory.free(freed)
+        state.sink_held -= freed
     }
 }
 
