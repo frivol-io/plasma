@@ -48,9 +48,10 @@ limit of only a few MiB can still be too small.
 A join whose hash table needs more than the limit spills too. Both of its inputs are split by the join key
 into 16 temporary files each, and the join runs one pair of files at a time, so only the rows of one part of
 the hash table are in memory at once. A part that is still too large is split again. A query that returns the
-rows of such a join holds its whole result, so it suits joins that are aggregated or filtered best. A
-`FULL JOIN` whose hash table does not fit stops with an error for now, and so does a join where very many rows
-have the same key, because splitting by key can't make their part smaller.
+rows of such a join holds its whole result, so it suits joins that are aggregated or filtered best. A hash
+table that would take more than half of the limit is split the same way, so the rest of the query has room. A
+join where very many rows have the same key stops with an error, because splitting by key can't make their
+part smaller.
 
 Window functions that need more than the limit spill too: their rows are sorted on disk by the `PARTITION BY`
 and `ORDER BY` keys, and the window is computed a few partitions at a time as the sorted rows are read back.

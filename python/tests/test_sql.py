@@ -167,6 +167,9 @@ def test_joining_tables_larger_than_the_memory_limit_spills_by_partition(tmp_pat
     k = np.arange(rows, dtype=np.int64)
     hit = k % 7 > 0
     assert out.to_pydict() == {"n": [int(hit.sum())], "s": [int(((k % 13) * (k % 7))[hit].sum())]}
+    full = "SELECT count(*) AS n, count(l.k) AS nl, count(r.k) AS nr FROM l FULL JOIN r ON l.k = r.k + 1000000"
+    out = pm.sql(full, l=str(left), r=str(right)).to_arrow()
+    assert out.to_pydict() == {"n": [rows + rows // 2], "nl": [rows], "nr": [rows]}
     assert _spill_files() == before
 
 
