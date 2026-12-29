@@ -91,6 +91,8 @@ priv struct PhaseState {
     sink_held: u64,
     sink_paused: bool,
     prefetched: Option<ReadAhead> = .None,
+    // Read buffers of row groups this worker decoded, to read the next ones into.
+    spare: Vec<Vec<u8>> = [],
     // A row group this worker took but did not run because it paused; it runs first in the next round.
     pending: Option<u64> = .None,
 }
@@ -245,11 +247,14 @@ priv fn run_groups_ahead(job: PhaseJob, src: GroupSource, mut state: PhaseState,
         let j = if stopped.load(.Acquire) { units } else { next.fetch_add(1, .Relaxed) }
         let flow = plasma.exec.scheduler.Flow.Continue
         let read: Result<Option<ReadAhead>, Error> = .Ok(.None)
+        let pool: std.sync.Channel<Vec<Vec<u8>>> = std.sync.Channel.new(1)
+        pool.send(std.mem.take(mut state.spare))
         scope {
-            let ahead = fork { read_ahead(src, job.start_at, j, units)? }
+            let ahead = fork { read_ahead(src, job.start_at, j, units, pool)? }
             flow = step_phase(job, mut state, plasma.exec.scheduler.morsel_at(units, 1, i))
             read = std.tasks.Task.join(move ahead)
         }
+        std.sync.Channel.release(move pool)
         if flow == .Stop {
             stopped.store(true, .Release)
         }
@@ -291,11 +296,13 @@ priv fn pending_read(src: GroupSource, states: [PhaseState]) -> u64 fails { Erro
     largest
 }
 
-priv fn read_ahead(src: GroupSource, start_at: u64, j: u64, units: u64) -> Option<ReadAhead> needs { std.sys.Fs } fails { Error } {
+// Reads into the buffers waiting in `pool`.
+priv fn read_ahead(src: GroupSource, start_at: u64, j: u64, units: u64, pool: std.sync.Channel<Vec<Vec<u8>>>) -> Option<ReadAhead> needs { std.sys.Fs } fails { Error } {
     if j >= units {
         return .None
     }
-    .Some(ReadAhead { group: start_at + j, bytes: read_group(src, start_at + j)? })
+    let spare = pool.recv() catch { std.sync.ChannelClosed => Vec.new<Vec<u8>>() }
+    .Some(ReadAhead { group: start_at + j, bytes: read_group_with(src, start_at + j, src.plan.options, mut spare)? })
 }
 
 // Decodes row group `g` and sends each of its batches through the operators as part of one unit.
@@ -305,7 +312,8 @@ priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64
     if bound != NO_BOUND && job.top is .Some(top) && top.column is .Some(column) { extra = bound_condition(top, column, bound) }
     let options = bounded_options(src.plan.options, move extra)
     let ahead = std.mem.take(mut state.prefetched)
-    let bytes = if move ahead is .Some(r) && r.group == g { r.bytes } else { read_group_with(src, g, options)? }
+    let spare = std.mem.take(mut state.spare)
+    let bytes = if move ahead is .Some(r) && r.group == g { r.bytes } else { read_group_with(src, g, options, mut spare)? }
     let r = plasma.formats.parquet.Reader.over(group_bytes(src.file, bytes), src.file.metadata, one_group(options, src.groups[g])) catch {
         plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
     }
@@ -316,6 +324,8 @@ priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64
         }
     }
     add_counts(mut state.counts, r.counts())
+    Vec.drain_with(bytes.parts) { move part => spare.push(move part) }
+    state.spare = move spare
 }
 
 // Sends a unit through the operators into the sink. A nested loop or `Copies` returns its rows in
