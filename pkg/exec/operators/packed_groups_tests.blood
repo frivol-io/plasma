@@ -1,0 +1,59 @@
+namespace plasma.exec.operators
+
+priv fn grouped_with(path: str, source: str, statistics: plasma.optimizer.Statistics, workers: u64, limit: u64) -> (str, u64, bool) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("t", path)?)?
+        let plan = plasma.sql.plan_query(source, catalog)?
+        let tables = Tables.new()
+        tables.add_file("t", path)?
+        let physical = plan_pipelines_with(plan, statistics)?
+        let ranged = false
+        for p in physical.pipelines {
+            if p.sink is .Aggregate { ranges, .. } && ranges.len() > 0 && ranges[0].is_some() { ranged = true }
+        }
+        let settings = if limit > 0 { plasma.exec.scheduler.Settings { workers, morsel_rows: 4, memory_limit: limit } } else { plasma.exec.scheduler.Settings { workers, morsel_rows: 4 } }
+        let done = execute_with_counts(physical, tables, settings)?
+        (file_text(done.batches.view_of()), done.spilled, ranged)
+    } catch {
+        Error { message } => ("error: $message", 0, false),
+        plasma.types.TypeError { message } => ("type: $message", 0, false),
+        plasma.sql.BindError { message, .. } => ("bind: $message", 0, false),
+        plasma.plan.NameError { message, .. } => ("name: $message", 0, false),
+        plasma.sql.SyntaxError { message, .. } => ("syntax: $message", 0, false),
+        std.sys.IoError { .. } => ("io error", 0, false),
+    }
+}
+
+priv fn stated(id: (f64, f64), grp: (f64, f64)) -> plasma.optimizer.Statistics {
+    let s = plasma.optimizer.Statistics.new()
+    s.add("t", plasma.types.TableStatistics { rows: 200, columns: [
+        plasma.types.ColumnStatistics { name: "id", nulls: .Some(0), low: .Some(id.0), high: .Some(id.1) },
+        plasma.types.ColumnStatistics { name: "grp", nulls: .Some(0), low: .Some(grp.0), high: .Some(grp.1) },
+    ] })
+    s
+}
+
+@timeout(ms: 120000)
+test "group keys packed from statistics give the same groups on any workers, with spilling and with wrong statistics" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-packed")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let source = "SELECT count(*), sum(n), min(lo), max(hi) FROM (SELECT id, grp, count(*) AS n, min(id) AS lo, max(grp) AS hi FROM t GROUP BY id, grp) x"
+        let (plain, _, unranged) = grouped_with(path, source, plasma.optimizer.Statistics.new(), 1, 0)
+        assert !unranged
+        std.test.assert_eq("plain", plain, "200,200,0,2")
+        for statistics in [stated((0.0, 199.0), (0.0, 2.0)), stated((0.0, 10.0), (1.0, 1.0))] {
+            for workers in [1u64, 4] {
+                let (free, _, ranged) = grouped_with(path, source, statistics, workers, 0)
+                assert ranged
+                std.test.assert_eq("$workers workers", free, plain)
+                let (tight, spilled, _) = grouped_with(path, source, statistics, workers, 4096)
+                std.test.assert_eq("$workers workers under a limit", tight, plain)
+                assert spilled > 0
+            }
+        }
+    }
+}
