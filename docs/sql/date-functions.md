@@ -69,6 +69,7 @@ BC. A date that does not exist, such as February 30, is an error.
 | `make_time(hour, minute, second)` | the `time` with these numbers; the second may have a fraction | `make_time(13, 45, 30.5) = make_time(13, 45, 30.5)` | `true` |
 | `make_timestamp(year, month, day, hour, minute, second)` | the `timestamp` with these numbers; the second may have a fraction | `make_timestamp(2024, 2, 29, 23, 59, 59.5)` | `2024-02-29 23:59:59.5` |
 | `make_interval(years, months, weeks, days, hours, minutes, seconds)` | the `interval` with these numbers; missing trailing numbers are 0 and the second may have a fraction | `make_interval(0, 0, 1, 2, 3, 4, 5.5) = INTERVAL '9 days 03:04:05.5'` | `true` |
+| `justify_days(x)`, `justify_hours(x)`, `justify_interval(x)` | `x` with whole days or hours moved into the bigger unit; an interval of microseconds already has that value, so these return `x` | `justify_days(INTERVAL '36' HOUR) = INTERVAL '1 day 12 hours'` | `true` |
 
 Years and months are refused in `make_interval`, because their length in days varies; use weeks, days, hours,
 minutes and seconds.

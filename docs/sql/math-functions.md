@@ -20,7 +20,7 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `mod(a, b)` | the remainder of `a / b`, with the sign of `a`: the same as `a % b`, but null when `b` is 0 |
 | `div(a, b)` | `a / b` rounded towards zero, of the common type; an error when `b` is 0 |
 | `factorial(n)` | `n!` as `bigint`, for `n` from 0 to 20; outside that, an error |
-| `width_bucket(v, lo, hi, count)` | the 1-based bucket `v` falls in between `lo` and `hi`; 0 below `lo`, `count + 1` at or above `hi`, as `integer` |
+| `width_bucket(v, lo, hi, count)` | the 1-based bucket `v` falls in between `lo` and `hi`; 0 outside on the low side, `count + 1` on the high side, as `integer`; with `lo > hi` the buckets run the other way | `width_bucket(4.5, 0, 10, 4)` | `2` |
 | `bit_count(n)` | the number of set bits in `n`, as `bigint`; negative numbers count their two's complement bits |
 | `isfinite(x)`, `isinf(x)`, `isnan(x)` | whether `x` is a finite number, infinite or not a number, as `boolean` |
 
@@ -29,7 +29,7 @@ number: `round(2.5)` is `3`, but `round(CAST(2.5 AS double precision))` is `2`.
 
 `mod` has the type of [`a % b`](data-types.md#decimal). PostgreSQL raises an error for `mod(a, 0)`;
 here it is null. `div(a, 0)` is an error, as in PostgreSQL, and `width_bucket` needs `count > 0` and
-`lo < hi`.
+`lo` different from `hi`.
 
 ## More functions
 
