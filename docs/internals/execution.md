@@ -190,9 +190,10 @@ when there was no input. The `Aggregated` source of the next pipeline reads thos
 (spilling-a-grouped-aggregate)=
 #### Spilling a grouped aggregate
 
-Under a memory limit each worker reserves what its `GroupTable` and accumulators grow by. When the table can't
-grow, the worker stops adding groups and scatters rows instead: it encodes their keys into `KeyRows` and files
-them with their aggregate inputs by hash partition, eight partitions per worker. Those chunks are reserved too.
+Under a memory limit each worker reserves what its `GroupTable` and accumulators grow by, counted by what their
+vectors allocated (`byte_size`), not by their lengths. When the table can't grow, the worker stops adding groups
+and scatters rows instead: it encodes their keys into `KeyRows` and files them with their aggregate inputs by
+hash partition, eight partitions per worker. Those chunks are reserved too.
 When a chunk can't be, the worker finishes its morsel, marks itself paused and returns `Stop`, which ends the
 scheduler round once the other workers finish their morsels. Every morsel below the highest one any worker ran
 is done, so `run_units` spills on the driver thread and starts another round at the next morsel:
