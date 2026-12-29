@@ -70,8 +70,9 @@ priv enum SinkPlan {
     Aggregate(AggPlan),
     Sort(SortPlan),
     Partition(PartitionPlan),
-    // What a union input collects, written to disk once it doesn't fit, as nullable as the union's input.
-    Spool(plasma.plan.Schema),
+    // What a union input or a limit collects, written to disk once it doesn't fit, as nullable as the union's
+    // input, or nullable everywhere without one.
+    Spool(Option<plasma.plan.Schema>),
 }
 
 priv struct PhaseState {
@@ -265,10 +266,14 @@ priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.colu
             }
         },
         .Partition(_) | .Spool(_) => {
-            let bytes = batch.byte_size()
+            let left = job.needed - state.unit_rows
+            let kept = if batch.rows() > left { slice_batch(batch, 0, left)? } else { move batch }
+            let bytes = kept.byte_size()
             let fits = try { let _ = job.memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
             if fits { state.sink_held += bytes } else { state.sink_paused = true }
-            state.pieces.push(Piece { index, batch })
+            state.unit_rows += kept.rows()
+            state.pieces.push(Piece { index, batch: move kept })
+            if state.unit_rows >= job.needed { return .Stop }
         },
         .Collect => {
             let left = job.needed - state.unit_rows
@@ -503,10 +508,10 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         sink = .Partition(partition_plan(keys, key_types(keys).view_of(), false))
     }
     if p.sink is .Union { into } && manager.budget() != std.u64.MAX {
-        sink = .Spool(plan.pipelines[into].input.clone())
+        sink = .Spool(.Some(plan.pipelines[into].input.clone()))
     }
     if p.sink is .Result && done.spool_result && manager.budget() != std.u64.MAX {
-        sink = .Spool(p.output())
+        sink = .Spool(.Some(p.output()))
     }
     let batches = run_probes(p.operators, move input, settings, move sink, needed, mut done, i, manager, advice, mut runs)?
     done.held[i] = if manager.used() > before { manager.used() - before } else { 0 }
@@ -693,8 +698,13 @@ priv fn run_pipeline(operators: [Operator], move input: Input, settings: plasma.
         if operators[i] is .Limit { count, offset } {
             let phase = clone_operators(operators[start..i])
             let needed = if count is .Some(c) { offset + c } else { std.u64.MAX }
-            let limited = limit_rows(run_phase(move phase, move input, needed, settings, .Collect, mut joins, mut counts, memory, advice, mut runs)?, count, offset)?
-            input = .Batches(move limited)
+            if memory.budget() == std.u64.MAX {
+                input = .Batches(limit_rows(run_phase(move phase, move input, needed, settings, .Collect, mut joins, mut counts, memory, advice, mut runs)?, count, offset)?)
+            } else {
+                let spooled = Vec.new<plasma.memory.SpillRun>()
+                let kept = run_phase(move phase, move input, needed, settings, .Spool(.None), mut joins, mut counts, memory, advice, mut spooled)?
+                input = if spooled.is_empty() { .Batches(limit_rows(move kept, count, offset)?) } else { limited_runs(move spooled, count, offset, memory)? }
+            }
             start = i + 1
         }
     }
@@ -740,10 +750,17 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
         .Partitions(pp) => partitioned = .Some(move pp),
         .Runs(src) => job.spilled = .Some(move src),
     }
-    if move partitioned is .Some(pp) {
-        run_partitions(mut job, mut states, settings, mut files, mut runs, move pp)?
-    } else {
-        run_units(mut job, mut states, settings, mut files, mut runs)?
+    let failed = try {
+        if move partitioned is .Some(pp) {
+            run_partitions(mut job, mut states, settings, mut files, mut runs, move pp)?
+        } else {
+            run_units(mut job, mut states, settings, mut files, mut runs)?
+        }
+        ""
+    } catch { Error { message } => message }
+    if !failed.is_empty() {
+        if std.mem.take(mut job.spilled) is .Some(src) { for r in src.runs { let _ = r.remove() } }
+        fail Error { message: failed }
     }
     if std.mem.take(mut job.merge) is .Some(merge) { remove_merge(merge) }
     if std.mem.take(mut job.spilled) is .Some(src) { for r in src.runs { let _ = r.remove() } }

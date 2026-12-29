@@ -3,7 +3,7 @@ namespace plasma.exec.operators
 // Writes what the workers collected to one run in unit order and frees their memory. The workers finish every unit
 // they took before the driver spills, so the runs of one pipeline follow each other in unit order too. The columns
 // are as nullable as in `schema`, so every run has the same schema.
-priv fn spill_spooled(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.SpillRun>, schema: plasma.plan.Schema, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn spill_spooled(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.SpillRun>, schema: Option<plasma.plan.Schema>, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let (low, high) = (std.u64.MAX, 0u64)
     for s in states {
         for piece in s.pieces {
@@ -26,7 +26,7 @@ priv fn spill_spooled(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.S
     }
     let batches = Vec.new<plasma.columnar.RecordBatch>()
     for slot in move slots { batches.append_move(move slot) }
-    if write_spool(move batches, .Some(schema.clone()), memory)? is .Some(run) { runs.push(run) }
+    if write_spool(move batches, schema, memory)? is .Some(run) { runs.push(run) }
 }
 
 priv fn write_spool(move batches: Vec<plasma.columnar.RecordBatch>, schema: Option<plasma.plan.Schema>, memory: plasma.memory.Manager) -> Option<plasma.memory.SpillRun> needs { std.sys.Env, std.sys.Fs } fails { Error } {
@@ -36,7 +36,7 @@ priv fn write_spool(move batches: Vec<plasma.columnar.RecordBatch>, schema: Opti
         return .None
     }
     let fields = batches[0].schema().fields.clone()
-    if schema is .Some(s) { for c in 0..fields.len() { fields[c].nullable = s.fields[c].nullable } }
+    for c in 0..fields.len() { fields[c].nullable = if schema is .Some(s) { s.fields[c].nullable } else { true } }
     let file = plasma.memory.SpillFile.create(plasma.columnar.Schema { fields: fields.clone() }) catch { plasma.memory.SpillError { message } => fail Error { message } }
     let failed = try {
         for b in move batches {
@@ -72,4 +72,45 @@ priv fn spooled_input(p: Pipeline, i: u64, mut done: Progress, memory: plasma.me
         done.held[input] = 0
     }
     run_source(std.mem.take(mut done.spools[i]))
+}
+
+// The input after a limit whose rows spilled: rows `offset` to `offset + count` of the runs, in order. Reading them
+// back holds a quarter of the free memory at most.
+priv fn limited_runs(move runs: Vec<plasma.memory.SpillRun>, count: Option<u64>, offset: u64, memory: plasma.memory.Manager) -> Input needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let out = Vec.new<plasma.memory.SpillRun>()
+    let failed = try {
+        let skip = offset
+        let left = count ?? std.u64.MAX
+        let kept = Vec.new<plasma.columnar.RecordBatch>()
+        let bytes: u64 = 0
+        for r in runs {
+            for b in 0..r.batches() {
+                if left == 0 { break }
+                let batch = read_run(r, b)?
+                let n = batch.rows()
+                if skip >= n {
+                    skip -= n
+                    continue
+                }
+                let take = std.num.min(n - skip, left)
+                let piece = if skip == 0 && take == n { move batch } else { slice_batch(batch, skip, take)? }
+                skip = 0
+                left -= take
+                bytes += piece.byte_size()
+                kept.push(move piece)
+                if bytes > memory.available() / 4 {
+                    if write_spool(std.mem.take(mut kept), .None, memory)? is .Some(run) { out.push(run) }
+                    bytes = 0
+                }
+            }
+        }
+        if write_spool(move kept, .None, memory)? is .Some(run) { out.push(run) }
+        ""
+    } catch { Error { message } => message }
+    for r in runs { let _ = r.remove() }
+    if !failed.is_empty() {
+        for r in out { let _ = r.remove() }
+        fail Error { message: failed }
+    }
+    if out.is_empty() { Input.Batches([]) } else { Input.Runs(run_source(move out)) }
 }

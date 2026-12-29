@@ -304,8 +304,13 @@ runs the same way.
 When the last pipeline doesn't stream its result, `start_query` runs it whole. Under a memory limit its
 `Result` sink becomes a `Spool` sink like that of a [union input](#spilling-a-union), and if it spills,
 `Progress.result_runs` keeps its runs. The result is then a tail with a `Result` input that reads those runs
-a round of batches at a time as the result is read, without running any operators again. The rows that
-a `LIMIT` keeps are still collected in memory.
+a round of batches at a time as the result is read, without running any operators again.
+
+`run_pipeline` runs the operators below a `Limit` as a phase of their own that collects the rows the limit
+needs. Under a memory limit that phase has a `Spool` sink too, with every column nullable, which stops at the
+rows needed like a `Collect` sink. If it spills, `limited_runs` reads the runs back in unit order and writes
+only the rows the limit keeps to new runs, holding at most a quarter of the free memory at once, and the
+operators above the limit read those as a `Runs` input.
 
 A **HashTable** sink collects the build side's batches in unit order. A second scheduler run gives
 each worker some of those batches: it evaluates the join keys and files them by hash partition in
