@@ -7,6 +7,7 @@
 
 from plasma._sql import Result, SqlError, sql
 from plasma.frame import (
+    DataFrame,
     Expr,
     Grouped,
     LazyFrame,
@@ -23,9 +24,12 @@ from plasma.frame import (
     scan_csv,
     scan_parquet,
     sum,
+    write_csv,
+    write_parquet,
 )
 
 __all__ = [
+    "DataFrame",
     "Expr",
     "Grouped",
     "LazyFrame",
@@ -46,6 +50,8 @@ __all__ = [
     "scan_parquet",
     "sql",
     "sum",
+    "write_csv",
+    "write_parquet",
 ]
 
 __version__ = "0.0.0"
