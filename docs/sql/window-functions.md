@@ -34,6 +34,8 @@ of the query. Nulls sort as in [`ORDER BY` of a query](select.md#order-by).
 | `row_number()` | the position of the row in its partition, from 1 |
 | `rank()` | 1 plus the number of rows before the first tie of this row |
 | `dense_rank()` | as `rank`, but without gaps after ties |
+| `percent_rank()` | `(rank - 1) / (rows in the partition - 1)`, or 0 if the partition has one row |
+| `cume_dist()` | the share of the partition's rows up to and including this row's ties |
 | `ntile(n)` | the number of the row's part if the partition is cut into `n` parts of about equal size. The first parts get the extra rows |
 | `lag(x [, offset [, default]])` | `x` of the row `offset` rows before this one, 1 if left out. `default` if there is no such row |
 | `lead(x [, offset [, default]])` | the same for the row after this one |
@@ -41,7 +43,8 @@ of the query. Nulls sort as in [`ORDER BY` of a query](select.md#order-by).
 | `last_value(x)` | `x` of the last row in the frame |
 | `nth_value(x, n)` | `x` of row `n` in the frame, from 1 |
 
-`row_number`, `rank` and `dense_rank` return `bigint`, `ntile` returns `integer`, and the others the type of `x`.
+`row_number`, `rank` and `dense_rank` return `bigint`, `percent_rank` and `cume_dist` return `double precision`,
+`ntile` returns `integer`, and the others the type of `x`.
 `offset` and `n` are `integer`. `x` and `default` are converted to their [common type](data-types.md#common-type).
 
 Every [aggregate function](functions.md#aggregate-functions) also works with `OVER`, with the same types and nulls. It
@@ -107,7 +110,7 @@ WHERE n = 1;
 
 These give an error:
 
-- `percent_rank`, `cume_dist` and aggregates that Plasma does not have, such as `stddev`
+- aggregates that Plasma does not have, such as `stddev`
 - `IGNORE NULLS` and `RESPECT NULLS`
 - `DISTINCT` in a call, such as `count(DISTINCT x) OVER ()`. PostgreSQL does not have it either
 - a subquery as the offset of a frame
