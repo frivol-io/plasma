@@ -8,6 +8,8 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `abs(x)` | the absolute value, of the type of `x` |
 | `sign(x)` | -1, 0 or 1, of the type of `x`, or `double precision` for a `decimal` |
 | `ceil(x)`, `floor(x)`, `trunc(x)` | `x` rounded up, down or towards zero, as `double precision` |
+| `trunc(x, digits)` | `x` cut off at `digits` decimal places, towards zero, as `double precision` |
+| `gcd(a, b)`, `lcm(a, b)` | the greatest common divisor, or the least common multiple, of two integers, as `bigint` |
 | `round(x)` | `x` rounded to the nearest integer, as `double precision` |
 | `round(x, digits)` | `x` rounded to `digits` decimal places, as `double precision` |
 | `sqrt(x)`, `exp(x)`, `ln(x)` | the square root, exponential or natural logarithm of `x`, as `double precision` |
