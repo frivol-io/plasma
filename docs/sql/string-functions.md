@@ -69,6 +69,26 @@ A backslash before a character takes away its special meaning. `ESCAPE` chooses 
 | `'a\b' LIKE 'a\%' ESCAPE ''` | true |
 | `'日本語' LIKE '日_語'` | true |
 
+## Regular expressions
+
+`s ~ pattern` is true when the POSIX-style regular expression `pattern` matches anywhere in `s`;
+`~*` ignores letter case, `!~` and `!~*` are the negations. A null operand gives null, and an invalid
+pattern is an error. Patterns use the syntax of Blood's `regex` package, which follows the common
+`regex` crate: `.` any character, `*` `+` `?` quantifiers, `[...]` classes with `^` and ranges,
+`^` `$` anchors, `|` alternation, `(...)` groups, and `\d` `\w` `\s` and their uppercase negations.
+
+| Function | Result |
+|---|---|
+| `regexp_like(s, pattern [, flags])` | the same as `s ~ pattern`; the flag `i` ignores case |
+| `regexp_count(s, pattern [, start])` | how often `pattern` matches in `s`, from the 1-based character `start`, as `integer` |
+| `regexp_substr(s, pattern [, start])` | the first match in `s` from `start`, or null when there is none |
+| `regexp_replace(s, pattern, replacement [, flags])` | `s` with the first match of `pattern` replaced; the flag `g` replaces every match. In `replacement`, `\1` to `\9` name capture groups and `\\` is a backslash |
+
+```sql
+SELECT 'Apple' ~ '^[A-Z]', 'Apple' ~* '^apple$';
+SELECT regexp_replace('2024-02-29', '(\d+)-(\d+)-(\d+)', '\3.\2.\1');
+```
+
 A pattern that ends in its escape character is an error, but only for a string that matches everything
 before it and has characters left. `'abc' LIKE 'ab\'` fails and `'xyz' LIKE 'ab\'` is false, as in
 PostgreSQL.

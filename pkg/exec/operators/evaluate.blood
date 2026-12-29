@@ -224,6 +224,8 @@ priv fn apply(action: Action, args: [view plasma.columnar.Array], same: [bool]) 
             out
         },
         .Like { negated, escape } => .Boolean(liked(args[0], args[1], same, negated, escape)?),
+        .Regex { negated, ignore_case } => .Boolean(regex_matched(args[0], args[1], same, negated, ignore_case)?),
+        .RegexFn(f) => regex_fn(f, args, same)?,
         .Text(function) => text_result(function, args, same)?,
         .Num(function) => num_result(function, args, same)?,
         .NullIf => null_if(args, same)?,
@@ -622,4 +624,222 @@ priv fn position_values(a: plasma.columnar.Array) -> plasma.columnar.PrimitiveAr
     let wide = plasma.kernels.cast(a, .Int64) catch { plasma.kernels.CastError { message } => fail Error { message } }
     if wide is .I64(x) { return x }
     fail no_kernel(a, a)
+}
+
+// --- Regular expressions, via Blood's first-party `regex` package. Spans are byte offsets. ---
+
+priv fn compile_regex(pattern: [u8], ignore_case: bool) -> regex.Matcher fails { Error } {
+    let text = std.text.from_utf8_slice(pattern) catch { std.Malformed { .. } => fail Error { message: "a regular expression must be valid UTF-8" } }
+    let wrapped = if ignore_case { "(?i)${text}" } else { text }
+    regex.Matcher.compile(wrapped, regex.CompileOptions {}) catch { regex.Refused { why, .. } => fail Error { message: "invalid regular expression: $why" } }
+}
+
+priv fn views_of(a: plasma.columnar.Array) -> plasma.columnar.ViewArray fails { Error } {
+    let wide = plasma.kernels.cast(a, .Utf8View) catch { plasma.kernels.CastError { message } => fail Error { message } }
+    let .Views(v) = wide else { fail no_kernel(a, a) }
+    v
+}
+
+priv fn regex_matched(a: plasma.columnar.Array, pat: plasma.columnar.Array, same: [bool], negated: bool, ignore_case: bool) -> plasma.columnar.BooleanArray fails { Error } {
+    let rows: u64 = if same[0] || same[1] { if same[0] { pat.len() } else { a.len() } } else { a.len() }
+    let texts = views_of(if same[0] { spread(a, rows)? } else { a })?
+    let pats = views_of(if same[1] { spread(pat, rows)? } else { pat })?
+    let shared: Option<regex.Matcher> = if same[1] {
+        if pats.get(0) is .Some(pv) { .Some(compile_regex(pv, ignore_case)?) } else { .None }
+    } else {
+        .None
+    }
+    let out = plasma.columnar.BooleanBuilder.with_capacity(rows)
+    for i in 0..rows {
+        let text = texts.get(i)
+        let pattern = pats.get(i)
+        if text is .Some(sv) && pattern is .Some(pv) {
+            let hit = if same[1] {
+                if shared is .Some(m) { regex.is_match_bytes(m, sv) } else { false }
+            } else {
+                regex.is_match_bytes(compile_regex(pv, ignore_case)?, sv)
+            }
+            out.push(hit)
+        } else {
+            out.push_null()
+        }
+    }
+    let found = out.finish()
+    if negated { plasma.kernels.not(found.view()) } else { found }
+}
+
+priv fn regex_fn(f: RegexFunction, args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+    let rows: u64 = 1
+    for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
+    let texts = views_of(text_arg(args, same, 0)?)?
+    let pats = views_of(text_arg(args, same, 1)?)?
+    match f {
+        .Like => {
+            let (ignore_case, _) = regex_flags(args, same, rows, 2)?
+            .Boolean(regex_matched(args[0], args[1], same, false, ignore_case)?)
+        },
+        .Count => {
+            let starts: Option<plasma.columnar.PrimitiveArray<i64>> = if args.len() >= 3 { .Some(position_values(num_arg(args, same, 2, rows)?)?) } else { .None }
+            let out = Vec.with_capacity<i32>(rows)
+            let validity = plasma.columnar.BitmapBuilder.with_capacity(rows)
+            let nulls = false
+            for i in 0..rows {
+                let text = texts.get(i)
+                let pat = pats.get(i)
+                if text is .Some(sv) && pat is .Some(pv) && starts_valid(starts, i) {
+                    let m = compile_regex(pv, false)?
+                    let start = if starts is .Some(sv2) && sv2.view().is_valid(i) { sv2.view().values[i] } else { 1 }
+                    let from = byte_offset(sv, start)
+                    out.push(all_matches(m, sv, from).len().to_i32())
+                    validity.push(true)
+                } else {
+                    out.push(0)
+                    validity.push(false)
+                    nulls = true
+                }
+            }
+            int32_result(move out, move validity, nulls)?
+        },
+        .Substr => {
+            let starts: Option<plasma.columnar.PrimitiveArray<i64>> = if args.len() >= 3 { .Some(position_values(num_arg(args, same, 2, rows)?)?) } else { .None }
+            let out = plasma.kernels.TextOut.with_capacity(rows)
+            for i in 0..rows {
+                let text = texts.get(i)
+                let pat = pats.get(i)
+                if text is .Some(sv) && pat is .Some(pv) && starts_valid(starts, i) {
+                    let m = compile_regex(pv, false)?
+                    let start = if starts is .Some(sv2) && sv2.view().is_valid(i) { sv2.view().values[i] } else { 1 }
+                    let from = byte_offset(sv, start)
+                    let found = all_matches(m, sv, from)
+                    if found.is_empty() {
+                        out.push_null()
+                    } else {
+                        let sp = found[0]
+                        out.push(sv[sp.lo..sp.hi])
+                    }
+                } else {
+                    out.push_null()
+                }
+            }
+            out.finish(.Utf8) catch { plasma.kernels.StringError { message } => fail Error { message } }
+        },
+        .Replace => {
+            let repls = views_of(text_arg(args, same, 2)?)?
+            let (ignore_case, global) = regex_flags(args, same, rows, 3)?
+            let out = plasma.kernels.TextOut.with_capacity(rows)
+            for i in 0..rows {
+                let text = texts.get(i)
+                let pat = pats.get(i)
+                let repl = repls.get(i)
+                if text is .Some(sv) && pat is .Some(pv) && repl is .Some(rv) {
+                    let m = compile_regex(pv, ignore_case)?
+                    let hay = std.text.from_utf8_slice(sv) catch { std.Malformed { .. } => fail Error { message: "a string must be valid UTF-8 to match a regular expression" } }
+                    let caps = regex.Matcher.captures_all(m, hay)
+                    let spans = all_matches(m, sv, 0)
+                    let data = std.bytes.Bytes.new()
+                    let prev: u64 = 0
+                    let limit = if global { spans.len() } else { std.num.min(spans.len(), 1) }
+                    for k in 0..limit {
+                        let sp = spans[k]
+                        data.push_bytes(sv[prev..sp.lo])
+                        data.push_bytes(expand_replacement(rv, hay, if caps.get_cloned(k) is .Some(c) { c } else { regex.Captures.span(sp.lo, sp.hi) }))
+                        prev = sp.hi
+                    }
+                    data.push_bytes(sv[prev..])
+                    out.push(data.view_of())
+                } else {
+                    out.push_null()
+                }
+            }
+            out.finish(.Utf8) catch { plasma.kernels.StringError { message } => fail Error { message } }
+        },
+    }
+}
+
+// The flags argument at `i`: `i` for case-insensitive, `g` for replace-all. Anything else is an error.
+priv fn regex_flags(args: [view plasma.columnar.Array], same: [bool], rows: u64, i: u64) -> (bool, bool) fails { Error } {
+    if args.len() <= i { return (false, false) }
+    let flags = text_arg(args, same, i)?
+    let views = views_of(flags)?
+    let first = views.get(0) ?? return (false, false)
+    let ignore_case = false
+    let global = false
+    for b in first {
+        if b == 105u8 { ignore_case = true } else if b == 103u8 { global = true } else {
+            fail Error { message: "unsupported regular expression flag; only i and g are supported" }
+        }
+    }
+    (ignore_case, global)
+}
+
+// All non-overlapping matches of `m` in `hay` at or after byte `from`, as PostgreSQL counts them.
+priv fn all_matches(m: regex.Matcher, hay: [u8], from: u64) -> Vec<regex.Span> {
+    let out: Vec<regex.Span> = []
+    let at = from
+    while at <= hay.len() {
+        let found = regex.Matcher.find_bytes_at(m, hay, at)
+        if found is .None { break }
+        let .Some(sp) = found else { break }
+        out.push(sp)
+        if sp.hi == sp.lo {
+            if sp.hi >= hay.len() { break }
+            at = sp.hi + char_len(hay[sp.hi])
+        } else {
+            at = sp.hi
+        }
+    }
+    out
+}
+
+priv fn starts_valid(starts: Option<plasma.columnar.PrimitiveArray<i64>>, i: u64) -> bool {
+    if starts is .Some(sv) { sv.view().is_valid(i) } else { true }
+}
+
+priv fn char_len(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b & 0xe0 == 0xc0 { 2 } else if b & 0xf0 == 0xe0 { 3 } else { 4 }
+}
+
+// A 1-based character position as a byte offset, like PostgreSQL's `start` arguments.
+priv fn byte_offset(hay: [u8], start: i64) -> u64 {
+    if start <= 1 { return 0 }
+    let at = 0u64
+    let chars = 1i64
+    while at < hay.len() && chars < start {
+        at += char_len(hay[at])
+        chars += 1
+    }
+    at
+}
+
+// `\1` to `\9` name capture groups, `\\` is a backslash, like PostgreSQL's replacement text.
+priv fn expand_replacement(repl: [u8], hay: str, caps: regex.Captures) -> Vec<u8> {
+    let hay_bytes: [u8] = std.bytes.of_str(hay)
+    let out: Vec<u8> = Vec.with_capacity(repl.len())
+    let i = 0u64
+    while i < repl.len() {
+        if repl[i] == 92u8 && i + 1 < repl.len() {
+            let d = repl[i + 1]
+            if d == 92u8 {
+                out.push(92u8)
+                i += 2
+                continue
+            }
+            if d >= 48u8 && d <= 57u8 {
+                let idx = (d - 48u8).to_u64()
+                if idx >= 1 {
+                    if caps.get(idx) is .Some(sp) { out.push_bytes(hay_bytes[sp.lo..sp.hi]) }
+                    i += 2
+                    continue
+                }
+            }
+        }
+        out.push(repl[i])
+        i += 1
+    }
+    out
+}
+
+priv fn int32_result(move values: Vec<i32>, move validity: plasma.columnar.BitmapBuilder, nulls: bool) -> plasma.columnar.Array fails { Error } {
+    let bits: Option<plasma.columnar.Bitmap> = if nulls { .Some(validity.finish()) } else { .None }
+    .I32(plasma.columnar.PrimitiveArray.new(.Int32, plasma.columnar.Buffer.from_vec(move values), move bits) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
 }
