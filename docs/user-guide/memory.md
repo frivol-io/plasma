@@ -1,8 +1,8 @@
 # Memory
 
 Plasma keeps only the data a query needs in memory. Registering a Parquet file reads only its footer. A
-query on a file with many row groups reads a few row groups at a time from disk, two for each core,
-and of those only the columns it uses and the row groups its filter can match. It filters and projects
+query on a file with many row groups reads a few row groups at a time from disk, two for each core
+(fewer when a limit leaves no room for them), and of those only the columns it uses and the row groups its filter can match. It filters and projects
 them, and drops them before it reads the next. A `LIMIT` stops reading once it has its rows.
 
 A CSV file is read the same way: registering it reads its first rows for the schema and finds where its rows
