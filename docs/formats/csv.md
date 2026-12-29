@@ -1,9 +1,8 @@
 # CSV
 
 :::{note}
-Status: `pkg/formats/csv` reads CSV into record batches and writes them back. It has no Python or
-SQL API yet. Reading loads the whole file into memory first and runs on one thread
-([#93](https://github.com/frivol-io/plasma/issues/93)).
+Status: `pkg/formats/csv` reads CSV into record batches and writes them back. SQL and `pm.sql` read
+a CSV file [in chunks on all workers](#reading-in-chunks); `Reader.open` loads the whole file into memory.
 :::
 
 The reader follows [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180) and reports input that breaks
@@ -23,6 +22,27 @@ takes bytes that are already in memory; `source` is the name used in errors. `Re
 the schema. `next_batch()` returns `.None` after the last row.
 
 Without a schema, the types are [inferred](#inferring-a-schema).
+
+## Reading in chunks
+
+```text
+let layout = plasma.formats.csv.FileLayout.open("orders.csv", .{}, 1 << 20)?
+for c in layout.chunks {
+    let r = plasma.formats.csv.Reader.chunk("orders.csv", bytes_of(c), layout, c.line, 2048)
+    ...
+}
+```
+
+`FileLayout.open(path, options, chunk_bytes)` reads the start of the file until it holds the rows that
+inference samples, and infers the schema from them. It then reads the rest of the file once, a block at
+a time, and cuts it into `chunks` of at least `chunk_bytes` bytes that end where a row ends. A line feed
+after an odd number of quotes is inside a quoted field, so a chunk never ends there. `rows` counts the
+lines that end outside quotes.
+
+Cutting looks only at quotes and line feeds, so the rows are checked when a chunk is read.
+`Reader.chunk(source, data, layout, line, batch_rows)` reads the bytes of one chunk, which start on
+line `line`, and errors name the line in the file. The chunks of a file can be read in any order and
+at the same time. `read_schema(path, options)` reads only the start of the file and returns its schema.
 
 ## Options
 
@@ -139,6 +159,8 @@ orders.csv:4:1: column `n`: `three` is not an Int64 (-9223372036854775808 to 922
 Lines count every line feed, including those inside quotes. Columns count characters from 1 and
 point at the start of the bad field, or at the place where the row stops making sense. The reader
 reports the first bad row in the file, and keeps failing with it if you call `next_batch()` again.
+A query reads its chunks on several workers, so it reports a bad row in the first chunk that fails, which need not
+be the first bad row in the file.
 Within a row, a mistake in the quoting or the number of fields is reported before a bad value.
 
 ## Writing

@@ -1,0 +1,92 @@
+namespace plasma.formats.csv
+
+priv fn whole_read(text: [u8], options: ReadOptions) -> Vec<str> {
+    try {
+        let r = Reader.new("/t.csv", text.to_vec(), .None, options.clone())?
+        drain(mut r)?
+    } catch {
+        InvalidOptions { message } => ["options: $message"],
+        Error { source, line, column, message } => ["$source:$line:$column: $message"],
+    }
+}
+
+priv fn chunked_read(text: [u8], options: ReadOptions, chunk_bytes: u64, head_bytes: u64) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.write("/t.csv", text.to_vec())?
+            let layout = layout_of("/t.csv", options.clone(), chunk_bytes, head_bytes)?
+            let rows = Vec.new<str>()
+            let at = if layout.chunks.is_empty() { text.len() } else { layout.chunks[0].start }
+            for c in layout.chunks {
+                if c.start != at {
+                    return ["chunk starts at ${c.start}, not $at"]
+                }
+                at = c.end
+                let r = Reader.chunk("/t.csv", text[c.start..c.end].to_vec(), layout, c.line, 2)
+                rows.append_move(drain(mut r)?)
+            }
+            if at != text.len() {
+                return ["chunks end at $at, not ${text.len()}"]
+            }
+            rows
+        } catch {
+            InvalidOptions { message } => ["options: $message"],
+            Error { source, line, column, message } => ["$source:$line:$column: $message"],
+            std.sys.IoError { .. } => ["io error"],
+        }
+    }
+}
+
+priv fn same_as_whole(name: str, text: [u8], options: ReadOptions) needs { std.test.Asserts } {
+    let want = whole_read(text, options)
+    for size in 1..text.len() + 2 {
+        let got = chunked_read(text, options, size, 1 << 20)
+        if got != want {
+            std.r#test.fail_msg("$name, chunks of $size bytes: got ${std.text.join(got, " | ")}, want ${std.text.join(want, " | ")}")
+        }
+    }
+}
+
+test "chunks end where rows end, also when a quoted field holds line ends" {
+    same_as_whole("quoted", b"id,note\n1,\"a\nb\"\n2,\"c,\"\"d\"\"\ne\"\n3,plain\n4,\"\"\n", .{})
+    same_as_whole("crlf", b"\xef\xbb\xbfid,note\r\n1,\"x\r\ny\"\r\n2,z\r\n", .{})
+    same_as_whole("no last line end", b"a,b\n1,2\n3,\"4\n5\"", .{})
+    same_as_whole("blank lines", b"a,b\n1,2\n\n3,4\n\n", .{})
+    same_as_whole("no header", b"1,\"x\ny\"\n2,z\n", ReadOptions { dialect: .{ header: false } })
+    same_as_whole("no quoting", b"a|b\n1|\"\n2|x\n", ReadOptions { dialect: .{ delimiter: '|', quote: .None } })
+}
+
+test "an error in a later chunk names its line in the file" {
+    let text = b"id,note\n1,\"two\nlines\"\n2,x\n3,y\n4,\"bad\"z\n5,w\n"
+    let want = whole_read(text, .{})
+    std.test.assert_eq(std.text.join(want, " | "), want.len(), 1u64)
+    assert want[0].starts_with("/t.csv:6:")
+    for size in 1..text.len() {
+        let got = chunked_read(text, .{}, size, 1 << 20)
+        if got != want {
+            std.r#test.fail_msg("chunks of $size bytes: got ${std.text.join(got, " | ")}")
+        }
+    }
+}
+
+test "the schema comes from the rows that inference samples, however little of the file is read first" {
+    let text = b"id,name\n1,a\n2,b\n3,c\nfour,d\n"
+    let options = ReadOptions { sample_rows: 3 }
+    for head in 1..text.len() + 2 {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/t.csv", text.to_vec())?
+            let layout = layout_of("/t.csv", options.clone(), 4, head)?
+            std.test.assert_eq("id with $head bytes read first", layout.schema.fields[0].data_type, plasma.columnar.DataType.Int64)
+            std.test.assert_eq("rows with $head bytes read first: ${layout.rows}", layout.rows, 4u64)
+            assert layout.chunks[0].start == 8
+            assert layout.chunks[0].line == 2
+        }
+    }
+    let got = chunked_read(text, options, 4, 2)
+    std.test.assert_eq(std.text.join(got, " | "), got, ["/t.csv:5:1: column `id`: `four` is not an Int64 (-9223372036854775808 to 9223372036854775807); the type was inferred from the first 3 rows, so give a schema or raise sample_rows"])
+}
+
+test "a file with only a header has a schema error, as a whole read does" {
+    let text = b"id,name\n"
+    assert chunked_read(text, .{}, 4, 2) == whole_read(text, .{})
+}
