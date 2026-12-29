@@ -58,6 +58,14 @@ A condition such as `extract(year FROM day) = 2024` is checked on every row. To
 The field must be a word or a string, in upper or lower case, fixed when the query is written. Fields that
 measure rather than cut, such as `epoch` and `dow`, are refused.
 
+`date_bin(stride, source, origin)` bins a `date` or `timestamp` into `stride`, aligned with `origin`, and
+returns a microsecond `timestamp`. The stride must be greater than zero. Null in, null out.
+
+| Expression | Result |
+|---|---|
+| `date_bin(INTERVAL '15 minutes', TIMESTAMP '2024-02-29 10:30:15', TIMESTAMP '2024-02-29 10:07:30')` | `2024-02-29 10:22:30` |
+| `date_bin(INTERVAL '1 day', DATE '2024-02-29', DATE '2024-01-01')` | `2024-02-29 00:00:00` |
+
 ## make_date
 
 `make_date(year, month, day)` is the `date` with these integers. It is null if one of them is. A negative year is
