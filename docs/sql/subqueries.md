@@ -22,7 +22,7 @@ FROM (
 GROUP BY orders;
 ```
 
-It cannot use the columns of the tables next to it. That needs `LATERAL`, which is not supported yet.
+It cannot use the columns of the tables next to it; write `LATERAL` before it to allow that.
 
 ## As a value
 

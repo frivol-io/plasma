@@ -67,4 +67,6 @@ together, and `USING` or `NATURAL FULL JOIN` can merge one column of at most 100
 
 ## Not supported yet
 
-Table functions other than `generate_series`, and `LATERAL`, give an error that names the feature.
+`JOIN LATERAL (query) s ON ...` and `LEFT JOIN LATERAL ...` work: the subquery reads the columns of the
+left side, as in PostgreSQL. A `LATERAL` subquery cannot be the right side of a `RIGHT` or `FULL JOIN`.
+Table functions other than `generate_series` give an error that names the feature.
