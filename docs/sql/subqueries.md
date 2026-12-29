@@ -41,6 +41,7 @@ WHERE c_acctbal > (SELECT avg(c_acctbal) FROM customer);
 |---|---|
 | `EXISTS (query)` | the query returns a row. Its select list is not computed |
 | `x IN (query)` | `x` is equal to one of the values |
+| `(a, b) IN (query)` | the row equals one of the rows; the query must return the same number of columns |
 | `x = ANY (query)` | the same; also with `<>`, `<`, `<=`, `>` and `>=`. `SOME` is another word for `ANY` |
 | `x > ALL (query)` | the comparison is true for every value, or there are none |
 | `x [NOT] [I]LIKE ANY (query)` | `x` matches one of the patterns, as with `OR`; `ALL` needs every pattern to match |
@@ -91,6 +92,7 @@ no row needs its value.
   them
 - An aggregate in a subquery that only uses columns of the outer query, such as `(SELECT max(o.x) FROM t)`
 - `ANY` and `ALL` with an array; comparing several columns at once, as in `(a, b) IN (...)`
+- `ANY` and `ALL` with an array
 - Some subqueries need the rows of the outer query twice. They give an error if its tables come from a subquery with
   `LIMIT`, with a sum or average of `real` or `double precision`, or with a window function such as `row_number` whose
   result depends on the order of ties
