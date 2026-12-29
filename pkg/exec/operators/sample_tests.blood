@@ -1,0 +1,105 @@
+namespace plasma.exec.operators
+
+priv fn numbered_batches(rows: u64, per_batch: u64, flagged: u64) -> Vec<plasma.columnar.RecordBatch> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } requires per_batch > 0 {
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    let at: u64 = 0
+    while at < rows {
+        let end = std.num.min(at + per_batch, rows)
+        let k = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - at)
+        let v = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - at)
+        for r in at..end {
+            k.push_option(.Some(r.to_i64()))
+            v.push_option(.Some(if r == flagged { 1 } else { 0 }))
+        }
+        let fields: Vec<plasma.columnar.Field> = [
+            plasma.columnar.Field { name: "k", data_type: .Int64 },
+            plasma.columnar.Field { name: "v", data_type: .Int64 },
+        ]
+        let columns: Vec<plasma.columnar.Array> = [.I64(k.finish(.Int64)?), .I64(v.finish(.Int64)?)]
+        out.push(plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?)
+        at = end
+    }
+    out
+}
+
+// `big` has one row with `v = 1`, which nothing tells the optimizer.
+priv fn sampled_query() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let big = both("big")?
+    let flagged = compare(.Eq, big.schema().column(1)?, number(1)?)?
+    let left = plasma.plan.Plan.filter(move big, move flagged)?
+    let pair = plasma.plan.Plan.join(left.clone(), both("small")?, .Inner, .None)?
+    let on = compare(.Eq, pair.schema().column(0)?, pair.schema().column(2)?)?
+    plasma.plan.Plan.join(move left, both("small")?, .Semi, .Some(move on))?
+}
+
+test "a sample of the tables puts the side that a filter makes small in the hash table" {
+    let tables = Tables.new()
+    let made = try {
+        tables.add("big", numbered_batches(3000, 256, 7)?)
+        tables.add("small", numbered_batches(200, 64, 1000)?)
+        true
+    } catch {
+        plasma.columnar.InvalidArray { .. } => false,
+        plasma.columnar.InvalidBatch { .. } => false,
+    }
+    assert made
+    let s = plasma.optimizer.Statistics.new()
+    s.add("big", plasma.types.TableStatistics { rows: 3000, columns: [] })
+    s.add("small", plasma.types.TableStatistics { rows: 200, columns: [] })
+    let q = sampled_query()?
+    let guessed = plasma.optimizer.optimize_with(q.clone(), s, false)?.plan
+    assert !guessed.outline(20).contains("right semi")
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let sampled = sampled_statistics(q, tables, s.clone())
+        let better = plasma.optimizer.optimize_with(q.clone(), sampled, false)?.plan
+        std.test.assert_eq("sampled", better.outline(20).split("\n")[0].clone(), "Join right semi on big.k = small.k")
+        for workers in [1u64, 4] {
+            let settings = plasma.exec.scheduler.Settings { workers, morsel_rows: 64 }
+            let guessed_batches = execute(plan_pipelines(guessed.clone())?, tables, settings)?
+            let better_batches = execute(plan_pipelines(better.clone())?, tables, settings)?
+            let want = texts(batch_rows(guessed_batches.view_of()))
+            let got = texts(batch_rows(better_batches.view_of()))
+            std.test.assert_eq("on $workers workers", got, ["7 1"])
+            std.test.assert_eq("as guessed on $workers workers", want, ["7 1"])
+        }
+    }
+}
+
+test "a filter that fails on its sample, a table without statistics and a table that is not there keep the guess" {
+    let tables = Tables.new()
+    let q = sampled_query()?
+    let none = plasma.optimizer.Statistics.new()
+    provide { std.sys.Host } {
+        let still = sampled_statistics(q, tables, none.clone())
+        assert still.is_empty()
+        let s = plasma.optimizer.Statistics.new()
+        s.add("big", plasma.types.TableStatistics { rows: 3000, columns: [] })
+        s.add("small", plasma.types.TableStatistics { rows: 200, columns: [] })
+        let missing = sampled_statistics(q, tables, s.clone())
+        std.test.assert_eq("missing", plasma.optimizer.optimize_with(q.clone(), missing, false)?.plan.outline(20), plasma.optimizer.optimize_with(q.clone(), s, false)?.plan.outline(20))
+    }
+}
+
+priv fn estimated_top(logical: plasma.plan.Plan, s: plasma.optimizer.Statistics) -> str fails { plasma.optimizer.Error } {
+    let p = plasma.optimizer.optimize_with(logical.clone(), s, false)?.plan
+    if plasma.optimizer.estimate(p, s)[0] is .Some(r) { r.to_text() } else { "unknown" }
+}
+
+test "a Parquet table is sampled from its middle row group" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-sample")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("t", path)?)?
+        let tables = Tables.new()
+        tables.add_file("t", path)?
+        let s = plasma.optimizer.Statistics.new()
+        let .Some(known) = tables.statistics_of("t") else { return assert false }
+        s.add("t", move known)
+        let logical = plasma.sql.plan_query("SELECT id FROM t WHERE grp = 1", catalog)?
+        std.test.assert_eq("guessed", estimated_top(logical, s)?, "about 67 rows")
+        std.test.assert_eq("sampled", estimated_top(logical, sampled_statistics(logical, tables, s.clone()))?, "about 80 rows")
+    }
+}

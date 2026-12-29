@@ -59,7 +59,8 @@ matches, so it must run inside the join: an outer join still returns a row whose
 | `RightAnti` | right | left | right rows without a match |
 | `Single` | right | left | as `Left`, but a second match for a left row is an error |
 
-The choice does not depend on the size of the tables. Left columns always come before right columns.
+The physical planner does not look at the size of the tables; the optimizer has already chosen which side is
+which from estimates and [samples](optimizer.md#samples). Left columns always come before right columns.
 A full join needs a pipeline of its own for the right rows without a match (`Unmatched`). It runs after
 the lookups, and a union combines the two. `RightSemi` and `RightAnti` return nothing from the lookups, only
 from that pipeline: the build rows that matched, or those that did not. A join of these kinds needs a key.

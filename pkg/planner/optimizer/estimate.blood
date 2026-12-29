@@ -8,10 +8,31 @@ priv const MOST_EXACT_ROWS: f64 = 9007199254740992.0
 /// What the caller knows about the tables of a plan, under the `source` that their scans have.
 pub struct Statistics {
     priv tables: Map<str, plasma.types.TableStatistics>,
+    priv samples: Vec<FilterSample>,
+}
+
+// The share of the rows of a sample of `source` for which a filter right above its scan is true.
+priv struct FilterSample {
+    source: str,
+    condition: plasma.plan.BoundExpr,
+    share: f64,
+    whole: bool,
 }
 
 pub fn Statistics.new() -> Statistics {
-    Statistics { tables: Map.new<str, plasma.types.TableStatistics>() }
+    Statistics { tables: Map.new<str, plasma.types.TableStatistics>(), samples: [] }
+}
+
+/// What a sample of the table under `source` showed about a `Filter` with this condition right above its `Scan`:
+/// `share` of its rows met the condition. `whole` says the sample was the whole table.
+pub fn Statistics.add_sample(mut s: Statistics, source: str, condition: plasma.plan.BoundExpr, share: f64, whole: bool) {
+    let bounded = if share.is_finite() { std.num.min(std.num.max(share, 0.0), 1.0) } else { 1.0 }
+    s.samples.push(FilterSample { source: source.clone(), condition: condition.clone(), share: bounded, whole })
+}
+
+priv fn sample_of(s: Statistics, source: str, condition: plasma.plan.BoundExpr) -> Option<FilterSample> {
+    for f in s.samples { if f.source == source && f.condition == condition { return .Some(f.clone()) } }
+    .None
 }
 
 /// Replaces what was known about this source.
@@ -78,7 +99,13 @@ priv fn relation_of(p: plasma.plan.Plan, mut done: Vec<Relation>, statistics: St
     match p.op() {
         .Scan { source, table, columns } => scanned(source, table, columns, statistics, id),
         .Values { fields, rows } => Relation { rows: counted(rows.len().to_f64()), columns: Vec.filled(fields.len(), ColumnEstimate {}) },
-        .Filter { condition } => kept(next_input(mut done), condition),
+        .Filter { condition } => {
+            let input = next_input(mut done)
+            if p.inputs()[0].op() is .Scan { source, .. } && sample_of(statistics, source, condition) is .Some(s) {
+                return sampled(move input, condition, s)
+            }
+            kept(move input, condition)
+        },
         .Project { exprs } => {
             let input = next_input(mut done)
             Relation { rows: input.rows, columns: [projected(e.expr, input) for e in exprs] }
@@ -192,6 +219,16 @@ priv fn kept(move input: Relation, condition: plasma.plan.BoundExpr) -> Relation
     let Relation { rows, columns } = move input
     changed.for_each { i, c => columns[i] = c }
     Relation { rows: if rows is .Some(r) { .Some(reduced(r, part)) } else { .None }, columns }
+}
+
+// A sample replaces the guessed share of rows, not what the condition says about the columns.
+priv fn sampled(move input: Relation, condition: plasma.plan.BoundExpr, s: FilterSample) -> Relation {
+    let before = input.rows
+    let Relation { columns, .. } = kept(move input, condition)
+    let .Some(r) = before else { return Relation { rows: .None, columns } }
+    let exact = r.exact && s.whole
+    let rows = if exact { (r.rows * s.share).round() } else { r.rows * s.share }
+    Relation { rows: .Some(RowEstimate { rows, exact, at_most: r.at_most }), columns }
 }
 
 priv fn reduced(r: RowEstimate, part: Share) -> RowEstimate {
