@@ -1,0 +1,86 @@
+namespace plasma.optimizer
+
+priv fn simplify_outer_joins() -> Rule {
+    Rule.node("simplify_outer_joins", { move p => try simplify_outer_join(move p) })
+}
+
+// A filter that drops the rows an outer join fills with nulls makes those rows unnecessary. A filter that
+// keeps only them, through a column that every match has, leaves only the rows without a match.
+priv fn simplify_outer_join(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let .Filter { condition } = p.op() else { return .Unchanged(move p) }
+    let join = p.inputs()[0]
+    let .Join { kind, condition: on } = join.op() else { return .Unchanged(move p) }
+    if !(kind is .Left | .Right | .Full) { return .Unchanged(move p) }
+    let (l, all) = (join.inputs()[0].schema().len(), join.schema().len())
+    let (keeps_left, keeps_right) = (true, true)
+    for c in conjuncts(condition.clone()) {
+        if rejects_nulls(c, 0, l)? { keeps_left = false }
+        if rejects_nulls(c, l, all)? { keeps_right = false }
+    }
+    let narrower = match kind {
+        .Full if !keeps_left && !keeps_right => plasma.plan.JoinKind.Inner,
+        .Full if !keeps_left => plasma.plan.JoinKind.Left,
+        .Full if !keeps_right => plasma.plan.JoinKind.Right,
+        .Left if !keeps_right => plasma.plan.JoinKind.Inner,
+        .Right if !keeps_left => plasma.plan.JoinKind.Inner,
+        _ => kind,
+    }
+    if narrower != kind {
+        let condition = condition.clone()
+        let on = on.clone()
+        let (_, inputs) = into_input(move p)?.into_parts()
+        let right = taken(mut inputs, 1)?
+        let left = taken(mut inputs, 0)?
+        return .Changed(plasma.plan.Plan.filter(plasma.plan.Plan.join(move left, move right, narrower, move on)?, move condition)?)
+    }
+    let filled: (u64, u64) = match kind {
+        .Left => (l, all),
+        .Right => (0u64, l),
+        _ => return .Unchanged(move p),
+    }
+    let .Some(on) = on else { return .Unchanged(move p) }
+    if !only_unmatched(condition, on, filled)? { return .Unchanged(move p) }
+    let names = [f.name.clone() for f in p.schema().fields]
+    let types = [f.data_type.clone() for f in p.schema().fields]
+    let condition = condition.clone()
+    let on = on.clone()
+    let (_, inputs) = into_input(move p)?.into_parts()
+    let right = taken(mut inputs, 1)?
+    let left = taken(mut inputs, 0)?
+    let anti = plasma.plan.Plan.join(move left, move right, if kind == .Left { plasma.plan.JoinKind.Anti } else { plasma.plan.JoinKind.RightAnti }, .Some(move on))?
+    let items: Vec<plasma.plan.NamedExpr> = []
+    for i in 0..all {
+        let expr = if i >= filled.0 && i < filled.1 {
+            plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(types[i].clone()))
+        } else {
+            anti.schema().column(if kind == .Left { i } else { i - l })?
+        }
+        items.push(plasma.plan.NamedExpr { expr: move expr, name: names[i].clone() })
+    }
+    .Changed(plasma.plan.Plan.filter(plasma.plan.Plan.from_parts(.Project { exprs: move items }, [move anti])?, move condition)?)
+}
+
+// Whether the filter has `c IS NULL` for a column `c` of the side the join fills with nulls, and every match
+// has a value in `c` because a part of the join's condition is never true when it is null.
+priv fn only_unmatched(condition: plasma.plan.BoundExpr, on: plasma.plan.BoundExpr, filled: (u64, u64)) -> bool fails { plasma.types.TypeError } {
+    let (from, to) = filled
+    for c in conjuncts(condition.clone()) {
+        if !(c.op() is .IsNull { negated: false }) { continue }
+        let .Column(column) = c.args()[0].op() else { continue }
+        if column.outer || column.index < from || column.index >= to { continue }
+        for part in conjuncts(on.clone()) {
+            if rejects_nulls(part, column.index, column.index + 1)? { return true }
+        }
+    }
+    false
+}
+
+// Whether `e` is null or false for every row whose columns `from` up to `to` are all null.
+priv fn rejects_nulls(e: plasma.plan.BoundExpr, from: u64, to: u64) -> bool fails { plasma.types.TypeError } {
+    let folded = plasma.plan.rewrite(e.clone()) { move n =>
+        let nulled = n.op() is .Column(c) && !c.outer && c.index >= from && c.index < to
+        let n = if nulled { plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(n.data_type())) } else { move n }
+        fold(move n).into_node()
+    }?
+    folded.op() is .Literal(l) && is_true(l) != .Some(true)
+}
