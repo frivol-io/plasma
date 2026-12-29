@@ -173,6 +173,25 @@ def test_joining_tables_larger_than_the_memory_limit_spills_by_partition(tmp_pat
     assert _spill_files() == before
 
 
+def test_the_rows_of_a_join_larger_than_the_memory_limit_stream_from_disk(tmp_path, monkeypatch):
+    rows = 2_000_000
+    keys = np.arange(rows, dtype=np.int64) * 7919 % rows
+    left, right = tmp_path / "left.parquet", tmp_path / "right.parquet"
+    pq.write_table(pa.table({"k": keys}), left, row_group_size=50_000)
+    pq.write_table(pa.table({"k": np.arange(rows, dtype=np.int64), "w": np.arange(rows, dtype=np.int64) % 7}), right, row_group_size=50_000)
+    monkeypatch.setenv("PLASMA_MEMORY_LIMIT", "16MiB")
+    before = _spill_files()
+    query = "SELECT l.k, r.w FROM l JOIN r ON l.k = r.k"
+    batches = list(pm.sql(query, l=str(left), r=str(right)).to_reader())
+    k = np.concatenate([b.column(0).to_numpy() for b in batches])
+    w = np.concatenate([b.column(1).to_numpy() for b in batches])
+    assert np.array_equal(np.sort(k), np.arange(rows)) and np.array_equal(w, k % 7)
+    first = next(iter(pm.sql(query, l=str(left), r=str(right)).to_reader()))
+    assert first.num_rows > 0
+    gc.collect()
+    assert _spill_files() == before
+
+
 def test_empty_results_keep_their_columns():
     orders = pa.table({"id": [1]})
     out = pm.sql("SELECT id FROM orders WHERE id > 5")

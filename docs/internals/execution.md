@@ -238,7 +238,8 @@ takes the first rows.
 (spilling-a-sort)=
 #### Spilling a sort
 
-Without `first`, each worker reserves the batches it sorts. When one can't be reserved, the worker keeps the
+Each worker reserves the batches it sorts. With `first`, every 16 pieces of a unit are cut back to the unit's
+first rows, and the memory of the rows dropped is freed. When a batch can't be reserved, the worker keeps the
 batch, marks itself paused and stops like a [grouped aggregate](#spilling-a-grouped-aggregate). `spill_sorted`
 then merges each worker's pieces with `merge_sorted` and writes them, in batches of `morsel_rows` rows, to a
 `SpillFile` that `keep` turns into a `SpillRun`, and frees the worker's reservations. If the sort has spilled
@@ -257,7 +258,9 @@ hold more than half of the free memory. When the last pipeline streams its resul
 result is read, and their batches are freed after each round.
 
 The merge holds a batch of every run, so before it starts `fit_runs` merges runs into longer ones until a
-batch of each takes at most a quarter of the free memory.
+batch of each takes at most a quarter of the free memory. It counts every run as if its batches were as big
+as those of the run with the biggest ones, since the runs it writes have bigger batches than the many small
+runs of a top-N sort.
 
 A **Window** sink collects its rows and [computes the calls](#window-functions). The `Windowed` source passes the
 result on.
@@ -279,11 +282,20 @@ doesn't fit on its own fails with an error.
 
 Under a memory limit the inputs of a union have a `Spool` sink instead of collecting their rows: workers reserve
 the batches they collect, and one that can't pauses like a [grouped aggregate](#spilling-a-grouped-aggregate).
-`spill_spooled` then writes each worker's batches to a run, with the columns as nullable as in the union's
+`spill_spooled` then writes the batches of all workers to one run, in unit order, with the columns as nullable as in the union's
 input, and `Progress.spools` keeps the runs for the union pipeline. When that pipeline runs, `spooled_union`
 writes the rows that the other inputs hold to runs as well and frees them, and the pipeline reads all the runs
 as a `Runs` input, a round of batches at a time. A union that is the last pipeline streams its result from the
 runs the same way.
+
+(spooling-the-result)=
+#### Spooling the result
+
+When the last pipeline doesn't stream its result, `start_query` runs it whole. Under a memory limit its
+`Result` sink becomes a `Spool` sink like that of a [union input](#spilling-a-union), and if it spills,
+`Progress.result_runs` keeps its runs. The result is then a tail with a `Result` input that reads those runs
+a round of batches at a time as the result is read, without running any operators again. The rows that
+a `LIMIT` keeps are still collected in memory.
 
 A **HashTable** sink collects the build side's batches in unit order. A second scheduler run gives
 each worker some of those batches: it evaluates the join keys and files them by hash partition in

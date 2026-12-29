@@ -76,7 +76,7 @@ reading it back removes it. The runs of a sort outlive the pipeline that writes 
 can't do without making every query result linear, so `SpillFile.keep` turns a file into a plain `SpillRun`
 and the query removes the files of its runs when it ends, fails or is closed. Every one of these operators
 has tests that force spilling with a tiny budget. Today the hash aggregate, the sort, the hash join,
-the window (when each of its partitions fits) and the inputs of a union spill; the rows that
+the window (when each of its partitions fits), the inputs of a union and the result spill; the rows that
 other sinks collect and the columns of eagerly decoded Parquet files are counted, and a query over its budget
 fails with an error instead.
 
