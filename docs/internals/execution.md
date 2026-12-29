@@ -251,6 +251,16 @@ order. Equal keys keep their input order with any number
 of workers, unless the sort spills. The `Sorted` source passes those batches on in order, so a `LIMIT` above it
 takes the first rows.
 
+A top-N sort whose first key is an integer, decimal, date, time or timestamp also keeps a **bound** (`TopKey`,
+`top_bound.blood`). Once a batch has `first` rows, the worst of them on the first key bounds the result: any row
+whose first key comes after it has `first` better rows and can never be returned. Rows that tie with the bound stay,
+because later keys may still put them first. Keys are placed as `u64` ranks, smaller first, and the workers share the
+best bound in one atomic minimum. Each batch drops the rows after the bound before it is sorted. When the first
+key is a column of a streamed Parquet scan, through filters and projections of columns, each row group is read
+with an extra condition, `column <= bound` (`>=` for `DESC`, or a null with `NULLS FIRST`), so row groups whose
+statistics can't beat the bound are skipped and counted in `row_groups_skipped_by_statistics`. A decimal wider than
+`i64` counts as its smallest or largest value, and those values never become a bound.
+
 (spilling-a-sort)=
 #### Spilling a sort
 
