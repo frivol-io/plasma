@@ -44,7 +44,7 @@ priv fn update_decimals(mut acc: Accumulator, groups: [u64], v: plasma.columnar.
         let first = acc.counts[g] == 0
         acc.counts[g] = acc.counts[g] + 1
         match func {
-            .Sum | .Avg => add_to_sum(mut acc.sums[g], x),
+            .Sum | .Avg => fast_sum(mut acc, g, x),
             .Min => if first || SqlOrd.sql_lt(x, acc.decimals[g]) { acc.decimals[g] = x },
             .Max => if first || SqlOrd.sql_lt(acc.decimals[g], x) { acc.decimals[g] = x },
             _ => {},
@@ -52,16 +52,72 @@ priv fn update_decimals(mut acc: Accumulator, groups: [u64], v: plasma.columnar.
     }
 }
 
+// Sums in one i64 per group while the values and the sum fit in one; a value that does not fit, or a
+// sum that overflows, moves the group to the 192-bit `sums` and stays there. `ints` holds the fast sum
+// and `uints` the "wide now" flag; for decimal aggregates no other field uses them.
+priv fn fast_sum(mut acc: Accumulator, g: u64, x: plasma.columnar.Int128) {
+    if acc.wide[g] || !fits_i64(x) {
+        if !acc.wide[g] {
+            add_to_sum(mut acc.sums[g], wide_of_i64(acc.fast_sums[g]))
+            acc.wide[g] = true
+        }
+        add_to_sum(mut acc.sums[g], x)
+        return
+    }
+    let next = try { std.i64.checked_add(acc.fast_sums[g], x.lo.to_i64())? } catch {
+        std.Overflow => {
+            acc.wide[g] = true
+            add_to_sum(mut acc.sums[g], wide_of_i64(acc.fast_sums[g]))
+            add_to_sum(mut acc.sums[g], x)
+            return
+        }
+    }
+    acc.fast_sums[g] = next
+}
+
+@inline(always)
+priv fn wide_of_i64(x: i64) -> plasma.columnar.Int128 {
+    plasma.columnar.Int128 { lo: std.i64.to_u64(x), hi: if x < 0 { -1 } else { 0 } }
+}
+
+
 priv fn merge_decimal(mut acc: Accumulator, other: Accumulator, from: u64, to: u64, first: bool) {
     match acc.func {
-        .Sum | .Avg => add_sum(mut acc.sums[to], other.sums[from]),
+        .Sum | .Avg => {
+            if acc.wide[to] || other.wide[from] {
+                if !acc.wide[to] {
+                    add_sum(mut acc.sums[to], wide_sum_of(acc.fast_sums[to]))
+                    acc.wide[to] = true
+                }
+                if other.wide[from] {
+                    add_sum(mut acc.sums[to], other.sums[from])
+                } else {
+                    add_to_sum(mut acc.sums[to], wide_of_i64(other.fast_sums[from]))
+                }
+            } else {
+                let next = try { std.i64.checked_add(acc.fast_sums[to], other.fast_sums[from])? } catch {
+                    std.Overflow => {
+                        acc.wide[to] = true
+                        add_sum(mut acc.sums[to], wide_sum_of(acc.fast_sums[to]))
+                        add_to_sum(mut acc.sums[to], wide_of_i64(other.fast_sums[from]))
+                        0
+                    }
+                }
+                if !acc.wide[to] { acc.fast_sums[to] = next }
+            }
+        }
         .Min => if first || SqlOrd.sql_lt(other.decimals[from], acc.decimals[to]) { acc.decimals[to] = other.decimals[from] },
         .Max => if first || SqlOrd.sql_lt(acc.decimals[to], other.decimals[from]) { acc.decimals[to] = other.decimals[from] },
         _ => {},
     }
 }
 
-priv fn finish_sums(func: AggFunc, sums: [DecimalSum], counts: [i64], n: u64, input: plasma.columnar.DataType, output: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { AggregateError } {
+@inline(always)
+priv fn wide_sum_of(x: i64) -> DecimalSum {
+    DecimalSum { lo: std.i64.to_u64(x), mid: if x < 0 { std.u64.MAX } else { 0 }, hi: if x < 0 { -1 } else { 0 } }
+}
+
+priv fn finish_sums(func: AggFunc, sums: [DecimalSum], fast: [i64], wide: [bool], counts: [i64], n: u64, input: plasma.columnar.DataType, output: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { AggregateError } {
     let (from, to) = try { (decimal_type_of(input)?, decimal_type_of(output)?) } catch { CastError { message } => fail AggregateError { message } }
     let plan = plan_for(to)
     let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
@@ -71,7 +127,8 @@ priv fn finish_sums(func: AggFunc, sums: [DecimalSum], counts: [i64], n: u64, in
             continue
         }
         let count: u64 = if func == .Avg { counts[g].to_u64() } else { 1 }
-        b.push(quotient_of(plan, sums[g], to.scale() - from.scale(), count) ?? fail AggregateError {
+        let total = if wide[g] { sums[g] } else { wide_sum_of(fast[g]) }
+        b.push(quotient_of(plan, total, to.scale() - from.scale(), count) ?? fail AggregateError {
             message: "${type_label(output)} out of range in ${func.name()}; cast the input to a smaller scale, or to double precision for an approximate result"
         })
     }
