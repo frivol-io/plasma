@@ -1,0 +1,133 @@
+namespace plasma.optimizer
+
+priv fn copy_key_filters() -> Rule {
+    Rule.node("copy_key_filters", { move p => try copy_key_filter(move p) })
+}
+
+// The filters that hold for every row of a node where one column is not null, over that column. `open` is set
+// when a filter on the column could move below where `known_about` looks.
+priv struct Known {
+    facts: Vec<plasma.plan.BoundExpr>,
+    open: bool,
+}
+
+// A row only matches `a.k = b.k` when both keys are the same value, so a filter that holds for `a.k` holds for
+// `b.k` in every row that matches. The other side can drop the rows that fail it, unless the join returns them.
+priv fn copy_key_filter(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let .Join { kind, condition: .Some(condition) } = p.op() else { return .Unchanged(move p) }
+    let left_accepts = kind is .Inner | .Semi | .Right | .RightSemi | .RightAnti
+    let right_accepts = kind is .Inner | .Semi | .Left | .Anti | .Single | .RightSemi
+    if !left_accepts && !right_accepts { return .Unchanged(move p) }
+    let width = p.inputs()[0].schema().len()
+    let pairs: Vec<(u64, u64)> = []
+    each_conjunct(condition) { c => if key_pair(c, width) is .Some(pair) { pairs.push(pair) } }
+    let (to_left, to_right): (Vec<plasma.plan.BoundExpr>, Vec<plasma.plan.BoundExpr>) = ([], [])
+    for (l, r) in pairs {
+        if right_accepts { add_new(mut to_right, copies(p.inputs()[0], l, p.inputs()[1], r - width)?) }
+        if left_accepts { add_new(mut to_left, copies(p.inputs()[1], r - width, p.inputs()[0], l)?) }
+    }
+    if to_left.is_empty() && to_right.is_empty() { return .Unchanged(move p) }
+    let on = condition.clone()
+    let (_, inputs) = p.into_parts()
+    let second = taken(mut inputs, 1)?
+    let first = taken(mut inputs, 0)?
+    .Changed(plasma.plan.Plan.join(filtered(move first, move to_left)?, filtered(move second, move to_right)?, kind, .Some(move on))?)
+}
+
+priv fn add_new(mut into: Vec<plasma.plan.BoundExpr>, move found: Vec<plasma.plan.BoundExpr>) {
+    for e in move found {
+        if !into.contains(e) { into.push(move e) }
+    }
+}
+
+priv fn key_pair(e: plasma.plan.BoundExpr, left_width: u64) -> Option<(u64, u64)> {
+    if !(e.op() is .Binary(.Comparison(.Eq))) { return .None }
+    let (.Column(a), .Column(b)) = (e.args()[0].op(), e.args()[1].op()) else { return .None }
+    if a.outer || b.outer || e.args()[0].data_type() != e.args()[1].data_type() { return .None }
+    if a.index < left_width && b.index >= left_width { return .Some((a.index, b.index)) }
+    if b.index < left_width && a.index >= left_width { return .Some((b.index, a.index)) }
+    .None
+}
+
+// Only into a column that no filter speaks about yet, and only comparisons with values, which the rules that
+// simplify filters leave as they are. Otherwise a copy that they change or remove would be made again.
+priv fn copies(from: plasma.plan.Plan, column: u64, to: plasma.plan.Plan, target: u64) -> Vec<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let there = known_about(to, target)?
+    if there.open || !there.facts.is_empty() { return [] }
+    let here = known_about(from, column)?
+    let out: Vec<plasma.plan.BoundExpr> = []
+    for f in here.facts {
+        if !compares_with_values(f) || may_fail(f) || !same_for_equal_rows(f) { continue }
+        out.push(substituted(f.clone()) { _ => to.schema().column(target)? }?)
+    }
+    out
+}
+
+priv fn known_about(p: plasma.plan.Plan, column: u64) -> Known fails { plasma.types.TypeError } {
+    match p.op() {
+        .Filter { condition } => {
+            let below = known_about(p.inputs()[0], column)?
+            each_conjunct(condition) { c => if only_reads(c, column) { below.facts.push(c.clone()) } }
+            below
+        },
+        .Sort { .. } => known_about(p.inputs()[0], column)?,
+        .Limit { .. } => Known { facts: known_about(p.inputs()[0], column)?.facts, open: false },
+        .Project { exprs } => {
+            let .Column(c) = exprs[column].expr.op() else { return Known { facts: [], open: true } }
+            if c.outer { return Known { facts: [], open: true } }
+            raised(known_about(p.inputs()[0], c.index)?, p, column)?
+        },
+        .Join { kind, .. } => {
+            let width = p.inputs()[0].schema().len()
+            let right = kind is .RightSemi | .RightAnti || (!(kind is .Semi | .Anti) && column >= width)
+            let below = if right { known_about(p.inputs()[1], if kind is .RightSemi | .RightAnti { column } else { column - width })? } else { known_about(p.inputs()[0], column)? }
+            let sinks = match kind {
+                .Inner => true,
+                .Left | .Single | .Semi | .Anti => !right,
+                .Right => right,
+                .Full | .RightSemi | .RightAnti => false,
+            }
+            if !sinks { below.open = false }
+            raised(move below, p, column)?
+        },
+        .Aggregate { .. } | .Window { .. } | .Union | .Intersect { .. } | .Except { .. } | .Values { .. } => Known { facts: [], open: true },
+        .Scan { .. } | .Recursive { .. } | .LastRound { .. } | .Apply { .. } => Known { facts: [], open: false },
+    }
+}
+
+priv fn raised(move below: Known, p: plasma.plan.Plan, column: u64) -> Known fails { plasma.types.TypeError } {
+    let Known { facts, open } = move below
+    let out = Vec.with_capacity<plasma.plan.BoundExpr>(facts.len())
+    for f in move facts { out.push(substituted(move f) { _ => p.schema().column(column)? }?) }
+    Known { facts: move out, open }
+}
+
+priv fn only_reads(e: plasma.plan.BoundExpr, column: u64) -> bool {
+    let (seen, other) = (false, false)
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Column(c) {
+            if c.outer || c.index != column { other = true } else { seen = true }
+        }
+        if other { .Stop } else { .Continue }
+    }
+    seen && !other
+}
+
+priv fn compares_with_values(e: plasma.plan.BoundExpr) -> bool {
+    let args = e.args()
+    let shape = match e.op() {
+        .Binary(.Comparison(op)) => op is .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq,
+        .Between { .. } | .InList { .. } => args[0].op() is .Column(_),
+        _ => false,
+    }
+    if !shape { return false }
+    let columns: u64 = 0
+    for a in args {
+        match a.op() {
+            .Column(_) => columns += 1,
+            .Literal(l) => if l.value() is .Null { return false },
+            _ => return false,
+        }
+    }
+    columns == 1
+}

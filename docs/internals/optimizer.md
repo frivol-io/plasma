@@ -149,6 +149,20 @@ are [ordered](#ordering-joins).
 its condition reads only one side of that join and cannot raise an error, so the side it filters shrinks before
 the join runs. Q18's `IN (subquery)` then applies to `orders` before the other joins.
 
+`copy_key_filters` copies filters across a join's keys. A row only matches `a.k = b.k` when both keys are the
+same value, so `WHERE l_orderkey < 100` also holds for `o_orderkey` in every row that matches, and `orders`
+can skip the rows and row groups that fail it. A copy goes to each side that accepts parts of the join's
+condition in the table above, so never to a side whose rows are returned without a match. It is made only:
+
+- for keys that are plain columns of the same type, joined with `=`;
+- for comparisons of the key with values: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN`, which cannot
+  raise an error and give one result for equal values;
+- into a column that no filter speaks about yet, below plain columns of projections, sorts, filters and joins.
+  A copy that could move below an aggregate, window, union or computed column, where the rule does not look,
+  or that another rule changes, would be made again on the next visit.
+
+Filters found below other joins count too, so `a.k = b.k AND b.k = c.k` takes a filter on `a.k` to `c.k`.
+
 ### Conditions that can raise an error
 
 A moved condition must not see rows it did not see before, or `WHERE a.n <> 0 AND 1 / a.n > 0` could fail
