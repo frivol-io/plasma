@@ -32,7 +32,7 @@ def main() -> int:
     parser.add_argument("--queries", default="", help="such as 1,3,6; all 22 if left out")
     parser.add_argument("--runs", default="5", help="timed runs per query, after one that is not timed")
     parser.add_argument("--workers", default="0", help="worker threads; 0 uses every core")
-    parser.add_argument("--memory-limit", default="", help="such as 64MiB; the tables stay on disk and are read under it")
+    parser.add_argument("--memory-limit", default="", help="such as 64MiB; no limit if left out")
     arguments = parser.parse_args()
 
     folder = ROOT / "bench" / "data" / "tpch" / f"sf{arguments.scale}"
@@ -55,8 +55,9 @@ def main() -> int:
     print(f"- Compiler: {output('blood', '-V')}, --release")
     print(f"- Data: TPC-H scale factor {arguments.scale}, {arguments.format}")
     print(f"- Runs: median of {arguments.runs} after one warm-up, workers: {workers}")
+    print("- Tables: read from their files in every run")
     if arguments.memory_limit:
-        print(f"- Memory limit: {arguments.memory_limit}, tables read from their files")
+        print(f"- Memory limit: {arguments.memory_limit}")
     print(flush=True)
 
     options = ["--format", "--queries", "--runs", "--workers", "--memory-limit"]
