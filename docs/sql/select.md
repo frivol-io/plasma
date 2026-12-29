@@ -263,8 +263,8 @@ A `ORDER BY` inside a call; `WITHIN GROUP`; named arguments;
 ## Differences from PostgreSQL
 
 - The select list cannot be empty.
-- `t.*` must be a whole item in the select list, without a label. PostgreSQL also accepts it inside
-  an expression, such as `count(t.*)`.
+- `t.*` must be a whole item in the select list, without a label. The one exception is `count(t.*)`,
+  which counts rows like `count(*)`, as in PostgreSQL.
 - `LIMIT` and `OFFSET` take constant calculations, such as `LIMIT 5 + 5`, and round fractions to the
   nearest integer, halves to even, as PostgreSQL does. Columns and subqueries are not allowed there.
 - A `LIMIT` stops a [recursive query](#recursive-queries) only from directly above it. PostgreSQL also stops it through a
