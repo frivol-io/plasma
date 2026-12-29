@@ -45,7 +45,7 @@ pub fn lower<C: plasma.plan.Catalog>(move ast: Ast, catalog: C) -> plasma.plan.P
 priv fn lower_query(ast: Ast, query: Query, in_set: bool, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
     lower_ctes(ast, query, outer, mut state)?
     if query.set_ops.is_empty() && query.first is .Select(select) {
-        return select_core(ast, select, query.order_by, query.limit, query.offset, in_set, outer, mut state)?
+        return select_core(ast, select, query.order_by, query.limit, query.offset, query.with_ties, in_set, outer, mut state)?
     }
     let waiting: Vec<(plasma.plan.Plan, SetOp, Span)> = []
     let plan = lower_operand(ast, query.first, outer, mut state)?
@@ -55,16 +55,12 @@ priv fn lower_query(ast: Ast, query: Query, in_set: bool, outer: [view plasma.pl
         plan = lower_operand(ast, operand, outer, mut state)?
     }
     plan = combined(mut waiting, move plan, false)?
-    let keys = result_keys(ast, query.order_by, plan.schema())?
-    let (count, skip) = limits(ast, query.limit, query.offset)?
-    if !keys.is_empty() { plan = with_type_span(try plasma.plan.Plan.sort(move plan, move keys), query.span)? }
-    if count.is_some() || skip > 0 { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, skip), query.span)? }
-    plan
+    order_limit(ast, move plan, query.order_by, query.limit, query.offset, query.with_ties, query.span)?
 }
 
 priv fn lower_operand(ast: Ast, operand: SetOperand, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
     match operand {
-        .Select(select) => select_core(ast, select, [], .None, .None, true, outer, mut state)?,
+        .Select(select) => select_core(ast, select, [], .None, .None, false, true, outer, mut state)?,
         .Values(values) => values_plan(ast, values, outer, mut state)?,
         .Query(id) => lower_query(ast, ast.subquery(id), true, outer, mut state)?,
     }
@@ -140,17 +136,17 @@ priv fn sort_key(outputs: Outputs, at: u64, item: OrderItem) -> plasma.plan.Sort
 
 // One SELECT with its ORDER BY, LIMIT and OFFSET. In a set operation, a column that nothing gave a type may get
 // one from the other operands.
-priv fn select_core(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, in_set: bool, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+priv fn select_core(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, with_ties: bool, in_set: bool, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
     if has_grouping_set(select.group_by.view_of()) {
-        return grouping_sets_query(ast, select, order_by, limit, offset, outer, mut state)?
+        return grouping_sets_query(ast, select, order_by, limit, offset, with_ties, outer, mut state)?
     }
-    select_plain(ast, select, order_by, limit, offset, in_set, [], false, outer, mut state)?
+    select_plain(ast, select, order_by, limit, offset, with_ties, in_set, [], false, outer, mut state)?
 }
 
 // GROUPING SETS, ROLLUP and CUBE become one branch per grouping set, combined with UNION ALL. A column
 // that a set does not group by is NULL in that branch, and GROUPING(...) is the bitmask of the columns
 // that the branch's set does not have.
-priv fn grouping_sets_query(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+priv fn grouping_sets_query(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, with_ties: bool, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
     let sets = expand_sets(select.group_by.view_of(), select.span)?
     let union: Vec<ExprId> = []
     for set in sets.view_of() {
@@ -163,15 +159,11 @@ priv fn grouping_sets_query(ast: Ast, select: Select, order_by: [OrderItem], lim
         // DISTINCT belongs above the union: each set deduplicates its own rows, the union can still
         // repeat a row that two sets share.
         let branch = Select { distinct: false, distinct_on: [], items: select.items.clone(), from: select.from.clone(), filter: select.filter, group_by: [GroupItem.Expr(e) for e in set], having: select.having, windows: select.windows.clone(), span: select.span }
-        branches.push(select_plain(ast, branch, [], .None, .None, true, union.view_of(), true, outer, mut state)?)
+        branches.push(select_plain(ast, branch, [], .None, .None, false, true, union.view_of(), true, outer, mut state)?)
     }
     let plan = if branches.len() == 1 { branches[0].clone() } else { with_type_span(try plasma.plan.Plan.union(move branches), select.span)? }
     let plan = if select.distinct { with_type_span(try plasma.plan.Plan.distinct(move plan), select.span)? } else { plan }
-    let keys = result_keys(ast, order_by, plan.schema())?
-    let (count, skip) = limits(ast, limit, offset)?
-    let plan = if !keys.is_empty() { with_type_span(try plasma.plan.Plan.sort(move plan, move keys), select.span)? } else { plan }
-    if count.is_some() || skip > 0 { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, skip), select.span)? }
-    plan
+    order_limit(ast, move plan, order_by, limit, offset, with_ties, select.span)?
 }
 
 priv fn windows_over_sets(span: Span) -> BindError {
@@ -227,7 +219,7 @@ priv fn has_grouping_set(items: [GroupItem]) -> bool {
 
 // One set of a grouping-set query: a plain GROUP BY plus the group expressions of the other sets, which
 // become NULL where they are used.
-priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, in_set: bool, null_groups: [ExprId], grouping_sets: bool, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
+priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, with_ties: bool, in_set: bool, null_groups: [ExprId], grouping_sets: bool, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.Plan fails { BindError } {
     let (items, distinct, span) = (select.items.view_of(), select.distinct, select.span)
     let around = std.mem.replace(mut state.windows, named_windows(select.windows)?)
     let Source { scope, plan } = from_clause(ast, select.from, span, outer, mut state)?
@@ -345,8 +337,10 @@ priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Opt
         if visible == 0 { fail BindError { message: "SELECT DISTINCT needs at least one column, but these tables have none; select a value", span } }
         plan = with_type_span(try plasma.plan.Plan.distinct(move plan), span)?
     }
-    if !keys.is_empty() { plan = with_type_span(try plasma.plan.Plan.sort(move plan, move keys), span)? }
-    if count.is_some() || skip > 0 { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, skip), span)? }
+    if !keys.is_empty() { plan = with_type_span(try plasma.plan.Plan.sort(move plan, keys.clone()), span)? }
+    if with_ties {
+        plan = ties_filter(move plan, move keys, count, skip, span)?
+    } else if count.is_some() || skip > 0 { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, skip), span)? }
     if names.len() > visible { plan = with_type_span(try first_columns(move plan, names[0..visible]), span)? }
     plan
 }
@@ -682,6 +676,47 @@ priv fn first_columns(move plan: plasma.plan.Plan, names: [plasma.plan.ColumnNam
     let exprs = Vec.with_capacity<plasma.plan.NamedExpr>(names.len())
     for i in 0..names.len() { exprs.push(plasma.plan.NamedExpr { expr: plan.schema().column(i)?, name: names[i].clone() }) }
     plasma.plan.Plan.from_parts(.Project { exprs }, [move plan])?
+}
+
+priv fn order_limit(ast: Ast, move plan: plasma.plan.Plan, order_by: [OrderItem], limit: Option<ExprId>, offset: Option<ExprId>, with_ties: bool, span: Span) -> plasma.plan.Plan fails { BindError } {
+    let keys = result_keys(ast, order_by, plan.schema())?
+    let (count, skip) = limits(ast, limit, offset)?
+    let plan = if with_ties { ties_filter(move plan, keys.clone(), count, skip, span)? } else { plan }
+    let plan = if !keys.is_empty() { with_type_span(try plasma.plan.Plan.sort(move plan, move keys), span)? } else { plan }
+    if !with_ties && (count.is_some() || skip > 0) { plan = with_type_span(try plasma.plan.Plan.limit(move plan, count, skip), span)? }
+    plan
+}
+
+// FETCH ... WITH TIES keeps every row tied with the last one it returns, which is `rank() <= count` over the
+// ORDER BY keys, and `rank() > offset` when there is one.
+priv fn ties_filter(move plan: plasma.plan.Plan, move keys: Vec<plasma.plan.SortKey>, count: Option<u64>, skip: u64, span: Span) -> plasma.plan.Plan fails { BindError } {
+    if keys.is_empty() {
+        fail BindError { message: "FETCH ... WITH TIES needs ORDER BY, because the ties are the rows equal in every ORDER BY key; add one, or use ONLY", span }
+    }
+    let count = count ?? fail BindError { message: "FETCH ... WITH TIES needs a count, such as FETCH FIRST 10 ROWS WITH TIES", span }
+    let width = plan.schema().len()
+    let table = plasma.plan.Table { name: ["result"], source: "", columns: [plasma.plan.TableColumn { name: f.name.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable } for f in plan.schema().fields] }
+    let scope = with_span(try plasma.plan.Scope.table(table, .None, []), span)?
+    let shape = plasma.plan.WindowShape { inputs: 0, has_filter: false, partitions: 0, orders: [plasma.plan.WindowOrder { descending: k.descending, nulls_first: k.nulls_first } for k in keys.view_of()], frame: plasma.plan.WindowFrame.standard() }
+    let args: Vec<plasma.plan.BoundExpr> = [k.expr for k in move keys]
+    let rank = plasma.plan.bind_op(.Window { function: "rank", shape: move shape }, move args, scope) catch {
+        plasma.types.TypeError { message } => fail BindError { message, span },
+        plasma.plan.NameError { message, .. } => fail BindError { message, span },
+    }
+    let plan = with_type_span(try plasma.plan.Plan.from_parts(.Window { calls: [plasma.plan.NamedExpr { expr: move rank, name: plasma.plan.ColumnName.new("rank") }] }, [move plan]), span)?
+    let at = plan.schema().len() - 1
+    let rank_column = with_type_span(try plan.schema().column(at), span)?
+    let top = plasma.plan.BoundExpr.literal(with_type_span(try plasma.plan.Literal.number("${count + skip}"), span)?)
+    let condition = with_type_span(try plasma.plan.BoundExpr.binary(.Comparison(.LtEq), move rank_column, move top), span)?
+    if skip > 0 {
+        let rank_column = with_type_span(try plan.schema().column(at), span)?
+        let low = plasma.plan.BoundExpr.literal(with_type_span(try plasma.plan.Literal.number("${skip}"), span)?)
+        let above = with_type_span(try plasma.plan.BoundExpr.binary(.Comparison(.Gt), move rank_column, move low), span)?
+        condition = with_type_span(try plasma.plan.BoundExpr.binary(.And, move condition, move above), span)?
+    }
+    let plan = with_type_span(try plasma.plan.Plan.filter(move plan, move condition), span)?
+    let exprs: Vec<plasma.plan.BoundExpr> = [with_type_span(try plan.schema().column(i), span)? for i in 0..width]
+    with_type_span(try plasma.plan.Plan.project(move plan, move exprs), span)?
 }
 
 priv fn limits(ast: Ast, limit: Option<ExprId>, offset: Option<ExprId>) -> (Option<u64>, u64) fails { BindError } {
