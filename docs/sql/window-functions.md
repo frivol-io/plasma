@@ -106,12 +106,15 @@ FROM (SELECT o_custkey, o_orderkey, row_number() OVER (PARTITION BY o_custkey OR
 WHERE n = 1;
 ```
 
+`lag`, `lead`, `first_value`, `last_value` and `nth_value` take `IGNORE NULLS` or `RESPECT NULLS`
+between the call and `OVER`, as in PostgreSQL: `lag(x, 1) IGNORE NULLS OVER (ORDER BY y)` skips null
+values when it steps; the default is `RESPECT NULLS`.
+
 ## Not supported yet
 
 These give an error:
 
 - aggregates that Plasma does not have, such as `stddev`
-- `IGNORE NULLS` and `RESPECT NULLS`
 - `DISTINCT` in a call, such as `count(DISTINCT x) OVER ()`. PostgreSQL does not have it either
 - a subquery as the offset of a frame
 - a window function in a query with `GROUPING SETS`, `ROLLUP` or `CUBE`. Group in a subquery in `FROM` instead
