@@ -38,6 +38,8 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `translate(s, from, to)` | `s` with each character of `from` replaced by the one at the same place in `to`, or left out if `to` is shorter | `translate('banana', 'an', 'o')` | `'booo'` |
 | `octet_length(s)` | the number of bytes | `octet_length('café')` | `5` |
 | `bit_length(s)` | the number of bits, eight per byte | `bit_length('héllo')` | `48` |
+| `quote_literal(s)` | `s` in single quotes, with `'` doubled | `quote_literal('O''Neil')` | `'O''Neil'` |
+| `quote_ident(s)`, `quote_identifier(s)` | `s` in double quotes if it needs them | `quote_ident('a b')` | `"a b"` |
 | `format(fmt, a, ...)` | `fmt` with each `%s` replaced by the next argument and `%%` by a percent sign; other codes are an error, and a null argument is an empty string | `format('%s=%s', 'a', 1)` | `'a=1'` |
 | `char_length(s)` | the same as `length(s)` | `char_length('café')` | `4` |
 | `character_length(s)` | the same | `character_length('')` | `0` |
