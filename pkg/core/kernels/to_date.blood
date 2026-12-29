@@ -1,0 +1,224 @@
+namespace plasma.kernels
+
+struct FmtParts {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nanos: i64,
+}
+
+/// `to_date(text, format)`: parses each text with its format pattern, with the PostgreSQL tokens
+/// YYYY, YY, MM, DD, HH24, HH12, HH, MI, SS, MS, US, FF, AM and PM. Whitespace in the pattern
+/// matches any whitespace in the input; fields the pattern does not mention default to 1970-01-01
+/// and 00:00:00. Anything else in the pattern is a literal.
+pub fn to_date(a: plasma.columnar.Array, formats: plasma.columnar.Array) -> plasma.columnar.Array fails { CastError } requires a.len() == formats.len() {
+    match formats {
+        .Offsets32(x) => to_date_each(a) { i => x.get(i) }?,
+        .Offsets64(x) => to_date_each(a) { i => x.get(i) }?,
+        .Views(x) => to_date_each(a) { i => x.get(i) }?,
+        _ => fail CastError { message: "to_date takes a text format, got ${type_label(formats.data_type())}" },
+    }
+}
+
+/// `to_timestamp(text, format)`: the same parse, kept as a microsecond timestamp.
+pub fn to_timestamp(a: plasma.columnar.Array, formats: plasma.columnar.Array) -> plasma.columnar.Array fails { CastError } requires a.len() == formats.len() {
+    match formats {
+        .Offsets32(x) => to_timestamp_each(a) { i => x.get(i) }?,
+        .Offsets64(x) => to_timestamp_each(a) { i => x.get(i) }?,
+        .Views(x) => to_timestamp_each(a) { i => x.get(i) }?,
+        _ => fail CastError { message: "to_timestamp takes a text format, got ${type_label(formats.data_type())}" },
+    }
+}
+
+priv fn to_date_each(a: plasma.columnar.Array, format_at: u64 -> Option<[u8]>) -> plasma.columnar.Array fails { CastError } {
+    if !a.data_type().is_utf8() {
+        fail CastError { message: "to_date takes text, got ${type_label(a.data_type())}" }
+    }
+    let out = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(a.len())
+    each_text(a) { i, row =>
+        if row is .Some(text) && format_at(i) is .Some(fmt) {
+            match parse_with_format(text, fmt) {
+                .Some(p) => out.push(days_from_civil(civil_of(p)).to_i32()),
+                .None => fail CastError { message: "invalid input syntax for type date: ${dquoted(text)}" },
+            }
+        } else {
+            out.push_null()
+        }
+    }?
+    .I32(out.finish(.Date32) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } })
+}
+
+priv fn to_timestamp_each(a: plasma.columnar.Array, format_at: u64 -> Option<[u8]>) -> plasma.columnar.Array fails { CastError } {
+    if !a.data_type().is_utf8() {
+        fail CastError { message: "to_timestamp takes text, got ${type_label(a.data_type())}" }
+    }
+    let out = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(a.len())
+    each_text(a) { i, row =>
+        if row is .Some(text) && format_at(i) is .Some(fmt) {
+            match parse_with_format(text, fmt) {
+                .Some(p) => {
+                    let t = Instant { seconds: days_from_civil(civil_of(p)) * SECONDS_PER_DAY + p.hour * 3600 + p.minute * 60 + p.second, nanos: p.nanos }
+                    match to_unit(t, .Microsecond) {
+                        .Some(ticks) => out.push(ticks),
+                        .None => fail CastError { message: "timestamp out of range: ${dquoted(text)}" },
+                    }
+                },
+                .None => fail CastError { message: "invalid input syntax for type timestamp: ${dquoted(text)}" },
+            }
+        } else {
+            out.push_null()
+        }
+    }?
+    .I64(out.finish(.Timestamp { unit: .Microsecond, timezone: .None }) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } })
+}
+
+priv fn civil_of(p: FmtParts) -> Civil {
+    Civil { year: p.year, month: p.month, day: p.day }
+}
+
+priv fn parse_with_format(input: [u8], fmt: [u8]) -> Option<FmtParts> {
+    let s = trim(input)
+    let year = 1970i64
+    let month = 1i64
+    let day = 1i64
+    let hour = 0i64
+    let minute = 0i64
+    let second = 0i64
+    let nanos = 0i64
+    let pm: Option<bool> = .None
+    let at = 0u64
+    let ft = 0u64
+    while ft < fmt.len() {
+        let c = fmt[ft]
+        if is_space(c) {
+            while at < s.len() && is_space(s[at]) { at = at + 1 }
+            ft = ft + 1
+        } else if is_alpha(c) {
+            let (tok, n) = token_at(fmt, ft) ?? return .None
+            ft = ft + n
+            if tok == "YYYY" {
+                year = digits(s, mut at, 1, 6) ?? return .None
+            } else if tok == "YY" {
+                let v = digits(s, mut at, 2, 2) ?? return .None
+                year = if v < 69 { 2000 + v } else { 1900 + v }
+            } else if tok == "MM" {
+                month = digits(s, mut at, 1, 2) ?? return .None
+            } else if tok == "DD" {
+                day = digits(s, mut at, 1, 2) ?? return .None
+            } else if tok == "HH24" || tok == "HH12" || tok == "HH" {
+                hour = digits(s, mut at, 1, 2) ?? return .None
+            } else if tok == "MI" {
+                minute = digits(s, mut at, 1, 2) ?? return .None
+            } else if tok == "SS" {
+                second = digits(s, mut at, 1, 2) ?? return .None
+            } else if tok == "MS" {
+                let (v, n) = digits_n(s, mut at, 1, 3) ?? return .None
+                nanos = v * pow10(9 - n)
+            } else if tok == "US" {
+                let (v, n) = digits_n(s, mut at, 1, 6) ?? return .None
+                nanos = v * pow10(9 - n)
+            } else if tok == "FF" {
+                let (v, n) = digits_n(s, mut at, 1, 9) ?? return .None
+                nanos = v * pow10(9 - n)
+            } else if tok == "AM" || tok == "PM" {
+                let start = at
+                while at < s.len() && is_alpha(s[at]) { at = at + 1 }
+                let m = s[start..at]
+                if tok_is(m, "AM") {
+                    pm = .Some(false)
+                } else if tok_is(m, "PM") {
+                    pm = .Some(true)
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else {
+            if at >= s.len() || s[at] != c { return .None }
+            at = at + 1
+            ft = ft + 1
+        }
+    }
+    while at < s.len() && is_space(s[at]) { at = at + 1 }
+    if at != s.len() { return .None }
+    let hour = if pm is .Some(is_pm) {
+        if hour < 1 || hour > 12 { return .None }
+        if is_pm && hour < 12 { hour + 12 } else if !is_pm && hour == 12 { 0i64 } else { hour }
+    } else {
+        hour
+    }
+    if hour > 23 || minute > 59 || second > 59 || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+        return .None
+    }
+    .Some(FmtParts { year, month, day, hour, minute, second, nanos })
+}
+
+priv const TOKENS: [str; 14] = ["YYYY", "HH24", "HH12", "YY", "MM", "DD", "HH", "MI", "SS", "MS", "US", "FF", "AM", "PM"]
+
+// The format token starting at `ft`, longest first; an FF directly followed by a digit (FF3) counts too.
+priv fn token_at(fmt: [u8], ft: u64) -> Option<(str, u64)> {
+    for t in TOKENS {
+        if starts_tok(fmt, ft, t) {
+            let n = t.len()
+            if t == "FF" && ft + n < fmt.len() && is_digit(fmt[ft + n]) {
+                return .Some((t.clone(), n + 1))
+            }
+            return .Some((t.clone(), n))
+        }
+    }
+    .None
+}
+
+priv fn starts_tok(fmt: [u8], ft: u64, tok: str) -> bool {
+    if ft + tok.len() > fmt.len() { return false }
+    for i in 0..tok.len() {
+        let c = fmt[ft + i]
+        let up = if c >= 97 && c <= 122 { c - 32 } else { c }
+        if up != tok.byte(i) { return false }
+    }
+    true
+}
+
+priv fn tok_is(tok: [u8], lit: str) -> bool {
+    if tok.len() != lit.len() { return false }
+    for i in 0..tok.len() {
+        let c = tok[i]
+        let up = if c >= 97 && c <= 122 { c - 32 } else { c }
+        if up != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn digits_n(s: [u8], mut at: u64, min: u64, max: u64) -> Option<(i64, u64)> {
+    let start = at
+    let v = 0i64
+    while at < s.len() && is_digit(s[at]) && at - start < max {
+        v = v * 10 + (s[at] - 48).to_i64()
+        at = at + 1
+    }
+    if at - start < min {
+        return .None
+    }
+    .Some((v, at - start))
+}
+
+priv fn pow10(n: u64) -> i64 {
+    let r = 1i64
+    for _ in 0..n { r = r * 10 }
+    r
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn dquoted(s: [u8]) -> str {
+    let out = "\""
+    std.text.push_utf8(mut out, s) catch { std.Malformed { .. } => std.text.push_byte(mut out, 63) }
+    std.text.push_byte(mut out, 34)
+    out
+}
