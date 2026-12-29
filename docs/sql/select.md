@@ -113,7 +113,9 @@ Nulls sort as if they were larger than every value: last for `ASC`, first for `D
 
 ## LIMIT and OFFSET
 
-Both take a whole number from 0, written out. `NULL` means no limit, or no offset.
+Both take a whole number from 0, written out. `NULL` means no limit, or no offset. `FETCH FIRST n ROWS ONLY`
+is the same as `LIMIT n`. `FETCH FIRST n ROWS WITH TIES` also returns the rows that are tied with the last
+returned one in every `ORDER BY` key, so it needs `ORDER BY`.
 
 ## Operator precedence
 
@@ -252,7 +254,7 @@ in `FROM`.
 
 These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); recursive queries that
 use columns of an outer query or refer to each other; `SEARCH` and `CYCLE`; arrays and field selection; `COLLATE`; `AT TIME ZONE`;
-`ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
+A `ORDER BY` inside a call; `WITHIN GROUP`; named arguments;
 `CURRENT_DATE` and similar words.
 
 ## Differences from PostgreSQL
