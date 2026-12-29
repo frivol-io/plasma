@@ -26,7 +26,8 @@ The value is a whole number of bytes, optionally followed by a unit: `B`, `KB`, 
 Any other value is an error when a query starts, with a message that says what to set.
 
 A `GROUP BY` that needs more than the limit spills to disk: it writes the rows it has not aggregated yet to
-temporary files, and reads them back a part at a time to finish. A part that does not fit in the limit is
+temporary files, along with the groups it has aggregated so far, and reads them back a part at a time to
+finish. A part that does not fit in the limit is
 split into smaller parts and written again, so many groups take more disk traffic but not more memory. The
 files go to the system's temporary
 directory (set `TMPDIR` to put them elsewhere) and are removed when the query ends, also when it fails.
