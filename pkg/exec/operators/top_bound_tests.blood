@@ -1,0 +1,105 @@
+namespace plasma.exec.operators
+
+test "ranks keep the order of the values and give them back" {
+    let values: [i64; 7] = [std.i64.MIN, -1000, -1, 0, 1, 1000, std.i64.MAX]
+    for descending in [false, true] {
+        for i in 0..values.len() {
+            assert unranked(rank(values[i], descending), descending) == values[i]
+            if i > 0 { assert (rank(values[i - 1], descending) < rank(values[i], descending)) != descending }
+        }
+    }
+    assert saturated(plasma.columnar.Int128.from_i64(-5)) == -5
+    assert saturated(plasma.columnar.Int128 { lo: 0, hi: 1 }) == std.i64.MAX
+    assert saturated(plasma.columnar.Int128 { lo: 0, hi: -2 }) == std.i64.MIN
+}
+
+test "a bound keeps rows that tie with it and nulls only when they come first" {
+    let top = TopKey { expr: plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(.BigInt)), data_type: .BigInt, descending: false, nulls_first: false, first: 2, column: .None }
+    let ranks: Vec<Option<u64>> = [.Some(rank(5, false)), .None, .Some(rank(3, false)), .Some(rank(4, false))]
+    assert within_bound(top, ranks, rank(4, false)) == [2u32, 3]
+    top.nulls_first = true
+    assert within_bound(top, ranks, rank(4, false)) == [1u32, 2, 3]
+    let bound = std.sync.Atomic.new(NO_BOUND)
+    lower_bound(bound, ranks, 1)
+    assert bound.load(.Acquire) == NO_BOUND
+    lower_bound(bound, ranks, 3)
+    lower_bound(bound, ranks, 0)
+    assert bound.load(.Acquire) == rank(4, false)
+    let extreme: Vec<Option<u64>> = [.Some(rank(std.i64.MAX, false))]
+    lower_bound(bound, extreme, 0)
+    assert bound.load(.Acquire) == rank(4, false)
+}
+
+// `k` is null in every seventh row and otherwise scrambled with repeats; `id` is the row number, in 20 row groups.
+priv fn write_scrambled(path: str) needs { std.sys.Fs } fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error, std.sys.IoError } {
+    let ks = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(200)
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(200)
+    for i in 0..200i64 {
+        ks.push_option(if i % 7 == 0 { .None } else { .Some(i * 37 % 50 - 20) })
+        ids.push(i)
+    }
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "k", data_type: .Int64 }, plasma.columnar.Field { name: "id", data_type: .Int64 }]
+    let columns: Vec<plasma.columnar.Array> = [.I64(ks.finish(.Int64)?), .I64(ids.finish(.Int64)?)]
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: 10 })?
+    w.write(batch)?
+    std.sys.Fs.write(path, w.finish()?)?
+}
+
+priv fn top_counts(path: str, source: str, workers: u64) -> (str, plasma.formats.parquet.ReadCounts) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, plasma.types.TypeError, plasma.sql.BindError, plasma.sql.SyntaxError, plasma.plan.NameError } {
+    let catalog = plasma.plan.MemoryCatalog.new()
+    catalog.add(file_table("t", path)?)?
+    let tables = Tables.new()
+    tables.add_file("t", path)?
+    let logical = plasma.sql.plan_query(source, catalog)?
+    let optimized = plasma.optimizer.optimize_with(move logical, plasma.optimizer.Statistics.new(), false) catch { plasma.optimizer.Error { message } => fail Error { message } }
+    let plasma.optimizer.Optimized { plan, .. } = move optimized
+    let done = execute_with_counts(plan_pipelines(move plan)?, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 4 })?
+    let counts = plasma.formats.parquet.ReadCounts {}
+    for s in done.scans { add_counts(mut counts, s.counts) }
+    (result_text(done.batches), counts)
+}
+
+priv fn first_rows(text: str, n: u64) -> str {
+    let rows = text.split(";")
+    std.text.join(rows[0..std.num.min(n, rows.len())].to_vec(), ";")
+}
+
+test "a top-N sort returns the first rows of the whole sort in every order" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-top")?
+        defer tmp.close_quiet()
+        let path = tmp.join("scrambled.parquet")?
+        write_scrambled(path)?
+        let orders = ["k, id", "k DESC, id", "k NULLS FIRST, id DESC", "k DESC NULLS LAST, id", "k DESC NULLS FIRST, id DESC", "k + 1, id"]
+        for order in orders {
+            for n in [1u64, 5, 30] {
+                for workers in [1u64, 4] {
+                    let (top, _) = top_counts(path, "SELECT k, id FROM t WHERE id > 3 OR k IS NULL ORDER BY $order LIMIT $n", workers)?
+                    let (wanted, _) = top_counts(path, "SELECT k, id FROM t WHERE id > 3 OR k IS NULL ORDER BY $order", 1)?
+                    std.test.assert_eq("$order limit $n on $workers workers", top, first_rows(wanted, n))
+                }
+            }
+        }
+    }
+}
+
+test "a top-N sort skips the row groups that cannot beat the rows it keeps" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-top")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let (one, counts) = top_counts(path, "SELECT id, grp FROM t ORDER BY id LIMIT 3", 1)?
+        std.test.assert_eq("rows", one, "0,0;1,1;2,2")
+        std.test.assert_eq("read", (counts.row_groups_read, counts.row_groups_skipped_by_statistics), (1u64, 19u64))
+        let (many, more) = top_counts(path, "SELECT id, grp FROM t ORDER BY id LIMIT 3", 4)?
+        std.test.assert_eq("rows on 4 workers", many, "0,0;1,1;2,2")
+        assert more.row_groups_skipped_by_statistics > 0 && more.row_groups_read + more.row_groups_skipped_by_statistics == 20
+        let (projected, through) = top_counts(path, "SELECT grp, id + 0 FROM t WHERE grp < 5 ORDER BY id LIMIT 2", 1)?
+        std.test.assert_eq("through a projection", projected, "0,0;1,1")
+        assert through.row_groups_skipped_by_statistics == 19
+        let (_, computed) = top_counts(path, "SELECT id FROM t ORDER BY id + 1 LIMIT 3", 1)?
+        assert computed.row_groups_skipped_by_statistics == 0
+    }
+}
