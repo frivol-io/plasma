@@ -175,7 +175,9 @@ level. A chain such as `a + b + c + ...` or `a OR b OR ...` does not count, so i
 ## Common table expressions
 
 `WITH name [(column, ...)] AS (query), ...` before a query defines a named subquery that the query can
-use like a table. Each reference inlines the query, so use it for clarity, not to avoid work.
+use like a table. Each reference inlines the query, so use it for clarity, not to avoid work. A common table
+expression that is used more than once is sorted by all its columns, so every reference sees the same rows,
+whatever order the query produced them in; PostgreSQL instead runs such a query once.
 A common table expression can refer to the ones defined before it. With `WITH RECURSIVE` it can also refer to
 later ones, and to [itself](#recursive-queries). The list can name fewer columns than the query has; the others keep
 their names.
