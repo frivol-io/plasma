@@ -243,6 +243,18 @@ batch of each takes at most a quarter of the free memory.
 A **Window** sink collects its rows and [computes the calls](#window-functions). The `Windowed` source passes the
 result on.
 
+(spilling-a-window)=
+#### Spilling a window
+
+A window with partition or order keys has a `Sort` sink on those keys, so under a memory limit it spills
+[like a sort](#spilling-a-sort). `window_merged` then reads the merge one batch at a time and reserves three
+times each batch's size: the rows, the columns `window_rows` evaluates from them and the window columns. When
+a reservation fails, `window_whole` computes the window over every partition it holds that is whole, that is
+all but the last one, whose rows may go on in the next batch. It writes the rows with their window columns to a
+new run and keeps only the last partition. After the last batch it computes the rest. The `Windowed` source then
+reads that one run through a merge of its own, like the `Sorted` source of a spilled sort. A partition that
+doesn't fit on its own fails with an error.
+
 A **HashTable** sink collects the build side's batches in unit order. A second scheduler run gives
 each worker some of those batches: it evaluates the join keys and files them by hash partition in
 its own `JoinBuilder`, numbering the rows by their position in the build side. A third run builds partition

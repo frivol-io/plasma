@@ -117,6 +117,27 @@ def test_sorting_more_rows_than_the_memory_limit_streams_them_in_order(tmp_path,
     assert _spill_files() == before
 
 
+def test_window_functions_over_more_rows_than_the_memory_limit_spill(tmp_path, monkeypatch):
+    path = tmp_path / "keys.parquet"
+    rows = 2_000_000
+    keys = np.arange(rows, dtype=np.int64) * 7919 % rows
+    pq.write_table(pa.table({"k": keys}), path, row_group_size=50_000)
+    monkeypatch.setenv("PLASMA_MEMORY_LIMIT", "16MiB")
+    before = _spill_files()
+    query = (
+        "SELECT k, row_number() OVER (PARTITION BY k % 1000 ORDER BY k) AS n, "
+        "sum(k) OVER (PARTITION BY k % 1000 ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM t"
+    )
+    out = pa.Table.from_batches(list(pm.sql(query, t=str(path)).to_reader()))
+    k = out.column("k").to_numpy()
+    n = k // 1000 + 1
+    assert np.array_equal(np.sort(k), np.arange(rows))
+    assert np.array_equal(out.column("n").to_numpy(), n)
+    assert np.array_equal(out.column("s").to_numpy(), np.where(n > 1, 2 * k - 1000, k))
+    gc.collect()
+    assert _spill_files() == before
+
+
 def test_joining_tables_larger_than_the_memory_limit_spills_by_partition(tmp_path, monkeypatch):
     rows = 2_000_000
     keys = np.arange(rows, dtype=np.int64) * 7919 % rows
