@@ -95,9 +95,7 @@ priv fn fraction_unit(modifiers: [i64], span: Span) -> plasma.columnar.TimeUnit 
 
 priv fn typed_literal(ty: TypeName, text: str, span: Span) -> plasma.plan.BoundExpr fails { BindError } {
     if ty.base is .Interval(.Some(fields)) { return interval_literal(fields, ty.modifiers, text, span)? }
-    if ty.base is .Interval(.None) {
-        fail BindError { message: "an interval needs its unit after the text; write it as in INTERVAL '90' DAY", span }
-    }
+    if ty.base is .Interval(.None) { return interval_string(text, span)? }
     let target = bind_type(ty)?
     with_type_span(try plasma.plan.BoundExpr.cast(plasma.plan.BoundExpr.literal(plasma.plan.Literal.quoted(text)), target, false), span)?
 }
@@ -112,7 +110,7 @@ priv fn interval_literal(fields: IntervalFields, modifiers: [i64], text: str, sp
         _ => fail BindError { message: "this kind of interval is not supported yet; use one of DAY, HOUR, MINUTE and SECOND", span },
     }
     let count = std.text.parse_i64(text.trim()) catch {
-        _ => fail BindError { message: "an interval needs a whole number that fits in a bigint, as in INTERVAL '90' DAY; fractions and other forms are not supported yet", span },
+        _ => return interval_string("${text.trim()} ${unit_word(fields)}", span)?,
     }
     let unit = seconds * MICROSECONDS_PER_SECOND
     let most = std.i64.MAX / unit
@@ -120,6 +118,134 @@ priv fn interval_literal(fields: IntervalFields, modifiers: [i64], text: str, sp
         fail BindError { message: "this interval is too long; use at most $most of this unit", span }
     }
     plasma.plan.BoundExpr.literal(plasma.plan.Literal.interval(count * unit, .Microsecond))
+}
+
+priv struct IntervalTextError { message: str }
+
+priv fn unit_word(fields: IntervalFields) -> str {
+    match fields {
+        .Year => "year", .Month => "month", .YearToMonth => "year",
+        .Day => "day", .Hour => "hour", .Minute => "minute", .Second => "second",
+        _ => "second",
+    }
+}
+
+// An interval written the way PostgreSQL reads it: quantities with units, as in INTERVAL '1 day 02:03:04',
+// or a clock time as in INTERVAL '02:03:04.5'. Months and years are refused, because their length in days varies.
+priv fn interval_string(text: str, span: Span) -> plasma.plan.BoundExpr fails { BindError } {
+    let micros = parse_interval_string(text) catch { IntervalTextError { message } => fail BindError { message: "$message; write it as in INTERVAL '90' DAY or INTERVAL '1 day 02:03:04'", span } }
+    plasma.plan.BoundExpr.literal(plasma.plan.Literal.interval(micros, .Microsecond))
+}
+
+priv fn parse_interval_string(text: str) -> i64 fails { IntervalTextError } {
+    let s: [u8] = text.trim()
+    let at: u64 = 0
+    let total: i64 = 0
+    let ago = false
+    loop {
+        while at < s.len() && s[at] == 0x20 { at += 1 }
+        if at >= s.len() { break }
+        if word_at(s, at) == "ago" {
+            if ago { fail IntervalTextError { message: "ago twice" } }
+            ago = true
+            at += 3
+            continue
+        }
+        let sign: i64 = if s[at] == 0x2D { at += 1; -1 } else { if s[at] == 0x2B { at += 1 }; 1 }
+        if at >= s.len() { fail IntervalTextError { message: "a number or a time after the sign" } }
+        if s[at] == 0x3A || digit(s[at]) {
+            let (value, next) = parse_interval_part(s, at, sign)?
+            total = std.i64.checked_add(total, value) catch { std.Overflow { .. } => fail IntervalTextError { message: "this interval is too long" } }
+            at = next
+        } else {
+            fail IntervalTextError { message: "expected a number, a time or ago" }
+        }
+    }
+    if ago { return -total }
+    if total == 0 && text.trim().is_empty() { fail IntervalTextError { message: "an empty interval" } }
+    total
+}
+
+priv fn digit(b: u8) -> bool { b >= 0x30 && b <= 0x39 }
+
+priv fn word_at(s: [u8], at: u64) -> str {
+    let start = at
+    let end = at
+    while end < s.len() && (s[end] == 0x2D || s[end] == 0x2B || s[end] == 0x3A || s[end] == 0x2E || digit(s[end]) || (s[end] >= 0x41 && s[end] <= 0x5A) || (s[end] >= 0x61 && s[end] <= 0x7A)) { end += 1 }
+    let word: [u8] = s[start..end]
+    let lowered: Vec<u8> = [if b >= 0x41 && b <= 0x5A { b + 0x20 } else { b } for b in word]
+    std.text.from_utf8(lowered) ?? ""
+}
+
+// One quantity of the interval: `1 day`, `02:03:04` or `1.5`, ending where the next quantity starts.
+priv fn parse_interval_part(s: [u8], at: u64, sign: i64) -> (i64, u64) fails { IntervalTextError } {
+    let start = at
+    let end = at
+    while end < s.len() && (digit(s[end]) || s[end] == 0x2E) { end += 1 }
+    let number: [u8] = s[start..end]
+    if number.is_empty() { fail IntervalTextError { message: "expected a number or a time" } }
+    if s[end] == 0x3A {
+        // A clock time: HH:MM[:SS[.ffffff]].
+        let time = word_at(s, start)
+        let micros = parse_clock(time)?
+        return (sign * micros, start + time.len())
+    }
+    // Skip spaces between the number and its unit.
+    let after_number = end
+    while after_number < s.len() && s[after_number] == 0x20 { after_number += 1 }
+    let unit = word_at(s, after_number)
+    if unit.is_empty() { fail IntervalTextError { message: "a unit after the number, as in INTERVAL '90' DAY" } }
+    let per: i64 = match unit {
+        "us" | "microsecond" | "microseconds" => 1,
+        "ms" | "millisecond" | "milliseconds" => 1000,
+        "s" | "sec" | "secs" | "second" | "seconds" => MICROSECONDS_PER_SECOND,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60 * MICROSECONDS_PER_SECOND,
+        "h" | "hour" | "hours" => 3600 * MICROSECONDS_PER_SECOND,
+        "d" | "day" | "days" => 86400 * MICROSECONDS_PER_SECOND,
+        "w" | "week" | "weeks" => 604800 * MICROSECONDS_PER_SECOND,
+        "mon" | "mons" | "month" | "months" | "y" | "yr" | "yrs" | "year" | "years" => fail IntervalTextError { message: "intervals of months and years are not supported yet, because their length in days varies; use DAY" },
+        _ => fail IntervalTextError { message: "unknown unit '$unit' in an interval" },
+    }
+    let value = scaled_number(number, per)?
+    (sign * value, after_number + unit.len())
+}
+
+// `number * per`, where the number may have a fraction, as in '1.5'.
+priv fn scaled_number(number: [u8], per: i64) -> i64 fails { IntervalTextError } {
+    let number_text = std.text.from_utf8(number.to_vec()) catch { _ => fail IntervalTextError { message: "not a number" } }
+    let dot = number_text.find(".") catch { std.NotFound { .. } => number_text.len() }
+    let whole = if dot == 0 { 0i64 } else { std.num.parse_i64(number_text[0..dot]) catch { _ => fail IntervalTextError { message: "not a number" } } }
+    let frac_str = if dot < number_text.len() { number_text[dot + 1..number_text.len()] } else { "" }
+    if frac_str.len() > 6 { fail IntervalTextError { message: "more than 6 fraction digits in an interval" } }
+    let frac = if frac_str.is_empty() { 0i64 } else { std.num.parse_i64(frac_str) catch { _ => fail IntervalTextError { message: "not a number" } } }
+    let scale: i64 = if frac_str.is_empty() { 1 } else { interval_pow10(frac_str.len()) }
+    let value = std.i64.checked_mul(whole, per) catch { std.Overflow { .. } => fail IntervalTextError { message: "this interval is too long" } }
+    std.i64.checked_add(value, frac * per / scale) catch { std.Overflow { .. } => fail IntervalTextError { message: "this interval is too long" } }
+}
+
+priv fn interval_pow10(n: u64) -> i64 {
+    let out: i64 = 1
+    for i in 0..n { out = out * 10 }
+    out
+}
+
+// `HH:MM[:SS[.ffffff]]` as microseconds.
+priv fn parse_clock(time: str) -> i64 fails { IntervalTextError } {
+    let parts = time.split(":")
+    if parts.len() < 2 || parts.len() > 3 { fail IntervalTextError { message: "'$time' is not a time of the form HH:MM:SS" } }
+    let hours = std.num.parse_i64(parts[0]) catch { _ => fail IntervalTextError { message: "'$time' is not a time of the form HH:MM:SS" } }
+    let minutes = std.num.parse_i64(parts[1]) catch { _ => fail IntervalTextError { message: "'$time' is not a time of the form HH:MM:SS" } }
+    if minutes < 0 || minutes > 59 { fail IntervalTextError { message: "the minutes of '$time' are not from 0 to 59" } }
+    let seconds_part = if parts.len() == 3 { parts[2] } else { "0" }
+    let dot = seconds_part.find(".") catch { std.NotFound { .. } => seconds_part.len() }
+    let seconds = std.num.parse_i64(seconds_part[0..dot]) catch { _ => fail IntervalTextError { message: "'$time' is not a time of the form HH:MM:SS" } }
+    if seconds < 0 || seconds > 59 { fail IntervalTextError { message: "the seconds of '$time' are not from 0 to 59" } }
+    let frac_str = if dot < seconds_part.len() { seconds_part[dot + 1..seconds_part.len()] } else { "" }
+    if frac_str.len() > 6 { fail IntervalTextError { message: "more than 6 fraction digits in '$time'" } }
+    let frac_value = if frac_str.is_empty() { 0i64 } else { std.num.parse_i64(frac_str) catch { _ => fail IntervalTextError { message: "not a number" } } }
+    let micros = if frac_str.is_empty() { 0i64 } else { frac_value * MICROSECONDS_PER_SECOND / interval_pow10(frac_str.len()) }
+    if hours > 262143 { fail IntervalTextError { message: "this time is too long for an interval" } }
+    (hours * 3600 + minutes * 60 + seconds) * MICROSECONDS_PER_SECOND + micros
 }
 
 // Stops once the number has more digits than any type holds, so that a long number costs little.
