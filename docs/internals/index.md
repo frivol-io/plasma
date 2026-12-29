@@ -10,6 +10,7 @@ design
 columnar
 kernels
 execution
+pipeline-graph
 interop
 expressions
 binder
