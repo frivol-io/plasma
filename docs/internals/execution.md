@@ -191,8 +191,13 @@ when there was no input. The `Aggregated` source of the next pipeline reads thos
 #### Spilling a grouped aggregate
 
 Under a memory limit each worker reserves what its `GroupTable` and accumulators grow by, counted by what their
-vectors allocated (`byte_size`), not by their lengths. When the table can't grow, the worker stops adding groups
-and scatters rows instead: it encodes their keys into `KeyRows` and files them with their aggregate inputs by
+vectors allocated (`byte_size`), not by their lengths. It reserves before they grow: `GroupTable.growth` and
+`Accumulator.growth` give the most they allocate for a number of new groups, which the worker expects at twice the
+rate it has seen so far, plus 256. A vector that grows, and the slot array the table doubles, count whole, since
+each is allocated before the old one is freed. The keys a batch encodes (`batch_bytes`) are not counted, as
+scattering the batch encodes them too, like the batch itself.
+Once the batch is in, the worker frees what they did not use. When the table can't grow, the worker stops adding
+groups before the batch and scatters rows instead: it encodes their keys into `KeyRows` and files them with their aggregate inputs by
 hash partition, eight partitions per worker. Those chunks are reserved too.
 When a chunk can't be, the worker finishes its morsel, marks itself paused and returns `Stop`, which ends the
 scheduler round once the other workers finish their morsels. Every morsel below the highest one any worker ran
