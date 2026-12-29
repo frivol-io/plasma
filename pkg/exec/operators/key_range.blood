@@ -1,0 +1,112 @@
+namespace plasma.exec.operators
+
+// The filter of the scan of pipeline `i`, and for each hash table it looks up that drops the rows without a match,
+// the range of its keys. A row of the scan outside that range finds no match, so the scan may skip row groups
+// whose statistics lie outside it.
+priv fn scan_filter(plan: PhysicalPlan, i: u64, joins: [Option<BuiltJoin>]) -> Option<plasma.plan.BoundExpr> {
+    let p = plan.pipelines[i]
+    let .Scan { table, columns, filter, .. } = p.source else { return .None }
+    let out: Option<plasma.plan.BoundExpr> = filter.clone()
+    let at: Vec<Option<u64>> = [Option.Some(c) for c in columns]
+    for op in p.operators {
+        match op {
+            .Filter { .. } => {},
+            .Project { exprs } => {
+                at = [if e.expr.op() is .Column(c) && c.index < at.len() { at[c.index] } else { .None } for e in exprs]
+            },
+            .HashProbe(probe) => {
+                if probe.kind is .Inner | .Semi | .RightSemi | .RightAnti {
+                    for range in key_ranges(probe, at, table, plan, joins) {
+                        out = .Some(if move out is .Some(e) { plasma.plan.BoundExpr.binary(.And, move e, range.clone()) catch { plasma.types.TypeError { .. } => return filter.clone() } } else { range.clone() })
+                    }
+                }
+                let width = plan.pipelines[probe.build].output().len()
+                match probe.kind {
+                    .Inner | .Left => for _ in 0..width { at.push(.None) },
+                    .Semi | .Anti => {},
+                    .Right => {
+                        let shifted: Vec<Option<u64>> = Vec.filled(width, .None)
+                        shifted.append_move(move at)
+                        at = move shifted
+                    },
+                    // These mark build rows for every probe row, or fail on some, so no row may be left out before them.
+                    _ => return out,
+                }
+            },
+            _ => return out,
+        }
+    }
+    out
+}
+
+priv fn key_ranges(probe: Probe, at: [Option<u64>], table: [plasma.plan.Field], plan: PhysicalPlan, joins: [Option<BuiltJoin>]) -> Vec<plasma.plan.BoundExpr> {
+    let out: Vec<plasma.plan.BoundExpr> = []
+    let .HashTable { keys } = plan.pipelines[probe.build].sink else { return out }
+    let .Some(built) = joins[probe.build] else { return out }
+    if keys.len() != probe.keys.len() { return out }
+    for k in 0..keys.len() {
+        if probe.keys[k].nulls_equal { continue }
+        let .Column(c) = probe.keys[k].expr.op() else { continue }
+        let .Column(b) = keys[k].expr.op() else { continue }
+        if c.index >= at.len() || b.index >= built.batch.column_count() { continue }
+        let .Some(t) = at[c.index] else { continue }
+        let field = table[t]
+        if c.data_type != field.data_type || b.data_type != field.data_type { continue }
+        let .Some((low, high)) = value_range(built.batch.column(b.index), field.data_type) else { continue }
+        let column = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: t, name: field.name.clone(), data_type: field.data_type.clone(), nullable: true })
+        let range = plasma.plan.BoundExpr.between(move column, plasma.plan.BoundExpr.literal(move low), plasma.plan.BoundExpr.literal(move high), false) catch { plasma.types.TypeError { .. } => continue }
+        out.push(move range)
+    }
+    out
+}
+
+// The smallest and largest value of a column of integers, dates or decimals, without its nulls.
+priv fn value_range(a: plasma.columnar.Array, t: plasma.types.SqlType) -> Option<(plasma.plan.Literal, plasma.plan.Literal)> {
+    let (low, high) = match a {
+        .I8(x) => whole_range(x.view(), { v => v.to_i64() }) ?? return .None,
+        .I16(x) => whole_range(x.view(), { v => v.to_i64() }) ?? return .None,
+        .I32(x) => whole_range(x.view(), { v => v.to_i64() }) ?? return .None,
+        .I64(x) => whole_range(x.view(), { v => v }) ?? return .None,
+        .U8(x) => whole_range(x.view(), { v => v.to_i64() }) ?? return .None,
+        .U16(x) => whole_range(x.view(), { v => v.to_i64() }) ?? return .None,
+        .U32(x) => whole_range(x.view(), { v => v.to_i64() }) ?? return .None,
+        .I128(x) => return decimal_range(x.view(), t),
+        _ => return .None,
+    }
+    if t is .Date {
+        if low < std.i32.MIN.to_i64() || high > std.i32.MAX.to_i64() { return .None }
+        return .Some((plasma.plan.Literal.date(low.to_i32()), plasma.plan.Literal.date(high.to_i32())))
+    }
+    let small = plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(low), t) catch { plasma.types.TypeError { .. } => return .None }
+    let large = plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(high), t) catch { plasma.types.TypeError { .. } => return .None }
+    .Some((small, large))
+}
+
+priv fn whole_range<T: plasma.columnar.Native + Copy>(v: plasma.columnar.PrimitiveView<T>, wide: T -> i64) -> Option<(i64, i64)> {
+    let (low, high, any) = (std.i64.MAX, std.i64.MIN, false)
+    for r in 0..v.len() {
+        let .Some(raw) = v.get(r) else { continue }
+        let x = wide(raw)
+        if x < low { low = x }
+        if x > high { high = x }
+        any = true
+    }
+    if any { .Some((low, high)) } else { .None }
+}
+
+priv fn decimal_range(v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, t: plasma.types.SqlType) -> Option<(plasma.plan.Literal, plasma.plan.Literal)> {
+    if !(t is .Decimal { .. }) { return .None }
+    let found: Option<(plasma.columnar.Int128, plasma.columnar.Int128)> = .None
+    for r in 0..v.len() {
+        let .Some(x) = v.get(r) else { continue }
+        found = .Some(if found is .Some((low, high)) { (if before(x, low) { x } else { low }, if before(high, x) { x } else { high }) } else { (x, x) })
+    }
+    let (low, high) = found ?? return .None
+    let small = plasma.plan.Literal.exact(low, t) catch { plasma.types.TypeError { .. } => return .None }
+    let large = plasma.plan.Literal.exact(high, t) catch { plasma.types.TypeError { .. } => return .None }
+    .Some((small, large))
+}
+
+priv fn before(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> bool {
+    a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)
+}

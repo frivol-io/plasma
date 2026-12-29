@@ -259,3 +259,63 @@ test "a probe into an empty hash table reads nothing unless it returns its own r
         }
     }
 }
+
+priv fn optimized_plan(path: str, source: str) -> PhysicalPlan needs { std.sys.Fs } fails { Error, std.sys.IoError, plasma.types.TypeError, plasma.sql.BindError, plasma.sql.SyntaxError, plasma.plan.NameError } {
+    let catalog = plasma.plan.MemoryCatalog.new()
+    catalog.add(file_table("t", path)?)?
+    let logical = plasma.sql.plan_query(source, catalog)?
+    let optimized = plasma.optimizer.optimize_with(move logical, plasma.optimizer.Statistics.new(), false) catch { plasma.optimizer.Error { message } => fail Error { message } }
+    let plasma.optimizer.Optimized { plan, .. } = move optimized
+    plan_pipelines(move plan)?
+}
+
+priv fn ranged_counts(path: str, source: str, settings: plasma.exec.scheduler.Settings) -> (str, u64) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, plasma.types.TypeError, plasma.sql.BindError, plasma.sql.SyntaxError, plasma.plan.NameError } {
+    let tables = Tables.new()
+    tables.add_file("t", path)?
+    let done = execute_with_counts(optimized_plan(path, source)?, tables, settings)?
+    let read: u64 = 0
+    for s in done.scans { read += s.counts.row_groups_read }
+    (result_text(done.batches), read)
+}
+
+priv fn streamed_ids(path: str, source: str, settings: plasma.exec.scheduler.Settings) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, plasma.types.TypeError, plasma.sql.BindError, plasma.sql.SyntaxError, plasma.plan.NameError } {
+    let tables = Tables.new()
+    tables.add_file("t", path)?
+    let running = start_query(optimized_plan(path, source)?, move tables, settings)?
+    let ids: Vec<i64> = []
+    while running.next()? is .Some(b) {
+        let .I64(column) = b.column(0) else { return "not an Int64 column" }
+        for i in 0..b.rows() { ids.push(column.view().values[i]) }
+    }
+    ids.sort()
+    if ids.is_empty() { return "no rows" }
+    "${ids.len()} rows from ${ids[0]} to ${ids[ids.len() - 1]}"
+}
+
+test "a probe scan skips the row groups outside the keys of the hash table" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-stream")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let cases: [(str, str, u64); 5] = [
+            ("SELECT count(*), sum(a.id) FROM t a JOIN t b ON a.id = b.id WHERE (b.id BETWEEN 40 AND 49 OR b.grp = 99)", "10,445", 2),
+            ("SELECT count(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.id = a.id AND (b.id BETWEEN 40 AND 49 OR b.grp = 99))", "10", 2),
+            ("SELECT count(*) FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.id = a.id AND (b.id BETWEEN 40 AND 49 OR b.grp = 99))", "190", 21),
+            ("SELECT count(*) FROM t a LEFT JOIN t b ON a.id = b.id AND (b.id BETWEEN 40 AND 49 OR b.grp = 99)", "200", 21),
+            ("SELECT count(*) FROM t a JOIN t b ON a.id = b.id WHERE b.grp = 1", "67", 40),
+        ]
+        for settings in [
+            plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 4 },
+            plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 4 },
+            plasma.exec.scheduler.Settings { workers: 16, morsel_rows: 4 },
+            plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 4, memory_limit: 64 * 1024 * 1024 },
+        ] {
+            for (query, rows, read) in cases {
+                std.test.assert_eq("${settings.workers} workers, limit ${settings.memory_limit}: $query", ranged_counts(path, query, settings)?, (rows.clone(), read))
+            }
+            let ids = streamed_ids(path, "SELECT a.id FROM t a JOIN t b ON a.id = b.id WHERE (b.id BETWEEN 40 AND 49 OR b.grp = 99)", settings)?
+            std.test.assert_eq("${settings.workers} workers streamed", ids, "10 rows from 40 to 49")
+        }
+    }
+}
