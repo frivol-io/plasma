@@ -1,0 +1,75 @@
+namespace plasma.optimizer
+
+priv fn outer_join(kind: plasma.plan.JoinKind, on: plasma.plan.Comparison) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let p = crossed(["a", "b"])?
+    plasma.plan.Plan.join(part("a")?, part("b")?, kind, .Some(comparing(on, col(p, "a.id")?, col(p, "b.id")?)?))?
+}
+
+priv fn is_missing(p: plasma.plan.Plan, column: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.is_null(col(p, column)?, false)?
+}
+
+priv fn zero_if_missing(p: plasma.plan.Plan, column: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let f = plasma.plan.BoundFunction { name: "coalesce", returns: .Integer, nulls: .EveryArgument }
+    plasma.plan.BoundExpr.function(move f, [col(p, column)?, number("0")?])?
+}
+
+test "a filter that drops the rows filled with nulls makes an outer join narrower" {
+    let cases: Vec<(plasma.plan.JoinKind, str, str)> = [
+        (.Left, "b.n", "inner"),
+        (.Right, "a.n", "inner"),
+        (.Full, "a.n", "left"),
+        (.Full, "b.n", "right"),
+    ]
+    for (kind, column, narrower) in cases {
+        let j = outer_join(kind, .Eq)?
+        let shown = pushed(where_all(j.clone(), [is_number(j, column, "2")?])?)?
+        let first = shown[0..(shown.find("\n") ?? shown.len())].clone()
+        assert first == "Join $narrower on a.id = b.id"
+        assert shown.contains("Filter $column = 2")
+    }
+    let full = outer_join(.Full, .Eq)?
+    let both = where_all(full.clone(), [is_number(full, "a.n", "1")?, is_number(full, "b.n", "2")?])?
+    assert pushed(both)? == "Join inner on a.id = b.id\n  Filter a.n = 1\n    $A\n  Filter b.n = 2\n    $B"
+    let left = outer_join(.Left, .Eq)?
+    let between = comparing(.Lt, col(left, "a.n")?, col(left, "b.n")?)?
+    assert pushed(where_all(left.clone(), [move between])?)? == "Join inner on a.id = b.id AND a.n < b.n\n  $A\n  $B"
+}
+
+test "a filter that keeps the rows filled with nulls leaves an outer join as it is" {
+    let left = outer_join(.Left, .Eq)?
+    assert pushed(where_all(left.clone(), [is_number(left, "a.n", "1")?])?)? == "Join left on a.id = b.id\n  Filter a.n = 1\n    $A\n  $B"
+    assert pushed(where_all(left.clone(), [is_missing(left, "b.n")?])?)? == "Filter b.n IS NULL\n  Join left on a.id = b.id\n    $A\n    $B"
+    let zero = comparing(.Eq, zero_if_missing(left, "b.n")?, number("0")?)?
+    assert pushed(where_all(left.clone(), [move zero])?)? == "Filter coalesce(b.n, 0) = 0\n  Join left on a.id = b.id\n    $A\n    $B"
+    let either = plasma.plan.BoundExpr.binary(.Or, is_number(left, "b.n", "2")?, is_number(left, "a.n", "1")?)?
+    assert pushed(where_all(left.clone(), [move either])?)? == "Filter b.n = 2 OR a.n = 1\n  Join left on a.id = b.id\n    $A\n    $B"
+    let right = outer_join(.Right, .Eq)?
+    assert pushed(where_all(right.clone(), [is_number(right, "b.n", "2")?])?)? == "Join right on a.id = b.id\n  $A\n  Filter b.n = 2\n    $B"
+}
+
+priv const NULLS: str = "CAST(NULL AS integer) AS b.id, CAST(NULL AS integer) AS b.n, CAST(NULL AS double precision) AS b.price, CAST(NULL AS text) AS b.note"
+
+test "a filter for a missing join key keeps only the rows without a match" {
+    let left = outer_join(.Left, .Eq)?
+    let shown = pushed(where_all(left.clone(), [is_missing(left, "b.id")?])?)?
+    assert shown == ("Project a.id, a.n, a.price, a.note, $NULLS\n  Join anti on a.id = b.id\n    $A\n    $B")
+    let right = outer_join(.Right, .Eq)?
+    let shown = pushed(where_all(right.clone(), [is_missing(right, "a.id")?, is_number(right, "b.n", "2")?])?)?
+    assert shown == ("Project ${NULLS.replace("b.", "a.")}, b.id, b.n, b.price, b.note\n  Join right anti on a.id = b.id\n    $A\n    Filter b.n = 2\n      $B")
+    let not_distinct = outer_join(.Left, .IsNotDistinctFrom)?
+    assert pushed(where_all(not_distinct.clone(), [is_missing(not_distinct, "b.id")?])?)? == "Filter b.id IS NULL\n  Join left on a.id IS NOT DISTINCT FROM b.id\n    $A\n    $B"
+}
+
+test "simplifying outer joins keeps the columns and is done after one pass" {
+    for kind in [plasma.plan.JoinKind.Left, .Right, .Full] {
+        let j = outer_join(kind, .Eq)?
+        for q in [where_all(j.clone(), [is_number(j, "b.n", "2")?])?, where_all(j.clone(), [is_missing(j, "b.id")?])?, where_all(j.clone(), [is_missing(j, "a.id")?])?] {
+            let once = simplify_outer_join(q.clone())?
+            if !once.is_changed() { continue }
+            let out = once.into_node()
+            std.test.assert_eq("$kind schema", out.schema() == q.schema(), true)
+            assert !simplify_outer_join(out)?.is_changed()
+        }
+    }
+}
