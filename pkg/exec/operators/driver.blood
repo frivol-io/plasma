@@ -90,6 +90,15 @@ priv struct PhaseState {
     // Bytes of `sorted` or `pieces` that are reserved, and whether the worker stopped because no more could be.
     sink_held: u64,
     sink_paused: bool,
+    prefetched: Option<ReadAhead> = .None,
+    // A row group this worker took but did not run because it paused; it runs first in the next round.
+    pending: Option<u64> = .None,
+}
+
+priv struct ReadAhead {
+    group: u64,
+    part: Vec<u8>,
+    offset: u64,
 }
 
 priv struct PhaseJob {
@@ -118,6 +127,8 @@ priv struct PhaseJob {
     // Only units from `range_from` up to `range_to` run.
     range_from: u64,
     range_to: u64,
+    // Each worker reads the row group it runs next while it decodes the one before.
+    read_ahead: bool = false,
 }
 
 priv fn start_phase(job: PhaseJob, worker: u64) -> PhaseState {
@@ -144,10 +155,16 @@ priv fn step_phase(job: PhaseJob, mut state: PhaseState, m: plasma.exec.schedule
     if state.error is .Some(_) {
         return .Stop
     }
+    state.last = m.index + 1
+    step_at(job, mut state, job.start_at + m.index)
+}
+
+priv fn step_at(job: PhaseJob, mut state: PhaseState, at: u64) -> plasma.exec.scheduler.Flow needs { std.sys.Fs } {
+    if state.error is .Some(_) {
+        return .Stop
+    }
     state.unit_rows = 0
     state.unit_start = state.sorted.len()
-    state.last = m.index + 1
-    let at = job.start_at + m.index
     try {
         if job.groups is .Some(src) {
             run_group(job, mut state, src, at)?
@@ -195,6 +212,14 @@ priv fn run_round(job: PhaseJob, s: plasma.exec.scheduler.Settings, units: u64, 
     let next = std.sync.Atomic.new(0u64)
     let stopped = std.sync.Atomic.new(false)
     std.tasks.par_for_chunks_mut(mut states, 1, { _, mut one =>
+        if std.mem.take(mut one[0].pending) is .Some(g) && step_at(job, mut one[0], g) == .Stop {
+            stopped.store(true, .Release)
+            return
+        }
+        if job.read_ahead && job.groups is .Some(src) {
+            run_groups_ahead(job, src, mut one[0], units, next, stopped)
+            return
+        }
         loop {
             if stopped.load(.Acquire) {
                 break
@@ -211,9 +236,72 @@ priv fn run_round(job: PhaseJob, s: plasma.exec.scheduler.Settings, units: u64, 
     })
 }
 
+// Takes row groups like `run_round`, and reads the next one in a task of its own while it runs the one it has, so
+// the disk works while the worker decodes.
+priv fn run_groups_ahead(job: PhaseJob, src: GroupSource, mut state: PhaseState, units: u64, next: std.sync.Atomic<u64>, stopped: std.sync.Atomic<bool>) needs { std.tasks.Tasks, std.sys.Fs } {
+    let i = next.fetch_add(1, .Relaxed)
+    while i < units {
+        let j = if stopped.load(.Acquire) { units } else { next.fetch_add(1, .Relaxed) }
+        let flow = plasma.exec.scheduler.Flow.Continue
+        let read: Result<Option<ReadAhead>, Error> = .Ok(.None)
+        scope {
+            let ahead = fork { read_ahead(src, job.start_at, j, units)? }
+            flow = step_phase(job, mut state, plasma.exec.scheduler.morsel_at(units, 1, i))
+            read = std.tasks.Task.join(move ahead)
+        }
+        if flow == .Stop {
+            stopped.store(true, .Release)
+        }
+        match move read {
+            .Ok(r) => state.prefetched = move r,
+            .Err(Error { message }) => {
+                state.error = .Some(message)
+                stopped.store(true, .Release)
+                return
+            },
+        }
+        if j >= units || state.error is .Some(_) {
+            return
+        }
+        // A taken row group still runs when the round stops, unless this worker has no room for it.
+        if state.agg is .Some(w) && w.paused || state.sink_paused {
+            state.prefetched = .None
+            state.pending = .Some(job.start_at + j)
+            state.last = j + 1
+            return
+        }
+        i = j
+    }
+}
+
+// Reading ahead holds two row groups per worker, the one it decodes and the next; only when both fit.
+priv fn reserves_reads_ahead(memory: plasma.memory.Manager, reads: u64) -> bool {
+    try { let _ = memory.reserve(2 * reads)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+}
+
+priv fn has_pending(states: [PhaseState]) -> bool {
+    for s in states { if s.pending is .Some(_) { return true } }
+    false
+}
+
+priv fn pending_read(src: GroupSource, states: [PhaseState]) -> u64 fails { Error } {
+    let largest: u64 = 0
+    for s in states { if s.pending is .Some(g) { largest = std.num.max(largest, largest_read(src, g, g + 1)?) } }
+    largest
+}
+
+priv fn read_ahead(src: GroupSource, start_at: u64, j: u64, units: u64) -> Option<ReadAhead> needs { std.sys.Fs } fails { Error } {
+    if j >= units {
+        return .None
+    }
+    let (part, offset) = read_group(src, start_at + j)?
+    .Some(ReadAhead { group: start_at + j, part, offset })
+}
+
 // Decodes row group `g` and sends each of its batches through the operators as part of one unit.
 priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64) needs { std.sys.Fs } fails { Error } {
-    let (part, offset) = read_group(src, g)?
+    let ahead = std.mem.take(mut state.prefetched)
+    let (part, offset) = if move ahead is .Some(r) && r.group == g { (r.part, r.offset) } else { read_group(src, g)? }
     let r = plasma.formats.parquet.Reader.over(known_bytes(src.file, part, offset), src.file.metadata, one_group(src.plan.options, src.groups[g])) catch {
         plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
     }
@@ -922,7 +1010,7 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
     let done = Vec.new<PhaseState>()
     let loaded: u64 = 0
     job.start_at = job.range_from
-    while job.start_at < count {
+    while job.start_at < count || has_pending(done) {
         let end = std.num.min(count, job.start_at + round)
         if job.chunks is .Some(src) {
             job.memory.free(loaded)
@@ -936,7 +1024,7 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
         let buffers = LoadedGroups { parts: std.mem.take(mut job.loaded.parts), offsets: std.mem.take(mut job.loaded.offsets) }
         if rounds {
             job.memory.free(loaded)
-            loaded = if job.groups is .Some(src) { readers * largest_read(src, job.start_at, end)? } else if job.chunks is .Some(src) { load_chunks(src, mut buffers, job.start_at, end)? } else { 0 }
+            loaded = if job.groups is .Some(src) { readers * std.num.max(largest_read(src, job.start_at, end)?, pending_read(src, done)?) } else if job.chunks is .Some(src) { load_chunks(src, mut buffers, job.start_at, end)? } else { 0 }
             if std.mem.take(mut job.merge) is .Some(m) {
                 end = try { fill_fitting(mut m, job.start_at, end, job.memory.available() / 2)? } catch { Error { message } => {
                     remove_merge(m)
@@ -951,7 +1039,9 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
                 job.spilled = .Some(src)
                 if !read.is_empty() { fail Error { message: read } }
             }
-            let fits = try { let _ = job.memory.reserve(loaded)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+            job.read_ahead = job.groups is .Some(_) && end - job.start_at > readers && reserves_reads_ahead(job.memory, loaded)
+            if job.read_ahead { loaded = 2 * loaded }
+            let fits = job.read_ahead || try { let _ = job.memory.reserve(loaded)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
             if !fits {
                 spill_all(mut done, mut files, mut runs, job)?
                 hold(job.memory, loaded, job.advice)?
@@ -987,7 +1077,7 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
         if paused && !failed {
             spill_all(mut done, mut files, mut runs, job)?
         }
-        if failed || job.emitted.load(.Acquire) >= job.needed {
+        if failed || job.emitted.load(.Acquire) >= job.needed && !has_pending(done) {
             break
         }
         job.start_at = if paused { reached } else { end }
