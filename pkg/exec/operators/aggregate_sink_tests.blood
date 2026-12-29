@@ -168,3 +168,119 @@ test "GROUP BY with a group per row scatters on many workers and gives the same 
         assert agg_sorted(run_plan(plan, tables, 0, 50)) == want
     }
 }
+
+priv fn hot_plan(by_v_only: bool) -> AggPlan fails { plasma.types.TypeError, Error } {
+    let t = driver_scan("t")?
+    let groups: Vec<plasma.plan.BoundExpr> = [col(t, 1)?]
+    if !by_v_only { groups.push(bin(.Arithmetic(.Div), col(t, 0)?, big(100)?)?) }
+    let calls: Vec<plasma.plan.BoundExpr> = [
+        agg_call("count", [], false)?,
+        agg_call("sum", [col(t, 1)?], false)?,
+        agg_call("max", [col(t, 0)?], false)?,
+        agg_call("avg", [col(t, 0)?], false)?,
+    ]
+    let p = plasma.plan.Plan.aggregate(move t, move groups, move calls)?
+    let .Aggregate { groups, aggregates } = p.op() else { fail Error { message: "not an aggregate" } }
+    agg_plan(groups, aggregates)?
+}
+
+priv fn hot_worker(plan: AggPlan, hot: u64) -> WorkerAgg fails { Error } {
+    let w = new_worker_agg(plan)?
+    w.partitions = 4
+    w.hot_groups = hot
+    w
+}
+
+priv fn hot_merged(move workers: Vec<WorkerAgg>, plan: AggPlan) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    let files = Vec.new_linear<plasma.memory.SpillFile>()
+    let runs = Vec.new<plasma.memory.SpillRun>()
+    let text = try {
+        let out = merge_workers(move workers, plan, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 1000 }, mut files, plasma.memory.Manager.new(std.u64.MAX), mut runs)?
+        agg_sorted(driver_text(out.view_of()))
+    } catch { Error { message } => "error: $message" }
+    remove_spills(move files)
+    text
+}
+
+test "a worker whose table outgrows its hot size moves the groups to partial states, and the merge gives the same groups" {
+    let batches = driver_table() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let memory = plasma.memory.Manager.new(std.u64.MAX)
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for by_v_only in [false, true] {
+            let plan = hot_plan(by_v_only)?
+            let alone = new_worker_agg(plan)?
+            for b in batches { aggregate_into(mut alone, plan, b)? }
+            let workers: Vec<WorkerAgg> = [hot_worker(plan, 8)?, hot_worker(plan, 8)?]
+            for i in 0..batches.len() {
+                aggregate_into(mut workers[i / 2], plan, batches[i])?
+                flush_hot(mut workers[i / 2], plan, memory)?
+            }
+            if by_v_only {
+                for w in workers { assert w.grouped == 0 && w.flushed.is_empty() }
+            } else {
+                for w in workers {
+                    assert w.grouped > 8 && w.flushed.len() == 4
+                    if w.table is .Some(t) { assert t.len() <= 8 }
+                }
+            }
+            let want = hot_merged([move alone], plan)
+            std.test.assert_eq("by v only: $by_v_only", hot_merged(move workers, plan), want)
+            if !by_v_only { assert want.split(";").len() == 800 && want.contains("null,") }
+        }
+    }
+}
+
+test "a hot table whose partial states do not fit scatters its rows instead" {
+    let batches = driver_table() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let plan = hot_plan(false)?
+    let w = hot_worker(plan, 8)?
+    w.limited = true
+    let memory = plasma.memory.Manager.new(16)
+    aggregate_into(mut w, plan, batches[0]) catch { Error { message } => return std.test.fail_msg(message) }
+    flush_hot(mut w, plan, memory)?
+    assert w.grouped == 0 && w.flushed.is_empty() && w.scattered.len() == 4
+    if w.table is .Some(t) { assert t.len() > 8 } else { assert false }
+}
+
+test "flushed partial states of a spilled aggregate go to disk before the merge and give the same groups" {
+    let batches = driver_table() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let memory = plasma.memory.Manager.new(1 << 40)
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let plan = hot_plan(false)?
+        let alone = new_worker_agg(plan)?
+        for b in batches { aggregate_into(mut alone, plan, b)? }
+        let want = hot_merged([move alone], plan)
+        let workers: Vec<WorkerAgg> = [hot_worker(plan, 8)?, hot_worker(plan, 8)?]
+        for w in 0..2 { workers[w].limited = true }
+        aggregate_into(mut workers[0], plan, batches[0])?
+        flush_hot(mut workers[0], plan, memory)?
+        start_scatter(mut workers[0])
+        aggregate_into(mut workers[0], plan, batches[1])?
+        aggregate_into(mut workers[1], plan, batches[2])?
+        flush_hot(mut workers[1], plan, memory)?
+        assert workers[0].grouped > 0 && workers[1].grouped > 0
+        let files = Vec.new_linear<plasma.memory.SpillFile>()
+        let runs = Vec.new<plasma.memory.SpillRun>()
+        let kept: u64 = 0
+        let got = try {
+            spill_chunks(mut workers[0], mut files, memory)?
+            assert files.len() == 4
+            let out = merge_workers(move workers, plan, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 1000 }, mut files, memory, mut runs)?
+            for b in out { kept += b.byte_size() }
+            agg_sorted(driver_text(out.view_of()))
+        } catch { Error { message } => "error: $message" }
+        remove_spills(move files)
+        assert runs.is_empty()
+        std.test.assert_eq("merged", got, want)
+        std.test.assert_eq("only the merged groups stay reserved", memory.used(), kept)
+    }
+}
