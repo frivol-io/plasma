@@ -144,7 +144,19 @@ Each row's key is encoded into bytes: a validity byte, then 8 canonical bytes fo
 and dates, 16 for decimals, or a length and the bytes for strings. All batches must have the type the
 table was made for, so decimal keys always share one scale. When no key is a string, every encoding
 has the same width: a batch is encoded at fixed strides, and the table finds group `g`'s key at
-`g` times that width without reading where it starts. An encoding of 8 to 16 bytes, such as one or two
+`g` times that width without reading where it starts.
+
+`GroupTable.with_ranges(types, ranges)` packs keys into 8 bytes when they fit in 64 bits together. Each integer
+or date key gets as many bits as the distance between its smallest and largest value needs, and one bit
+that says it is null. Keys of 8, 16 or 32 bits have their type's range; other ranges come from statistics:
+the physical planner (`plan_pipelines_with`) passes the ranges that the optimizer's estimates give for group
+keys that are plain columns, widened by 1 for rounding. Statistics can be old, so a key with a value outside
+its range keeps the encoding above instead. That encoding is 9 bytes per key, never 8, so the two can't be
+mixed up, and equal keys always encode the same way. A table that meets such a key switches to reading
+where each key starts. All tables of one aggregate get the same ranges, because they merge, scatter and
+spill each other's keys; `merge` refuses tables with other ranges. Joins don't pack their keys yet.
+
+An encoding of 8 to 16 bytes, such as one or two
 fixed-width keys, hashes from two 8-byte loads without a call. The table hashes and compares these encodings in
 an open-addressing table that doubles when it is half full. Each slot keeps the top 31 bits of its
 key's hash next to the group id, so a probe passes the slots of other keys without loading them. A warm table reuses its buffers, so
