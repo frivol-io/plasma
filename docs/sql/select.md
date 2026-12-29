@@ -152,7 +152,7 @@ From tightest to loosest, as in
 | `x IS [NOT] DISTINCT FROM y` | Comparison that treats nulls as equal |
 | `x [NOT] BETWEEN [SYMMETRIC] low AND high` | `SYMMETRIC` swaps the bounds if they are the wrong way round |
 | `x [NOT] IN (a, b)` | |
-| `x [NOT] LIKE pattern [ESCAPE c]` | `ILIKE` ignores case |
+| `x [NOT] LIKE pattern [ESCAPE c]` | `ILIKE` is the same, ignoring letter case |
 | `CASE WHEN condition THEN a ELSE b END` | |
 | `CASE x WHEN value THEN a ELSE b END` | |
 | `CAST(x AS type)`, `x::type` | |
