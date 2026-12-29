@@ -199,7 +199,9 @@ vectors allocated (`byte_size`), not by their lengths. It reserves before they g
 rate it has seen so far, plus 256. A vector that grows, and the slot array the table doubles, count whole, since
 each is allocated before the old one is freed. The keys a batch encodes (`batch_bytes`) are not counted, as
 scattering the batch encodes them too, like the batch itself.
-Once the batch is in, the worker frees what they did not use. When the table can't grow, the worker stops adding
+Once the batch is in, the worker frees what they did not use. A hot table that flushes reserves its partial
+states before it gives back the table's bytes; when they don't fit, the table stays and the worker scatters
+from then on. When the table can't grow, the worker stops adding
 groups before the batch and scatters rows instead: it encodes their keys into `KeyRows` and files them with their aggregate inputs by
 hash partition, eight partitions per worker. Those chunks are reserved too.
 When a chunk can't be, the worker finishes its morsel, marks itself paused and returns `Stop`, which ends the
@@ -212,7 +214,7 @@ round start with empty tables.
 Before the merge, a spilled aggregate writes the workers' tables to disk too, unless it has a
 `COUNT(DISTINCT)`, whose state is a set of values. `spill_tables` writes, for every worker and partition, one
 batch of the groups' encoded keys and their partial states from `Accumulator.state`: counts, sums, minimums
-and maximums, or the 128-bit parts of a decimal sum. It keeps each batch as a run and frees the tables, so the
+and maximums, or the 128-bit parts of a decimal sum. The states the worker flushed go to the same runs. It keeps each batch as a run and frees the tables, so the
 merge has the memory they held. A round reads the runs of its partitions back and merges them with
 `Accumulator.merge_state`; split partitions split those runs by key hash like their spilled rows.
 
@@ -525,9 +527,17 @@ own state while the morsels stream through, and the states are merged at the end
   walks the other partitions' groups. With one worker table there is nothing to merge, and its groups
   are the result. The output is the partitions one after another.
 
+  A worker's table is hot: it holds at most 65536 groups, and at most two morsels' worth of rows, so it
+  stays in the cache while rows of frequent keys find their group in it. When a batch leaves it with more,
+  `flush_hot` moves all its groups to the worker's `flushed` list as partial states (`Accumulator.state`)
+  by hash partition and starts an empty table. The merge of partition `p` merges those states with
+  `Accumulator.merge_state`. So no worker's table grows to millions of groups and rehashes, and the merge
+  inserts each flushed group once per flush instead of once per worker table. A worker that runs alone,
+  and an aggregate with a `COUNT(DISTINCT)`, whose state is a set of values, never flush.
+
   Pre-aggregating pays off only when it shrinks the input. With many distinct keys, every worker's
   table ends up with nearly all of them, and the merge inserts them all again. So after two morsels'
-  worth of rows, a worker whose table holds more than half as many groups as rows it has seen stops
+  worth of rows, a worker that holds or has flushed more than half as many groups as rows it has seen stops
   adding groups. From then on it scatters each batch's encoded keys and argument values into the hash
   partitions (`GroupTable.scatter`), and the merge of partition `p` aggregates the rows scattered to
   `p` (`GroupTable.insert_rows`, `Accumulator.update`). Most keys are then inserted once. A worker

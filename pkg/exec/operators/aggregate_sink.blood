@@ -23,6 +23,12 @@ priv struct WorkerAgg {
     scatter_after: u64,
     // Empty while the worker pre-aggregates; one list of chunks per partition once it scatters.
     scattered: Vec<Vec<Scattered>>,
+    // The table holds at most about `hot_groups` groups. Once it has more, they move to `flushed` as partial states
+    // by partition, `grouped` counts them, and the table starts again empty. 0 means the table is not flushed.
+    hot_groups: u64,
+    flushed: Vec<Vec<Partial>>,
+    grouped: u64,
+    flushed_bytes: u64,
     // Under a memory limit: bytes of the table and of `scattered` reserved so far, and whether the worker
     // holds more chunks than it could reserve and waits for the driver to spill them.
     limited: bool,
@@ -131,7 +137,7 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
         }
         .Some(plasma.kernels.GroupTable.new(move types) catch { plasma.kernels.GroupError { message } => fail Error { message } })
     }
-    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), limited: false, table_bytes: 0, chunk_bytes: 0, chunk_reserved: 0, paused: false }
+    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_reserved: 0, paused: false }
 }
 
 priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.RecordBatch) fails { Error } {
@@ -150,7 +156,7 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
         t.insert(keys.view_of(), mut w.ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
         group_count = t.len()
         w.seen = w.seen + n
-        if w.partitions > 1 && w.seen >= w.scatter_after && 2 * group_count > w.seen {
+        if w.partitions > 1 && w.seen >= w.scatter_after && 2 * (w.grouped + group_count) > w.seen {
             start_scatter(mut w)
         }
         w.table = .Some(t)
@@ -170,6 +176,59 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
             w.accs[k].update_rows(w.ids.view_of(), group_count)
         }
     }
+}
+
+priv const HOT_GROUPS: u64 = 65536
+
+// The table holds at most `HOT_GROUPS` groups and at most two morsels' worth, so that it stays in the cache while
+// rows of frequent keys find their group in it.
+priv fn hot_groups(plan: AggPlan, partitions: u64, morsel_rows: u64) -> u64 {
+    if partitions < 2 || plan.groups.is_empty() || !has_partial_states(plan) { return 0 }
+    std.num.max(1, std.num.min(HOT_GROUPS, if morsel_rows > HOT_GROUPS { HOT_GROUPS } else { 2 * morsel_rows }))
+}
+
+// Moves the table's groups to `flushed` as partial states by partition and starts an empty table. Under a memory
+// limit the states must fit next to the table, or the worker scatters its rows from then on instead.
+priv fn flush_hot(mut w: WorkerAgg, plan: AggPlan, memory: plasma.memory.Manager) fails { Error } {
+    if w.hot_groups == 0 || !w.scattered.is_empty() { return }
+    let t = std.mem.take(mut w.table) ?? return
+    if t.len() <= w.hot_groups {
+        w.table = .Some(t)
+        return
+    }
+    let parts = t.partition_groups(w.partitions) catch { plasma.kernels.GroupError { message } => fail Error { message } }
+    let flushed = Vec.with_capacity<Partial>(w.partitions)
+    let bytes: u64 = 0
+    for p in 0..parts.len() {
+        let keys = t.key_rows(parts[p].view_of())
+        let states = Vec.new<plasma.columnar.Array>()
+        if !parts[p].is_empty() {
+            for a in w.accs {
+                for c in move (a.state(parts[p].view_of()) catch { plasma.kernels.AggregateError { message } => fail Error { message } }) {
+                    bytes += c.byte_size()
+                    states.push(move c)
+                }
+            }
+        }
+        bytes += keys.byte_size()
+        flushed.push(Partial { keys, states })
+    }
+    if w.limited && !(try { let _ = memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }) {
+        w.table = .Some(t)
+        start_scatter(mut w)
+        return
+    }
+    w.flushed_bytes += bytes
+    w.grouped += t.len()
+    while w.flushed.len() < w.partitions { w.flushed.push(Vec.new<Partial>()) }
+    let p: u64 = 0
+    for part in move flushed {
+        if part.keys.len() > 0 { w.flushed[p].push(move part) }
+        p += 1
+    }
+    let fresh = new_worker_agg(plan)?
+    w.table = std.mem.take(mut fresh.table)
+    w.accs = std.mem.take(mut fresh.accs)
 }
 
 impl plasma.exec.scheduler.MorselWork<MergeState> for MergeJob {
@@ -360,6 +419,9 @@ priv fn merge_partition(workers: [WorkerAgg], parts: [Vec<Vec<u64>>], plan: AggP
         if p < workers[w].scattered.len() {
             for chunk in workers[w].scattered[p] { merge_chunk(mut t, mut merged.accs, mut ids, chunk)? }
         }
+        if p < workers[w].flushed.len() {
+            for part in workers[w].flushed[p] { merge_partial(mut t, mut merged.accs, mut ids, part)? }
+        }
     }
     for chunk in spilled { merge_chunk(mut t, mut merged.accs, mut ids, chunk)? }
     for part in partials { merge_partial(mut t, mut merged.accs, mut ids, part)? }
@@ -463,7 +525,7 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
         let out: Vec<plasma.columnar.RecordBatch> = [merge_totals(workers.view_of(), plan)?]
         return out
     }
-    if workers.len() == 1 && workers[0].scattered.len() == 0 && files.is_empty() {
+    if workers.len() == 1 && workers[0].scattered.len() == 0 && workers[0].flushed.len() == 0 && files.is_empty() {
         let group_count = if workers[0].table is .Some(t) { t.len() } else { 0 }
         let batch = finish_groups(mut workers[0], plan, group_count)?
         let out: Vec<plasma.columnar.RecordBatch> = []
@@ -472,7 +534,7 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
         }
         return out
     }
-    let partitions = if files.is_empty() { scattered_partitions(workers) ?? std.num.max(1, workers.len()) } else { files.len() }
+    let partitions = if files.is_empty() { scattered_partitions(workers) ?? flushed_partitions(workers) ?? std.num.max(1, workers.len()) } else { files.len() }
     let parts = split_groups(workers, partitions, settings)?
     let round = if files.is_empty() { partitions } else { plasma.exec.scheduler.worker_count(settings, partitions) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } } }
     let partials = Vec.new<Option<plasma.memory.SpillRun>>()
@@ -747,15 +809,16 @@ priv fn spill_tables(mut workers: Vec<WorkerAgg>, parts: [Vec<Vec<u64>>], partit
             if workers[w].table is .Some(t) {
                 for p in 0..std.num.min(partitions, parts[w].len()) {
                     if parts[w][p].is_empty() { continue }
-                    let batch = partial_batch(t, workers[w].accs, parts[w][p].view_of())?
-                    while files.len() < partitions {
-                        files.push_linear(plasma.memory.SpillFile.create(batch.schema()) catch { plasma.memory.SpillError { message } => fail Error { message } })
-                    }
-                    let before = files[p].bytes()
-                    files[p].write(batch) catch { plasma.memory.SpillError { message } => fail Error { message } }
-                    memory.add_spilled(files[p].bytes() - before)
+                    write_partial(mut files, p, partitions, partial_batch(t, workers[w].accs, parts[w][p].view_of())?, memory)?
                 }
             }
+            let widths = [a.state_columns() for a in workers[w].accs]
+            for p in 0..std.num.min(partitions, workers[w].flushed.len()) {
+                for part in move std.mem.take(mut workers[w].flushed[p]) { write_partial(mut files, p, partitions, flushed_batch(move part, widths.view_of())?, memory)? }
+            }
+            workers[w].flushed = Vec.new<Vec<Partial>>()
+            memory.free(workers[w].flushed_bytes)
+            workers[w].flushed_bytes = 0
             workers[w].table = .None
             workers[w].accs = Vec.new<plasma.kernels.Accumulator>()
             memory.free(workers[w].table_bytes)
@@ -772,20 +835,41 @@ priv fn spill_tables(mut workers: Vec<WorkerAgg>, parts: [Vec<Vec<u64>>], partit
     kept
 }
 
+priv fn write_partial(mut files: Vec<plasma.memory.SpillFile>, p: u64, partitions: u64, batch: plasma.columnar.RecordBatch, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    while files.len() < partitions {
+        files.push_linear(plasma.memory.SpillFile.create(batch.schema()) catch { plasma.memory.SpillError { message } => fail Error { message } })
+    }
+    let before = files[p].bytes()
+    files[p].write(batch) catch { plasma.memory.SpillError { message } => fail Error { message } }
+    memory.add_spilled(files[p].bytes() - before)
+}
+
 priv fn partial_batch(t: plasma.kernels.GroupTable, accs: [plasma.kernels.Accumulator], groups: [u64]) -> plasma.columnar.RecordBatch fails { Error } {
-    let (encoded, hashes) = t.key_rows(groups).into_arrays() catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+    let states = Vec.new<plasma.columnar.Array>()
+    for a in accs {
+        for c in move (a.state(groups) catch { plasma.kernels.AggregateError { message } => fail Error { message } }) { states.push(move c) }
+    }
+    flushed_batch(Partial { keys: t.key_rows(groups), states }, [a.state_columns() for a in accs].view_of())?
+}
+
+// `widths` are the state columns of each aggregate, which name the columns `s<aggregate>_<column>`.
+priv fn flushed_batch(move part: Partial, widths: [u64]) -> plasma.columnar.RecordBatch fails { Error } {
+    let Partial { keys, states } = move part
+    let rows = keys.len()
+    let (encoded, hashes) = keys.into_arrays() catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
     let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "keys", data_type: .LargeBinary, nullable: false }, plasma.columnar.Field { name: "hashes", data_type: .UInt64, nullable: false }]
     let columns: Vec<plasma.columnar.Array> = [move encoded, move hashes]
-    for k in 0..accs.len() {
-        let states = accs[k].state(groups) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
-        let j: u64 = 0
-        for c in move states {
-            fields.push(plasma.columnar.Field { name: "s${k}_$j", data_type: c.data_type() })
-            columns.push(move c)
-            j += 1
+    let (k, j): (u64, u64) = (0, 0)
+    for c in move states {
+        while k < widths.len() && j >= widths[k] {
+            k += 1
+            j = 0
         }
+        fields.push(plasma.columnar.Field { name: "s${k}_$j", data_type: c.data_type() })
+        columns.push(move c)
+        j += 1
     }
-    new_batch(move fields, move columns, groups.len())?
+    new_batch(move fields, move columns, rows)?
 }
 
 priv fn read_partials(run: plasma.memory.SpillRun, mut out: Vec<Partial>) needs { std.sys.Fs } fails { Error } {
@@ -817,8 +901,17 @@ priv fn keep_merged(move batch: plasma.columnar.RecordBatch, mut slot: Vec<plasm
 
 priv fn worker_reservations(workers: [WorkerAgg]) -> u64 {
     let n: u64 = 0
-    for w in workers { n += w.table_bytes + w.chunk_reserved }
+    for w in workers { n += w.table_bytes + w.chunk_reserved + w.flushed_bytes }
     n
+}
+
+priv fn flushed_partitions(workers: [WorkerAgg]) -> Option<u64> {
+    for w in workers {
+        if w.flushed.len() > 0 {
+            return .Some(w.flushed.len())
+        }
+    }
+    .None
 }
 
 priv fn scattered_partitions(workers: [WorkerAgg]) -> Option<u64> {
