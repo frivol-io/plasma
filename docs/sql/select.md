@@ -151,6 +151,7 @@ From tightest to loosest, as in
 | `t.price`, `"Unit price"` | Column names; see [identifiers](lexical-structure.md#identifiers) |
 | `42`, `1.5`, `'text'`, `TRUE`, `NULL` | [Constants](lexical-structure.md#string-constants) |
 | `DATE '2024-01-31'`, `INTERVAL '90' DAY` | A type name and a string make a constant of that type |
+| `INTERVAL '1 day 02:03:04'`, `INTERVAL '02:03:04.5'` | An interval string, as PostgreSQL reads it: quantities with units or a clock time; months and years are refused |
 | `$1` | Parameter |
 | `x IS [NOT] NULL`, `TRUE`, `FALSE`, `UNKNOWN` | `x ISNULL` and `x NOTNULL` mean the same as the `NULL` forms |
 | `x IS [NOT] DISTINCT FROM y` | Comparison that treats nulls as equal |
