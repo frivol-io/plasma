@@ -49,7 +49,9 @@ that matches nothing raises an error listing the places it looked.
 The Python dataframe API does not go through SQL text: `LazyFrame` operations serialize their
 expression trees to JSON and `plasma_frame` in `pkg/bindings/capi` binds them in
 `pkg/frontend/dataframe` straight into the same logical plan, so dataframe queries get the same
-optimizer and executor as SQL.
+optimizer and executor as SQL. `pm.DataFrame({...})` sends its columns as an NDJSON blob in the
+same request, and `plasma_frame_sink` streams the result batches to a CSV or Parquet file, so
+building, querying and writing a frame never needs Arrow on the Python side.
 
 (design-execution)=
 ## Vectorized, morsel-driven execution

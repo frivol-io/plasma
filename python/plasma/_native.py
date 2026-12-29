@@ -4,7 +4,7 @@ import pathlib
 import sys
 import threading
 
-ABI_VERSION = 4
+ABI_VERSION = 5
 LIBRARY = pathlib.Path(__file__).parent / "_lib" / ("libplasma.dylib" if sys.platform == "darwin" else "libplasma.so")
 
 _thread = threading.local()
@@ -57,6 +57,8 @@ def library() -> ctypes.CDLL:
     lib.plasma_sql.argtypes = [ctypes.c_char_p, ctypes.c_size_t] + [ctypes.c_void_p, ctypes.c_size_t] * 2 + [ctypes.c_uint64] * 4 + [ctypes.c_void_p, ctypes.c_size_t]
     lib.plasma_frame.restype = ctypes.c_uint64
     lib.plasma_frame.argtypes = [ctypes.c_char_p, ctypes.c_size_t] + [ctypes.c_void_p, ctypes.c_size_t] * 2 + [ctypes.c_uint64] * 4 + [ctypes.c_void_p, ctypes.c_size_t]
+    lib.plasma_frame_sink.restype = ctypes.c_uint64
+    lib.plasma_frame_sink.argtypes = [ctypes.c_char_p, ctypes.c_size_t] + [ctypes.c_void_p, ctypes.c_size_t] * 2 + [ctypes.c_void_p, ctypes.c_size_t]
     lib.plasma_sql_open.restype = ctypes.c_uint64
     lib.plasma_sql_open.argtypes = [ctypes.c_char_p, ctypes.c_size_t] + [ctypes.c_void_p, ctypes.c_size_t] * 2 + [ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_size_t]
     lib.plasma_result_schema.restype = ctypes.c_uint64

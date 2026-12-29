@@ -32,8 +32,25 @@ priv struct FrameOp {
     agg: Option<AggJson> = .None,
 }
 
+/// Where a sink writes: `{"kind": "csv" | "parquet", "path": "..."}`.
+@derive(std.Json)
+priv struct SinkJson {
+    kind: str,
+    path: str,
+}
+
+/// Inline table data: `{"name": "...", "format": "ndjson", "data": "{\"a\": 1}\n..."}`. Lets a caller build a
+/// frame from plain values without going through Arrow.
+@derive(std.Json)
+priv struct BlobJson {
+    name: str,
+    format: str,
+    data: str,
+}
+
 /// A dataframe query: the table to scan, in `source`, the operations in `ops`, in order. `files`, `tables`
-/// and `results` name the tables the frame may scan, as in a SQL request.
+/// and `results` name the tables the frame may scan, as in a SQL request; `sink` writes the result to a
+/// file instead of returning it.
 @derive(std.Json)
 priv struct FrameRequest {
     source: str,
@@ -42,6 +59,8 @@ priv struct FrameRequest {
     tables: Vec<str> = [],
     results: Vec<ResultSource> = [],
     memory_limit: u64 = 0,
+    sink: Option<SinkJson> = .None,
+    blobs: Vec<BlobJson> = [],
 }
 
 /// Runs one dataframe query on all cores and writes its rows into `out_schema` and `out_array` as one
@@ -65,10 +84,93 @@ pub fn frame(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_
     }
 }
 
+/// Runs one dataframe query and writes each batch to the file its `sink` names, returning the row count.
+/// The request is the `plasma_frame` request plus `{"sink": {"kind": "csv" | "parquet", "path": "..."}}`.
+/// Returns 0, or the length of the message written into `error`.
+@export("plasma_frame_sink")
+pub fn frame_sink(request: [u8], schemas: [u64], arrays: [u64], mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let result = try {
+            sink_frame(request, schemas, arrays)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
 priv fn answer_frame(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.columnar.RecordBatch needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
-    let r = std.json.decode_bytes<FrameRequest>(request) catch {
+    let r = parse_frame(request)?
+    let (plan, tables, settings) = frame_of(move r, schemas, arrays)?
+    let physical = plasma.exec.operators.plan_pipelines(plan) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    plasma.exec.operators.execute_into_batch(physical, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+}
+
+priv fn sink_frame(request: [u8], schemas: [u64], arrays: [u64]) -> u64 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
+    let r = parse_frame(request)?
+    let sink = match r.sink.clone() {
+        .Some(s) => s,
+        .None => fail QueryError { message: "the request has no `sink`; add {\"sink\": {\"kind\": \"csv\" | \"parquet\", \"path\": \"...\"}}" },
+    }
+    let (plan, tables, settings) = frame_of(move r, schemas, arrays)?
+    let plan_schema = plasma.plan.Plan.schema(plan.clone())
+    let fields = Vec.with_capacity<plasma.columnar.Field>(plan_schema.fields.len())
+    for f in plan_schema.fields {
+        fields.push(plasma.columnar.Field { name: f.name.name.clone(), data_type: f.data_type.to_arrow(), nullable: f.nullable })
+    }
+    let schema = plasma.columnar.Schema { fields: move fields }
+    let physical = plasma.exec.operators.plan_pipelines(plan) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    let batches = plasma.exec.operators.execute(physical, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    if sink.kind == "csv" {
+        return write_csv(sink.path, move schema, move batches)?
+    }
+    if sink.kind == "parquet" {
+        return write_parquet(sink.path, move schema, move batches)?
+    }
+    fail QueryError { message: "unknown sink kind `${sink.kind}`; use \"csv\" or \"parquet\" and write to `${sink.path}`" }
+}
+
+priv fn parse_frame(request: [u8]) -> FrameRequest fails { QueryError } {
+    std.json.decode_bytes<FrameRequest>(request) catch {
         std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"source\": \"...\", \"ops\": [{\"select\": [{\"expr\": ..., \"name\": \"...\"}]}], \"files\": [...]}" },
     }
+}
+
+priv fn write_csv(path: str, move schema: plasma.columnar.Schema, move batches: Vec<plasma.columnar.RecordBatch>) -> u64 needs { std.sys.Fs } fails { QueryError } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch { std.sys.IoError { .. } => fail QueryError { message: "cannot create $path for the csv sink; check that the directory exists and is writable" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let w = plasma.formats.csv.Writer.new(schema, plasma.formats.csv.Dialect {}, mut out) catch {
+        plasma.formats.csv.InvalidOptions { message } => fail QueryError { message }
+    }
+    std.sys.Fs.write_all(fd, out.view_of()) catch { std.sys.IoError { .. } => fail QueryError { message: "cannot write to $path; check that the disk is not full" } }
+    let rows: u64 = 0
+    for b in move batches {
+        let n = b.rows()
+        out.clear()
+        w.write_batch(b, mut out) catch { plasma.formats.csv.WriteError { message } => fail QueryError { message: "$message while writing $path" } }
+        std.sys.Fs.write_all(fd, out.view_of()) catch { std.sys.IoError { .. } => fail QueryError { message: "cannot write to $path; check that the disk is not full" } }
+        rows += n
+    }
+    rows
+}
+
+priv fn write_parquet(path: str, move schema: plasma.columnar.Schema, move batches: Vec<plasma.columnar.RecordBatch>) -> u64 needs { std.sys.Fs } fails { QueryError } {
+    let w = plasma.formats.parquet.Writer.new(schema, plasma.formats.parquet.WriteOptions {}) catch { plasma.formats.parquet.Error { message } => fail QueryError { message } }
+    let rows: u64 = 0
+    for b in move batches {
+        let n = b.rows()
+        w.write(b) catch { plasma.formats.parquet.Error { message } => fail QueryError { message: "$message while writing $path" } }
+        rows += n
+    }
+    let bytes = plasma.formats.parquet.Writer.finish(move w) catch { plasma.formats.parquet.Error { message } => fail QueryError { message } }
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail QueryError { message: "cannot create $path for the parquet sink; check that the directory exists and is writable" } }
+    rows
+}
+
+priv fn frame_of(move r: FrameRequest, schemas: [u64], arrays: [u64]) -> (plasma.plan.Plan, plasma.exec.operators.Tables, plasma.exec.scheduler.Settings) needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
     if r.tables.len() != schemas.len() || r.tables.len() != arrays.len() {
         fail QueryError { message: "the request names ${r.tables.len()} input batches but passes ${schemas.len()} schemas and ${arrays.len()} arrays; pass one schema and one array for each name in `tables`" }
     }
@@ -92,6 +194,9 @@ priv fn answer_frame(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.col
     for f in r.files {
         add_file(mut catalog, mut tables, f)?
     }
+    for b in move r.blobs {
+        add_blob(mut catalog, mut tables, move b)?
+    }
     for i in 0..names.len() {
         let table = memory_table(names[i].clone(), [batches[i].clone()])?
         catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
@@ -110,8 +215,30 @@ priv fn answer_frame(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.col
     }
     let plan = plasma.dataframe.Frame.plan(move frame)
     let settings = plasma.exec.scheduler.Settings { memory_limit: r.memory_limit }
-    let physical = plasma.exec.operators.plan_pipelines(plan) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
-    plasma.exec.operators.execute_into_batch(physical, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    (plan, tables, settings)
+}
+
+priv fn add_blob(mut catalog: plasma.plan.MemoryCatalog, mut tables: plasma.exec.operators.Tables, move b: BlobJson) needs { std.sys.Fs } fails { QueryError } {
+    if b.format != "ndjson" {
+        fail QueryError { message: "table `${b.name}`: unknown blob format `${b.format}`; use \"ndjson\"" }
+    }
+    let reader = plasma.formats.json.Reader.new(b.name.clone(), std.bytes.of_str(b.data), plasma.formats.json.ReadOptions {}) catch {
+        e => fail QueryError { message: "table `${b.name}`: ${plasma.formats.json.Error.to_text(e)}" },
+    }
+    let batches: Vec<plasma.columnar.RecordBatch> = []
+    while true {
+        let next = reader.next_batch() catch { e => fail QueryError { message: "table `${b.name}`: ${plasma.formats.json.Error.to_text(e)}" } }
+        match next {
+            .Some(batch) => batches.push(move batch),
+            .None => break,
+        }
+    }
+    if batches.len() == 0 {
+        fail QueryError { message: "table `${b.name}`: the blob has no rows; give at least one JSON object per line" }
+    }
+    let table = memory_table(b.name.clone(), [batches[0].clone()])?
+    catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+    tables.add(b.name.clone(), move batches)
 }
 
 priv fn apply_op(move frame: plasma.dataframe.Frame, move op: FrameOp) -> plasma.dataframe.Frame fails { QueryError } {

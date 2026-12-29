@@ -1,13 +1,14 @@
-"""Lazy dataframes: expression trees sent to the Blood engine through the C API.
+"""Dataframes: ``DataFrame`` (eager) and ``LazyFrame`` (lazy), run by the Blood engine.
 
 A :class:`LazyFrame` builds a logical plan in Blood from expression trees; nothing is
-translated to SQL. ``collect`` runs the plan on all cores and returns a ``pyarrow.Table``.
+translated to SQL. ``collect`` runs the plan on all cores and returns a :class:`DataFrame`.
+Arrow and pandas are interop edges only: build frames with ``pm.DataFrame({...})``, read them
+with ``to_arrow()``/``to_pandas()``.
 
 >>> import plasma as pm
->>> import pyarrow as pa
->>> orders = pa.table({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
->>> pm.from_arrow(orders).filter(pm.col("qty") > 2).select(pm.col("city"), (pm.col("qty") * 2).alias("double")).sort(pm.col("double").desc()).collect().to_pydict()
-{'city': ['Lima', 'Oslo'], 'double': [10, 6]}
+>>> orders = pm.DataFrame({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
+>>> orders.lazy().filter(pm.col("qty") > 2).select(pm.col("city"), (pm.col("qty") * 2).alias("double")).sort(pm.col("double").desc()).collect().to_pylist()
+[{'city': 'Lima', 'double': 10}, {'city': 'Oslo', 'double': 6}]
 """
 
 import ctypes
@@ -16,8 +17,12 @@ import os
 
 from plasma import _native
 from plasma._sql import (
+    SqlError,
     _ARRAY_RELEASE,
     _ARRAY_SLOTS,
+    _SCHEMA_CHILD_COUNT,
+    _SCHEMA_CHILDREN,
+    _SCHEMA_NAME,
     _SCHEMA_RELEASE,
     _SCHEMA_SLOTS,
     _address,
@@ -268,20 +273,195 @@ def count(value=None) -> Expr:
     return _agg("count", value)
 
 
+class DataFrame:
+    """An eager dataframe: the rows of a finished query, held in the engine's buffers.
+
+    Build one from columns with :class:`DataFrame` itself, or get one from
+    :meth:`LazyFrame.collect`. Arrow and pandas appear only when you ask for them:
+    `to_arrow()` and `to_pandas()`.
+
+    >>> import plasma as pm
+    >>> df = pm.DataFrame({"city": ["Oslo", "Lima"], "qty": [2, 5]})
+    >>> df.shape
+    (2, 2)
+    >>> df.columns
+    ['city', 'qty']
+    >>> df.to_pylist()
+    [{'city': 'Oslo', 'qty': 2}, {'city': 'Lima', 'qty': 5}]
+    """
+
+    __slots__ = ("_schema", "_array", "_consumed")
+
+    def __init__(self, data=None, *, _slots=None):
+        """A frame from a dict of columns (``{"city": [...], "qty": [...]}``), a list of row
+        dicts, a :class:`LazyFrame`, or a pyarrow/pandas table.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame([{"a": 1}, {"a": 2}]).to_pylist()
+        [{'a': 1}, {'a': 2}]
+        """
+        if _slots is not None:
+            self._schema, self._array = _slots
+            self._consumed = False
+            return
+        if isinstance(data, DataFrame):
+            other = data
+        elif isinstance(data, LazyFrame):
+            other = data.collect()
+        elif isinstance(data, (dict, list)):
+            other = _frame_from_data(data).collect()
+        elif data is None:
+            raise TypeError("DataFrame() needs a dict of columns, a list of row dicts, a LazyFrame, or a pyarrow/pandas table")
+        else:
+            other = from_arrow(data).collect()
+        self._schema, self._array = other._schema, other._array
+        self._consumed = other._consumed
+        other._consumed = True
+
+    @property
+    def columns(self) -> list:
+        """The column names, in order.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1], "b": ["x"]}).columns
+        ['a', 'b']
+        """
+        n = self._schema[_SCHEMA_CHILD_COUNT]
+        children = ctypes.cast(self._schema[_SCHEMA_CHILDREN], ctypes.POINTER(ctypes.c_uint64))
+        names = []
+        for i in range(n):
+            child = children[i]
+            name_ptr = ctypes.c_uint64.from_address(child + 8 * _SCHEMA_NAME).value
+            names.append(ctypes.c_char_p(name_ptr).value.decode() if name_ptr else f"column_{i}")
+        return names
+
+    @property
+    def shape(self) -> tuple:
+        """``(rows, columns)``.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2, 3]}).shape
+        (3, 1)
+        """
+        return (self._array[0], len(self.columns))
+
+    def __len__(self) -> int:
+        """The number of rows.
+
+        >>> import plasma as pm
+        >>> len(pm.DataFrame({"a": [1, 2]}))
+        2
+        """
+        return self._array[0]
+
+    def __repr__(self) -> str:
+        rows, cols = self.shape
+        return f"DataFrame: {rows} rows, {cols} columns {self.columns}"
+
+    def to_arrow(self):
+        """The rows as a ``pyarrow.Table``; needs pyarrow.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1]}).to_arrow().to_pydict()
+        {'a': [1]}
+        """
+        if self._consumed:
+            raise SqlError("this DataFrame's rows were already taken by to_arrow() or to_pandas(); run the query again instead of reusing it")
+        pa = _pyarrow("to_arrow()")
+        schema = pa.Schema._import_from_c(ctypes.addressof(self._schema))
+        batch = pa.RecordBatch._import_from_c(ctypes.addressof(self._array), schema)
+        self._consumed = True
+        return pa.Table.from_batches([batch], schema=schema)
+
+    def to_pandas(self):
+        """The rows as a ``pandas.DataFrame``; needs pandas and pyarrow.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2]}).to_pandas().to_dict("list")
+        {'a': [1, 2]}
+        """
+        return self.to_arrow().to_pandas()
+
+    def to_pylist(self) -> list:
+        """The rows as a list of dicts, one per row.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2], "b": ["x", "y"]}).to_pylist()
+        [{'a': 1, 'b': 'x'}, {'a': 2, 'b': 'y'}]
+        """
+        return self.to_arrow().to_pylist()
+
+    def head(self, n: int = 5) -> "DataFrame":
+        """The first ``n`` rows as a new ``DataFrame``.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2, 3]}).head(2).to_pylist()
+        [{'a': 1}, {'a': 2}]
+        """
+        return self.lazy().head(n).collect()
+
+    def lazy(self) -> "LazyFrame":
+        """The same rows as a :class:`LazyFrame`, to keep chaining operations.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2, 3]}).lazy().filter(pm.col("a") > 1).collect().to_pylist()
+        [{'a': 2}, {'a': 3}]
+        """
+        if self._consumed:
+            raise SqlError("this DataFrame's rows were already taken by to_arrow() or to_pandas(); run the query again instead of reusing it")
+        return LazyFrame([], [_SOURCE], [], [(self._schema, self._array, False)], [], [], _owner=self)
+
+    def write_csv(self, path) -> None:
+        """Write the frame to a CSV file with a header.
+
+        >>> import plasma as pm, tempfile, os
+        >>> df = pm.DataFrame({"a": [1, 2]})
+        >>> with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as f:
+        ...     path = f.name
+        >>> df.write_csv(path)
+        >>> pm.read_csv(path).to_pylist()
+        [{'a': 1}, {'a': 2}]
+        >>> os.unlink(path)
+        """
+        self.lazy().sink_csv(path)
+
+    def write_parquet(self, path) -> None:
+        """Write the frame to a Parquet file.
+
+        >>> import plasma as pm, tempfile, os
+        >>> df = pm.DataFrame({"a": [1, 2]})
+        >>> with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as f:
+        ...     path = f.name
+        >>> df.write_parquet(path)
+        >>> pm.read_parquet(path).to_pylist()
+        [{'a': 1}, {'a': 2}]
+        >>> os.unlink(path)
+        """
+        self.lazy().sink_parquet(path)
+
+    def __del__(self):
+        if not getattr(self, "_consumed", True):
+            try:
+                _release(self._array, _ARRAY_RELEASE)
+                _release(self._schema, _SCHEMA_RELEASE)
+            except Exception:
+                pass
+
+
 class LazyFrame:
     """A lazy dataframe: operations build a plan in Blood; ``collect`` runs it.
 
-    >>> import plasma as pm, pyarrow as pa
-    >>> f = pm.from_arrow(pa.table({"a": [1, 2, 3], "b": [10, 20, 30]}))
-    >>> f.filter(pm.col("a") > 1).select(pm.col("a"), pm.col("b")).collect().to_pydict()
-    {'a': [2, 3], 'b': [20, 30]}
+    >>> import plasma as pm
+    >>> f = pm.DataFrame({"a": [1, 2, 3], "b": [10, 20, 30]}).lazy()
+    >>> f.filter(pm.col("a") > 1).select(pm.col("a"), pm.col("b")).collect().to_pylist()
+    [{'a': 2, 'b': 20}, {'a': 3, 'b': 30}]
     """
 
-    def __init__(self, files, tables, results, exported, ops):
+    def __init__(self, files, tables, results, exported, ops, blobs=None, _owner=None):
         """A frame over the named inputs with the ``ops`` to run; see :func:`from_arrow`.
 
-        >>> import plasma as pm, pyarrow as pa
-        >>> len(pm.from_arrow(pa.table({"a": [1]}))._ops)
+        >>> import plasma as pm
+        >>> len(pm.DataFrame({"a": [1]}).lazy()._ops)
         0
         """
         self._files = files
@@ -289,122 +469,175 @@ class LazyFrame:
         self._results = results
         self._exported = exported
         self._ops = ops
+        self._blobs = blobs or []
+        self._owner = _owner
 
     def _with_op(self, op: dict) -> "LazyFrame":
-        return LazyFrame(self._files, self._tables, self._results, self._exported, self._ops + [op])
+        return LazyFrame(self._files, self._tables, self._results, self._exported, self._ops + [op], self._blobs, self._owner)
+
+    def _request(self, sink=None) -> bytes:
+        req = {
+            "source": _SOURCE,
+            "ops": self._ops,
+            "files": self._files,
+            "tables": self._tables,
+            "results": self._results,
+            "blobs": self._blobs,
+        }
+        if sink is not None:
+            req["sink"] = sink
+        return json.dumps(req).encode()
+
+    def _call(self, name: str, sink=None):
+        request = self._request(sink)
+        exported = self._exported
+        count = len(exported)
+        schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _, _ in exported])
+        arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a, _ in exported])
+        if name == "plasma_frame":
+            lib = _native.library()
+            out_schema = (ctypes.c_uint64 * _SCHEMA_SLOTS)()
+            out_array = (ctypes.c_uint64 * _ARRAY_SLOTS)()
+            try:
+                _engine(
+                    "plasma_frame",
+                    request,
+                    len(request),
+                    schemas,
+                    count,
+                    arrays,
+                    count,
+                    ctypes.addressof(out_schema),
+                    ctypes.addressof(out_array),
+                    _address(lib.plasma_arrow_release_schema),
+                    _address(lib.plasma_arrow_release_array),
+                )
+                return out_schema, out_array
+            finally:
+                for schema, array, owned in exported:
+                    if owned:
+                        _release(array, _ARRAY_RELEASE)
+                        _release(schema, _SCHEMA_RELEASE)
+        _engine("plasma_frame_sink", request, len(request), schemas, count, arrays, count)
+        for schema, array, owned in exported:
+            if owned:
+                _release(array, _ARRAY_RELEASE)
+                _release(schema, _SCHEMA_RELEASE)
+        return None
 
     def select(self, *exprs) -> "LazyFrame":
         """Compute columns: expressions, each ``expr.alias("name")`` for a name.
 
-        >>> import plasma as pm, pyarrow as pa
-        >>> pm.from_arrow(pa.table({"a": [1]})).select((pm.col("a") + 1).alias("b")).collect().to_pydict()
-        {'b': [2]}
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1]}).lazy().select((pm.col("a") + 1).alias("b")).collect().to_pylist()
+        [{'b': 2}]
         """
         return self._with_op({"select": [_named(e) for e in exprs]})
 
     def filter(self, condition) -> "LazyFrame":
         """Keep the rows for which the condition is true.
 
-        >>> import plasma as pm, pyarrow as pa
-        >>> pm.from_arrow(pa.table({"a": [1, 2, 3]})).filter(pm.col("a") >= 2).collect().to_pydict()
-        {'a': [2, 3]}
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2, 3]}).lazy().filter(pm.col("a") >= 2).collect().to_pylist()
+        [{'a': 2}, {'a': 3}]
         """
         return self._with_op({"filter": _expr(condition)._d})
 
-    def sort(self, *keys) -> "LazyFrame":
-        """Sort by expressions; ``expr.desc()`` sorts descending.
+    def sort(self, *keys, descending: bool = False) -> "LazyFrame":
+        """Sort by expressions; ``expr.desc()`` or ``descending=True`` sorts descending.
 
-        >>> import plasma as pm, pyarrow as pa
-        >>> pm.from_arrow(pa.table({"a": [2, 1]})).sort(pm.col("a")).collect().to_pydict()
-        {'a': [1, 2]}
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [2, 1]}).lazy().sort(pm.col("a")).collect().to_pylist()
+        [{'a': 1}, {'a': 2}]
         """
         out = []
         for k in keys:
             if isinstance(k, Desc):
                 out.append({"expr": k.expr._d, "desc": True})
             else:
-                out.append({"expr": _expr(k)._d, "desc": False})
+                out.append({"expr": _expr(k)._d, "desc": descending})
         return self._with_op({"sort": out})
 
     def limit(self, count: int, offset: int = 0) -> "LazyFrame":
         """At most ``count`` rows, after skipping ``offset``.
 
-        >>> import plasma as pm, pyarrow as pa
-        >>> pm.from_arrow(pa.table({"a": [1, 2, 3]})).limit(1, offset=1).collect().to_pydict()
-        {'a': [2]}
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2, 3]}).lazy().limit(1, offset=1).collect().to_pylist()
+        [{'a': 2}]
         """
         return self._with_op({"limit": count, "offset": offset})
+
+    def head(self, n: int = 5) -> "LazyFrame":
+        """The first ``n`` rows.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2, 3]}).lazy().head(2).collect().to_pylist()
+        [{'a': 1}, {'a': 2}]
+        """
+        return self.limit(n)
 
     def group_by(self, *keys) -> "Grouped":
         """Group by expressions; then ``agg`` computes one row per group.
 
-        >>> import plasma as pm, pyarrow as pa
-        >>> t = pa.table({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
-        >>> pm.from_arrow(t).group_by(pm.col("city")).agg(pm.sum(pm.col("qty")).alias("total")).sort(pm.col("city")).collect().to_pydict()
-        {'city': ['Lima', 'Oslo'], 'total': [5, 5]}
+        >>> import plasma as pm
+        >>> t = pm.DataFrame({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]}).lazy()
+        >>> t.group_by(pm.col("city")).agg(pm.sum(pm.col("qty")).alias("total")).sort(pm.col("city")).collect().to_pylist()
+        [{'city': 'Lima', 'total': 5}, {'city': 'Oslo', 'total': 5}]
         """
         return Grouped(self, [_expr(k) for k in keys])
 
-    def collect(self):
-        """Run the plan on all cores and return a ``pyarrow.Table``.
+    def collect(self) -> DataFrame:
+        """Run the plan on all cores and return a :class:`DataFrame`.
 
-        >>> import plasma as pm, pyarrow as pa
-        >>> pm.from_arrow(pa.table({"a": [1]})).collect().to_pydict()
-        {'a': [1]}
+        >>> import plasma as pm
+        >>> df = pm.DataFrame({"a": [1]}).lazy().collect()
+        >>> isinstance(df, pm.DataFrame) and df.to_pylist()
+        [{'a': 1}]
         """
-        pa = _pyarrow("a result")
-        request = json.dumps({
-            "source": _SOURCE,
-            "ops": self._ops,
-            "files": self._files,
-            "tables": self._tables,
-            "results": self._results,
-        }).encode()
-        exported = self._exported
-        count = len(exported)
-        schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _ in exported])
-        arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a in exported])
-        lib = _native.library()
-        out_schema = (ctypes.c_uint64 * _SCHEMA_SLOTS)()
-        out_array = (ctypes.c_uint64 * _ARRAY_SLOTS)()
-        try:
-            _engine(
-                "plasma_frame",
-                request,
-                len(request),
-                schemas,
-                count,
-                arrays,
-                count,
-                ctypes.addressof(out_schema),
-                ctypes.addressof(out_array),
-                _address(lib.plasma_arrow_release_schema),
-                _address(lib.plasma_arrow_release_array),
-            )
-            schema = pa.Schema._import_from_c(ctypes.addressof(out_schema))
-            batch = pa.RecordBatch._import_from_c(ctypes.addressof(out_array), schema)
-            return pa.Table.from_batches([batch], schema=schema)
-        finally:
-            for schema, array in exported:
-                _release(array, _ARRAY_RELEASE)
-                _release(schema, _SCHEMA_RELEASE)
+        return DataFrame(_slots=self._call("plasma_frame"))
+
+    def sink_csv(self, path) -> None:
+        """Write the result to a CSV file with a header, batch by batch.
+
+        >>> import plasma as pm, tempfile, os
+        >>> with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as f:
+        ...     path = f.name
+        >>> pm.DataFrame({"a": [1, 2]}).lazy().sink_csv(path)
+        >>> pm.read_csv(path).to_pylist()
+        [{'a': 1}, {'a': 2}]
+        >>> os.unlink(path)
+        """
+        self._call("plasma_frame_sink", sink={"kind": "csv", "path": os.fspath(path)})
+
+    def sink_parquet(self, path) -> None:
+        """Write the result to a Parquet file, batch by batch.
+
+        >>> import plasma as pm, tempfile, os
+        >>> with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as f:
+        ...     path = f.name
+        >>> pm.DataFrame({"a": [1, 2]}).lazy().sink_parquet(path)
+        >>> pm.read_parquet(path).to_pylist()
+        [{'a': 1}, {'a': 2}]
+        >>> os.unlink(path)
+        """
+        self._call("plasma_frame_sink", sink={"kind": "parquet", "path": os.fspath(path)})
 
 
 class Grouped:
     """A frame with its group keys, from :meth:`LazyFrame.group_by`; call ``agg``.
 
-    >>> import plasma as pm, pyarrow as pa
-    >>> pm.from_arrow(pa.table({"g": ["a", "a", "b"], "v": [1, 2, 3]})).group_by(pm.col("g")).agg(pm.count().alias("n")).sort(pm.col("g")).collect().to_pydict()
-    {'g': ['a', 'b'], 'n': [2, 1]}
+    >>> import plasma as pm
+    >>> pm.DataFrame({"g": ["a", "a", "b"], "v": [1, 2, 3]}).lazy().group_by(pm.col("g")).agg(pm.count().alias("n")).sort(pm.col("g")).collect().to_pylist()
+    [{'g': 'a', 'n': 2}, {'g': 'b', 'n': 1}]
     """
 
     def __init__(self, frame: LazyFrame, keys):
         """The ``frame`` and its group key ``keys``; call :meth:`agg`.
 
-        >>> import plasma as pm, pyarrow as pa
-        >>> g = pm.from_arrow(pa.table({"g": ["a"], "v": [1]})).group_by(pm.col("g"))
-        >>> g.agg(pm.count().alias("n")).collect().to_pydict()
-        {'g': ['a'], 'n': [1]}
+        >>> import plasma as pm
+        >>> g = pm.DataFrame({"g": ["a"], "v": [1]}).lazy().group_by(pm.col("g"))
+        >>> g.agg(pm.count().alias("n")).collect().to_pylist()
+        [{'g': 'a', 'n': 1}]
         """
         self._frame = frame
         self._keys = keys
@@ -412,9 +645,9 @@ class Grouped:
     def agg(self, *exprs) -> LazyFrame:
         """One row per group: the keys and the aggregate expressions, each aliased.
 
-        >>> import plasma as pm, pyarrow as pa
-        >>> pm.from_arrow(pa.table({"g": ["a", "a"], "v": [1, 2]})).group_by(pm.col("g")).agg(pm.max(pm.col("v")).alias("m")).collect().to_pydict()
-        {'g': ['a'], 'm': [2]}
+        >>> import plasma as pm
+        >>> pm.DataFrame({"g": ["a", "a"], "v": [1, 2]}).lazy().group_by(pm.col("g")).agg(pm.max(pm.col("v")).alias("m")).collect().to_pylist()
+        [{'g': 'a', 'm': 2}]
         """
         op = {
             "groups": [_named(k) for k in self._keys],
@@ -423,24 +656,46 @@ class Grouped:
         return self._frame._with_op({"agg": op})
 
 
+def _frame_from_data(data) -> LazyFrame:
+    if isinstance(data, list):
+        if not data or not all(isinstance(r, dict) for r in data):
+            raise TypeError("a list of row dicts, like [{\"a\": 1}, {\"a\": 2}], or a dict of columns")
+        keys = list(data[0].keys())
+        data = {k: [row.get(k) for row in data] for k in keys}
+    if not isinstance(data, dict) or not data:
+        raise TypeError("DataFrame needs a non-empty dict of columns, like {\"a\": [1, 2]}")
+    keys = list(data.keys())
+    columns = [list(v) for v in data.values()]
+    n = len(columns[0])
+    if any(len(c) != n for c in columns):
+        raise ValueError("the columns have different lengths; every column needs the same number of rows")
+    for c in columns:
+        for v in c:
+            if v is not None and not isinstance(v, (bool, int, float, str)):
+                raise TypeError(f"column value {v!r} is a {type(v).__name__}; pass scalars (null, bool, int, float, str) or use from_arrow for nested data")
+    lines = [json.dumps({k: c[i] for k, c in zip(keys, columns)}, separators=(",", ":")) for i in range(n)]
+    blob = {"name": _SOURCE, "format": "ndjson", "data": "\n".join(lines) + ("\n" if lines else "")}
+    return LazyFrame([], [], [], [], [], [blob])
+
+
 def from_arrow(table) -> LazyFrame:
-    """A frame over a ``pyarrow.Table`` or ``RecordBatch``, a pandas ``DataFrame``, or any
+    """A lazy frame over a ``pyarrow.Table`` or ``RecordBatch``, a pandas ``DataFrame``, or any
     object with ``__arrow_c_stream__``.
 
     >>> import plasma as pm, pyarrow as pa
-    >>> pm.from_arrow(pa.table({"a": [1, 2]})).collect().num_rows
-    2
+    >>> pm.from_arrow(pa.table({"a": [1, 2]})).collect().shape
+    (2, 1)
     """
-    return LazyFrame([], [_SOURCE], [], _export(table), [])
+    return LazyFrame([], [_SOURCE], [], [(s, a, True) for s, a in _export(table)], [], [])
 
 
 def from_pandas(df) -> LazyFrame:
-    """A frame over a pandas ``DataFrame``.
+    """A lazy frame over a pandas ``DataFrame``.
 
     >>> import plasma as pm
     >>> import pandas as pd
-    >>> pm.from_pandas(pd.DataFrame({"a": [1, 2]})).collect().num_rows
-    2
+    >>> pm.from_pandas(pd.DataFrame({"a": [1, 2]})).collect().shape
+    (2, 1)
     """
     pa = _pyarrow("a pandas DataFrame")
     return from_arrow(pa.Table.from_pandas(df, preserve_index=False))
@@ -453,11 +708,11 @@ def scan_csv(path) -> LazyFrame:
     >>> with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
     ...     _ = f.write("city,qty\\nOslo,2\\nLima,5\\n")
     ...     path = f.name
-    >>> pm.scan_csv(path).filter(pm.col("qty") > 2).collect().to_pydict()
-    {'city': ['Lima'], 'qty': [5]}
+    >>> pm.scan_csv(path).filter(pm.col("qty") > 2).collect().to_pylist()
+    [{'city': 'Lima', 'qty': 5}]
     >>> os.unlink(path)
     """
-    return LazyFrame([{"name": _SOURCE, "path": os.fspath(path)}], [], [], [], [])
+    return LazyFrame([{"name": _SOURCE, "path": os.fspath(path)}], [], [], [], [], [])
 
 
 def scan_parquet(path) -> LazyFrame:
@@ -467,36 +722,72 @@ def scan_parquet(path) -> LazyFrame:
     >>> with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as f:
     ...     path = f.name
     >>> _ = pq.write_table(pa.table({"a": [1, 2]}), path)
-    >>> pm.scan_parquet(path).collect().to_pydict()
-    {'a': [1, 2]}
+    >>> pm.scan_parquet(path).collect().to_pylist()
+    [{'a': 1}, {'a': 2}]
     >>> os.unlink(path)
     """
-    return LazyFrame([{"name": _SOURCE, "path": os.fspath(path)}], [], [], [], [])
+    return LazyFrame([{"name": _SOURCE, "path": os.fspath(path)}], [], [], [], [], [])
 
 
-def read_csv(path):
-    """Read a CSV file into a ``pyarrow.Table`` right away.
+def read_csv(path) -> DataFrame:
+    """Read a CSV file into a ``DataFrame`` right away.
 
     >>> import plasma as pm, tempfile, os
     >>> with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
     ...     _ = f.write("a\\n1\\n2\\n")
     ...     path = f.name
-    >>> pm.read_csv(path).to_pydict()
-    {'a': [1, 2]}
+    >>> pm.read_csv(path).to_pylist()
+    [{'a': 1}, {'a': 2}]
     >>> os.unlink(path)
     """
     return scan_csv(path).collect()
 
 
-def read_parquet(path):
-    """Read a Parquet file into a ``pyarrow.Table`` right away.
+def read_parquet(path) -> DataFrame:
+    """Read a Parquet file into a ``DataFrame`` right away.
 
     >>> import plasma as pm, pyarrow as pa, pyarrow.parquet as pq, tempfile, os
     >>> with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as f:
     ...     path = f.name
     >>> _ = pq.write_table(pa.table({"a": [3]}), path)
-    >>> pm.read_parquet(path).to_pydict()
-    {'a': [3]}
+    >>> pm.read_parquet(path).to_pylist()
+    [{'a': 3}]
     >>> os.unlink(path)
     """
     return scan_parquet(path).collect()
+
+
+def write_csv(data, path) -> None:
+    """Write a frame to a CSV file with a header: a ``DataFrame``, ``LazyFrame``, dict of columns,
+    or pyarrow/pandas table.
+
+    >>> import plasma as pm, tempfile, os
+    >>> with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as f:
+    ...     path = f.name
+    >>> pm.write_csv({"a": [1, 2]}, path)
+    >>> pm.read_csv(path).to_pylist()
+    [{'a': 1}, {'a': 2}]
+    >>> os.unlink(path)
+    """
+    _as_lazy(data).sink_csv(path)
+
+
+def write_parquet(data, path) -> None:
+    """Write a frame to a Parquet file: a ``DataFrame``, ``LazyFrame``, dict of columns, or
+    pyarrow/pandas table.
+
+    >>> import plasma as pm, tempfile, os
+    >>> with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as f:
+    ...     path = f.name
+    >>> pm.write_parquet({"a": [1, 2]}, path)
+    >>> pm.read_parquet(path).to_pylist()
+    [{'a': 1}, {'a': 2}]
+    >>> os.unlink(path)
+    """
+    _as_lazy(data).sink_parquet(path)
+
+
+def _as_lazy(data) -> LazyFrame:
+    if isinstance(data, LazyFrame):
+        return data
+    return DataFrame(data).lazy()

@@ -1,5 +1,3 @@
-import os
-
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -7,80 +5,141 @@ import pytest
 
 import plasma as pm
 
-orders = pa.table({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
+orders = {"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]}
+
+
+def test_dataframe_from_columns():
+    df = pm.DataFrame(orders)
+    assert isinstance(df, pm.DataFrame)
+    assert df.shape == (3, 2)
+    assert df.columns == ["city", "qty"]
+    assert len(df) == 3
+    assert df.to_pylist() == [
+        {"city": "Oslo", "qty": 2},
+        {"city": "Lima", "qty": 5},
+        {"city": "Oslo", "qty": 3},
+    ]
+
+
+def test_dataframe_from_rows():
+    assert pm.DataFrame([{"a": 1}, {"a": 2}]).to_pylist() == [{"a": 1}, {"a": 2}]
+
+
+def test_dataframe_rejects_ragged_columns():
+    with pytest.raises(ValueError, match="different lengths"):
+        pm.DataFrame({"a": [1, 2], "b": [1]})
+
+
+def test_dataframe_rejects_nested_values():
+    with pytest.raises(TypeError, match="scalars"):
+        pm.DataFrame({"a": [[1, 2]]})
 
 
 def test_select_and_filter():
-    out = pm.from_arrow(orders).filter(pm.col("qty") > 2).select(pm.col("city"), (pm.col("qty") * 2).alias("double")).sort(pm.col("double").desc()).collect()
-    assert out.to_pydict() == {"city": ["Lima", "Oslo"], "double": [10, 6]}
+    out = (
+        pm.DataFrame(orders)
+        .lazy()
+        .filter(pm.col("qty") > 2)
+        .select(pm.col("city"), (pm.col("qty") * 2).alias("double"))
+        .sort(pm.col("double").desc())
+        .collect()
+    )
+    assert isinstance(out, pm.DataFrame)
+    assert out.to_pylist() == [{"city": "Lima", "double": 10}, {"city": "Oslo", "double": 6}]
 
 
 def test_chaining_sort_and_limit():
-    out = (
-        pm.from_arrow(orders)
-        .select(pm.col("city"), pm.col("qty"))
-        .sort(pm.col("qty").desc())
-        .limit(2)
-        .collect()
-    )
-    assert out.to_pydict() == {"city": ["Lima", "Oslo"], "qty": [5, 3]}
+    out = pm.DataFrame(orders).lazy().sort(pm.col("qty"), descending=True).limit(2).collect()
+    assert out.to_pylist() == [{"city": "Lima", "qty": 5}, {"city": "Oslo", "qty": 3}]
 
 
-def test_limit_with_offset():
-    assert pm.from_arrow(pa.table({"a": [1, 2, 3]})).limit(1, offset=1).collect().to_pydict() == {"a": [2]}
+def test_head_and_limit_with_offset():
+    assert pm.DataFrame({"a": [1, 2, 3]}).lazy().limit(1, offset=1).collect().to_pylist() == [{"a": 2}]
+    assert pm.DataFrame({"a": [1, 2, 3]}).head(2).to_pylist() == [{"a": 1}, {"a": 2}]
 
 
 def test_group_by_agg():
     out = (
-        pm.from_arrow(orders)
+        pm.DataFrame(orders)
+        .lazy()
         .group_by(pm.col("city"))
         .agg(pm.sum(pm.col("qty")).alias("total"), pm.count().alias("n"), pm.max(pm.col("qty")).alias("m"))
         .sort(pm.col("city"))
         .collect()
     )
-    assert out.to_pydict() == {"city": ["Lima", "Oslo"], "total": [5, 5], "n": [1, 2], "m": [5, 3]}
+    assert out.to_pylist() == [
+        {"city": "Lima", "total": 5, "n": 1, "m": 5},
+        {"city": "Oslo", "total": 5, "n": 2, "m": 3},
+    ]
 
 
-def test_avg_and_min_and_literals_and_cast():
+def test_avg_min_literals_and_cast():
     out = (
-        pm.from_arrow(orders)
+        pm.DataFrame(orders)
+        .lazy()
         .group_by(pm.col("city"))
         .agg(pm.avg(pm.col("qty")).alias("a"), pm.min(pm.col("qty")).alias("m"))
         .select(pm.col("city"), pm.col("a"), (pm.lit(1) + pm.lit(2.5)).alias("k"), pm.col("m").cast("text").alias("mtext"))
         .sort(pm.col("city"))
         .collect()
     )
-    assert out.to_pydict() == {"city": ["Lima", "Oslo"], "a": [5.0, 2.5], "k": [3.5, 3.5], "mtext": ["5", "2"]}
+    assert out.to_pylist() == [
+        {"city": "Lima", "a": 5.0, "k": 3.5, "mtext": "5"},
+        {"city": "Oslo", "a": 2.5, "k": 3.5, "mtext": "2"},
+    ]
 
 
 def test_boolean_operators():
-    out = pm.from_arrow(orders).filter((pm.col("qty") > 2) & ~(pm.col("city") == "Oslo")).collect()
-    assert out.to_pydict() == {"city": ["Lima"], "qty": [5]}
+    out = pm.DataFrame(orders).lazy().filter((pm.col("qty") > 2) & ~(pm.col("city") == "Oslo")).collect()
+    assert out.to_pylist() == [{"city": "Lima", "qty": 5}]
 
 
-def test_from_pandas():
-    assert pm.from_pandas(pd.DataFrame({"a": [1, 2]})).collect().num_rows == 2
+def test_from_arrow_and_pandas():
+    assert pm.from_arrow(pa.table({"a": [1, 2]})).collect().shape == (2, 1)
+    assert pm.from_pandas(pd.DataFrame({"a": [1, 2]})).collect().to_pylist() == [{"a": 1}, {"a": 2}]
+
+
+def test_to_arrow_roundtrip():
+    df = pm.DataFrame(orders)
+    assert df.to_arrow().to_pydict() == orders
 
 
 def test_scan_csv(tmp_path):
     path = tmp_path / "orders.csv"
     path.write_text("city,qty\nOslo,2\nLima,5\n")
-    out = pm.scan_csv(path).filter(pm.col("qty") > 2).collect()
-    assert out.to_pydict() == {"city": ["Lima"], "qty": [5]}
-    assert pm.read_csv(path).num_rows == 2
+    assert pm.scan_csv(path).filter(pm.col("qty") > 2).collect().to_pylist() == [{"city": "Lima", "qty": 5}]
+    assert pm.read_csv(path).to_pylist() == [{"city": "Oslo", "qty": 2}, {"city": "Lima", "qty": 5}]
 
 
 def test_scan_parquet(tmp_path):
     path = tmp_path / "orders.parquet"
-    pq.write_table(orders, path)
+    pq.write_table(pa.table(orders), path)
     out = pm.scan_parquet(path).sort(pm.col("qty")).collect()
-    assert out.column("qty").to_pylist() == [2, 3, 5]
-    assert pm.read_parquet(path).num_rows == 3
+    assert [r["qty"] for r in out.to_pylist()] == [2, 3, 5]
+    assert len(pm.read_parquet(path)) == 3
+
+
+def test_write_csv_and_parquet(tmp_path):
+    csv = tmp_path / "out.csv"
+    pm.write_csv(orders, csv)
+    assert csv.read_text() == "city,qty\nOslo,2\nLima,5\nOslo,3\n"
+    assert pm.read_csv(csv).to_pylist() == pm.DataFrame(orders).to_pylist()
+    parquet = tmp_path / "out.parquet"
+    pm.write_parquet(orders, parquet)
+    assert pm.read_parquet(parquet).to_pylist() == pm.DataFrame(orders).to_pylist()
+    pm.DataFrame(orders).write_csv(csv)
+    assert pm.read_csv(csv).shape == (3, 2)
+
+
+def test_sink_csv_streams_a_lazy_frame(tmp_path):
+    path = tmp_path / "big.csv"
+    pm.DataFrame(orders).lazy().filter(pm.col("qty") > 2).sink_csv(path)
+    assert path.read_text() == "city,qty\nLima,5\nOslo,3\n"
 
 
 def test_a_missing_column_says_what_exists():
     with pytest.raises(pm.SqlError, match="column nope does not exist"):
-        pm.from_arrow(orders).select(pm.col("nope").alias("x")).collect()
+        pm.DataFrame(orders).lazy().select(pm.col("nope")).collect()
 
 
 def test_a_missing_file_says_to_check_the_path():
@@ -88,11 +147,11 @@ def test_a_missing_file_says_to_check_the_path():
         pm.scan_csv("/nonexistent/orders.csv").collect()
 
 
-def test_the_plan_is_not_sql():
-    frame = pm.from_arrow(orders).filter(pm.col("qty") > 2)
-    assert isinstance(frame, pm.LazyFrame)
-    assert frame.collect().num_rows == 2
-    assert not hasattr(frame, "_query")
+def test_a_taken_frame_cannot_be_reused():
+    df = pm.DataFrame({"a": [1]})
+    df.to_arrow()
+    with pytest.raises(pm.SqlError, match="already taken"):
+        df.lazy()
 
 
 def test_expr_json_roundtrip():
