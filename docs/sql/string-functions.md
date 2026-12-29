@@ -27,6 +27,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `chr(n)` | the character with code point `n`; outside 1 to 1114111, or a surrogate, is an error |
 | `to_hex(n)` | `n` in lowercase hexadecimal; 8 digits, or 16 for a `bigint` |
 | `md5(s)` | the MD5 digest of `s` as 32 lowercase hexadecimal characters |
+| `sha256(b)`, `sha512(b)` | the SHA-2 digest of a `bytea`, as a `bytea` |
 | `encode(b, format)` | `b` (a `bytea`) as text in `format`, one of `'base64'` or `'hex'` |
 | `decode(s, format)` | the inverse of `encode`: text in `format` as `bytea`; invalid data is an error |
 
