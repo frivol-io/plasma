@@ -77,6 +77,19 @@ def test_files_by_path(tmp_path):
     assert out.to_arrow().to_pydict() == {"label": ["Apple", "Banana"], "total": [5, 5]}
 
 
+
+def test_a_large_csv_file_with_line_ends_in_quotes_reads_whole(tmp_path):
+    csv = tmp_path / "notes.csv"
+    rows = 100_000
+    with csv.open("w") as f:
+        f.write("id,note\n")
+        for i in range(rows):
+            f.write(f'{i},"line {i}\nnext, with ""quotes"""\n')
+    assert csv.stat().st_size > 2 << 20
+    out = pm.sql("SELECT count(*) AS n, sum(id) AS s, max(note) AS last FROM notes", notes=str(csv)).to_arrow()
+    assert out.to_pydict() == {"n": [rows], "s": [rows * (rows - 1) // 2], "last": ['line 99999\nnext, with "quotes"']}
+
+
 def test_empty_results_keep_their_columns():
     orders = pa.table({"id": [1]})
     out = pm.sql("SELECT id FROM orders WHERE id > 5")
