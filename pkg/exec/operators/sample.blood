@@ -1,0 +1,89 @@
+namespace plasma.exec.operators
+
+// Enough rows to tell a filter that keeps one row in a thousand from one that keeps most of them, and few enough
+// that a sample costs much less than a scan.
+priv const SAMPLE_ROWS: u64 = 100_000
+
+/// `statistics` with the share of rows that each filter right above a scan keeps in a sample of its table, so
+/// that the optimizer orders joins and puts the smaller side in each hash table by how many rows pass, not by a
+/// guess. A Parquet table is sampled from its middle row group, a table in memory from its first rows. A table
+/// that fits in the sample is counted exactly. A filter that fails on its sample, and a CSV table, keep the guess.
+pub fn sampled_statistics(plan: plasma.plan.Plan, tables: Tables, move statistics: plasma.optimizer.Statistics) -> plasma.optimizer.Statistics needs { std.sys.Fs } {
+    if statistics.is_empty() { return statistics }
+    let optimized = plasma.optimizer.optimize(plan.clone(), plasma.optimizer.default_rules(), false) catch {
+        plasma.optimizer.Error { .. } => return statistics,
+    }
+    let found: Vec<(plasma.plan.Plan, plasma.plan.BoundExpr)> = []
+    filtered_scans(optimized.plan, mut found)
+    for (scan, condition) in found {
+        let .Scan { table, columns, .. } = scan.op() else { continue }
+        let source = sampled_source(scan)
+        let sample = sample_batches(tables, source, table, columns) catch { Error { .. } => continue }
+        let .Some((batches, whole)) = sample else { continue }
+        let counted = passing_rows(condition, batches) catch { Error { .. } => continue }
+        let (passed, rows) = counted
+        if rows > 0 { statistics.add_sample(source, condition, passed.to_f64() / rows.to_f64(), whole) }
+    }
+    statistics
+}
+
+priv fn sampled_source(scan: plasma.plan.Plan) -> str {
+    if scan.op() is .Scan { source, .. } { source.clone() } else { "" }
+}
+
+priv fn filtered_scans(p: plasma.plan.Plan, mut out: Vec<(plasma.plan.Plan, plasma.plan.BoundExpr)>) {
+    if p.op() is .Filter { condition } && p.inputs()[0].op() is .Scan { .. } {
+        let scan = p.inputs()[0]
+        if out.find_index({ f => f.0 == scan && f.1 == condition }) is .None { out.push((scan.clone(), condition.clone())) }
+    }
+    for input in p.inputs() { filtered_scans(input, mut out) }
+}
+
+// How many rows the condition is true for, and how many there are.
+priv fn passing_rows(condition: plasma.plan.BoundExpr, batches: [plasma.columnar.RecordBatch]) -> (u64, u64) fails { Error } {
+    let (passed, rows) = (0u64, 0u64)
+    for b in batches {
+        let result = evaluate(condition, b)?
+        let values = boolean_of(result)?.view()
+        for i in 0..values.len() { if values.get(i) == .Some(true) { passed += 1 } }
+        rows += b.rows()
+    }
+    (passed, rows)
+}
+
+// The scan's columns of up to `SAMPLE_ROWS` rows of the table, and whether they are all of its rows.
+priv fn sample_batches(tables: Tables, source: str, table: [plasma.plan.Field], columns: [u64]) -> Option<(Vec<plasma.columnar.RecordBatch>, bool)> needs { std.sys.Fs } fails { Error } {
+    if columns.is_empty() { return .None }
+    let i = find_table(tables, source) ?? return .None
+    if tables.files[i] is .Some(f) { return sample_parquet(f, table, columns)? }
+    if tables.csv[i] is .Some(_) { return .None }
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    let (taken, total) = (0u64, 0u64)
+    for b in tables.data[i] {
+        total += b.rows()
+        if taken >= SAMPLE_ROWS { continue }
+        let n = std.num.min(b.rows(), SAMPLE_ROWS - taken)
+        out.push(scan_columns(b, 0, n, table, columns)?)
+        taken += n
+    }
+    .Some((out, taken == total))
+}
+
+priv fn sample_parquet(t: view ParquetTable, table: [plasma.plan.Field], columns: [u64]) -> Option<(Vec<plasma.columnar.RecordBatch>, bool)> needs { std.sys.Fs } fails { Error } {
+    let groups = t.metadata.row_groups.len()
+    if groups == 0 { return .None }
+    let g = groups / 2
+    let src = GroupSource { file: t, plan: parquet_plan(t, table, columns, .None, plasma.exec.scheduler.Settings {})?, groups: [g] }
+    let (part, offset) = read_group(src, 0)?
+    let r = plasma.formats.parquet.Reader.over(known_bytes(t, part, offset), t.metadata, one_group(src.plan.options, g)) catch {
+        plasma.formats.parquet.Error { message, .. } => fail Error { message: "${t.path}: $message" },
+    }
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    let rows: u64 = 0
+    while rows < SAMPLE_ROWS {
+        let .Some(b) = next_group_batch(src, mut r)? else { break }
+        rows += b.rows()
+        out.push(move b)
+    }
+    .Some((out, groups == 1 && rows == t.metadata.rows))
+}

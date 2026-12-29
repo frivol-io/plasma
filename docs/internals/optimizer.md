@@ -278,6 +278,22 @@ values that are far apart.
 The largest errors come from columns that are not independent, and from values that are much more common than others.
 Results of expressions, aggregates, window functions, `Union`, `Intersect` and `Except` have no column estimates. The rows of a `Recursive` are unknown.
 
+### Samples
+
+A guess about a filter can be several times off, and so can a join above it, so `order_joins` may put the larger
+side in a hash table. Before the optimizer runs with statistics, `sampled_statistics` in `plasma.exec.operators`
+runs the rules once without them and finds each `Filter` right above a `Scan`. It reads up to 100,000 rows of the
+table: the middle row group of a Parquet file, or the first rows of a table in memory. It evaluates the condition
+on them and records the share of rows that pass with `Statistics.add_sample`. The estimate of that `Filter` then
+uses that share instead of the guess. When the sample holds the whole table, the estimate is exact. The rows of
+the columns keep what the condition says about them.
+
+Joins, aggregates and filters elsewhere still use the guesses, so a sample only helps the joins above a filtered
+scan. A CSV table is not sampled, and neither is a condition that fails on the sample. A sample of a sorted column
+can be far off, because the middle row group holds only a part of its values. Choosing the side of each hash table
+while the query runs, from the first rows of both inputs, would also cover joins of joins; the pipelines are fixed
+before the query starts, so this does not.
+
 ## Ordering joins
 
 `order_joins` chooses the order of inner joins and which side of a join gets the hash table. It is not a `Rule`,
