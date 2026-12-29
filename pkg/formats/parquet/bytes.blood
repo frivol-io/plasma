@@ -1,22 +1,27 @@
 namespace plasma.formats.parquet
 
-/// The bytes of a Parquet file of `len` bytes that are in memory: all of it, or two parts at their offsets
-/// in the file, such as one row group and the tail with the page indexes and the footer.
-@derive(Copy)
+/// The bytes of a Parquet file of `len` bytes that are in memory: all of it, or parts at their offsets in the file,
+/// such as the column chunks of one row group and the tail with the page indexes and the footer.
 pub struct FileBytes {
     priv first: [u8],
     priv first_at: u64,
     priv second: [u8],
     priv second_at: u64,
+    priv more: Option<([Vec<u8>], [u64])>,
     priv len: u64,
 }
 
 pub fn FileBytes.whole(file: [u8]) -> FileBytes {
-    FileBytes { first: file, first_at: 0, second: file[0..0], second_at: file.len(), len: file.len() }
+    FileBytes { first: file, first_at: 0, second: file[0..0], second_at: file.len(), more: .None, len: file.len() }
 }
 
 pub fn FileBytes.parts(first: [u8], first_at: u64, second: [u8], second_at: u64, len: u64) -> FileBytes {
-    FileBytes { first, first_at, second, second_at, len }
+    FileBytes { first, first_at, second, second_at, more: .None, len }
+}
+
+/// `parts[i]` holds the bytes from `parts_at[i]` on, besides `tail` at `tail_at`.
+pub fn FileBytes.ranges(parts: [Vec<u8>], parts_at: [u64], tail: [u8], tail_at: u64, len: u64) -> FileBytes requires parts.len() == parts_at.len() {
+    FileBytes { first: tail[0..0], first_at: 0, second: tail, second_at: tail_at, more: .Some((parts, parts_at)), len }
 }
 
 pub fn FileBytes.len(f: FileBytes) -> u64 {
@@ -30,6 +35,15 @@ pub fn FileBytes.slice(f: FileBytes, start: u64, end: u64) -> [u8] {
     }
     if start >= f.second_at && start < f.second_at + f.second.len() {
         return f.second[start - f.second_at..std.num.min(end, f.second_at + f.second.len()) - f.second_at]
+    }
+    if f.more is .Some((parts, parts_at)) {
+        for i in 0..parts.len() {
+            let at = parts_at[i]
+            let part = parts[i].view_of()
+            if start >= at && start < at + part.len() {
+                return part[start - at..std.num.min(end, at + part.len()) - at]
+            }
+        }
     }
     f.first[0..0]
 }
@@ -89,29 +103,40 @@ pub fn FileMetadata.tail_start(m: FileMetadata, footer: u64) -> u64 {
     start
 }
 
-/// The bytes of row group `g` that a `Reader` with `options` reads besides the tail: those that hold the chunks of
-/// the selected columns, or none (`(0, 0)`) if the statistics rule the row group out for `options.condition`.
-/// `file` needs only the tail. A reader given these bytes skips the same row groups by their statistics.
-pub fn FileMetadata.needed_span(m: FileMetadata, file: FileBytes, g: u64, options: ReadOptions) -> (u64, u64) fails { Error } {
+/// Chunks closer together than this are read at once; reading the gap costs less than another read.
+pub const RANGE_GAP: u64 = 1 << 20
+
+/// The ranges of bytes of row group `g` that a `Reader` with `options` reads besides the tail, sorted and apart by
+/// more than `RANGE_GAP`: those that hold the chunks of the selected columns, or none if the statistics rule the row
+/// group out for `options.condition`. `file` needs only the tail. A reader given these bytes skips the same row
+/// groups by their statistics.
+pub fn FileMetadata.needed_ranges(m: FileMetadata, file: FileBytes, g: u64, options: ReadOptions) -> Vec<(u64, u64)> fails { Error } {
     let group = m.row_groups[g]
+    let out: Vec<(u64, u64)> = []
     if options.condition is .Some(c) {
         let s = skipper_of(c, m)
         let known = [chunk_facts(file, column, group) for column in s.columns]
-        if !may_match(file, s.check, known) { return (0, 0) }
+        if !may_match(file, s.check, known) { return out }
     }
-    let start = file.len()
-    let end: u64 = 0
+    let spans: Vec<(u64, u64)> = []
     for i in select_columns(m, options)? {
         let column = m.columns[i]
         let leaves = if column.shape is .Nested { leaves, .. } { leaves.len() } else { 1 }
         for k in column.leaf..std.num.min(column.leaf + leaves, group.chunks.len()) {
             let c = group.chunks[k]
             let s = chunk_start(c)
-            if s < 0 || c.compressed_bytes < 0 { continue }
-            start = std.num.min(start, s.to_u64())
-            end = std.num.max(end, s.to_u64() + c.compressed_bytes.to_u64())
+            if s < 0 || c.compressed_bytes < 0 || s.to_u64() >= file.len() { continue }
+            spans.push((s.to_u64(), std.num.min(file.len(), s.to_u64() + c.compressed_bytes.to_u64() + MAX_UNCOUNTED_HEADER)))
         }
     }
-    if start >= end { return (0, 0) }
-    (start, std.num.min(file.len(), end + MAX_UNCOUNTED_HEADER))
+    std.slice.sort(mut spans)
+    for (s, e) in spans {
+        if out.len() > 0 && s <= out[out.len() - 1].1 + RANGE_GAP {
+            let last = out.len() - 1
+            out[last] = (out[last].0, std.num.max(out[last].1, e))
+        } else {
+            out.push((s, e))
+        }
+    }
+    out
 }

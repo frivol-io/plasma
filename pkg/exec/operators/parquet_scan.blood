@@ -57,11 +57,12 @@ priv fn open_parquet(path: str) -> ParquetTable needs { std.sys.Fs } fails { Err
 }
 
 // The bytes of `t` that are in memory, with `group` read from bytes `group_at` on.
-priv fn known_bytes(t: ParquetTable, group: [u8], group_at: u64) -> plasma.formats.parquet.FileBytes {
-    if group.is_empty() {
-        return plasma.formats.parquet.FileBytes.parts(t.head, 0, t.tail, t.tail_at, t.len)
-    }
-    plasma.formats.parquet.FileBytes.parts(group, group_at, t.tail, t.tail_at, t.len)
+priv fn known_bytes(t: ParquetTable) -> plasma.formats.parquet.FileBytes {
+    plasma.formats.parquet.FileBytes.parts(t.head, 0, t.tail, t.tail_at, t.len)
+}
+
+priv fn group_bytes(t: ParquetTable, group: GroupBytes) -> plasma.formats.parquet.FileBytes {
+    plasma.formats.parquet.FileBytes.ranges(group.parts.view_of(), group.offsets.view_of(), t.tail, t.tail_at, t.len)
 }
 
 priv fn sql_type(t: plasma.columnar.DataType) -> Option<plasma.types.SqlType> {
@@ -105,23 +106,34 @@ priv struct LoadedGroups {
     offsets: Vec<u64>,
 }
 
-// The bytes of row group `g` of `src` that the scan needs, read from disk, and their offset in the file: the chunks of
-// its columns, and nothing if statistics rule the row group out.
-priv fn read_group(src: GroupSource, g: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { Error } {
+// The ranges of a row group's bytes that a scan read from disk, each with its offset in the file.
+priv struct GroupBytes {
+    parts: Vec<Vec<u8>>,
+    offsets: Vec<u64>,
+}
+
+// The bytes of row group `g` of `src` that the scan needs, read from disk: the chunks of its columns, and nothing if
+// statistics rule the row group out.
+priv fn read_group(src: GroupSource, g: u64) -> GroupBytes needs { std.sys.Fs } fails { Error } {
     read_group_with(src, g, src.plan.options)?
 }
 
-priv fn read_group_with(src: GroupSource, g: u64, options: plasma.formats.parquet.ReadOptions) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { Error } {
-    let (start, end) = src.file.metadata.needed_span(known_bytes(src.file, [], 0), src.groups[g], options) catch {
+priv fn read_group_with(src: GroupSource, g: u64, options: plasma.formats.parquet.ReadOptions) -> GroupBytes needs { std.sys.Fs } fails { Error } {
+    let ranges = src.file.metadata.needed_ranges(known_bytes(src.file), src.groups[g], options) catch {
         plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
     }
-    if start == end {
-        return (Vec.new<u8>(), start)
+    let out = GroupBytes { parts: Vec.with_capacity<Vec<u8>>(ranges.len()), offsets: Vec.with_capacity<u64>(ranges.len()) }
+    if ranges.is_empty() {
+        return out
     }
     try {
         let fd = std.sys.Fs.open(src.file.path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
-        (std.sys.Fs.read_exact_at(fd, start, end - start)?, start)
+        for (start, end) in ranges {
+            out.parts.push(std.sys.Fs.read_exact_at(fd, start, end - start)?)
+            out.offsets.push(start)
+        }
+        out
     } catch {
         e => fail Error { message: "${src.file.path}: cannot read row group ${src.groups[g]}: $e; check that the file did not change after it was registered" },
     }
@@ -129,13 +141,15 @@ priv fn read_group_with(src: GroupSource, g: u64, options: plasma.formats.parque
 
 // The most bytes that `read_group` reads of one of `groups[from..to]` of `src`.
 priv fn largest_read(src: GroupSource, from: u64, to: u64) -> u64 fails { Error } {
-    let known = known_bytes(src.file, [], 0)
+    let known = known_bytes(src.file)
     let largest: u64 = 0
     for i in from..to {
-        let (start, end) = src.file.metadata.needed_span(known, src.groups[i], src.plan.options) catch {
+        let ranges = src.file.metadata.needed_ranges(known, src.groups[i], src.plan.options) catch {
             plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
         }
-        largest = std.num.max(largest, end - start)
+        let bytes: u64 = 0
+        for (start, end) in ranges { bytes += end - start }
+        largest = std.num.max(largest, bytes)
     }
     largest
 }

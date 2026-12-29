@@ -470,9 +470,9 @@ them, and their order is not the one SQL compares by.
 A file with at least two row groups per worker streams, and under a memory limit so does any file with more than
 one row group: a unit of the scan's pipeline is one row group, and the
 worker that takes it reads it from disk, decodes it and pushes its batches through the pipeline before it takes
-the next. Of each row group it reads only the range that holds the chunks of the scan's columns, and nothing of a
-row group that the statistics rule out for the scan's condition
-([`needed_span`](../formats/parquet.md#parts-of-a-file)); the reader skips that row group by the same check, so the
+the next. Of each row group it reads only the chunks of the scan's columns, one read per run of chunks less than
+1 MiB apart, and nothing of a row group that the statistics rule out for the scan's condition
+([`needed_ranges`](../formats/parquet.md#parts-of-a-file)); the reader skips that row group by the same check, so the
 counts do not change. A trait method can't read files, so the driver runs these units in a loop of its own
 (`run_round`) rather than through `plasma.exec.scheduler.run_on`, with the same shared counter. All row groups
 are one round, which ends early only when an aggregate or sort stops to spill; the workers keep their state, so
