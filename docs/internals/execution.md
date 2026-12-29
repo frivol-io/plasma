@@ -341,6 +341,11 @@ When the condition has a `leftover`, it runs on those pairs, and only pairs wher
 A key with `nulls_equal` (`IS NOT DISTINCT FROM`) matches null to null; with `=` a row with a null
 key matches nothing.
 
+When the hash table is empty, a probe of kind `Inner`, `Semi`, `RightSemi` or `RightAnti` returns no rows.
+A pipeline that scans a table and has such a probe then reads none of its input, so a filter that leaves
+the build side empty also saves reading the probe side. `Anti` returns each unit as it is, without
+evaluating its keys.
+
 (spilling-a-hash-join)=
 #### Spilling a hash join
 
