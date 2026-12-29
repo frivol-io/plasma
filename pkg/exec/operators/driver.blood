@@ -356,7 +356,8 @@ priv struct Progress {
     run_paths: Vec<str>,
     // The build side of each join that did not fit in memory and was filed by partition.
     spilled: Vec<Option<SpilledBuild>>,
-    // The runs that the inputs of each union pipeline spilled.
+    // The runs that the inputs of each union pipeline spilled, and the groups an aggregate spilled for the pipeline
+    // that reads them.
     spools: Vec<Vec<plasma.memory.SpillRun>>,
     // Whether the result is read as it is made, so that a last pipeline that runs whole may write it to runs.
     spool_result: bool,
@@ -488,8 +489,8 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         Input.Merge(std.mem.take(mut done.merges[of]) ?? fail Error { message: "the sorted runs of pipeline ${of + 1} are gone" })
     } else if p.source is .Scan { source, table, columns, .. } && !has_nested_loop(p.operators) {
         Input.Scan(scan_source(tables, read, source, table, columns, settings)?)
-    } else if p.source is .Union { .. } && !done.spools[i].is_empty() {
-        Input.Runs(spooled_union(p, i, mut done, manager)?)
+    } else if !done.spools[i].is_empty() {
+        Input.Runs(spooled_input(p, i, mut done, manager)?)
     } else if p.source is .Unmatched { build } && done.unmatched_sent[build] {
         Input.Batches([])
     } else {
@@ -507,7 +508,7 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         sink = .Spool(p.output())
     }
     let batches = run_probes(p.operators, move input, settings, move sink, needed, mut done, i, manager, advice, mut runs)?
-    done.held[i] = manager.used() - before
+    done.held[i] = if manager.used() > before { manager.used() - before } else { 0 }
     if !runs.is_empty() {
         for r in runs { done.run_paths.push(r.path()) }
         if p.sink is .HashTable { keys } {
@@ -521,6 +522,12 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         }
         if p.sink is .Result {
             for r in move runs { done.result_runs.push(r) }
+            return .None
+        }
+        if p.sink is .Aggregate { .. } {
+            let reader = aggregate_reader(plan, i) ?? fail Error { message: "no pipeline reads the groups that pipeline ${i + 1} spilled" }
+            for r in move runs { done.spools[reader].push(r) }
+            finish_pipeline(p, i, move batches, settings, mut done)?
             return .None
         }
         if std.mem.take(mut done.merges[i]) is .Some(old) { remove_merge(old) }
@@ -545,6 +552,13 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
     }
     if p.sink is .Round { into } { return finish_round(plan, i, into, move batches, memory, mut done)? }
     finish_pipeline(p, i, move batches, settings, mut done)?
+    .None
+}
+
+priv fn aggregate_reader(plan: PhysicalPlan, i: u64) -> Option<u64> {
+    for j in 0..plan.pipelines.len() {
+        if plan.pipelines[j].source is .Aggregated { of } && of == i { return .Some(j) }
+    }
     .None
 }
 
@@ -758,7 +772,7 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
                 workers.push(w)
             }
         }
-        return merge_workers(move workers, plan, settings, mut files, memory)?
+        return merge_workers(move workers, plan, settings, mut files, memory, mut runs)?
     }
     if job.sink is .Partition(plan) && (plan.always || !runs.is_empty() || most_of_budget(states, memory, plan)) {
         for s in states { if s.error is .Some(message) { fail Error { message: message.clone() } } }

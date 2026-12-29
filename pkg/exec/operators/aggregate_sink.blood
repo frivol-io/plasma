@@ -439,7 +439,9 @@ priv fn finish_groups(mut w: WorkerAgg, plan: AggPlan, group_count: u64) -> plas
 
 // Partitions with spill files merge a few at a time, at most as many as there are workers and as fit in the free
 // memory, so that only their rows are read back at once. A partition that does not fit alone is split again.
-priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, memory: plasma.memory.Manager) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+// Under a memory limit the merged groups are kept while half the limit stays free, which leaves the merge room,
+// and once a batch does not fit the rest go to `runs`.
+priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, memory: plasma.memory.Manager, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     if plan.groups.len() == 0 {
         let out: Vec<plasma.columnar.RecordBatch> = [merge_totals(workers.view_of(), plan)?]
         return out
@@ -461,14 +463,17 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
         for r in move spill_tables(mut workers, parts.view_of(), partitions, memory)? { partials.push(.Some(r)) }
         for w in 0..parts.len() { parts[w].clear() }
     }
+    let reserved = worker_reservations(workers)
+    let limited = workers.len() > 0 && workers[0].limited
     let job = MergeJob { workers, parts, plan: clone_plan(plan), first: 0, spilled: Vec.new<Vec<Scattered>>(), partials: Vec.new<Vec<Partial>>() }
-    try { merge_rounds(mut job, plan, settings, mut files, mut partials, partitions, round, memory)? } catch { Error { message } => {
+    try { merge_rounds(mut job, plan, settings, mut files, mut partials, partitions, round, memory, mut runs, reserved, limited)? } catch { Error { message } => {
         for r in partials { if r is .Some(run) { let _ = run.remove() } }
         fail Error { message }
     } }
 }
 
-priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut partials: Vec<Option<plasma.memory.SpillRun>>, partitions: u64, round: u64, memory: plasma.memory.Manager) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut partials: Vec<Option<plasma.memory.SpillRun>>, partitions: u64, round: u64, memory: plasma.memory.Manager, mut runs: Vec<plasma.memory.SpillRun>, reserved: u64, limited: bool) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let spilling = false
     let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(partitions)
     for _ in 0..partitions {
         slots.push(Vec.new<plasma.columnar.RecordBatch>())
@@ -478,7 +483,11 @@ priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.sch
         if files.len() == end && MERGE_COPIES * partition_bytes(files, partials, end - 1) > memory.available() / 2 {
             let f = files.pop_linear() catch { std.NotFound { .. } => break }
             let partial: Option<plasma.memory.SpillRun> = if end - 1 < partials.len() { std.mem.take(mut partials[end - 1]) } else { .None }
-            merge_oversized(mut job, end - 1, f, partial, memory, mut slots[end - 1])?
+            let alone = Vec.new<plasma.columnar.RecordBatch>()
+            merge_oversized(mut job, end - 1, f, partial, memory, mut alone)?
+            let over = Vec.new<plasma.columnar.RecordBatch>()
+            for batch in move alone { keep_merged(move batch, mut slots[end - 1], mut over, mut spilling, limited, memory) }
+            if write_spool(move over, .None, memory)? is .Some(run) { runs.push(run) }
             end -= 1
             continue
         }
@@ -508,6 +517,7 @@ priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.sch
         let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, end - start) catch {
             plasma.exec.scheduler.SettingsError { message } => fail Error { message },
         }
+        let over = Vec.new<plasma.columnar.RecordBatch>()
         for s in 0..states.len() {
             if states[s].error is .Some(message) {
                 fail Error { message: message.clone() }
@@ -516,11 +526,13 @@ priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.sch
             while pieces.len() > 0 {
                 let piece = pieces.pop() catch { std.NotFound { .. } => break }
                 let Piece { index, batch } = move piece
-                slots[index].push(move batch)
+                keep_merged(move batch, mut slots[index], mut over, mut spilling, limited, memory)
             }
         }
+        if write_spool(move over, .None, memory)? is .Some(run) { runs.push(run) }
         end = start
     }
+    memory.free(reserved)
     let out = Vec.with_capacity<plasma.columnar.RecordBatch>(partitions)
     for i in 0..partitions {
         for b in move std.mem.take(mut slots[i]) {
@@ -771,6 +783,25 @@ priv fn read_partials(run: plasma.memory.SpillRun, mut out: Vec<Partial>) needs 
         for c in 2..columns.len() { states.push(columns[c].clone()) }
         out.push(Partial { keys, states })
     }
+}
+
+// Keeps `batch` in `slot` while half the limit stays free, and puts it in `over` once it does not.
+priv fn keep_merged(move batch: plasma.columnar.RecordBatch, mut slot: Vec<plasma.columnar.RecordBatch>, mut over: Vec<plasma.columnar.RecordBatch>, mut spilling: bool, limited: bool, memory: plasma.memory.Manager) {
+    if !limited || batch.rows() == 0 {
+        slot.push(move batch)
+        return
+    }
+    if !spilling {
+        let bytes = batch.byte_size()
+        spilling = memory.available() < bytes + memory.budget() / 2 || try { let _ = memory.reserve(bytes)?; false } catch { plasma.memory.OutOfMemory { .. } => true }
+    }
+    if spilling { over.push(move batch) } else { slot.push(move batch) }
+}
+
+priv fn worker_reservations(workers: [WorkerAgg]) -> u64 {
+    let n: u64 = 0
+    for w in workers { n += w.table_bytes + w.chunk_reserved }
+    n
 }
 
 priv fn scattered_partitions(workers: [WorkerAgg]) -> Option<u64> {
