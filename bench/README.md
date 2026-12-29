@@ -24,15 +24,13 @@ as 0.01 for a quick check, or 10 and 100. `run.py --queries 1,6` runs only those
 `run.py --help` lists the other options.
 
 `run.py` prints the machine, OS, Plasma commit and scale above the results, so copy its whole output
-when you share numbers. Each query runs once as a warm-up and then five times. The times cover everything from
-the SQL text to the result, but not reading the files: the tables are in memory before the first query
-starts. Reading a whole table into memory also means that a large scale needs a lot of it. SF10 and SF100
-have not been run yet.
+when you share numbers. Each query runs once as a warm-up and then five times. The tables stay in their files,
+as in reference benchmarks: each run reads what it needs from them, so the times cover everything from the
+SQL text and the files to the result. SF10 and SF100 have not been run yet.
 
-**Under a memory limit.** `run.py --memory-limit 64MiB` leaves the tables in their files: each run reads what it
-needs from disk, and spills to disk what does not fit in the limit. The times then include reading the files.
-At SF1 (350 MB of Parquet files) all 22 queries give the right answer under 64 MiB. The peak memory
-footprint of the whole process (`/usr/bin/time -l`, the Apple M4 above), in MiB:
+**Under a memory limit.** `run.py --memory-limit 64MiB` runs each query under that limit, and spills to disk what
+does not fit in it. At SF1 (350 MB of Parquet files) all 22 queries give the right answer under 64 MiB. The
+peak memory footprint of the whole process (`/usr/bin/time -l`, the Apple M4 above), in MiB:
 
 | Workers | Highest queries | All others |
 |---|---|---|
