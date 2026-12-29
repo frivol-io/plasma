@@ -28,7 +28,8 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `to_hex(n)` | `n` in lowercase hexadecimal; 8 digits, or 16 for a `bigint` |
 | `md5(s)` | the MD5 digest of `s` as 32 lowercase hexadecimal characters |
 | `crc32(b)` | the CRC-32 (IEEE) checksum of a `bytea`, as an unsigned `bigint` | `crc32(decode('68656c6c6f', 'hex'))` | `907060870` |
-| `sha256(b)`, `sha384(b)`, `sha512(b)` | the SHA-2 digest of a `bytea`, as a `bytea` | `encode(sha384(decode('616263', 'hex')), 'hex')` | `'cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7'` |
+| `sha1(b)` | the SHA-1 digest of a `bytea`, as a `bytea` |
+| `sha224(b)`, `sha256(b)`, `sha384(b)`, `sha512(b)` | the SHA-2 digest of a `bytea`, as a `bytea` | `encode(sha384(decode('616263', 'hex')), 'hex')` | `'cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7'` |
 | `get_byte(b, n)` | the byte at position `n`, from 0 | `get_byte(decode('00ff10', 'hex'), 1)` | `255` |
 | `set_byte(b, n, v)` | `b` with the byte at `n` replaced by `v`, 0 to 255 | `encode(set_byte(decode('00ff10', 'hex'), 1, 7), 'hex')` | `'000710'` |
 | `get_bit(b, n)` | the bit at position `n`, from the most significant bit of the first byte | `get_bit(decode('00ff10', 'hex'), 8)` | `1` |
