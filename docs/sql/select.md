@@ -237,6 +237,23 @@ query has to end by itself. Any other query without an end stops with an error:
 Add a condition to *step*, such as `WHERE n < 100`. If the query does end but needs more memory, set
 `PLASMA_MEMORY_LIMIT`.
 
+`SEARCH BREADTH FIRST BY column, ... SET name` after the query orders the rounds breadth-first and adds a column
+`name` of type `bigint` that numbers the rows from 1 in that order, so `ORDER BY name` returns them as the rounds
+found them, each round ordered by the search columns:
+
+```sql
+WITH RECURSIVE below(id, name, level) AS (
+    SELECT id, name, 0 FROM staff WHERE boss IS NULL
+    UNION ALL
+    SELECT staff.id, staff.name, below.level + 1 FROM staff JOIN below ON staff.boss = below.id
+) SEARCH BREADTH FIRST BY id SET seq
+SELECT id, name, seq FROM below ORDER BY seq
+```
+
+PostgreSQL gives the search column a composite value `(round, column, ...)` instead of a number; ordering by it
+gives the same rows in the same order. `SEARCH DEPTH FIRST` and `CYCLE` are not supported yet. The search columns
+must be columns of the query, the search column needs a new name, and `SEARCH` needs a query that reads itself.
+
 ## VALUES and TABLE
 
 `VALUES (row), ...` is a query that returns the given rows, with columns named `column1`, `column2` and so on:

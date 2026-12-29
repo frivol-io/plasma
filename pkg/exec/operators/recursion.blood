@@ -25,6 +25,9 @@ priv struct RecursionState {
     // With `distinct`, every row so far.
     seen: Option<plasma.kernels.GroupTable>,
     ids: Vec<u64>,
+    // The search of the query, and the number the next row gets from it.
+    search: Option<plasma.plan.PlanSearch>,
+    next_seq: u64,
 }
 
 // Batches in order. `small` come after `done`.
@@ -69,12 +72,14 @@ priv fn Pile.into_batches(move p: Pile) -> Vec<plasma.columnar.RecordBatch> fail
 
 priv fn start_recursion(spec: Recursion, fields: [plasma.plan.Field]) -> RecursionState fails { Error } {
     let seen: Option<plasma.kernels.GroupTable> = .None
-    if spec.distinct && !fields.is_empty() {
-        seen = .Some(plasma.kernels.GroupTable.new([f.data_type.to_arrow() for f in fields]) catch {
+    // The search column numbers the rows, so it takes no part in telling equal rows apart.
+    let width = if spec.search is .Some(_) && !fields.is_empty() { fields.len() - 1 } else { fields.len() }
+    if spec.distinct && width > 0 {
+        seen = .Some(plasma.kernels.GroupTable.new([f.data_type.to_arrow() for f in fields[0..width]]) catch {
             plasma.kernels.GroupError { message } => fail Error { message },
         })
     }
-    RecursionState { rows: Pile.new(), kept: 0, bytes: 0, last: [], rounds: 0, seen, ids: [] }
+    RecursionState { rows: Pile.new(), kept: 0, bytes: 0, last: [], rounds: 0, seen, ids: [], search: spec.search.clone(), next_seq: 1 }
 }
 
 // Adds what the first pipeline or a round returned and says whether another round has to follow. The first round runs
@@ -89,8 +94,14 @@ priv fn add_round(mut state: RecursionState, spec: Recursion, move batches: Vec<
         if state.rounds > 0 { state.bytes += rows.byte_size() }
         fresh.add(with_nullable_columns(move rows)?)?
     }
-    for b in move std.mem.take(mut state.last) { state.rows.add(move b)? }
-    state.last = fresh.into_batches()?
+    for b in move std.mem.take(mut state.last) {
+        let rows = b.rows()
+        let b = if state.search is .Some(s) { with_seq(move b, s.set.clone(), state.next_seq)? } else { b }
+        state.next_seq += rows
+        state.rows.add(move b)?
+    }
+    let batches = fresh.into_batches()?
+    state.last = if state.search is .Some(s) { sorted_round(move batches, s.by)? } else { batches }
     let ended = state.last.is_empty() && state.rounds > 0
     if ended || spec.limit is .Some(n) && state.kept >= n { return false }
     if state.rounds >= limits.rounds { fail endless(spec, "ran ${limits.rounds} rounds and still returns new rows") }
@@ -126,9 +137,47 @@ priv fn finish_round(plan: PhysicalPlan, i: u64, into: u64, move batches: Vec<pl
 
 // The rows of a finished recursion, those of earlier rounds first.
 priv fn finished_rows(move s: RecursionState) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
-    for b in move std.mem.take(mut s.last) { s.rows.add(move b)? }
+    for b in move std.mem.take(mut s.last) {
+        let rows = b.rows()
+        let b = if s.search is .Some(search) { with_seq(move b, search.set.clone(), s.next_seq)? } else { b }
+        s.next_seq += rows
+        s.rows.add(move b)?
+    }
     let rows = std.mem.replace(mut s.rows, Pile.new())
     rows.into_batches()?
+}
+
+// Numbers the rows of one round with the search column, from `base` on.
+priv fn with_seq(move b: plasma.columnar.RecordBatch, move set: str, base: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let rows = b.rows()
+    let seq = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+    let at = base
+    for _ in 0..rows { seq.push(at.to_i64()); at += 1 }
+    let fields = b.schema().fields.clone()
+    fields.push(plasma.columnar.Field { name: set, data_type: .Int64, nullable: false })
+    let columns = b.into_columns()
+    columns.push(.I64(seq.finish(.Int64) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }))
+    new_batch(move fields, move columns, rows)?
+}
+
+// Orders the rows of one round by the search columns, as a breadth-first search reads them.
+priv fn sorted_round(move batches: Vec<plasma.columnar.RecordBatch>, by: [u64]) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    if batches.is_empty() { return batches }
+    let whole = if batches.len() == 1 { batches.pop() catch { std.NotFound { .. } => return batches } } else {
+        plasma.kernels.concat_batches(batches) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+    }
+    if whole.rows() == 0 { return [whole] }
+    let keys = [whole.column(i).to_owned() for i in by]
+    let orders = [plasma.kernels.SortKey.asc() for _ in by]
+    let indices = plasma.kernels.sort_indices(keys, orders) catch { plasma.kernels.SortError { message } => fail Error { message } }
+    let takes: Vec<u32> = [v.to_u32() for v in indices]
+    [plasma.kernels.take_batch(whole, takes) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }]
 }
 
 priv fn new_rows_only(mut state: RecursionState, move b: plasma.columnar.RecordBatch) -> plasma.columnar.RecordBatch fails { Error } {
@@ -239,8 +288,8 @@ priv fn plan_rounds(mut pipelines: Vec<Pipeline>) {
         let again = [i for i in start..end if needed[i - start]]
         match move std.mem.replace(mut pipelines[at].source, .Union { inputs: [] }) {
             .Recursion(old) => {
-                let Recursion { first, rounds, name, distinct, limit, .. } = move old
-                pipelines[at].source = .Recursion(Recursion { first, rounds, again: move again, name, distinct, limit })
+                let Recursion { first, rounds, name, distinct, limit, search, .. } = move old
+                pipelines[at].source = .Recursion(Recursion { first, rounds, again: move again, name, distinct, limit, search })
             },
             other => pipelines[at].source = move other,
         }
