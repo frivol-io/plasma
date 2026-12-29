@@ -265,6 +265,17 @@ new run and keeps only the last partition. After the last batch it computes the 
 reads that one run through a merge of its own, like the `Sorted` source of a spilled sort. A partition that
 doesn't fit on its own fails with an error.
 
+(spilling-a-union)=
+#### Spilling a union
+
+Under a memory limit the inputs of a union have a `Spool` sink instead of collecting their rows: workers reserve
+the batches they collect, and one that can't pauses like a [grouped aggregate](#spilling-a-grouped-aggregate).
+`spill_spooled` then writes each worker's batches to a run, with the columns as nullable as in the union's
+input, and `Progress.spools` keeps the runs for the union pipeline. When that pipeline runs, `spooled_union`
+writes the rows that the other inputs hold to runs as well and frees them, and the pipeline reads all the runs
+as a `Runs` input, a round of batches at a time. A union that is the last pipeline streams its result from the
+runs the same way.
+
 A **HashTable** sink collects the build side's batches in unit order. A second scheduler run gives
 each worker some of those batches: it evaluates the join keys and files them by hash partition in
 its own `JoinBuilder`, numbering the rows by their position in the build side. A third run builds partition
