@@ -13,6 +13,25 @@ pub struct GroupTable {
     priv starts: Vec<u64>,
     priv scratch: Vec<u8>,
     priv offsets: Vec<u64>,
+    priv packed: Vec<Packed>,
+    priv words: Vec<u64>,
+    priv outside: Vec<bool>,
+}
+
+/// The smallest and largest value that a key column is expected to hold, from statistics. A value outside it is
+/// still grouped right, only more slowly.
+@derive(Copy, Eq, Show)
+pub struct KeyRange {
+    pub low: i64,
+    pub high: i64,
+}
+
+@derive(Copy, Eq)
+priv struct Packed {
+    low: i64,
+    high: i64,
+    shift: u64,
+    bits: u64,
 }
 
 priv const FIXED_WIDTH: u64 = 9
@@ -23,6 +42,7 @@ priv const INITIAL_SLOTS: u64 = 1024
 priv const ID_BITS: u64 = 33
 priv const ID_MASK: u64 = (1 << 33) - 1
 priv const VARIABLE: u64 = 0xffffffffffffffff
+priv const PACKED_WIDTH: u64 = 8
 
 pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable fails { GroupError } {
     for t in types {
@@ -45,7 +65,66 @@ pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable f
         starts,
         scratch: Vec.new<u8>(),
         offsets: Vec.new<u64>(),
+        packed: Vec.new<Packed>(),
+        words: Vec.new<u64>(),
+        outside: Vec.new<bool>(),
     }
+}
+
+/// A table whose keys, when they fit in 64 bits together within `ranges`, are packed into 8 bytes, which hash and
+/// compare faster than one encoded field per key. Every table that keys are moved between needs the same ranges.
+pub fn GroupTable.with_ranges(move types: Vec<plasma.columnar.DataType>, ranges: [Option<KeyRange>]) -> GroupTable fails { GroupError } {
+    let packed = packing(types, ranges)
+    let t = GroupTable.new(move types)?
+    if !packed.is_empty() {
+        t.packed = move packed
+        t.width = PACKED_WIDTH
+    }
+    t
+}
+
+pub fn GroupTable.is_packed(t: GroupTable) -> bool {
+    !t.packed.is_empty()
+}
+
+// Each key takes the bits of its distance from its smallest value, then a bit that says it is null.
+priv fn packing(types: [plasma.columnar.DataType], ranges: [Option<KeyRange>]) -> Vec<Packed> {
+    if ranges.len() != types.len() && ranges.len() > 0 { return [] }
+    let out: Vec<Packed> = []
+    let shift: u64 = 0
+    for c in 0..types.len() {
+        if !packable(types[c]) { return [] }
+        let stated: Option<KeyRange> = if ranges.len() > 0 { ranges[c] } else { .None }
+        let r = stated ?? natural_range(types[c]) ?? return []
+        if r.low > r.high || (r.low < 0 && r.high > std.i64.MAX + r.low) { return [] }
+        let bits = bits_for((r.high - r.low).to_u64())
+        if shift + bits + 1 > 64 { return [] }
+        out.push(Packed { low: r.low, high: r.high, shift, bits })
+        shift += bits + 1
+    }
+    out
+}
+
+priv fn packable(t: plasma.columnar.DataType) -> bool {
+    t is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .Date32
+}
+
+priv fn natural_range(t: plasma.columnar.DataType) -> Option<KeyRange> {
+    match t {
+        .Int8 => .Some(KeyRange { low: -128, high: 127 }),
+        .Int16 => .Some(KeyRange { low: -32768, high: 32767 }),
+        .Int32 | .Date32 => .Some(KeyRange { low: -2147483648, high: 2147483647 }),
+        .UInt8 => .Some(KeyRange { low: 0, high: 255 }),
+        .UInt16 => .Some(KeyRange { low: 0, high: 65535 }),
+        .UInt32 => .Some(KeyRange { low: 0, high: 4294967295 }),
+        _ => .None,
+    }
+}
+
+priv fn bits_for(span: u64) -> u64 {
+    let n: u64 = 0
+    while n < 64 && (span >> n) != 0 { n += 1 }
+    n
 }
 
 pub fn GroupTable.len(t: GroupTable) -> u64 {
@@ -73,11 +152,11 @@ pub fn KeyRows.byte_size(k: KeyRows) -> u64 {
 }
 
 pub fn GroupTable.byte_size(t: GroupTable) -> u64 {
-    t.rows.cap() + t.scratch.cap() + 8 * (t.slots.cap() + t.hashes.cap() + t.starts.cap() + t.offsets.cap())
+    t.rows.cap() + t.scratch.cap() + t.outside.cap() + 8 * (t.slots.cap() + t.hashes.cap() + t.starts.cap() + t.offsets.cap() + t.words.cap())
 }
 
 pub fn GroupTable.batch_bytes(t: GroupTable) -> u64 {
-    t.scratch.cap() + 8 * t.offsets.cap()
+    t.scratch.cap() + t.outside.cap() + 8 * (t.offsets.cap() + t.words.cap())
 }
 
 // The most bytes the table keeps allocating while it adds `rows` new groups, without the keys it encodes per batch.
@@ -125,7 +204,7 @@ pub fn KeyRows.from_arrays(keys: plasma.columnar.Array, hashes: plasma.columnar.
 
 pub fn GroupTable.insert(mut t: GroupTable, keys: [plasma.columnar.Array], mut ids: Vec<u64>) fails { GroupError } {
     let n = check_group_keys(t.types, keys)?
-    encode(keys, n, mut t.offsets, mut t.scratch)
+    encode_keys(mut t, keys, n)
     ids.clear()
     ids.reserve(n)
     for r in 0..n {
@@ -143,7 +222,7 @@ pub fn GroupTable.scatter(mut t: GroupTable, keys: [plasma.columnar.Array], mut 
     if n > 0xffffffff {
         fail GroupError { message: "the batch has $n rows, more than one batch can hold; split it first" }
     }
-    encode(keys, n, mut t.offsets, mut t.scratch)
+    encode_keys(mut t, keys, n)
     let hashes = Vec.with_capacity<u64>(n)
     let counts = Vec.filled<u64>(partitions, 0)
     let sizes = Vec.filled<u64>(partitions, 0)
@@ -204,8 +283,8 @@ pub fn GroupTable.keys(t: GroupTable) -> Vec<plasma.columnar.Array> fails { Grou
 }
 
 pub fn GroupTable.merge(mut t: GroupTable, other: GroupTable, mut ids: Vec<u64>) fails { GroupError } {
-    if other.types != t.types {
-        fail GroupError { message: "cannot merge group tables with different key types" }
+    if other.types != t.types || other.packed != t.packed {
+        fail GroupError { message: "cannot merge group tables with different key types or ranges" }
     }
     ids.clear()
     ids.reserve(other.len())
@@ -243,8 +322,8 @@ pub fn GroupTable.key_rows(t: GroupTable, groups: [u64]) -> KeyRows {
 }
 
 pub fn GroupTable.merge_groups(mut t: GroupTable, other: GroupTable, groups: [u64], mut ids: Vec<u64>) fails { GroupError } {
-    if other.types != t.types {
-        fail GroupError { message: "cannot merge group tables with different key types" }
+    if other.types != t.types || other.packed != t.packed {
+        fail GroupError { message: "cannot merge group tables with different key types or ranges" }
     }
     ids.clear()
     ids.reserve(groups.len())
@@ -294,6 +373,7 @@ priv fn find_or_add(mut t: GroupTable, key: [u8], h: u64) -> u64 {
         slot = (slot + 1) & mask
     }
     let g = t.hashes.len()
+    if t.width > 0 && key.len() != t.width { t.width = 0 }
     t.hashes.push(h)
     t.rows.push_bytes(key)
     t.starts.push(t.rows.len())
@@ -361,6 +441,81 @@ priv fn grow(mut t: GroupTable) {
         slots[slot] = slot_entry(t.hashes[g], g)
     }
     t.slots = slots
+}
+
+priv fn encode_keys(mut t: GroupTable, keys: [plasma.columnar.Array], n: u64) {
+    if t.packed.is_empty() {
+        encode(keys, n, mut t.offsets, mut t.scratch)
+        return
+    }
+    t.words.clear()
+    t.words.reserve(n)
+    for _ in 0..n { t.words.push(0) }
+    t.outside.clear()
+    let any_outside = false
+    for c in 0..keys.len() {
+        let p = t.packed[c]
+        let outside = match keys[c] {
+            .I8(x) => pack_column(x.view(), p, mut t.words, mut t.outside),
+            .I16(x) => pack_column(x.view(), p, mut t.words, mut t.outside),
+            .I32(x) => pack_column(x.view(), p, mut t.words, mut t.outside),
+            .I64(x) => pack_column(x.view(), p, mut t.words, mut t.outside),
+            .U8(x) => pack_column(x.view(), p, mut t.words, mut t.outside),
+            .U16(x) => pack_column(x.view(), p, mut t.words, mut t.outside),
+            .U32(x) => pack_column(x.view(), p, mut t.words, mut t.outside),
+            _ => true,
+        }
+        if outside { any_outside = true }
+    }
+    if !any_outside {
+        t.offsets.clear()
+        t.offsets.reserve(n + 1)
+        for r in 0..n + 1 { t.offsets.push(r * PACKED_WIDTH) }
+        t.scratch.clear()
+        std.Vec.resize_u8(mut t.scratch, n * PACKED_WIDTH, 0)
+        for r in 0..n { t.scratch.put_u64_le(r * PACKED_WIDTH, t.words[r]) }
+        return
+    }
+    // A key with a value outside its range keeps one encoded field per key, which is never 8 bytes long, so it
+    // can't be taken for a packed key.
+    let plain_offsets = Vec.new<u64>()
+    let plain = Vec.new<u8>()
+    encode(keys, n, mut plain_offsets, mut plain)
+    t.offsets.clear()
+    t.offsets.reserve(n + 1)
+    t.scratch.clear()
+    t.offsets.push(0)
+    for r in 0..n {
+        if t.outside.len() > r && t.outside[r] {
+            t.scratch.push_bytes(plain[plain_offsets[r]..plain_offsets[r + 1]])
+        } else {
+            let at = t.scratch.len()
+            std.Vec.resize_u8(mut t.scratch, at + PACKED_WIDTH, 0)
+            t.scratch.put_u64_le(at, t.words[r])
+        }
+        t.offsets.push(t.scratch.len())
+    }
+}
+
+// Adds the bits of one key to each row's word; `outside` marks the rows whose value is outside the key's range.
+priv fn pack_column<T: HashKey + Copy>(v: plasma.columnar.PrimitiveView<T>, p: Packed, mut words: Vec<u64>, mut outside: Vec<bool>) -> bool {
+    let null_bit = 1u64 << (p.shift + p.bits)
+    let any = false
+    for r in 0..v.len() {
+        if !v.is_valid(r) {
+            words[r] = words[r] | null_bit
+            continue
+        }
+        let x = HashKey.key_bits<T>(v.values[r]).to_i64()
+        if x < p.low || x > p.high {
+            while outside.len() < v.len() { outside.push(false) }
+            outside[r] = true
+            any = true
+            continue
+        }
+        words[r] = words[r] | ((x - p.low).to_u64() << p.shift)
+    }
+    any
 }
 
 priv fn encode(keys: [plasma.columnar.Array], n: u64, mut offsets: Vec<u64>, mut out: Vec<u8>) {
@@ -603,6 +758,17 @@ priv fn decode(t: GroupTable, column: u64) -> plasma.columnar.Array fails { Grou
     }
     let bits = Vec.with_capacity<Option<u64>>(n)
     for g in 0..n {
+        if !t.packed.is_empty() && t.starts[g + 1] - t.starts[g] == PACKED_WIDTH {
+            let p = t.packed[column]
+            let word = read_u64(t.rows, t.starts[g], PACKED_WIDTH)
+            if (word >> (p.shift + p.bits)) & 1 == 1 {
+                bits.push(.None)
+            } else {
+                let mask = if p.bits == 0 { 0 } else { std.u64.MAX >> (64 - p.bits) }
+                bits.push(.Some((p.low + ((word >> p.shift) & mask).to_i64()).to_u64()))
+            }
+            continue
+        }
         let p = field_start(t, g, column)
         bits.push(if t.rows[p] == 1 { .Some(read_u64(t.rows, p + 1, 8)) } else { .None })
     }
