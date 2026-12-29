@@ -126,8 +126,8 @@ scope stops the run the same way.
 
 `execute(plan, tables, settings)` runs a `PhysicalPlan` over `Tables` and returns the
 result batches. A table is either in-memory batches (`Tables.add`) or a file (`Tables.add_file`).
-`file_table` builds the catalog entry of a file from its schema. A CSV file is read into batches when it
-is added. A Parquet file is [read per scan](#scans-of-parquet-files).
+`file_table` builds the catalog entry of a file from its schema. A CSV file is
+[parsed per scan](#scans-of-csv-files), and so is a Parquet file ([per scan](#scans-of-parquet-files)).
 
 `execute` runs the pipelines in list order. For each one it cuts the source into units of at most
 `settings.morsel_rows` rows, and the scheduler hands one unit to a worker at a time. The worker pushes
@@ -296,6 +296,16 @@ morsels. Its bytes are dropped after decoding.
 
 `execute_with_counts` also returns a `ScanCounts` for each scan of a Parquet file: the position of its pipeline in
 the plan, and how many row groups and pages were read and skipped.
+
+### Scans of CSV files
+
+`Tables.add_file` infers the schema of a CSV file from its first rows and cuts the file into chunks of about
+1 MiB that end where a row ends ([`FileLayout`](../formats/csv.md#reading-in-chunks)). Only the chunk bounds stay in
+memory, and the rows they count are the table's statistics. A scan streams like one of Parquet row groups: a
+unit joins up to eight chunks, so that each worker gets at least two units, and before each round the driver
+reads the bytes of the next units from disk. The workers parse them with `Reader.chunk` and push the batches
+through the pipeline. A round reads no more than half the memory that `memory_limit` leaves free, but at least
+one unit. A scan below a nested loop join parses the whole file on all workers before its pipeline starts.
 
 ### Filters as Parquet conditions
 

@@ -1,0 +1,105 @@
+namespace plasma.exec.operators
+
+// Where `Tables.add_file` cuts a CSV file. A scan joins chunks into units of up to `MAX_CHUNKS_PER_UNIT`.
+priv const CSV_CHUNK_BYTES: u64 = 1 << 20
+priv const MAX_CHUNKS_PER_UNIT: u64 = 8
+
+// A CSV file whose rows are parsed when a query scans them.
+priv struct CsvTable {
+    path: str,
+    layout: plasma.formats.csv.FileLayout,
+}
+
+// A CSV file that the workers parse while the pipeline runs, one unit of chunks at a time. The driver reads the
+// bytes of a few units from disk before each round, so only those are in memory.
+priv struct CsvSource {
+    file: view CsvTable,
+    units: Vec<plasma.formats.csv.Chunk>,
+    table: Vec<plasma.plan.Field>,
+    columns: Vec<u64>,
+}
+
+priv fn add_csv_file(mut t: Tables, name: str, path: str, chunk_bytes: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let layout = plasma.formats.csv.FileLayout.open(path, plasma.formats.csv.ReadOptions {}, std.num.max(chunk_bytes, 1)) catch {
+        plasma.formats.csv.InvalidOptions { message } => fail Error { message: message.clone() },
+        plasma.formats.csv.Error { source, line, column, message } => fail Error { message: "$source:$line:$column: $message" },
+        _ => ?,
+    }
+    t.names.push(name.clone())
+    t.data.push([])
+    t.files.push(.None)
+    t.csv.push(.Some(CsvTable { path: path.clone(), layout }))
+}
+
+priv fn csv_source(t: view CsvTable, table: [plasma.plan.Field], columns: [u64], settings: plasma.exec.scheduler.Settings) -> CsvSource needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if table.len() != t.layout.schema.len() {
+        fail Error { message: "${t.path} has ${t.layout.schema.len()} columns but the table has ${table.len()}" }
+    }
+    let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    let chunks = t.layout.chunks
+    let per_unit = std.num.min(std.num.max(chunks.len() / (GROUPS_PER_WORKER * workers), 1), MAX_CHUNKS_PER_UNIT)
+    let units = Vec.with_capacity<plasma.formats.csv.Chunk>(chunks.len() / per_unit + 1)
+    let at: u64 = 0
+    while at < chunks.len() {
+        let last = std.num.min(at + per_unit, chunks.len()) - 1
+        units.push(plasma.formats.csv.Chunk { start: chunks[at].start, end: chunks[last].end, line: chunks[at].line })
+        at = last + 1
+    }
+    CsvSource { file: t, units, table: [f.clone() for f in table], columns: columns.to_vec() }
+}
+
+// One past the last unit from `from` on whose bytes fit in `bytes`, but at least one unit and at most `to`.
+priv fn fitting_units(src: CsvSource, from: u64, to: u64, bytes: u64) -> u64 {
+    let end = from + 1
+    let total = src.units[from].end - src.units[from].start
+    while end < to {
+        total += src.units[end].end - src.units[end].start
+        if total > bytes {
+            break
+        }
+        end += 1
+    }
+    end
+}
+
+// Reads the bytes of `units[from..to]` of `src` from disk into `loaded`, in place of those of the last round.
+priv fn load_chunks(src: CsvSource, mut loaded: LoadedGroups, from: u64, to: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    loaded.parts.clear()
+    loaded.offsets.clear()
+    let fd = std.sys.Fs.open(src.file.path, .Read) catch { e => fail Error { message: "${src.file.path}: cannot open the file to read its rows: $e" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes: u64 = 0
+    for i in from..to {
+        let u = src.units[i]
+        let part = std.sys.Fs.read_exact_at(fd, u.start, u.end - u.start) catch {
+            e => fail Error { message: "${src.file.path}: cannot read bytes ${u.start} to ${u.end}: $e; check that the file did not change after it was registered" },
+        }
+        bytes += part.len()
+        loaded.parts.push(move part)
+        loaded.offsets.push(u.start)
+    }
+    bytes
+}
+
+// Parses unit `u` and sends each of its batches through the operators as part of one unit.
+priv fn run_chunk(job: PhaseJob, mut state: PhaseState, src: CsvSource, u: u64) fails { Error } {
+    let unit = src.units[u]
+    let r = plasma.formats.csv.Reader.chunk(src.file.path.clone(), job.loaded.parts[u - job.start_at].clone(), src.file.layout, unit.line, job.morsel_rows)
+    while true {
+        let next = r.next_batch() catch { plasma.formats.csv.Error { source, line, column, message } => fail Error { message: "$source:$line:$column: $message" } }
+        let .Some(b) = next else { break }
+        let rows = b.rows()
+        run_unit(job, mut state, scan_columns(b, 0, rows, src.table, src.columns)?, job.first_index + u)?
+        if state.unit_rows >= job.needed {
+            break
+        }
+    }
+}
+
+// Parses the whole file on all workers, for a pipeline that cannot stream it.
+priv fn read_csv_scan(t: view CsvTable, table: [plasma.plan.Field], columns: [u64], settings: plasma.exec.scheduler.Settings, mut joins: Vec<Option<BuiltJoin>>, memory: plasma.memory.Manager) -> ParquetScan needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let src = csv_source(t, table, columns, settings)?
+    let counts = plasma.formats.parquet.ReadCounts {}
+    let batches = run_pipeline([], .Chunks(move src), settings, .Collect, mut joins, mut counts, memory)?
+    ParquetScan { batches, table: [table[c].clone() for c in columns], columns: [i for i in 0..columns.len()], counts }
+}
