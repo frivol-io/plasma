@@ -188,6 +188,10 @@ def test_the_rows_of_a_join_larger_than_the_memory_limit_stream_from_disk(tmp_pa
     assert np.array_equal(np.sort(k), np.arange(rows)) and np.array_equal(w, k % 7)
     first = next(iter(pm.sql(query, l=str(left), r=str(right)).to_reader()))
     assert first.num_rows > 0
+    limited = f"{query} ORDER BY l.k LIMIT 1500000 OFFSET 100000"
+    out = pm.sql(limited, l=str(left), r=str(right)).to_arrow()
+    k = out.column(0).to_numpy()
+    assert np.array_equal(k, np.arange(100_000, 1_600_000)) and np.array_equal(out.column(1).to_numpy(), k % 7)
     gc.collect()
     assert _spill_files() == before
 

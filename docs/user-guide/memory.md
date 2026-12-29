@@ -68,5 +68,5 @@ union reads them back a few batches at a time, also when the union is the result
 
 The rows a query returns go to temporary files too when they don't fit, and are read back a few batches at
 a time as you read the result, so a query that returns the rows of a large join works under a small limit.
-Read the result with `to_reader()` to keep it out of memory in Python as well. The rows a `LIMIT` keeps
-must fit in the limit.
+Read the result with `to_reader()` to keep it out of memory in Python as well. The rows a `LIMIT` keeps go
+to temporary files the same way, so `ORDER BY ... LIMIT` with a large count works under a small limit too.
