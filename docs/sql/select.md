@@ -238,6 +238,12 @@ Add a condition to *step*, such as `WHERE n < 100`. If the query does end but ne
 VALUES (1, 'a'), (2, 'b')
 ```
 
+A `VALUES` query in `FROM` can be given an alias and column names:
+
+```sql
+SELECT a, b FROM (VALUES (1, 'x'), (2, 'y')) AS t(a, b)
+```
+
 `TABLE name` is `SELECT * FROM name`. Both work anywhere a query does, including set operations and subqueries
 in `FROM`.
 
