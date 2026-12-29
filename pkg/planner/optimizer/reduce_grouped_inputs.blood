@@ -1,0 +1,73 @@
+namespace plasma.optimizer
+
+priv fn reduce_grouped_inputs() -> Rule {
+    Rule.node("reduce_grouped_inputs", { move p => try reduce_grouped_input(move p) })
+}
+
+// A join on group keys keeps only the groups whose keys the other side has, so the aggregate needs only the
+// input rows with those keys. A decorrelated subquery such as `x < (SELECT avg(..) FROM t WHERE t.k = outer.k)`
+// groups all of `t` by `k` and then joins a few outer rows. When the other side is a filtered scan, cheap to read
+// twice, a semi join on its keys below the aggregate drops the other rows before they are grouped.
+priv fn reduce_grouped_input(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let .Join { kind, condition: .Some(condition) } = p.op() else { return .Unchanged(move p) }
+    if !(kind is .Inner | .Semi | .RightSemi) { return .Unchanged(move p) }
+    let width = p.inputs()[0].schema().len()
+    let pairs: Vec<(u64, u64)> = []
+    each_conjunct(condition) { c => if key_pair(c, width) is .Some(pair) { pairs.push(pair) } }
+    if pairs.is_empty() { return .Unchanged(move p) }
+    for side in 0..2u64 {
+        let grouped = p.inputs()[side]
+        let other = p.inputs()[1 - side]
+        let .Aggregate { groups, .. } = grouped.op() else { continue }
+        if !filtered_scan(other) { continue }
+        if !(grouped.inputs()[0].op() is .Scan { .. }) { continue }
+        let keys: Vec<(plasma.plan.BoundExpr, u64)> = []
+        for (l, r) in pairs {
+            let (mine, theirs) = if side == 0 { (l, r - width) } else { (r - width, l) }
+            if mine < groups.len() && !may_fail(groups[mine].expr) { keys.push((groups[mine].expr.clone(), theirs)) }
+        }
+        if keys.is_empty() { continue }
+        let op = grouped.op().to_owned()
+        let join_condition = condition.clone()
+        let (_, inputs) = p.into_parts()
+        let second = taken(mut inputs, 1)?
+        let first = taken(mut inputs, 0)?
+        let (aggregate, kept) = if side == 0 { (move first, move second) } else { (move second, move first) }
+        let (_, below) = aggregate.into_parts()
+        let input = taken(mut below, 0)?
+        let reduced = plasma.plan.Plan.from_parts(op, [semi_joined(move input, kept, keys)?])?
+        let out = if side == 0 { plasma.plan.Plan.join(move reduced, move kept, kind, .Some(move join_condition))? } else { plasma.plan.Plan.join(move kept, move reduced, kind, .Some(move join_condition))? }
+        return .Changed(move out)
+    }
+    .Unchanged(move p)
+}
+
+priv fn semi_joined(move input: plasma.plan.Plan, other: plasma.plan.Plan, keys: [(plasma.plan.BoundExpr, u64)]) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let width = input.schema().len()
+    let columns = Vec.with_capacity<plasma.plan.BoundExpr>(keys.len())
+    for (_, theirs) in keys { columns.push(other.schema().column(theirs)?) }
+    let projected = plasma.plan.Plan.project(other.clone(), move columns)?
+    let unconditioned = plasma.plan.Plan.join(input.clone(), projected.clone(), .Inner, .None)?
+    let parts: Vec<plasma.plan.BoundExpr> = []
+    for k in 0..keys.len() {
+        parts.push(plasma.plan.BoundExpr.binary(.Comparison(.Eq), keys[k].0.clone(), unconditioned.schema().column(width + k)?)?)
+    }
+    plasma.plan.Plan.join(move input, move projected, .Semi, all_of(move parts)?)?
+}
+
+// A scan with a filter and nothing that costs more than reading it again.
+priv fn filtered_scan(p: plasma.plan.Plan) -> bool {
+    match p.op() {
+        .Filter { .. } => cheap_to_repeat(p.inputs()[0]),
+        .Project { .. } => filtered_scan(p.inputs()[0]),
+        _ => false,
+    }
+}
+
+priv fn cheap_to_repeat(p: plasma.plan.Plan) -> bool {
+    match p.op() {
+        .Scan { .. } => true,
+        .Filter { .. } | .Project { .. } => cheap_to_repeat(p.inputs()[0]),
+        _ => false,
+    }
+}
