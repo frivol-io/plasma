@@ -85,7 +85,12 @@ macOS is not in CI for now ([#199](https://github.com/frivol-io/plasma/issues/19
 - **commit-msg** (Linux x86_64 only): each commit is checked for Conventional Commits, DCO
   sign-off, AI attribution and merge commits.
 - **pre-commit**: file hygiene, `blood check` and `blood lint`.
-- **pre-push**: Blood tests, the C library smoke test, pytest and the docs.
+- **pre-push**: Blood tests, the C library smoke test, pytest and the docs. pytest also runs in
+  spill-stress mode: with `PLASMA_SPILL_STRESS=64KiB` every query runs under that memory limit, so
+  sorts, joins, aggregates and windows spill. A test passes only if it gets its right answer; one
+  whose query stops because it needs more memory than the limit is skipped. A test that sets its own
+  limit through `PLASMA_MEMORY_LIMIT` keeps it, and one that passes a limit in another way is marked
+  `@pytest.mark.own_memory_limit`. Run it locally with `just spill-stress` or `just spill-stress 8KiB`.
 
 First-time contributors' runs need a maintainer's approval. **Benchmarks** run when a maintainer
 adds `ci:bench`. Regressions above 5% block merging unless a maintainer adds `perf:accepted` with

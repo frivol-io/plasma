@@ -38,6 +38,11 @@ py-test:
     prek run pytest --all-files --stage pre-push
 
 [group('check')]
+[doc('Python tests with every query under a tiny memory limit, so that breakers spill')]
+spill-stress limit="64KiB":
+    PLASMA_SPILL_STRESS={{limit}} uv run --locked pytest -q -rs
+
+[group('check')]
 [doc('Read the reader tables of Delta Acceptance Testing (a download of 70 kB) and compare their rows, also after Plasma wrote them')]
 dat:
     uv run --script tests/delta/dat.py
