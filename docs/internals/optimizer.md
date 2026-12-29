@@ -80,7 +80,7 @@ These rules make expressions cheaper before other rules look at them:
 | `simplify_cases` | leaves out `CASE` branches that no row takes, and those after one that every row takes |
 | `remove_redundant_casts` | leaves out casts to the type a value already has, including precision, scale and time zone, and casts to a wider integer type inside another cast |
 | `factor_conditions` | takes parts that both sides of an `OR` share out of it: `(a AND b) OR (a AND c)` becomes `a AND (b OR c)` |
-| `simplify_conditions` | removes filters that are always true, and makes a filter or inner join that is never true an empty relation |
+| `simplify_conditions` | removes filters that are always true, and makes a filter or inner join that is never true an empty relation. Comparisons of one column with literals of its type, such as `a > 5 AND a < 3` or `a = 1 AND a = 2`, are never true when two of them allow no common value; text and booleans only count `=` |
 
 They follow these principles:
 
