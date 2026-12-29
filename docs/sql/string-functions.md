@@ -36,6 +36,8 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `initcap(s)` | each word with a capital first letter and the rest in lowercase; words are letters and digits | `initcap('o''neil and SONS')` | `'O'Neil And Sons'` |
 | `translate(s, from, to)` | `s` with each character of `from` replaced by the one at the same place in `to`, or left out if `to` is shorter | `translate('banana', 'an', 'o')` | `'booo'` |
 | `octet_length(s)` | the number of bytes | `octet_length('café')` | `5` |
+| `bit_length(s)` | the number of bits, eight per byte | `bit_length('héllo')` | `48` |
+| `format(fmt, a, ...)` | `fmt` with each `%s` replaced by the next argument and `%%` by a percent sign; other codes are an error, and a null argument is an empty string | `format('%s=%s', 'a', 1)` | `'a=1'` |
 | `char_length(s)` | the same as `length(s)` | `char_length('café')` | `4` |
 | `character_length(s)` | the same | `character_length('')` | `0` |
 | `position(part IN s)` | the same as `strpos(s, part)` | `position('na' IN 'banana')` | `3` |
