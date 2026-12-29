@@ -95,6 +95,20 @@ A pattern that ends in its escape character is an error, but only for a string t
 before it and has characters left. `'abc' LIKE 'ab\'` fails and `'xyz' LIKE 'ab\'` is false, as in
 PostgreSQL.
 
+## SIMILAR TO
+
+`s SIMILAR TO pattern` matches the whole string, like a regular expression: `%` stands for any run of
+characters, `_` for exactly one, `|` alternates, `(...)` groups, and `ESCAPE` quotes the next `%`, `_`,
+`|`, `(` or `)`. `NOT SIMILAR TO` is the negation. The pattern is translated to a regular expression, so
+`.` and the other expression metacharacters are literal. `'100%' SIMILAR TO '100#%' ESCAPE '#'` is
+true, and a pattern that ends in its escape character is an error.
+
+| Expression | Result |
+|---|---|
+| `'apple pie' SIMILAR TO 'a%(p|i)e'` | true |
+| `'Straße' SIMILAR TO 'Stra%'` | true |
+| `'STRASSE' SIMILAR TO 'Stra%'` | false |
+
 ## Letter case
 
 `lower`, `upper` and `ILIKE` use Unicode's simple mapping, which replaces one character by one character
