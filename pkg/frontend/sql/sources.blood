@@ -69,6 +69,7 @@ priv fn from_clause(ast: Ast, from: [TableId], span: Span, outer: [view plasma.p
         let source = match t.kind {
             .Named(name) => named_source(ast, id, name, t.alias, mut state)?,
             .Subquery(query) => derived_source(ast, query, t, outer, mut state)?,
+            .Function { args, .. } => series_source(ast, t, args, mut state)?,
             .Join { op, left, right } => {
                 let l = std.mem.take(mut ready[left.index - first]) ?? fail used_twice(t)
                 let r = std.mem.take(mut ready[right.index - first]) ?? fail used_twice(t)
@@ -119,6 +120,75 @@ priv fn named_source(ast: Ast, id: TableId, name: [Name], alias: Option<TableAli
     let columns = [i for i in 0..table.columns.len()]
     let fields = scope.fields().to_vec()
     Source { scope: move scope, plan: with_type_span(try plasma.plan.Plan.scan(table.source, move fields, move columns), ast.table(id).span)? }
+}
+
+// generate_series(start, stop [, step]) runs as a recursive query: the first round is the start, and
+// every round adds the step while it has not passed the stop.
+priv fn series_source(ast: Ast, t: TableRef, args: Vec<ExprId>, mut state: Lowering) -> Source fails { BindError } {
+    let span = t.span
+    if args.len() < 2 || args.len() > 3 {
+        fail BindError { message: "generate_series takes a start, a stop and, if you want, a step; got ${args.len()} arguments", span }
+    }
+    let empty = plasma.plan.Scope.empty()
+    let bound: Vec<plasma.plan.BoundExpr> = []
+    let values: Vec<i64> = []
+    for i in 0..args.len() {
+        let e = bind_expr(ast, args[i], empty, .Where, [], mut state)?
+        let at = ast.expr(args[i]).span
+        if !(e.data_type().is_integer() || e.data_type() is .Unknown) {
+            fail BindError { message: "generate_series takes integers, not ${e.data_type().name()}; the timestamp form needs intervals, which are not supported yet", span: at }
+        }
+        let .Some(v) = series_value(e.clone()) else {
+            fail BindError { message: "the arguments of generate_series must be constant numbers, because the table is read once", span: at }
+        }
+        values.push(v)
+        bound.push(e)
+    }
+    let step = if values.len() == 3 { values[2] } else { 1 }
+    if step == 0 { fail BindError { message: "the step of generate_series cannot be zero", span } }
+    let int_type: plasma.types.SqlType = if bound[0].data_type() is .Unknown { .Integer } else { bound[0].data_type().to_owned() }
+    let cast0 = with_type_span(try plasma.plan.BoundExpr.cast(bound[0].clone(), int_type.clone(), false), span)?
+    let cast1 = with_type_span(try plasma.plan.BoundExpr.cast(bound[1].clone(), int_type.clone(), false), span)?
+    let cast2 = if values.len() == 3 {
+        with_type_span(try plasma.plan.BoundExpr.cast(bound[2].clone(), int_type.clone(), false), span)?
+    } else {
+        with_type_span(try plasma.plan.BoundExpr.cast(plasma.plan.BoundExpr.literal(with_type_span(try plasma.plan.Literal.number("1"), span)?), int_type, false), span)?
+    }
+    let id = new_id(mut state)
+    let seed = with_type_span(try plasma.plan.Plan.values([[cast0.clone()]]), span)?
+    // The first row counts only if it has not passed the stop yet, as in PostgreSQL.
+    let seed_cond = with_type_span(try plasma.plan.BoundExpr.binary(.Comparison(if step > 0 { .LtEq } else { .GtEq }), cast0.clone(), cast1.clone()), span)?
+    let first = with_type_span(try plasma.plan.Plan.filter(move seed, move seed_cond), span)?
+    let first = with_type_span(try plasma.plan.Plan.rename(move first, "generate_series", ["generate_series"]), span)?
+    let last = with_type_span(try plasma.plan.Plan.last_round(first.clone(), id, "generate_series"), span)?
+    let col = with_type_span(try last.schema().column(0), span)?
+    let next_of = with_type_span(try plasma.plan.BoundExpr.binary(.Arithmetic(.Add), col.clone(), cast2.clone()), span)?
+    let cond = with_type_span(try plasma.plan.BoundExpr.binary(.Comparison(if step > 0 { .LtEq } else { .GtEq }), move next_of, cast1.clone()), span)?
+    let filtered = with_type_span(try plasma.plan.Plan.filter(move last, move cond), span)?
+    let col = with_type_span(try filtered.schema().column(0), span)?
+    let next = with_type_span(try plasma.plan.BoundExpr.binary(.Arithmetic(.Add), move col, move cast2), span)?
+    let rounds = with_type_span(try plasma.plan.Plan.project(move filtered, [move next]), span)?
+    let plan = with_type_span(try plasma.plan.Plan.recursive(move first, move rounds, id, "generate_series", false), span)?
+    let table = plasma.plan.Table { name: ["generate_series"], source: "", columns: [plasma.plan.TableColumn { name: "generate_series", data_type: int_type, nullable: false }] }
+    let scope = match t.alias {
+        .None => with_span(try plasma.plan.Scope.table(table, .None, []), span)?,
+        .Some(a) => aliased(table, a)?,
+    }
+    Source { scope: move scope, plan: move plan }
+}
+
+priv fn series_value(e: plasma.plan.BoundExpr) -> Option<i64> {
+    let (negated, inner) = match e.op() {
+        .Literal(_) => (false, e.clone()),
+        .Negate => (true, e.args()[0].clone()),
+        _ => return .None,
+    }
+    if inner.op() is .Literal(l) && l.value() is .Exact(n) && n.hi == 0 {
+        let v = n.lo.to_i64()
+        .Some(if negated { -v } else { v })
+    } else {
+        .None
+    }
 }
 
 // The subquery cannot use the columns of the tables next to it, which is what LATERAL is for.

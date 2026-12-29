@@ -67,4 +67,4 @@ together, and `USING` or `NATURAL FULL JOIN` can merge one column of at most 100
 
 ## Not supported yet
 
-Table functions and `LATERAL` give an error that names the feature.
+Table functions other than `generate_series`, and `LATERAL`, give an error that names the feature.

@@ -35,9 +35,10 @@ or an empty text is an error.
 
 ## FROM
 
-A source is a table, a [subquery](subqueries.md) or a [join](joins.md). Write a table as `name`, `schema.name` or
-`catalog.schema.name`, with an optional alias: `lineitem AS l` or `lineitem l`. An alias can also rename the
-columns: `lineitem AS l (order_key, part_key)`.
+A source is a table, a [subquery](subqueries.md), a [join](joins.md) or `generate_series(start, stop [, step])`,
+which returns the integers from `start` to `stop` by `step`, 1 if left out. Its one column is named
+`generate_series`. Write a table as `name`, `schema.name` or `catalog.schema.name`, with an optional alias:
+`lineitem AS l` or `lineitem l`. An alias can also rename the columns: `lineitem AS l (order_key, part_key)`.
 
 ## Select list
 
