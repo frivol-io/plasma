@@ -1,0 +1,92 @@
+namespace plasma.dataframe
+
+priv fn i64s(values: [i64]) -> plasma.columnar.PrimitiveArray<i64> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values { b.push(v) }
+    b.finish(.Int64)?
+}
+
+// A small in-memory table `orders(city text, qty bigint)` with rows (1, 2), (2, 5), (1, 3).
+priv fn orders() -> (plasma.plan.Table, plasma.exec.operators.Tables) fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.kernels.CastError, plasma.plan.NameError, plasma.types.TypeError } {
+    let ids = i64s([1, 2, 1])?
+    let city = plasma.kernels.cast(.I64(ids), .Utf8View)?
+    let qty = i64s([2, 5, 3])?
+    let table = plasma.plan.Table {
+        name: ["orders"],
+        source: "orders",
+        columns: [
+            plasma.plan.TableColumn { name: "city", data_type: .Text, nullable: false },
+            plasma.plan.TableColumn { name: "qty", data_type: .BigInt, nullable: false },
+        ],
+    }
+    let fields = Vec.new<plasma.columnar.Field>()
+    fields.push(plasma.columnar.Field { name: "city", data_type: .Utf8View, nullable: false })
+    fields.push(plasma.columnar.Field { name: "qty", data_type: .Int64, nullable: false })
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, [move city, .I64(move qty)])?
+    let tables = plasma.exec.operators.Tables.new()
+    tables.add("orders", [batch])
+    (move table, move tables)
+}
+
+priv fn cell(a: view plasma.columnar.Array, r: u64) -> str {
+    let text = plasma.kernels.cast(a.to_owned(), .Utf8View) catch { plasma.kernels.CastError { .. } => return "?" }
+    match text {
+        .Views(v) => if v.is_valid(r) { std.text.from_utf8_slice(v.get(r) ?? []) ?? "null" } else { "null" },
+        _ => "?",
+    }
+}
+
+priv fn run(move frame: Frame, tables: plasma.exec.operators.Tables) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let batches = plasma.exec.operators.execute(plasma.exec.operators.plan_pipelines(plasma.dataframe.Frame.plan(move frame))?, tables, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 2 })?
+        let rows: Vec<str> = []
+        for b in batches {
+            for r in 0..b.rows() { rows.push(std.text.join([cell(b.column(c), r) for c in 0..b.column_count()], ",")) }
+        }
+        std.text.join(rows, ";")
+    } catch { plasma.exec.operators.Error { message } => "error: $message" }
+}
+
+priv fn named(frame: Frame, move e: Expr, name: str) -> plasma.plan.NamedExpr fails { plasma.plan.NameError, plasma.types.TypeError } {
+    plasma.plan.NamedExpr { expr: plasma.dataframe.bind_expr(plasma.dataframe.Frame.plan(frame.clone()), move e)?, name: plasma.plan.ColumnName.new(name) }
+}
+
+test "a frame scans, filters, selects, sorts and limits like SQL" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (table, tables) = orders()?
+        // SELECT city, qty * 2 AS double FROM orders WHERE qty > 2 ORDER BY double DESC LIMIT 1
+        let frame = scan(table)?
+        let cond = plasma.dataframe.bind_expr(plasma.dataframe.Frame.plan(frame.clone()), Expr.Bin { op: ">", args: [Expr.Col { name: "qty" }, Expr.Lit { value: .Int { value: 2 } }] })?
+        let frame = frame.filter(move cond)?
+        let c1 = named(frame, Expr.Col { name: "city" }, "city")?
+        let c2 = named(frame, Expr.Bin { op: "*", args: [Expr.Col { name: "qty" }, Expr.Lit { value: .Int { value: 2 } }] }, "double")?
+        let frame = frame.select([move c1, move c2])?
+        let key = plasma.dataframe.bind_expr(plasma.dataframe.Frame.plan(frame.clone()), Expr.Col { name: "double" })?
+        let frame = frame.sort([plasma.plan.SortKey { expr: move key, descending: true, nulls_first: false }])?
+        let frame = frame.limit(.Some(1), 0)?
+        assert run(move frame, tables) == "2,10"
+    }
+}
+
+test "a frame aggregates like SQL" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (table, tables) = orders()?
+        let frame = scan(table)?
+        let g = named(frame, Expr.Col { name: "city" }, "city")?
+        let a = named(frame, Expr.Agg { name: "sum", args: [Expr.Col { name: "qty" }], distinct: false }, "total")?
+        let frame = frame.aggregate([move g], [move a])?
+        let key = plasma.dataframe.bind_expr(plasma.dataframe.Frame.plan(frame.clone()), Expr.Col { name: "city" })?
+        let frame = frame.sort([plasma.plan.SortKey { expr: move key, descending: false, nulls_first: false }])?
+        assert run(move frame, tables) == "1,5;2,5"
+    }
+}
+
+test "expression trees decode from JSON and refuse bad ones" {
+    let e = std.json.decode<Expr>("{\"Bin\":{\"op\":\"+\",\"args\":[{\"Col\":{\"name\":\"qty\"}},{\"Lit\":{\"value\":{\"Int\":{\"value\":2}}}}]}}")?
+    let (table, _) = orders()?
+    let frame = scan(table)?
+    let bound = plasma.dataframe.bind_expr(plasma.dataframe.Frame.plan(frame), move e)?
+    assert bound.data_type() == .BigInt
+    let bad = try std.json.decode<Expr>("{\"Bin\":")
+    assert bad is .Err
+}

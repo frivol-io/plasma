@@ -8,6 +8,7 @@ Status: design only. Pages are added as features land (milestone M1 onward).
 :maxdepth: 1
 
 sql-from-python
+dataframes
 data-types
 optimizing
 threads
@@ -18,7 +19,6 @@ inspecting-queries
 
 Planned chapters:
 
-- Lazy queries: `scan_*`, expressions, `collect()`
 - Expressions: `pm.col`, arithmetic, strings, dates, window expressions
 - Joins, aggregations and sorting
 - Measuring queries with `explain(analyze=True)`
