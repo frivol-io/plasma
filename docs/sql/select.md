@@ -52,6 +52,18 @@ type of a cast, `case`, or `?column?`. A cast and a `CASE` take the name of the 
 them if there is one; for `CASE` that is the `ELSE` value. A quoted string or `NULL` without a type is
 returned as `text`.
 
+## DISTINCT and DISTINCT ON
+
+`SELECT DISTINCT` returns each row once. `SELECT DISTINCT ON (expr, ...)` returns the first row of each
+group of equal `expr` values, where "first" is decided by `ORDER BY` as in PostgreSQL: without `ORDER BY`
+the choice is arbitrary, and `ORDER BY` items need not be in the select list. `DISTINCT ON` cannot be
+combined with `GROUP BY`, `HAVING`, grouping sets or aggregate functions; group in a subquery in `FROM`
+instead. Unlike `DISTINCT`, the `DISTINCT ON` expressions need not be in the select list.
+
+```sql
+SELECT DISTINCT ON (kind) name, price FROM items ORDER BY kind, price DESC;
+```
+
 ## GROUP BY and HAVING
 
 A query with `GROUP BY`, `HAVING` or an aggregate returns one row for each group. Without `GROUP BY` the
@@ -183,7 +195,7 @@ in `FROM`.
 
 ## Not supported yet
 
-These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); `DISTINCT ON`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
+These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `SIMILAR TO`; `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words.
 

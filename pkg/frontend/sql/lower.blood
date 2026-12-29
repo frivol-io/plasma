@@ -180,7 +180,7 @@ priv fn grouping_sets_query(ast: Ast, select: Select, order_by: [OrderItem], lim
         // set first, so only the expressions of the other sets become NULL.
         // DISTINCT belongs above the union: each set deduplicates its own rows, the union can still
         // repeat a row that two sets share.
-        let branch = Select { distinct: false, items: select.items.clone(), from: select.from.clone(), filter: select.filter, group_by: [GroupItem.Expr(e) for e in set], having: select.having, windows: select.windows.clone(), span: select.span }
+        let branch = Select { distinct: false, distinct_on: [], items: select.items.clone(), from: select.from.clone(), filter: select.filter, group_by: [GroupItem.Expr(e) for e in set], having: select.having, windows: select.windows.clone(), span: select.span }
         branches.push(select_plain(ast, branch, [], .None, .None, true, union.view_of(), true, outer, mut state)?)
     }
     let plan = if branches.len() == 1 { branches[0].clone() } else { with_type_span(try plasma.plan.Plan.union(move branches), select.span)? }
@@ -312,6 +312,9 @@ priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Opt
     }
     let grouped = !groups.is_empty() || having.is_some() || !nulls.is_empty() || grouping_sets
     for item in outs { grouped = grouped || has_aggregate(item.expr) }
+    if !select.distinct_on.is_empty() && grouped {
+        fail BindError { message: "DISTINCT ON is not supported with GROUP BY, HAVING, GROUPING SETS or aggregate functions; group in a subquery in FROM and use DISTINCT ON on its result", span }
+    }
     if grouping_sets {
         // Each set has a query of its own, but a window has to see the rows of all sets.
         for item in outs {
@@ -322,6 +325,19 @@ priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Opt
         }
     }
     if grouped { plan = with_groups(ast, select, scope, move plan, move groups, nulls.view_of(), move having, mut outs, mut requests, mut state)? }
+    let distinct_on: Option<u64> = if select.distinct_on.is_empty() { .None } else {
+        let dons: Vec<plasma.plan.BoundExpr> = []
+        for e in select.distinct_on.view_of() { dons.push(bind_labelled(ast, items, e, scope, .GroupBy, false, outer, mut state)?) }
+        // The window orders the rows before the projection, so the ORDER BY items are bound against the
+        // FROM scope again, not taken from the output positions of the final sort.
+        let orders = [window_order(item) for item in order_by]
+        let shape = plasma.plan.WindowShape { inputs: 0, has_filter: false, partitions: dons.len(), orders, frame: plasma.plan.WindowFrame.standard() }
+        let args = dons.clone()
+        for item in order_by { args.push(bind_labelled(ast, items, item.expr, scope, .OrderBy, false, outer, mut state)?) }
+        let rn = with_type_span(try plasma.plan.BoundExpr.window(plasma.plan.BoundFunction { name: "row_number", returns: .BigInt, nulls: .Never }, shape, move args), span)?
+        outs.push(Output { expr: rn, name: plasma.plan.ColumnName.new("__distinct_on_rn"), written: .None, span })
+        .Some(dons.len())
+    }
     plan = with_windows(move plan, span, mut outs, mut requests, mut state)?
     if !requests.is_empty() {
         let placed = Known { values: std.BTreeMap.new() }
@@ -335,6 +351,13 @@ priv fn select_plain(ast: Ast, select: Select, order_by: [OrderItem], limit: Opt
         exprs.push(plasma.plan.NamedExpr { expr, name })
     }
     plan = with_type_span(try plasma.plan.Plan.from_parts(.Project { exprs: move exprs }, [move plan]), span)?
+    if distinct_on is .Some(_) {
+        let at = names.len() - 1
+        let column = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: at, name: names[at].clone(), data_type: .BigInt, nullable: false })
+        let one = plasma.plan.BoundExpr.literal(with_type_span(try plasma.plan.Literal.number("1"), span)?)
+        let keep = with_type_span(try plasma.plan.BoundExpr.binary(.Comparison(.Eq), move column, move one), span)?
+        plan = with_type_span(try plasma.plan.Plan.filter(move plan, move keep), span)?
+    }
     if distinct {
         if visible == 0 { fail BindError { message: "SELECT DISTINCT needs at least one column, but these tables have none; select a value", span } }
         plan = with_type_span(try plasma.plan.Plan.distinct(move plan), span)?
