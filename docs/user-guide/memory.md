@@ -5,6 +5,8 @@ query on a file with many row groups reads a few row groups at a time from disk,
 (fewer when a limit leaves no room for them); under a memory limit it does so for every file with more than one
 row group. Of those row groups it reads only the columns it uses, and skips the ones its filter can't match. It
 filters and projects them, and drops them before it reads the next. A `LIMIT` stops reading once it has its rows.
+Under a memory limit, fewer cores decode at once when the arrays decoded from a row group would not fit for all
+of them, so a small limit makes a scan slower rather than larger.
 
 A CSV file is read the same way: registering it reads its first rows for the schema and finds where its rows
 end, and a query parses a few chunks of about 1 MiB at a time on all cores. Under a memory limit smaller than
@@ -49,8 +51,9 @@ limit of only a few MiB can still be too small.
 
 A join whose hash table needs more than the limit spills too. Both of its inputs are split by the join key
 into 16 temporary files each, and the join runs one pair of files at a time, so only the rows of one part of
-the hash table are in memory at once. A part that is still too large is split again. A hash
-table that would take more than half of the limit is split the same way, so the rest of the query has room. A
+the hash table are in memory at once. A part that is still too large is split again. A hash table that, with
+the rows it is built from, would take more than half of the limit is split the same way, so the rest of the
+query has room. A hash table takes about 150 bytes for each row besides its keys. A
 join where very many rows have the same key stops with an error, because splitting by key can't make their
 part smaller.
 

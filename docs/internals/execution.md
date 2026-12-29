@@ -327,7 +327,8 @@ key matches nothing.
 Under a memory limit a **HashTable** sink is a `Partition` sink: workers reserve the batches they collect, and
 one that can't pauses like a [grouped aggregate](#spilling-a-grouped-aggregate). `spill_partitioned` then files
 every collected row by `spill_partitions` of its key into 16 spill files, one per partition, and keeps them as
-runs. If the sink spilled, or holds more than half of the limit at the end, the rest is filed at the end too, and `Progress.spilled` holds a `SpilledBuild`
+runs. If the sink spilled, or what it holds plus `table_bytes` of its rows (the keys twice and 144 bytes per row, as
+measured) would take more than half of the limit, the rest is filed at the end too, and `Progress.spilled` holds a `SpilledBuild`
 instead of a hash table; run `k` belongs to partition `k % 16`. `spill_partitions` hashes the same encoded key
 bytes as the hash table, so equal keys on both sides land in the same partition, and mixes in the level, so
 the partitions don't follow the hash table's own.
@@ -436,7 +437,12 @@ memory, and the rows they count are the table's statistics. A scan streams like 
 unit joins up to eight chunks, so that each worker gets at least two units, and before each round the driver
 reads the bytes of the next units from disk. The workers parse them with `Reader.chunk` and push the batches
 through the pipeline. A round reads no more than half the memory that `memory_limit` leaves free, but at least
-one unit. Under a limit, a unit takes at most an eighth of it: `csv_source` cuts a larger one again where rows
+one unit.
+
+The arrays a worker decodes from a unit are not reserved, so under a limit `run_units` runs fewer workers: as
+many as twice the largest unit's decoded size fits in half the free memory, and at least one. For a Parquet
+row group `decoded_bytes` counts its rows times each column's width, or for a column without a fixed width its
+bytes in the file and a view per row; for CSV the unit's bytes. Under a limit, a unit takes at most an eighth of it: `csv_source` cuts a larger one again where rows
 end with `FileLayout.split`, which reads it a piece of that size at a time. A scan below a nested loop join parses the whole file on all workers before its pipeline starts.
 
 ### Filters as Parquet conditions
