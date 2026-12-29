@@ -87,8 +87,62 @@ priv fn lower_ctes(ast: Ast, query: Query, outer: [view plasma.plan.Scope], mut 
         let cte = query.ctes[i]
         let references = own_references(ast, cte, state)
         let plan = if !references.is_empty() { recursive_query(ast, cte, references, outer, mut state)? } else { lower_query(ast, cte.query, false, outer, mut state)? }
+        let plan = if uses(ast, cte, state) > 1 { with_type_span(try deterministic(move plan), cte.span)? } else { plan }
         add_common_table(cte, move plan, mut state)?
     }
+}
+
+// How often the common table expression is read outside its own definition.
+priv fn uses(ast: Ast, cte: Cte, state: Lowering) -> u64 {
+    let n: u64 = 0
+    for t in 0..ast.tables.len() {
+        if state.targets[t] is .Common(key) && key == cte.span.start && !lies_in(ast.tables[t].span, cte.span) { n += 1 }
+    }
+    n
+}
+
+// A total order by all columns at the top, so that when a plan is copied for each of its references, every
+// copy returns the same rows in the same order, whatever order the input produced.
+priv fn deterministic(move plan: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    total_order(tie_breaks(move plan)?)?
+}
+
+// Every sort and every LIMIT gets a total order over its input, so that it cannot pick different rows in
+// each copy of the plan.
+priv fn tie_breaks(move plan: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let (op, inputs) = plasma.plan.Plan.into_parts(move plan)
+    for i in 0..inputs.len() { inputs[i] = tie_breaks(std.mem.replace(mut inputs[i], plasma.plan.Plan.empty([])))? }
+    if op is .Sort { .. } {
+        total(plasma.plan.Plan.from_parts(move op, move inputs)?)?
+    } else if op is .Limit { .. } && !inputs.is_empty() {
+        inputs[0] = total(std.mem.replace(mut inputs[0], plasma.plan.Plan.empty([])))?
+        plasma.plan.Plan.from_parts(move op, move inputs)?
+    } else {
+        plasma.plan.Plan.from_parts(move op, move inputs)?
+    }
+}
+
+// A total order over the input's rows: a sort that is already there keeps its keys and gets all columns as
+// tie-breakers; anything else is sorted by all columns.
+priv fn total(move input: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let (op, sub) = plasma.plan.Plan.into_parts(move input)
+    match move op {
+        .Sort { keys } => {
+            let schema = sub[0].schema()
+            for i in 0..schema.len() { keys.push(plasma.plan.SortKey { expr: schema.column(i)?, descending: false, nulls_first: false }) }
+            plasma.plan.Plan.from_parts(.Sort { keys: move keys }, move sub)?
+        },
+        other => total_order(plasma.plan.Plan.from_parts(move other, move sub)?)?,
+    }
+}
+
+priv fn total_order(move plan: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let schema = plan.schema()
+    let keys: Vec<plasma.plan.SortKey> = Vec.with_capacity(schema.len())
+    for i in 0..schema.len() {
+        keys.push(plasma.plan.SortKey { expr: schema.column(i)?, descending: false, nulls_first: false })
+    }
+    plasma.plan.Plan.sort(move plan, move keys)?
 }
 
 priv fn add_common_table(cte: Cte, move plan: plasma.plan.Plan, mut state: Lowering) fails { BindError } {
