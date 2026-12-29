@@ -306,7 +306,7 @@ key matches nothing.
 Under a memory limit a **HashTable** sink is a `Partition` sink: workers reserve the batches they collect, and
 one that can't pauses like a [grouped aggregate](#spilling-a-grouped-aggregate). `spill_partitioned` then files
 every collected row by `spill_partitions` of its key into 16 spill files, one per partition, and keeps them as
-runs. If the sink spilled, the rest is filed at the end too, and `Progress.spilled` holds a `SpilledBuild`
+runs. If the sink spilled, or holds more than half of the limit at the end, the rest is filed at the end too, and `Progress.spilled` holds a `SpilledBuild`
 instead of a hash table; run `k` belongs to partition `k % 16`. `spill_partitions` hashes the same encoded key
 bytes as the hash table, so equal keys on both sides land in the same partition, and mixes in the level, so
 the partitions don't follow the hash table's own.
@@ -321,9 +321,11 @@ level, up to 4 levels. Each partition's files are removed as soon as it is done.
 what the sink collected is spilled if less than half of the memory is free. Several spilled joins in one
 pipeline chain: the operators from one spilled probe up to the next file their rows for the next one.
 
-A partition without probe rows is skipped, and so is one without build rows for `Inner` and `Semi`. `Full`
-needs the build rows nobody matched, which this doesn't keep yet, so a `FULL JOIN` whose hash table doesn't
-fit fails with an error. A last pipeline with a spilled probe runs whole instead of as its result is read.
+A partition without probe rows is skipped unless the join is `Full`, and so is one without build rows for
+`Inner` and `Semi`. For `Full`, `send_unmatched` sends the partition's build rows that no probe row matched
+through the operators after the probe once its probe rows are done, the way a nested loop does, and
+`Progress.unmatched_sent` tells the join's `Unmatched` pipeline that it has nothing left to send. A last
+pipeline with a spilled probe runs whole instead of as its result is read.
 
 A **KeepRows** sink puts its rows side by side in one batch, at most 2^32 rows.
 

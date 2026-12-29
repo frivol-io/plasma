@@ -287,7 +287,8 @@ priv fn needs_match(kind: plasma.plan.JoinKind) -> bool {
 
 priv fn run_partition(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, mut pp: PartitionedProbe, mut work: PartitionWork) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let matched_only = if job.operators[job.first_operator] is .HashProbe(probe) { needs_match(probe.kind) } else { false }
-    if work.probe.is_empty() || work.build.is_empty() && matched_only {
+    let full = job.operators[job.first_operator] is .HashProbe(probe) && probe.kind == .Full
+    if work.probe.is_empty() && !full || work.build.is_empty() && (matched_only || work.probe.is_empty()) {
         return
     }
     if run_bytes(work.build) > job.memory.available() / 2 && work.level + 1 < JOIN_SPILL_LEVELS {
@@ -311,14 +312,19 @@ priv fn run_partition(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: 
             batches.push(batch)
         }
     }
-    hold(job.memory, held, job.advice)?
+    hold_spilling(mut job, mut states, mut files, mut runs, held)?
     let built = try { build_join(move batches, pp.keys, pp.schema, settings)? } catch { Error { message } => {
         job.memory.free(held)
         fail Error { message }
     } }
     job.joins[pp.build] = .Some(built)
     job.spilled = .Some(run_source(std.mem.take(mut work.probe)))
-    let ran = try { run_units(mut job, mut states, settings, mut files, mut runs)?; "" } catch { Error { message } => message }
+    for s in 0..states.len() { states[s].scratch.marks[job.first_operator] = [] }
+    let ran = try {
+        run_units(mut job, mut states, settings, mut files, mut runs)?
+        if full { send_unmatched(mut job, mut states, settings, mut files, mut runs, pp.build)? }
+        ""
+    } catch { Error { message } => message }
     job.joins[pp.build] = .None
     job.memory.free(held)
     if !ran.is_empty() {
@@ -331,4 +337,38 @@ priv fn probes_spilled(p: Pipeline, done: Progress) -> bool {
         if op is .HashProbe(probe) && done.spilled[probe.build] is .Some(_) { return true }
     }
     false
+}
+
+// Sends the build rows of a full join's partition that no probe row matched through the operators after the probe.
+priv fn send_unmatched(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, build: u64) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let at = job.first_operator
+    if job.emitted.load(.Acquire) >= job.needed || has_error(states) { return }
+    let output = if job.operators[at] is .HashProbe(probe) { probe.output.clone() } else { return }
+    if std.mem.take(mut job.spilled) is .Some(src) { for r in src.runs { let _ = r.remove() } }
+    let unmatched = unmatched_units(output, built_join(job.joins, build)?, settings.morsel_rows)?
+    let bytes: u64 = 0
+    for b in unmatched { bytes += b.byte_size() }
+    hold_spilling(mut job, mut states, mut files, mut runs, bytes)?
+    job.units = cut_for_pairs(move unmatched, job.operators[at + 1..job.operators.len()], job.joins)?
+    job.first_operator = at + 1
+    let ran = try { run_units(mut job, mut states, settings, mut files, mut runs)?; "" } catch { Error { message } => message }
+    job.first_operator = at
+    job.units = []
+    job.memory.free(bytes)
+    if !ran.is_empty() { fail Error { message: ran } }
+}
+
+// Reserves `bytes`, after spilling what the sink holds if they don't fit.
+priv fn hold_spilling(mut job: PhaseJob, mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, bytes: u64) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if reserves(job.memory, bytes) { return }
+    spill_all(mut states, mut files, mut runs, job)?
+    hold(job.memory, bytes, job.advice)?
+}
+
+// A hash table that takes more than half of the memory limit is filed by partition too, so that the pipelines that
+// run while it is held still have room.
+priv fn most_of_budget(states: [PhaseState], memory: plasma.memory.Manager) -> bool {
+    let held: u64 = 0
+    for s in states { held += s.sink_held }
+    held > memory.budget() / 2
 }
