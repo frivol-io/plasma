@@ -21,6 +21,7 @@ priv enum TailInput {
     Chunks,
     Scan,
     Batches,
+    Merge,
 }
 
 // The last pipeline, of which units `next` to `count` have not run.
@@ -29,6 +30,7 @@ priv struct Tail {
     input: TailInput,
     read: Vec<ParquetScan>,
     units: Vec<plasma.columnar.RecordBatch>,
+    merge: Option<SortMerge>,
     next: u64,
     count: u64,
     round: u64,
@@ -44,12 +46,19 @@ pub fn start_query(move plan: PhysicalPlan, move tables: Tables, settings: plasm
     let memory = query_memory(plan, settings, RECURSION_LIMITS)?
     let done = new_progress(plan, RECURSION_LIMITS)
     let last = plan.pipelines.len() - 1
-    run_pipelines(plan, last, tables, settings, memory, mut done)?
     let tail: Option<Tail> = .None
-    if streams_result(plan.pipelines[last]) {
-        tail = .Some(start_tail(plan, last, tables, settings, memory, mut done)?)
-    } else {
-        run_pipelines(plan, last + 1, tables, settings, memory, mut done)?
+    try {
+        run_pipelines(plan, last, tables, settings, memory, mut done)?
+        if streams_result(plan.pipelines[last]) {
+            tail = .Some(start_tail(plan, last, tables, settings, memory, mut done)?)
+        } else {
+            run_pipelines(plan, last + 1, tables, settings, memory, mut done)?
+        }
+    } catch {
+        Error { message } => {
+            remove_runs(mut done)
+            fail Error { message }
+        },
     }
     let ready = Vec.new<plasma.columnar.RecordBatch>()
     for b in move std.mem.take(mut done.result) {
@@ -71,6 +80,7 @@ pub fn Running.next(mut r: Running) -> Option<plasma.columnar.RecordBatch> needs
         }
         let left = if r.tail is .Some(t) { t.next < t.count } else { false }
         if !left {
+            remove_runs(mut r.done)
             if r.taken { return .None }
             r.taken = true
             return .Some(empty_result(r.names)?)
@@ -80,6 +90,7 @@ pub fn Running.next(mut r: Running) -> Option<plasma.columnar.RecordBatch> needs
         let made = try { run_tail_round(r.plan, r.tables, r.memory.whole, r.settings, mut tail, mut joins)? } catch {
             Error { message } => {
                 r.done.joins = move joins
+                remove_runs(mut r.done)
                 fail Error { message }
             },
         }
@@ -90,6 +101,12 @@ pub fn Running.next(mut r: Running) -> Option<plasma.columnar.RecordBatch> needs
         }
         r.ready.reverse()
     }
+}
+
+/// Removes the files of sorted runs that the rest of the result would have been merged from. A result that is
+/// read to its end or fails has removed them already.
+pub fn Running.close(move r: Running) needs { std.sys.Fs } {
+    remove_runs(mut r.done)
 }
 
 priv fn streams_result(p: Pipeline) -> bool {
@@ -106,20 +123,25 @@ priv fn start_tail(plan: PhysicalPlan, last: u64, tables: Tables, settings: plas
     let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
     if read.is_empty() && p.source is .Scan { source, table, columns, filter } && find_table(tables, source) is .Some(t) && tables.files[t] is .Some(file) {
         if group_source(file, table, columns, filter, settings)? is .Some(src) {
-            return Tail { pipeline: last, input: .Groups, read, units: [], next: 0, count: src.groups.len(), round: GROUPS_PER_WORKER * workers }
+            return Tail { pipeline: last, input: .Groups, read, units: [], merge: .None, next: 0, count: src.groups.len(), round: GROUPS_PER_WORKER * workers }
         }
     }
     if read.is_empty() && p.source is .Scan { source, table, columns, .. } && find_table(tables, source) is .Some(t) && tables.csv[t] is .Some(file) {
         let count = csv_source(file, table, columns, settings)?.units.len()
-        return Tail { pipeline: last, input: .Chunks, read, units: [], next: 0, count, round: GROUPS_PER_WORKER * workers }
+        return Tail { pipeline: last, input: .Chunks, read, units: [], merge: .None, next: 0, count, round: GROUPS_PER_WORKER * workers }
     }
     if p.source is .Scan { source, table, columns, .. } {
         let count = scan_source(tables, read, source, table, columns, settings)?.slices.len()
-        return Tail { pipeline: last, input: .Scan, read, units: [], next: 0, count, round: TAIL_UNITS_PER_WORKER * workers }
+        return Tail { pipeline: last, input: .Scan, read, units: [], merge: .None, next: 0, count, round: TAIL_UNITS_PER_WORKER * workers }
+    }
+    if p.source is .Sorted { of } && done.merges[of] is .Some(_) {
+        let merge = std.mem.take(mut done.merges[of]) ?? fail Error { message: "the sorted runs of pipeline ${of + 1} are gone" }
+        let count = merge.count
+        return Tail { pipeline: last, input: .Merge, read: [], units: [], merge: .Some(move merge), next: 0, count, round: GROUPS_PER_WORKER * workers }
     }
     let units = cut_for_pairs(source_units(p, last, tables, read, mut done.outputs, mut done.recursions, done.joins, settings)?, p.operators, done.joins)?
     let count = units.len()
-    Tail { pipeline: last, input: .Batches, read: [], units, next: 0, count, round: TAIL_UNITS_PER_WORKER * workers }
+    Tail { pipeline: last, input: .Batches, read: [], units, merge: .None, next: 0, count, round: TAIL_UNITS_PER_WORKER * workers }
 }
 
 // Runs the next round of units of the last pipeline and returns their rows in order.
@@ -127,7 +149,14 @@ priv fn run_tail_round(plan: PhysicalPlan, tables: Tables, memory: plasma.memory
     let p = plan.pipelines[tail.pipeline]
     let from = tail.next
     let to = std.num.min(tail.count, from + std.num.max(tail.round, 1))
-    let job = PhaseJob { units: std.mem.take(mut tail.units), scan: .None, groups: .None, chunks: .None, first_operator: 0, first_index: 0, operators: clone_operators(p.operators), morsel_rows: settings.morsel_rows, needed: std.u64.MAX, emitted: std.sync.Atomic.new(0u64), sink: .Collect, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: memory_advice(plan, .None), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: from, range_to: to }
+    if std.mem.take(mut tail.merge) is .Some(m) {
+        to = try { fill_fitting(mut m, from, to, memory.available() / 2)? } catch { Error { message } => {
+            remove_merge(m)
+            fail Error { message }
+        } }
+        tail.merge = .Some(m)
+    }
+    let job = PhaseJob { units: std.mem.take(mut tail.units), scan: .None, groups: .None, chunks: .None, merge: std.mem.take(mut tail.merge), first_operator: 0, first_index: 0, operators: clone_operators(p.operators), morsel_rows: settings.morsel_rows, needed: std.u64.MAX, emitted: std.sync.Atomic.new(0u64), sink: .Collect, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: memory_advice(plan, .None), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: from, range_to: to }
     if p.source is .Scan { source, table, columns, filter } {
         match tail.input {
             .Groups => {
@@ -139,21 +168,25 @@ priv fn run_tail_round(plan: PhysicalPlan, tables: Tables, memory: plasma.memory
                 if tables.csv[t] is .Some(file) { job.chunks = .Some(csv_source(file, table, columns, settings)?) }
             },
             .Scan => job.scan = .Some(scan_source(tables, tail.read, source, table, columns, settings)?),
-            .Batches => {},
+            .Batches | .Merge => {},
         }
     }
     let states = Vec.new<PhaseState>()
     let files = Vec.new_linear<plasma.memory.SpillFile>()
-    let ran = try { run_units(mut job, mut states, settings, mut files)?; true } catch {
+    let runs = Vec.new<plasma.memory.SpillRun>()
+    let ran = try { run_units(mut job, mut states, settings, mut files, mut runs)?; true } catch {
         Error { message } => {
             remove_spills(move files)
             joins = std.mem.take(mut job.joins)
+            if std.mem.take(mut job.merge) is .Some(m) { remove_merge(m) }
             fail Error { message }
         },
     }
     remove_spills(move files)
     joins = std.mem.take(mut job.joins)
     tail.units = std.mem.take(mut job.units)
+    tail.merge = std.mem.take(mut job.merge)
+    if to >= tail.count && std.mem.take(mut tail.merge) is .Some(m) { remove_merge(m) }
     tail.next = to
     let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(to - from)
     for _ in from..to {

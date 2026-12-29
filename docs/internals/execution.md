@@ -213,8 +213,32 @@ four key ranges per worker, and each worker merges whole ranges with `merge_run_
 them, one batch of `morsel_rows` rows each; the output is the ranges in key order. Otherwise
 `merge_runs` merges the runs in unit order on one worker, and the workers gather the rows in sorted
 order. Equal keys keep their input order with any number
-of workers. The `Sorted` source passes those batches on in order, so a `LIMIT` above it takes the
-first rows. Sorting holds all rows in memory; spilling comes with the memory manager (M3).
+of workers, unless the sort spills. The `Sorted` source passes those batches on in order, so a `LIMIT` above it
+takes the first rows.
+
+(spilling-a-sort)=
+#### Spilling a sort
+
+Without `first`, each worker reserves the batches it sorts. When one can't be reserved, the worker keeps the
+batch, marks itself paused and stops like a [grouped aggregate](#spilling-a-grouped-aggregate). `spill_sorted`
+then merges each worker's pieces with `merge_sorted` and writes them, in batches of `morsel_rows` rows, to a
+`SpillFile` that `keep` turns into a `SpillRun`, and frees the worker's reservations. If the sort has spilled
+when its last round ends, the rest of the pieces become runs too, and the pipeline's output is a `SortMerge`
+in `Progress.merges` instead of batches. Its file paths go to `Progress.run_paths`, and the query removes
+those files when it ends or fails, or when `Running.close` closes it.
+
+The pipeline that reads the `Sorted` source gets a `Merge` input. `SortMerge` holds one batch of each run
+and its `SortedRun`. `merge_window` finds how far every run can be merged: up to the smallest last key among
+the runs with batches left on disk, so no row is merged before one still on disk. `merge_between` merges those
+rows, and they are gathered into batches of exactly `morsel_rows` rows, so the number of units is known up
+front. A run whose held rows are all merged reads its next batch. The run with the smallest last key always
+runs out, so every window merges at least one batch. `run_units` makes the units of a round ready on the
+driver thread before the workers run them, and the round ends once the merge and a copy of its units would
+hold more than half of the free memory. When the last pipeline streams its result, the rounds run as the
+result is read, and their batches are freed after each round.
+
+The merge holds a batch of every run, so before it starts `fit_runs` merges runs into longer ones until a
+batch of each takes at most a quarter of the free memory.
 
 A **Window** sink collects its rows and [computes the calls](#window-functions). The `Windowed` source passes the
 result on.

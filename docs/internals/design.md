@@ -72,13 +72,16 @@ temporary files on local disk when the budget runs out. A spill file holds the A
 they are in memory, and its schema stays in memory, so writing and reading need no conversion. Spill files
 never leave the process, so they need no standard format; Arrow IPC can come with an Exchange that crosses
 machines. Each file is a linear `SpillFile`: the compiler rejects code that could leave one behind, and
-reading it back removes it. Every one of these operators has tests that
-force spilling with a tiny budget. Today the hash aggregate spills; the rows that other sinks collect and the
-columns of eagerly decoded Parquet files are counted, and a query over its budget fails with an error instead.
+reading it back removes it. The runs of a sort outlive the pipeline that writes them, which a linear value
+can't do without making every query result linear, so `SpillFile.keep` turns a file into a plain `SpillRun`
+and the query removes the files of its runs when it ends, fails or is closed. Every one of these operators
+has tests that force spilling with a tiny budget. Today the hash aggregate and the sort spill; the rows that
+other sinks collect and the columns of eagerly decoded Parquet files are counted, and a query over its budget
+fails with an error instead.
 
 Blood traits are pure, so the morsel workers can't write files. A worker that runs out of budget finishes its
 morsel and stops the round; the driver thread spills, then resumes with the next morsel. See
-[execution](execution.md#spilling-a-grouped-aggregate).
+[execution](execution.md#spilling-a-grouped-aggregate) and [spilling a sort](execution.md#spilling-a-sort).
 
 (design-python)=
 ## Python through a stable C API
