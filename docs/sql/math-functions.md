@@ -15,12 +15,16 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `log(base, x)` | the logarithm of `x` to base `base`, as `double precision` |
 | `power(a, b)`, `pow(a, b)` | `a` raised to the power `b`, as `double precision` |
 | `mod(a, b)` | the remainder of `a / b`, with the sign of `a`: the same as `a % b`, but null when `b` is 0 |
+| `div(a, b)` | `a / b` rounded towards zero, of the common type; an error when `b` is 0 |
+| `factorial(n)` | `n!` as `bigint`, for `n` from 0 to 20; outside that, an error |
+| `width_bucket(v, lo, hi, count)` | the 1-based bucket `v` falls in between `lo` and `hi`; 0 below `lo`, `count + 1` at or above `hi`, as `integer` |
 
 `round` moves a half away from zero. Only `round(x)` of a `real` or `double precision` takes the nearest even
 number: `round(2.5)` is `3`, but `round(CAST(2.5 AS double precision))` is `2`.
 
 `mod` has the type of [`a % b`](data-types.md#decimal). PostgreSQL raises an error for `mod(a, 0)`;
-here it is null.
+here it is null. `div(a, 0)` is an error, as in PostgreSQL, and `width_bucket` needs `count > 0` and
+`lo < hi`.
 
 ## More functions
 
