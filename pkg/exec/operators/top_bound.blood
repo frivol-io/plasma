@@ -1,0 +1,153 @@
+namespace plasma.exec.operators
+
+// No sort has kept `first` rows yet.
+priv const NO_BOUND: u64 = 0xffffffffffffffff
+
+priv const SIGN: u64 = 0x8000000000000000
+
+// The first key of a sort that keeps only its first rows. Once a batch shows `first` rows, the worst of them is a
+// bound: a row whose first key comes after it can never be among the first. Keys are placed as `u64` ranks, smaller
+// first, so the workers share the best bound with one atomic minimum.
+priv struct TopKey {
+    expr: plasma.plan.BoundExpr,
+    data_type: plasma.types.SqlType,
+    descending: bool,
+    nulls_first: bool,
+    first: u64,
+    // The column of the streamed Parquet scan that has the key's values, to skip row groups by their statistics.
+    column: Option<str>,
+}
+
+priv fn top_key(sink: SinkPlan, operators: [Operator], groups: Option<GroupSource>) -> Option<TopKey> {
+    let .Sort(plan) = sink else { return .None }
+    let n = plan.first ?? return .None
+    if n == 0 || plan.keys.is_empty() || !ranked(plan.keys[0].data_type()) { return .None }
+    let key = plan.keys[0]
+    let order = plan.orders[0]
+    .Some(TopKey { expr: key.clone(), data_type: key.data_type().to_owned(), descending: order.descending, nulls_first: order.nulls_first, first: n, column: scanned_column(key, operators, groups) })
+}
+
+priv fn ranked(t: plasma.types.SqlType) -> bool {
+    t is .TinyInt | .SmallInt | .Integer | .BigInt | .Decimal { .. } | .Date | .Time { .. } | .Timestamp { .. }
+}
+
+// The stored column that a key over the sink's rows reads, through filters and projections of columns.
+priv fn scanned_column(key: plasma.plan.BoundExpr, operators: [Operator], groups: Option<GroupSource>) -> Option<str> {
+    let src = groups ?? return .None
+    let .Column(c) = key.op() else { return .None }
+    let at = c.index
+    let i = operators.len()
+    while i > 0 {
+        i -= 1
+        match operators[i] {
+            .Filter { .. } => {},
+            .Project { exprs } => {
+                if at >= exprs.len() { return .None }
+                let .Column(inner) = exprs[at].expr.op() else { return .None }
+                at = inner.index
+            },
+            _ => return .None,
+        }
+    }
+    if at >= src.plan.columns.len() { return .None }
+    let field = src.plan.table[src.plan.columns[at]]
+    if field.data_type != key.data_type() { return .None }
+    for stored in src.file.columns {
+        if stored.name == field.name.name && stored.data_type is .Some(t) && t == field.data_type { return .Some(stored.name.clone()) }
+    }
+    .None
+}
+
+// The rank of each row's key, or `None` for a null. Values beyond `i64` count as its smallest or largest value,
+// which keeps ranks in order.
+priv fn key_ranks(top: TopKey, batch: plasma.columnar.RecordBatch) -> Vec<Option<u64>> fails { Error } {
+    let a = evaluate(top.expr, batch)?
+    let d = top.descending
+    match a {
+        .I8(x) => ranks_of(x.view(), d) { v => v.to_i64() },
+        .I16(x) => ranks_of(x.view(), d) { v => v.to_i64() },
+        .I32(x) => ranks_of(x.view(), d) { v => v.to_i64() },
+        .I64(x) => ranks_of(x.view(), d) { v => v },
+        .I128(x) => ranks_of(x.view(), d) { v => saturated(v) },
+        _ => [.None for _ in 0..a.len()],
+    }
+}
+
+priv fn ranks_of<T: Copy>(v: plasma.columnar.PrimitiveView<T>, descending: bool, wide: T -> i64) -> Vec<Option<u64>> {
+    let out = Vec.with_capacity<Option<u64>>(v.len())
+    for i in 0..v.len() {
+        out.push(if v.get(i) is .Some(x) { .Some(rank(wide(x), descending)) } else { .None })
+    }
+    out
+}
+
+priv fn saturated(v: plasma.columnar.Int128) -> i64 {
+    if v.hi == 0 && v.lo < SIGN { return v.lo.to_i64() }
+    if v.hi == -1 && v.lo >= SIGN { return (v.lo - SIGN).to_i64() + std.i64.MIN }
+    if v.hi < 0 { std.i64.MIN } else { std.i64.MAX }
+}
+
+priv fn rank(v: i64, descending: bool) -> u64 {
+    let placed = if v >= 0 { v.to_u64() + SIGN } else { (v - std.i64.MIN).to_u64() }
+    if descending { NO_BOUND - placed } else { placed }
+}
+
+priv fn unranked(r: u64, descending: bool) -> i64 {
+    let placed = if descending { NO_BOUND - r } else { r }
+    if placed >= SIGN { (placed - SIGN).to_i64() } else { placed.to_i64() + std.i64.MIN }
+}
+
+// Rows that can still be among the first: those whose key is not after the bound. A null comes before every value
+// with `nulls_first` and after every value otherwise.
+priv fn within_bound(top: TopKey, ranks: [Option<u64>], bound: u64) -> Vec<u32> {
+    let kept = Vec.with_capacity<u32>(ranks.len())
+    for i in 0..ranks.len() {
+        let keep = if ranks[i] is .Some(r) { r <= bound } else { top.nulls_first }
+        if keep { kept.push(i.to_u32()) }
+    }
+    kept
+}
+
+// Lowers the shared bound to the key of row `worst`, unless it is null or the smallest or largest `i64`, which may
+// stand for a wider value.
+priv fn lower_bound(bound: std.sync.Atomic<u64>, ranks: [Option<u64>], worst: u64) {
+    let .Some(r) = ranks[worst] else { return }
+    if r == 0 || r == NO_BOUND { return }
+    loop {
+        let current = bound.load(.Acquire)
+        if r >= current { return }
+        let (_, ok) = bound.compare_exchange(current, r, .AcqRel, .Acquire)
+        if ok { return }
+    }
+}
+
+// What a row group must hold for any of its rows to be among the first.
+priv fn bound_condition(top: TopKey, column: str, bound: u64) -> Option<plasma.formats.parquet.Condition> {
+    let v = unranked(bound, top.descending)
+    let value: plasma.formats.parquet.Literal = match top.data_type {
+        .TinyInt | .SmallInt | .Integer | .BigInt => .Exact { unscaled: plasma.columnar.Int128.from_i64(v), scale: 0 },
+        .Decimal { spec } => .Exact { unscaled: plasma.columnar.Int128.from_i64(v), scale: spec.scale().to_u8() },
+        .Date => if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() { .Date(v.to_i32()) } else { return .None },
+        .Time { unit } => .Time { value: v, unit },
+        .Timestamp { unit, timezone } => .Timestamp { value: v, unit, utc: timezone.is_some() },
+        _ => return .None,
+    }
+    let compare = plasma.formats.parquet.Condition.Compare { column: column.clone(), comparison: if top.descending { .GreaterOrEqual } else { .LessOrEqual }, value: move value }
+    if top.nulls_first { .Some(.Any { parts: [move compare, .IsNull { column: column.clone() }] }) } else { .Some(move compare) }
+}
+
+priv fn bounded_options(options: plasma.formats.parquet.ReadOptions, move extra: Option<plasma.formats.parquet.Condition>) -> plasma.formats.parquet.ReadOptions {
+    let out = one_group(options, 0)
+    out.row_groups = options.row_groups.clone()
+    if move extra is .Some(e) {
+        out.condition = if options.condition is .Some(c) { .Some(.All { parts: [c.clone(), move e] }) } else { .Some(move e) }
+    }
+    out
+}
+
+priv fn take_rows(batch: plasma.columnar.RecordBatch, rows: [u32]) -> plasma.columnar.RecordBatch fails { Error } {
+    plasma.kernels.take_batch(batch, rows) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+}

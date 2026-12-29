@@ -129,6 +129,8 @@ priv struct PhaseJob {
     range_to: u64,
     // Each worker reads the row group it runs next while it decodes the one before.
     read_ahead: bool = false,
+    top: Option<TopKey>,
+    bound: std.sync.Atomic<u64>,
 }
 
 priv fn start_phase(job: PhaseJob, worker: u64) -> PhaseState {
@@ -300,9 +302,13 @@ priv fn read_ahead(src: GroupSource, start_at: u64, j: u64, units: u64) -> Optio
 
 // Decodes row group `g` and sends each of its batches through the operators as part of one unit.
 priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64) needs { std.sys.Fs } fails { Error } {
+    let extra: Option<plasma.formats.parquet.Condition> = .None
+    let bound = job.bound.load(.Acquire)
+    if bound != NO_BOUND && job.top is .Some(top) && top.column is .Some(column) { extra = bound_condition(top, column, bound) }
+    let options = bounded_options(src.plan.options, move extra)
     let ahead = std.mem.take(mut state.prefetched)
-    let (part, offset) = if move ahead is .Some(r) && r.group == g { (r.part, r.offset) } else { read_group(src, g)? }
-    let r = plasma.formats.parquet.Reader.over(known_bytes(src.file, part, offset), src.file.metadata, one_group(src.plan.options, src.groups[g])) catch {
+    let (part, offset) = if move ahead is .Some(r) && r.group == g { (r.part, r.offset) } else { read_group_with(src, g, options)? }
+    let r = plasma.formats.parquet.Reader.over(known_bytes(src.file, part, offset), src.file.metadata, one_group(options, src.groups[g])) catch {
         plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
     }
     while next_group_batch(src, mut r)? is .Some(batch) {
@@ -364,10 +370,24 @@ priv fn built_join(joins: [Option<BuiltJoin>], build: u64) -> view BuiltJoin fai
 priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.columnar.RecordBatch, index: u64) -> plasma.exec.scheduler.Flow fails { Error } {
     match job.sink {
         .Sort(plan) => {
+            let ranks: Vec<Option<u64>> = []
+            if job.top is .Some(top) {
+                ranks = key_ranks(top, batch)?
+                let bound = job.bound.load(.Acquire)
+                if bound != NO_BOUND {
+                    let kept = within_bound(top, ranks, bound)
+                    if kept.is_empty() { return .Continue }
+                    if kept.len() < batch.rows() {
+                        batch = take_rows(batch, kept)?
+                        ranks = [ranks[r.to_u64()] for r in kept]
+                    }
+                }
+            }
             let bytes = batch.byte_size()
             let fits = try { let _ = job.memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
             if fits { state.sink_held += bytes } else { state.sink_paused = true }
             let run = sort_unit(plan, batch)?
+            if job.top is .Some(top) && run.rows().len() >= top.first { lower_bound(job.bound, ranks, run.rows()[top.first - 1]) }
             state.sorted.push(SortedPiece { index, batch, run })
             if state.sorted.len() - state.unit_start >= MAX_UNIT_PIECES { keep_first_held(plan, mut state, job.memory)? }
         },
@@ -863,7 +883,7 @@ priv fn remove_spills(move files: Vec<plasma.memory.SpillFile>) needs { std.sys.
 priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let plan_copy: Option<AggPlan> = if sink is .Aggregate(plan) { .Some(clone_plan(plan)) } else { .None }
     let sort_copy: Option<SortPlan> = if sink is .Sort(plan) { .Some(clone_sort_plan(plan)) } else { .None }
-    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, chunks: .None, merge: .None, spilled: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: advice.clone(), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: 0, range_to: std.u64.MAX }
+    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, chunks: .None, merge: .None, spilled: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: advice.clone(), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: 0, range_to: std.u64.MAX, top: .None, bound: std.sync.Atomic.new(NO_BOUND) }
     if plan_copy is .Some(_) {
         job.agg_partitions = plasma.exec.scheduler.worker_count(settings, 0xffffffff) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
         if memory.budget() != std.u64.MAX { job.agg_partitions = job.agg_partitions * SPILL_PARTITIONS_PER_WORKER }
@@ -879,6 +899,7 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
         .Partitions(pp) => partitioned = .Some(move pp),
         .Runs(src) => job.spilled = .Some(move src),
     }
+    job.top = top_key(job.sink, job.operators, job.groups)
     let failed = try {
         if move partitioned is .Some(pp) {
             run_partitions(mut job, mut states, settings, mut files, mut runs, move pp)?
