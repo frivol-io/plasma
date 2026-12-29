@@ -56,3 +56,6 @@ Window functions that need more than the limit spill too: their rows are sorted 
 and `ORDER BY` keys, and the window is computed a few partitions at a time as the sorted rows are read back.
 Each partition still has to fit in the limit, so a window without `PARTITION BY`, which is one partition of
 every row, stops with an error when its rows do not fit.
+
+The inputs of a `UNION ALL` write their rows to temporary files too once they don't fit, and what reads the
+union reads them back a few batches at a time, also when the union is the result itself.

@@ -138,6 +138,22 @@ def test_window_functions_over_more_rows_than_the_memory_limit_spill(tmp_path, m
     assert _spill_files() == before
 
 
+def test_a_union_of_more_rows_than_the_memory_limit_streams_from_disk(tmp_path, monkeypatch):
+    path = tmp_path / "keys.parquet"
+    rows = 2_000_000
+    keys = np.arange(rows, dtype=np.int64) * 7919 % rows
+    pq.write_table(pa.table({"k": keys}), path, row_group_size=50_000)
+    monkeypatch.setenv("PLASMA_MEMORY_LIMIT", "16MiB")
+    before = _spill_files()
+    query = "SELECT k FROM t UNION ALL SELECT k + 7 FROM t"
+    out = np.concatenate([b.column(0).to_numpy() for b in pm.sql(query, t=str(path)).to_reader()])
+    assert np.array_equal(np.sort(out), np.sort(np.concatenate([keys, keys + 7])))
+    first = next(iter(pm.sql(query, t=str(path)).to_reader()))
+    assert first.num_rows > 0
+    gc.collect()
+    assert _spill_files() == before
+
+
 def test_joining_tables_larger_than_the_memory_limit_spills_by_partition(tmp_path, monkeypatch):
     rows = 2_000_000
     keys = np.arange(rows, dtype=np.int64) * 7919 % rows

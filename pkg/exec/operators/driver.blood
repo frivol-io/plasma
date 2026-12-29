@@ -70,6 +70,8 @@ priv enum SinkPlan {
     Aggregate(AggPlan),
     Sort(SortPlan),
     Partition(PartitionPlan),
+    // What a union input collects, written to disk once it doesn't fit, as nullable as the union's input.
+    Spool(plasma.plan.Schema),
 }
 
 priv struct PhaseState {
@@ -265,7 +267,7 @@ priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.colu
                 state.agg = .Some(w)
             }
         },
-        .Partition(_) => {
+        .Partition(_) | .Spool(_) => {
             let bytes = batch.byte_size()
             let fits = try { let _ = job.memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
             if fits { state.sink_held += bytes } else { state.sink_paused = true }
@@ -358,6 +360,8 @@ priv struct Progress {
     run_paths: Vec<str>,
     // The build side of each join that did not fit in memory and was filed by partition.
     spilled: Vec<Option<SpilledBuild>>,
+    // The runs that the inputs of each union pipeline spilled.
+    spools: Vec<Vec<plasma.memory.SpillRun>>,
 }
 
 priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
@@ -390,6 +394,7 @@ priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
         merges,
         run_paths: [],
         spilled,
+        spools: [[] for _ in 0..count],
     }
 }
 
@@ -400,6 +405,7 @@ priv fn remove_runs(mut done: Progress) needs { std.sys.Fs } {
     done.run_paths.clear()
     for i in 0..done.merges.len() { done.merges[i] = .None }
     for i in 0..done.spilled.len() { done.spilled[i] = .None }
+    for i in 0..done.spools.len() { done.spools[i].clear() }
 }
 
 priv fn sink_plan(p: Pipeline) -> SinkPlan fails { Error } {
@@ -477,6 +483,8 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         Input.Merge(std.mem.take(mut done.merges[of]) ?? fail Error { message: "the sorted runs of pipeline ${of + 1} are gone" })
     } else if p.source is .Scan { source, table, columns, .. } && !has_nested_loop(p.operators) {
         Input.Scan(scan_source(tables, read, source, table, columns, settings)?)
+    } else if p.source is .Union { .. } && !done.spools[i].is_empty() {
+        Input.Runs(spooled_union(p, i, mut done, manager)?)
     } else {
         let units = source_units(p, i, tables, read, mut done.outputs, mut done.recursions, done.joins, settings)?
         if p.source is .LastRound { .. } { for b in units { hold(manager, b.byte_size(), advice)? } }
@@ -485,6 +493,9 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
     if p.sink is .HashTable { keys } && manager.budget() != std.u64.MAX {
         sink = .Partition(partition_plan(keys, key_types(keys).view_of(), false))
     }
+    if p.sink is .Union { into } && manager.budget() != std.u64.MAX {
+        sink = .Spool(plan.pipelines[into].input.clone())
+    }
     let batches = run_probes(p.operators, move input, settings, move sink, needed, mut done, i, manager, advice, mut runs)?
     done.held[i] = manager.used() - before
     if !runs.is_empty() {
@@ -492,6 +503,10 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         if p.sink is .HashTable { keys } {
             done.joins[i] = .None
             done.spilled[i] = .Some(SpilledBuild { runs: move runs, keys: clone_keys(keys), types: key_types(keys), schema: p.output(), parts: JOIN_SPILL_PARTITIONS })
+            return .None
+        }
+        if p.sink is .Union { into } {
+            for r in move runs { done.spools[into].push(r) }
             return .None
         }
         if std.mem.take(mut done.merges[i]) is .Some(old) { remove_merge(old) }
@@ -696,6 +711,7 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
         .Chunks(source) => job.chunks = .Some(move source),
         .Merge(merge) => job.merge = .Some(move merge),
         .Partitions(pp) => partitioned = .Some(move pp),
+        .Runs(src) => job.spilled = .Some(move src),
     }
     if move partitioned is .Some(pp) {
         run_partitions(mut job, mut states, settings, mut files, mut runs, move pp)?
@@ -703,6 +719,7 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
         run_units(mut job, mut states, settings, mut files, mut runs)?
     }
     if std.mem.take(mut job.merge) is .Some(merge) { remove_merge(merge) }
+    if std.mem.take(mut job.spilled) is .Some(src) { for r in src.runs { let _ = r.remove() } }
     for s in states {
         add_counts(mut counts, s.counts)
     }
@@ -734,6 +751,11 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
     if job.sink is .Partition(plan) && (plan.always || !runs.is_empty()) {
         for s in states { if s.error is .Some(message) { fail Error { message: message.clone() } } }
         spill_partitioned(mut states, mut runs, plan, memory)?
+        return []
+    }
+    if job.sink is .Spool(schema) && !runs.is_empty() {
+        for s in states { if s.error is .Some(message) { fail Error { message: message.clone() } } }
+        spill_spooled(mut states, mut runs, schema, memory)?
         return []
     }
     if sort_copy is .Some(plan) && (!runs.is_empty() || plan.first is .None && !merged_copy_fits(states, memory)) {
@@ -903,6 +925,9 @@ priv fn spill_all(mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.Spil
     }
     if job.sink is .Partition(plan) {
         spill_partitioned(mut states, mut runs, plan, job.memory)?
+    }
+    if job.sink is .Spool(schema) {
+        spill_spooled(mut states, mut runs, schema, job.memory)?
     }
 }
 

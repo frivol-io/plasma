@@ -1,0 +1,58 @@
+namespace plasma.exec.operators
+
+// Writes what each worker collected for a union to a run of its own and frees its memory. The columns are as
+// nullable as in `schema`, the input of the union, so every run of a union has the same schema.
+priv fn spill_spooled(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.SpillRun>, schema: plasma.plan.Schema, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    for s in 0..states.len() {
+        let batches = Vec.new<plasma.columnar.RecordBatch>()
+        for piece in move std.mem.take(mut states[s].pieces) {
+            let Piece { batch, .. } = move piece
+            batches.push(move batch)
+        }
+        if write_spool(move batches, schema, memory)? is .Some(run) { runs.push(run) }
+        memory.free(states[s].sink_held)
+        states[s].sink_held = 0
+        states[s].sink_paused = false
+    }
+}
+
+priv fn write_spool(move batches: Vec<plasma.columnar.RecordBatch>, schema: plasma.plan.Schema, memory: plasma.memory.Manager) -> Option<plasma.memory.SpillRun> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let rows: u64 = 0
+    for b in batches { rows += b.rows() }
+    if rows == 0 {
+        return .None
+    }
+    let fields = batches[0].schema().fields.clone()
+    for c in 0..fields.len() { fields[c].nullable = schema.fields[c].nullable }
+    let file = plasma.memory.SpillFile.create(plasma.columnar.Schema { fields: fields.clone() }) catch { plasma.memory.SpillError { message } => fail Error { message } }
+    let failed = try {
+        for b in move batches {
+            if b.rows() == 0 { continue }
+            let count = b.rows()
+            let batch = new_batch(fields.clone(), b.into_columns(), count)?
+            file.write(batch) catch { plasma.memory.SpillError { message } => fail Error { message } }
+        }
+        ""
+    } catch { Error { message } => message }
+    if !failed.is_empty() {
+        file.remove()
+        fail Error { message: failed }
+    }
+    memory.add_spilled(file.bytes())
+    .Some(file.keep() catch { plasma.memory.SpillError { message } => fail Error { message } })
+}
+
+// The input of union pipeline `i` when some of its inputs spilled: the rows the others hold go to disk too.
+priv fn spooled_union(p: Pipeline, i: u64, mut done: Progress, memory: plasma.memory.Manager) -> RunSource needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Union { inputs } = p.source else { fail Error { message: "pipeline ${i + 1} does not read a union" } }
+    for input in inputs {
+        let held = std.mem.take(mut done.outputs[input])
+        if write_spool(move held, p.input, memory)? is .Some(run) {
+            done.run_paths.push(run.path())
+            done.spools[i].push(run)
+        }
+        memory.free(done.held[input])
+        done.held[input] = 0
+    }
+    run_source(std.mem.take(mut done.spools[i]))
+}
