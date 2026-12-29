@@ -66,6 +66,8 @@ BC. A date that does not exist, such as February 30, is an error.
 | Function | Result | Example | Gives |
 |---|---|---|---|
 | `make_date(year, month, day)` | the `date` with these numbers | `make_date(2024, 2, 29)` | `2024-02-29` |
+| `make_time(hour, minute, second)` | the `time` with these numbers; the second may have a fraction | `make_time(13, 45, 30.5) = make_time(13, 45, 30.5)` | `true` |
+| `make_timestamp(year, month, day, hour, minute, second)` | the `timestamp` with these numbers; the second may have a fraction | `make_timestamp(2024, 2, 29, 23, 59, 59.5)` | `2024-02-29 23:59:59.5` |
 
 ## TO_DATE and TO_TIMESTAMP
 
