@@ -8,6 +8,17 @@ pub linear struct SpillFile {
     batches: u64,
     bytes: u64,
     scratch: std.bytes.Bytes,
+    sizes: Vec<u64>,
+    rows: u64,
+}
+
+/// The batches of a spill file that is kept after it is written, so that they can be read back one at a time.
+/// Nothing removes the file but `remove`.
+pub struct SpillRun {
+    path: str,
+    schema: plasma.columnar.Schema,
+    offsets: Vec<u64>,
+    rows: u64,
 }
 
 pub struct SpillError {
@@ -16,7 +27,7 @@ pub struct SpillError {
 
 pub fn SpillFile.create(schema: plasma.columnar.Schema) -> SpillFile needs { std.sys.Env, std.sys.Fs } fails { SpillError } {
     let file = std.fs_ops.TempFile.create("plasma-spill") catch { std.sys.IoError { .. } => fail cannot_spill("create a spill file") }
-    SpillFile { file, schema: schema.clone(), batches: 0, bytes: 0, scratch: std.bytes.Bytes.new() }
+    SpillFile { file, schema: schema.clone(), batches: 0, bytes: 0, scratch: std.bytes.Bytes.new(), sizes: [], rows: 0 }
 }
 
 pub fn SpillFile.write(mut f: SpillFile, b: plasma.columnar.RecordBatch) needs { std.sys.Fs } fails { SpillError } {
@@ -34,6 +45,8 @@ pub fn SpillFile.write(mut f: SpillFile, b: plasma.columnar.RecordBatch) needs {
     f.file.write_all(f.scratch.view_of()) catch { std.sys.IoError { .. } => fail cannot_spill("write to ${f.file.path()}") }
     f.batches += 1
     f.bytes += f.scratch.len()
+    f.sizes.push(f.scratch.len())
+    f.rows += b.rows()
 }
 
 pub fn SpillFile.batches(f: SpillFile) -> u64 {
@@ -74,6 +87,67 @@ pub fn SpillFile.read_back(move f: SpillFile) -> Vec<plasma.columnar.RecordBatch
 pub fn SpillFile.remove(move f: SpillFile) needs { std.sys.Fs } {
     let SpillFile { file, .. } = move f
     file.remove()
+}
+
+/// Closes the file and keeps it on disk as a run.
+pub fn SpillFile.keep(move f: SpillFile) -> SpillRun needs { std.sys.Fs } fails { SpillError } {
+    let SpillFile { file, schema, sizes, rows, .. } = move f
+    let path = file.path()
+    file.close() catch { std.sys.IoError { .. } => fail cannot_spill("close $path") }
+    let offsets = Vec.with_capacity<u64>(sizes.len() + 1)
+    let at: u64 = 0
+    offsets.push(0)
+    for n in sizes {
+        at += n
+        offsets.push(at)
+    }
+    SpillRun { path, schema, offsets, rows }
+}
+
+pub fn SpillRun.batches(r: SpillRun) -> u64 {
+    r.offsets.len() - 1
+}
+
+pub fn SpillRun.rows(r: SpillRun) -> u64 {
+    r.rows
+}
+
+pub fn SpillRun.bytes(r: SpillRun) -> u64 {
+    r.offsets[r.offsets.len() - 1]
+}
+
+pub fn SpillRun.path(r: SpillRun) -> str {
+    r.path.clone()
+}
+
+/// Reads batch `i` of the run.
+pub fn SpillRun.read(r: SpillRun, i: u64) -> plasma.columnar.RecordBatch needs { std.sys.Fs } fails { SpillError } {
+    if i >= r.batches() {
+        fail SpillError { message: "a spill run has ${r.batches()} batches; batch $i is past its end" }
+    }
+    let fd = std.sys.Fs.open(r.path, .Read) catch { std.sys.IoError { .. } => fail cannot_spill("open ${r.path}") }
+    let bytes = std.sys.Fs.read_exact_at(fd, r.offsets[i], r.offsets[i + 1] - r.offsets[i]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(fd)
+            fail cannot_spill("read ${r.path}")
+        },
+    }
+    std.sys.Fs.close_quiet(fd)
+    let pos: u64 = 0
+    plasma.columnar.read_spilled(bytes.view_of(), mut pos, r.schema) catch {
+        plasma.columnar.InvalidArray { message } => fail SpillError { message },
+        plasma.columnar.InvalidBatch { message } => fail SpillError { message },
+    }
+}
+
+/// Removes the file of the run; false if it was gone or could not be removed.
+pub fn SpillRun.remove(r: SpillRun) -> bool needs { std.sys.Fs } {
+    remove_spilled(r.path)
+}
+
+/// Removes the spill file at `path`; false if it was gone or could not be removed.
+pub fn remove_spilled(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn cannot_spill(what: str) -> SpillError {
