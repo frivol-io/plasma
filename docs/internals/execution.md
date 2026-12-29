@@ -482,7 +482,10 @@ it goes on where it was. One row group per worker is in memory at a time, and co
 When two row groups per worker fit in what is left of the memory limit, each worker reads ahead
 (`run_groups_ahead`): it takes the next row group as it starts on the one it has, and a task of its own reads it
 from disk while the worker decodes, so a worker does not wait for the disk between row groups. Both count against
-`memory_limit`; when they don't fit, workers read one row group at a time as above. A row group taken ahead still
+`memory_limit`; when they don't fit, workers read one row group at a time as above. A worker keeps the buffers of
+the row group it decoded (`spare`) and reads the next one into them with `std.sys.Fs.read_at`; the read-ahead task
+gets them through a channel of one slot. Two sets of buffers per worker take turns, so a warm scan allocates no
+read buffers. A row group taken ahead still
 runs when the round stops, except on a worker that stopped because it had no room: that worker keeps it
 (`pending`) and runs it first when the round goes on.
 

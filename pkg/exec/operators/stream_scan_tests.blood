@@ -2,16 +2,20 @@ namespace plasma.exec.operators
 
 // 200 rows, `id` 0 to 199 and `grp` the id modulo 3, in row groups of 10 rows.
 priv fn write_grouped(path: str) needs { std.sys.Fs } fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error, std.sys.IoError } {
-    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(200)
-    let groups = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(200)
-    for i in 0..200i64 {
+    write_rows(path, 200, 10)?
+}
+
+priv fn write_rows(path: str, rows: u64, group_rows: u64) needs { std.sys.Fs } fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error, std.sys.IoError } {
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+    let groups = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+    for i in 0..rows.to_i64() {
         ids.push(i)
         groups.push(i % 3)
     }
     let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "id", data_type: .Int64 }, plasma.columnar.Field { name: "grp", data_type: .Int64 }]
     let columns: Vec<plasma.columnar.Array> = [.I64(ids.finish(.Int64)?), .I64(groups.finish(.Int64)?)]
     let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
-    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: 10 })?
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: group_rows })?
     w.write(batch)?
     std.sys.Fs.write(path, w.finish()?)?
 }
@@ -350,6 +354,31 @@ test "a probe scan skips the row groups outside the keys of the hash table" {
             }
             let ids = streamed_ids(path, "SELECT a.id FROM t a JOIN t b ON a.id = b.id WHERE (b.id BETWEEN 40 AND 49 OR b.grp = 99)", settings)?
             std.test.assert_eq("${settings.workers} workers streamed", ids, "10 rows from 40 to 49")
+        }
+    }
+}
+
+test "a scan reads the next row group into the buffers of the last one" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-stream")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_rows(path, 200000, 20000)?
+        let tables = Tables.new()
+        tables.add_file("t", path)?
+        let fields = [plasma.plan.Field { name: plasma.plan.ColumnName.new(n), data_type: .BigInt, nullable: true } for n in ["id", "grp"]]
+        let settings = plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4 }
+        if tables.files[0] is .Some(f) {
+            let src = group_source(f, fields, [0, 1], .None, settings)? ?? fail Error { message: "the scan does not stream" }
+            let spare: Vec<Vec<u8>> = []
+            let first = read_group_with(src, 3, src.plan.options, mut spare)?
+            let size = read_bytes(first)
+            Vec.drain_with(first.parts) { move part => spare.push(move part) }
+            let before = std.perf.heap_bytes()
+            let again = read_group_with(src, 3, src.plan.options, mut spare)?
+            let grown = std.perf.heap_bytes() - before
+            std.test.assert_eq("read", read_bytes(again), size)
+            assert spare.is_empty() && grown < size
         }
     }
 }
