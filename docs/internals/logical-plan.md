@@ -17,7 +17,7 @@ columns, each with a name, a type and whether it can be null.
 | `Project` | 1 | one per expression |
 | `Aggregate` | 1 | the groups, then the aggregates |
 | `Window` | 1 | those of the input, then the calls |
-| `Join` | 2 | left, then right; only left for `Semi` and `Anti` |
+| `Join` | 2 | left, then right; only left for `Semi` and `Anti`, only right for `RightSemi` and `RightAnti` |
 | `Apply` | 2 | as the `Join` of its kind |
 | `Union` | 1 or more | names from the first input, at the common type of all inputs |
 | `Intersect`, `Except` | 2 | the same as for `Union` |

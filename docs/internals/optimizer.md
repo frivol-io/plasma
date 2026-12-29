@@ -133,6 +133,8 @@ For a join it depends on the kind. "Left" means parts that read only the left in
 | full | nothing | nothing |
 | semi | left | left, right |
 | anti | left | right |
+| right semi | right | left, right |
+| right anti | right | left |
 
 A side that the join fills with nulls accepts nothing from above, because the filter also has to see those
 nulls. A side whose rows are returned without a match accepts nothing from the join's condition, because
@@ -240,7 +242,9 @@ Results of expressions, aggregates, window functions, `Union`, `Intersect` and `
 
 `order_joins` chooses the order of inner joins and which side of a join gets the hash table. It is not a `Rule`,
 because a rule may not look at statistics. `optimize_with` runs it after the rules, and then the rules again,
-because the new joins return columns that nothing uses.
+because the new joins return columns that nothing uses. The first round of rules leaves out `push_semi_joins`, so
+semi joins stay above the inner joins they filter and those are ordered first. When the second round of rules
+changes what `order_joins` sees, it runs once more.
 
 Inner joins directly above each other are taken apart into their inputs and the parts of their conditions.
 Projections of plain columns between them do not matter. Each part goes to the lowest join that has all its
@@ -252,7 +256,9 @@ can come in another order.
 - **Joins with a condition that may raise an error**, because it would see other pairs of rows.
 - **Outer, semi and anti joins**, and any other kind. They are inputs of the joins around them, and joins below them
   are ordered on their own. A full join may swap its sides. Left and right joins keep the optional side in memory
-  whichever way they are written, so a swap gains nothing.
+  whichever way they are written, so a swap gains nothing. A semi or anti join whose left side is smaller becomes
+  a `RightSemi` or `RightAnti` join with the sides swapped, so the small side gets the hash table and the
+  large side streams past it. Only when an equality links the two sides, because those kinds need a key.
 - **`Intersect` and `Except`**, which are inputs in the same way. The joins below each side are ordered on their own.
 - **Joins with an input of which nothing is known.** Without statistics for every table, all orders are guesses, so
   the order stays as written.
