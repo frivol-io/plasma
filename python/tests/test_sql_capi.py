@@ -97,6 +97,7 @@ def test_grouped_aggregate_spills_under_memory_limit(lib):
     assert free.to_pylist() == [{"groups": 200_000, "rows": 200_000, "total": sum(i % 7 for i in range(200_000))}]
 
 
+@pytest.mark.own_memory_limit
 def test_query_over_memory_limit_names_the_limit(lib):
     batch = pa.record_batch({"k": pa.array(range(100_000), pa.int64())})
     with pytest.raises(ValueError, match="the query needs more memory than its limit of 1024 KiB"):
