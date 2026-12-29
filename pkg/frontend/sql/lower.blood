@@ -728,23 +728,98 @@ priv fn limits(ast: Ast, limit: Option<ExprId>, offset: Option<ExprId>) -> (Opti
 // Null means no limit, or no offset.
 priv fn row_count(ast: Ast, id: ExprId, clause: str) -> Option<u64> fails { BindError } {
     let e = ast.expr(id)
-    let (constant, negative) = signed_constant(ast, id)
-    let count: Option<u64> = match constant.kind {
-        .Null => return .None,
-        .Integer { digits, radix } => whole_number(if radix == 10 { digits.clone() } else { decimal_digits(digits, radix) }),
-        .Decimal(digits) => whole_number(digits),
-        .String(text) => {
-            let n = std.text.parse_i64(text.trim()) catch { _ => fail wrong_count(clause, e.span) }
-            if n < 0 { negative = !negative }
-            .Some(if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() })
+    if e.kind is .Null { return .None }
+    let (num, scale) = const_number(ast, id) catch {
+        std.DivByZero => fail BindError { message: "$clause divides by zero", span: e.span },
+    } ?? fail BindError { message: "$clause must be a constant number, such as 10 or 2 * 5; columns and subqueries are not supported there", span: e.span }
+    let n = rounded_half_even(num, scale) catch { std.Overflow => fail wrong_count(clause, e.span) }
+    if n < 0 { fail BindError { message: "$clause must not be negative; use 0 or more", span: e.span } }
+    .Some(n.to_u64())
+}
+
+// A constant number as a scaled integer: `num / 10^scale`. PostgreSQL evaluates the LIMIT and OFFSET
+// expressions and rounds them, so `LIMIT 5 + 5` and `LIMIT 2.5` work.
+priv fn const_number(ast: Ast, id: ExprId) -> Option<(std.bigint.BigInt, u32)> fails { std.DivByZero } {
+    let e = ast.expr(id)
+    match e.kind {
+        .Integer { digits, radix } => parse_decimal(if radix == 10 { digits.clone() } else { decimal_digits(digits, radix) }),
+        .Decimal(digits) => parse_decimal(digits),
+        .String(text) => parse_decimal(text.trim()),
+        .Unary { op: .Minus, operand } => {
+            let (num, scale) = const_number(ast, operand)? ?? return .None
+            .Some((std.bigint.BigInt.neg(num), scale))
         },
-        .Boolean(_) | .BitString { .. } => .None,
-        _ => fail BindError { message: "$clause must be a number that is written out; columns and calculations are not supported there", span: e.span },
+        .Binary { op, left, right } => {
+            let (a, sa) = const_number(ast, left)? ?? return .None
+            let (b, sb) = const_number(ast, right)? ?? return .None
+            match op {
+                .Add | .Subtract => {
+                    let s = if sa > sb { sa } else { sb }
+                    let x = scale_up(a, s - sa)
+                    let y = scale_up(b, s - sb)
+                    if op is .Add { .Some((std.bigint.BigInt.add(x, y), s)) } else { .Some((std.bigint.BigInt.sub(x, y), s)) }
+                },
+                .Multiply => .Some((std.bigint.BigInt.mul(a, b), sa + sb)),
+                .Divide => {
+                    if std.bigint.BigInt.is_zero(b) { fail std.DivByZero {} }
+                    let extra: u32 = 18
+                    let num = std.bigint.BigInt.mul(a, pow10(sb + extra))
+                    let den = scale_up(b, sa)
+                    let q = std.bigint.BigInt.div(num, den)?
+                    let s = sb + extra
+                    let s = if s < sa { q = scale_up(q, sa - s); 0 } else { s }
+                    .Some((q, s))
+                },
+                .Modulo => {
+                    let s = if sa > sb { sa } else { sb }
+                    let x = scale_up(a, s - sa)
+                    let y = scale_up(b, s - sb)
+                    if std.bigint.BigInt.is_zero(y) { fail std.DivByZero {} }
+                    .Some((std.bigint.BigInt.rem(x, y)?, s))
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
     }
-    let .Some(n) = count else { fail wrong_count(clause, e.span) }
-    if n > std.i64.MAX.to_u64() { fail wrong_count(clause, e.span) }
-    if negative && n > 0 { fail BindError { message: "$clause must not be negative; use 0 or more", span: e.span } }
-    .Some(n)
+}
+
+priv fn parse_decimal(digits: str) -> Option<(std.bigint.BigInt, u32)> {
+    let text = digits.trim()
+    let negative = text.starts_with("-")
+    let body = if negative || text.starts_with("+") { text[1..].trim() } else { text }
+    let point = body.find(".") catch { std.NotFound => body.len() }
+    let has_point = point < body.len()
+    let whole = if has_point { body[0..point].clone() } else { body.clone() }
+    let frac = if has_point { body[point + 1..].clone() } else { "" }
+    let combined = if whole.is_empty() { frac } else if frac.is_empty() { whole } else { "${whole}${frac}" }
+    if combined.is_empty() { return .None }
+    for c in combined.chars() { if c < 48 || c > 57 { return .None } }
+    let num = std.bigint.BigInt.parse(combined) catch { std.Malformed => return .None }
+    .Some((if negative { std.bigint.BigInt.neg(num) } else { num }, if has_point { frac.len().to_u32() } else { 0 }))
+}
+
+priv fn pow10(n: u32) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse("1${std.text.repeat("0", n.to_u64())}") ?? std.bigint.BigInt.one()
+}
+
+priv fn scale_up(x: std.bigint.BigInt, n: u32) -> std.bigint.BigInt {
+    if n == 0 { x } else { std.bigint.BigInt.mul(x, pow10(n)) }
+}
+
+// Rounds `num / 10^scale` to the nearest integer, halves to even, as PostgreSQL's rint.
+priv fn rounded_half_even(num: std.bigint.BigInt, scale: u32) -> i64 fails { std.Overflow } {
+    if scale == 0 { return std.bigint.BigInt.to_i64_checked(num)? }
+    let d = pow10(scale)
+    let negative = std.bigint.BigInt.is_neg(num)
+    let a = std.bigint.BigInt.abs(num)
+    let qr = std.bigint.BigInt.div_rem(a, d) catch { std.DivByZero => (a, std.bigint.BigInt.zero()) }
+    let (q0, r) = qr
+    let twice = std.bigint.BigInt.add(r, r)
+    let r2 = std.bigint.BigInt.rem(q0, std.bigint.BigInt.from_u64(2)) catch { std.DivByZero => std.bigint.BigInt.zero() }
+    let q = if twice > d || (twice == d && r2 != std.bigint.BigInt.zero()) { std.bigint.BigInt.add(q0, std.bigint.BigInt.one()) } else { q0 }
+    if negative { q = std.bigint.BigInt.neg(q) }
+    std.bigint.BigInt.to_i64_checked(q)?
 }
 
 priv fn wrong_count(clause: str, span: Span) -> BindError {

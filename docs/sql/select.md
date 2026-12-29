@@ -265,7 +265,8 @@ A `ORDER BY` inside a call; `WITHIN GROUP`; named arguments;
 - The select list cannot be empty.
 - `t.*` must be a whole item in the select list, without a label. PostgreSQL also accepts it inside
   an expression, such as `count(t.*)`.
-- `LIMIT` and `OFFSET` cannot be calculations, such as `LIMIT 5 + 5`, or fractions. PostgreSQL rounds them.
+- `LIMIT` and `OFFSET` take constant calculations, such as `LIMIT 5 + 5`, and round fractions to the
+  nearest integer, halves to even, as PostgreSQL does. Columns and subqueries are not allowed there.
 - A `LIMIT` stops a [recursive query](#recursive-queries) only from directly above it. PostgreSQL also stops it through a
   `WHERE` or a join.
 - The size or precision of a type must be a whole number, not an expression.
