@@ -55,11 +55,14 @@ matches, so it must run inside the join: an outer join still returns a row whose
 | `Full` | right | left | pairs, and rows of both sides without a match |
 | `Semi` | right | left | left rows with a match, once |
 | `Anti` | right | left | left rows without a match |
+| `RightSemi` | right | left | right rows with a match, once |
+| `RightAnti` | right | left | right rows without a match |
 | `Single` | right | left | as `Left`, but a second match for a left row is an error |
 
 The choice does not depend on the size of the tables. Left columns always come before right columns.
 A full join needs a pipeline of its own for the right rows without a match (`Unmatched`). It runs after
-the lookups, and a union combines the two.
+the lookups, and a union combines the two. `RightSemi` and `RightAnti` return nothing from the lookups, only
+from that pipeline: the build rows that matched, or those that did not. A join of these kinds needs a key.
 
 A join without any key, such as a cross join or `ON a.x < b.x`, compares every pair of rows. A `KeepRows`
 sink holds the side that would be in the hash table, and a `NestedLoop` operator compares each row of the
@@ -332,6 +335,8 @@ When the condition has a `leftover`, it runs on those pairs, and only pairs wher
 - `Full` does what `Left` does, and each worker also marks the build rows that matched. After the
   probe pipeline, the marks of all workers are combined. The `Unmatched` source then returns the
   build rows nobody marked, after nulls for the left columns.
+- `RightSemi` and `RightAnti` only mark the build rows. Their `Unmatched` source returns the marked rows
+  (`matched: true`) or the rows nobody marked, without padding.
 
 A key with `nulls_equal` (`IS NOT DISTINCT FROM`) matches null to null; with `=` a row with a null
 key matches nothing.
@@ -359,7 +364,7 @@ what the sink collected is spilled if less than half of the memory is free. Seve
 pipeline chain: the operators from one spilled probe up to the next file their rows for the next one.
 
 A partition without probe rows is skipped unless the join is `Full`, and so is one without build rows for
-`Inner` and `Semi`. For `Full`, `send_unmatched` sends the partition's build rows that no probe row matched
+`Inner`, `Semi`, `RightSemi` and `RightAnti`. For `Full` and `RightAnti`, `send_unmatched` sends the partition's build rows that no probe row matched
 through the operators after the probe once its probe rows are done, the way a nested loop does, and
 `Progress.unmatched_sent` tells the join's `Unmatched` pipeline that it has nothing left to send. A last
 pipeline with a spilled probe runs whole instead of as its result is read.
