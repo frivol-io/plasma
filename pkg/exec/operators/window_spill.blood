@@ -1,0 +1,112 @@
+namespace plasma.exec.operators
+
+// Computing a window holds its rows, the columns it evaluates from them and the window columns it makes.
+priv const WINDOW_COPIES: u64 = 3
+
+// Computes a window over the merged rows of its spilled sort, a few whole partitions at a time, and writes the rows
+// with their window columns in the same order to a run on disk.
+priv fn window_merged(move m: SortMerge, plan: WindowPlan, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager, advice: str) -> Option<plasma.memory.SpillRun> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    if m.held.is_empty() {
+        remove_merge(m)
+        return .None
+    }
+    let fields = m.held[0].schema().fields.clone()
+    for call in plan.calls { fields.push(call.field.clone()) }
+    let file = plasma.memory.SpillFile.create(plasma.columnar.Schema { fields }) catch {
+        plasma.memory.SpillError { message } => {
+            remove_merge(m)
+            fail Error { message }
+        },
+    }
+    let merging = merge_bytes(m)
+    let held: u64 = 0
+    let failure = try {
+        hold(memory, merging, advice)?
+        let pending = Vec.new<plasma.columnar.RecordBatch>()
+        for i in 0..m.count {
+            fill_merge(mut m, i, i + 1)?
+            let batch = copy_batch(merge_unit(m, i)?)?
+            let need = WINDOW_COPIES * batch.byte_size()
+            if !reserves(memory, need) {
+                window_whole(mut pending, mut held, plan, settings, memory, mut file, false)?
+                if !reserves(memory, need) {
+                    fail Error { message: "a window partition needs more memory than the limit of ${show_bytes(memory.budget())}. $advice" }
+                }
+            }
+            held += need
+            pending.push(move batch)
+        }
+        window_whole(mut pending, mut held, plan, settings, memory, mut file, true)?
+        memory.free(merging)
+        ""
+    } catch { Error { message } => message }
+    memory.free(held)
+    remove_merge(m)
+    if !failure.is_empty() {
+        file.remove()
+        fail Error { message: failure }
+    }
+    memory.add_spilled(file.bytes())
+    .Some(file.keep() catch { plasma.memory.SpillError { message } => fail Error { message } })
+}
+
+priv fn reserves(memory: plasma.memory.Manager, bytes: u64) -> bool {
+    try { let _ = memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+}
+
+// Computes the window over the partitions in `pending` that are whole, all of them if `last`, writes them out and
+// keeps the rows of the partition that goes on.
+priv fn window_whole(mut pending: Vec<plasma.columnar.RecordBatch>, mut held: u64, plan: WindowPlan, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager, mut file: plasma.memory.SpillFile, last: bool) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    if pending.is_empty() { return }
+    let all = plasma.kernels.concat_batches(pending.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+    let rows = all.rows()
+    let cut = if last { rows } else { last_partition_start(all, plan)? }
+    if cut == 0 {
+        pending.clear()
+        pending.push(move all)
+        return
+    }
+    let units = Vec.new<plasma.columnar.RecordBatch>()
+    let size = std.num.max(settings.morsel_rows, 1)
+    let at: u64 = 0
+    while at < cut {
+        let len = std.num.min(size, cut - at)
+        units.push(slice_batch(all, at, len)?)
+        at += len
+    }
+    for b in window_rows(move units, plan, settings)? {
+        file.write(b) catch { plasma.memory.SpillError { message } => fail Error { message } }
+    }
+    pending.clear()
+    if cut < rows {
+        let rest = Vec.with_capacity<u32>(rows - cut)
+        for r in cut..rows { rest.push(r.to_u32()) }
+        let kept = plasma.kernels.take_batch(all, rest.view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+        pending.push(move kept)
+    }
+    let still = if pending.is_empty() { 0 } else { WINDOW_COPIES * pending[0].byte_size() }
+    if still < held {
+        memory.free(held - still)
+        held = still
+    }
+}
+
+// The first row of the last partition in `b`, which more rows of the merge may belong to.
+priv fn last_partition_start(b: plasma.columnar.RecordBatch, plan: WindowPlan) -> u64 fails { Error } {
+    if plan.partitions == 0 { return 0 }
+    let keys = Vec.with_capacity<plasma.columnar.Array>(plan.partitions)
+    for e in plan.exprs[0..plan.partitions] { keys.push(evaluate(e, b)?) }
+    let views = Vec.with_capacity<view plasma.columnar.Array>(keys.len())
+    for k in keys {
+        let key: view plasma.columnar.Array = k
+        views.push(key)
+    }
+    let starts = plasma.kernels.key_changes(views.view_of(), 0, b.rows()) catch { plasma.kernels.SortError { message } => fail Error { message } }
+    if starts.is_empty() { 0 } else { starts[starts.len() - 1].to_u64() }
+}

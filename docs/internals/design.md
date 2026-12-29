@@ -75,8 +75,8 @@ machines. Each file is a linear `SpillFile`: the compiler rejects code that coul
 reading it back removes it. The runs of a sort outlive the pipeline that writes them, which a linear value
 can't do without making every query result linear, so `SpillFile.keep` turns a file into a plain `SpillRun`
 and the query removes the files of its runs when it ends, fails or is closed. Every one of these operators
-has tests that force spilling with a tiny budget. Today the hash aggregate, the sort and the hash join
-(except `FULL JOIN`) spill; the rows that
+has tests that force spilling with a tiny budget. Today the hash aggregate, the sort, the hash join
+(except `FULL JOIN`) and the window (when each of its partitions fits) spill; the rows that
 other sinks collect and the columns of eagerly decoded Parquet files are counted, and a query over its budget
 fails with an error instead.
 

@@ -49,3 +49,8 @@ the hash table are in memory at once. A part that is still too large is split ag
 rows of such a join holds its whole result, so it suits joins that are aggregated or filtered best. A
 `FULL JOIN` whose hash table does not fit stops with an error for now, and so does a join where very many rows
 have the same key, because splitting by key can't make their part smaller.
+
+Window functions that need more than the limit spill too: their rows are sorted on disk by the `PARTITION BY`
+and `ORDER BY` keys, and the window is computed a few partitions at a time as the sorted rows are read back.
+Each partition still has to fit in the limit, so a window without `PARTITION BY`, which is one partition of
+every row, stops with an error when its rows do not fit.
