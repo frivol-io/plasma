@@ -27,6 +27,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `chr(n)` | the character with code point `n`; outside 1 to 1114111, or a surrogate, is an error |
 | `to_hex(n)` | `n` in lowercase hexadecimal; 8 digits, or 16 for a `bigint` |
 | `md5(s)` | the MD5 digest of `s` as 32 lowercase hexadecimal characters |
+| `crc32(b)` | the CRC-32 (IEEE) checksum of a `bytea`, as an unsigned `bigint` | `crc32(decode('68656c6c6f', 'hex'))` | `907060870` |
 | `sha256(b)`, `sha512(b)` | the SHA-2 digest of a `bytea`, as a `bytea` |
 | `get_byte(b, n)` | the byte at position `n`, from 0 | `get_byte(decode('00ff10', 'hex'), 1)` | `255` |
 | `set_byte(b, n, v)` | `b` with the byte at `n` replaced by `v`, 0 to 255 | `encode(set_byte(decode('00ff10', 'hex'), 1, 7), 'hex')` | `'000710'` |
@@ -45,6 +46,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `octet_length(s)` | the number of bytes | `octet_length('café')` | `5` |
 | `bit_length(s)` | the number of bits, eight per byte | `bit_length('héllo')` | `48` |
 | `quote_literal(s)` | `s` in single quotes, with `'` doubled | `quote_literal('O''Neil')` | `''O''Neil''` |
+| `quote_nullable(v)` | like `quote_literal`, but any type is read as text and null becomes the string `NULL` | `quote_nullable(42)` | `''42''` |
 | `quote_ident(s)`, `quote_identifier(s)` | `s` in double quotes if it needs them | `quote_ident('a b')` | `"a b"` |
 | `format(fmt, a, ...)` | `fmt` with each `%s` replaced by the next argument and `%%` by a percent sign; other codes are an error, and a null argument is an empty string | `format('%s=%s', 'a', 1)` | `'a=1'` |
 | `char_length(s)` | the same as `length(s)` | `char_length('café')` | `4` |
@@ -81,6 +83,7 @@ A backslash before a character takes away its special meaning. `ESCAPE` chooses 
 | Expression | Result |
 |---|---|
 | `'100%' LIKE '100\%'` | true |
+| `like_escape(s)` | `s` with `%`, `_` and `\` escaped for use in a `LIKE` pattern | `like_escape('100%_off')` | `'100\%\_off'` |
 | `'100%' LIKE '100#%' ESCAPE '#'` | true |
 | `'a\b' LIKE 'a\%' ESCAPE ''` | true |
 | `'日本語' LIKE '日_語'` | true |
