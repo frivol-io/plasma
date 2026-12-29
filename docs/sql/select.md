@@ -156,7 +156,7 @@ From tightest to loosest, as in
 | `x [NOT] BETWEEN [SYMMETRIC] low AND high` | `SYMMETRIC` swaps the bounds if they are the wrong way round |
 | `x [NOT] IN (a, b)` | |
 | `(s, e) [NOT] OVERLAPS (s2, e2)` | true when the ranges overlap; four values, `(s, e, s2, e2)`, mean two ranges |
-| `(a, b) = (c, d)`, `(a, b) IN ((c, d), ...)` | row values: `=`/`<>` compare item by item, `<` `<=` `>` `>=` lexicographically, `IN` matches any row |
+| `(a, b) = (c, d)`, `(a, b) IN ((c, d), ...)`, `(a, b) BETWEEN (c, d) AND (e, f)` | row values: `=`/`<>` compare item by item, `<` `<=` `>` `>=` and `BETWEEN` compare lexicographically, `IN` matches any row |
 | `x [NOT] LIKE pattern [ESCAPE c]` | `ILIKE` is the same, ignoring letter case |
 | `CASE WHEN condition THEN a ELSE b END` | |
 | `CASE x WHEN value THEN a ELSE b END` | |
