@@ -152,6 +152,7 @@ From tightest to loosest, as in
 | `x IS [NOT] DISTINCT FROM y` | Comparison that treats nulls as equal |
 | `x [NOT] BETWEEN [SYMMETRIC] low AND high` | `SYMMETRIC` swaps the bounds if they are the wrong way round |
 | `x [NOT] IN (a, b)` | |
+| `(a, b) = (c, d)`, `(a, b) IN ((c, d), ...)` | row values: `=`/`<>` compare item by item, `<` `<=` `>` `>=` lexicographically, `IN` matches any row |
 | `x [NOT] LIKE pattern [ESCAPE c]` | `ILIKE` is the same, ignoring letter case |
 | `CASE WHEN condition THEN a ELSE b END` | |
 | `CASE x WHEN value THEN a ELSE b END` | |
@@ -243,7 +244,7 @@ in `FROM`.
 
 
 These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); recursive queries that
-use columns of an outer query or refer to each other; `SEARCH` and `CYCLE`; row values, arrays and field selection; `COLLATE`; `AT TIME ZONE`;
+use columns of an outer query or refer to each other; `SEARCH` and `CYCLE`; arrays and field selection; `COLLATE`; `AT TIME ZONE`;
 `ORDER BY` inside a call; `WITHIN GROUP`; named arguments; `FETCH ... WITH TIES`;
 `CURRENT_DATE` and similar words.
 

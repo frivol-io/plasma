@@ -146,9 +146,63 @@ priv fn parse_infix(mut p: Parser, start: u64, left: ExprId, level: u8, place: E
                 return parse_quantified(mut p, start, left, move op, place)?
             }
             let right = parse_expr(mut p, level, operand_place(place))?
+            if binary_level(op) == COMPARE {
+                if row_items(p, left) is .Some(l) {
+                    if row_items(p, right) is .Some(r) {
+                        return row_compare(mut p, start, move op, move l, move r)?
+                    }
+                    fail SyntaxError { message: "a row value can only be compared with another row value, as in (a, b) = (c, d); compare the columns one by one", span: since(p, start) }
+                }
+                if row_items(p, right) is .Some(_) {
+                    fail SyntaxError { message: "a row value can only be compared with another row value, as in (a, b) = (c, d); compare the columns one by one", span: since(p, start) }
+                }
+            }
             push_expr(mut p, start, .Binary { op, left, right })
         }
     }
+}
+
+priv fn row_items(p: Parser, id: ExprId) -> Option<Vec<ExprId>> {
+    if p.exprs[id.index].kind is .Row { items } { return .Some(items.clone()) }
+    .None
+}
+
+// `(l1, l2, ...) op (r1, r2, ...)`: `=` and `<>` compare item by item, the ordering operators compare
+// lexicographically, as PostgreSQL does.
+priv fn row_compare(mut p: Parser, start: u64, move op: BinaryOp, move left: Vec<ExprId>, move right: Vec<ExprId>) -> ExprId fails { SyntaxError } {
+    if left.len() != right.len() {
+        fail SyntaxError { message: "cannot compare row values of different lengths: ${left.len()} and ${right.len()}; compare the same number of values", span: since(p, start) }
+    }
+    let lv = left.view_of()
+    let rv = right.view_of()
+    match op {
+        .Eq => row_fold(mut p, start, .And, .Eq, lv, rv),
+        .NotEq => row_fold(mut p, start, .Or, .NotEq, lv, rv),
+        .Lt => row_lex(mut p, start, .Lt, .Lt, lv, rv, 0),
+        .LtEq => row_lex(mut p, start, .Lt, .LtEq, lv, rv, 0),
+        .Gt => row_lex(mut p, start, .Gt, .Gt, lv, rv, 0),
+        .GtEq => row_lex(mut p, start, .Gt, .GtEq, lv, rv, 0),
+        _ => fail SyntaxError { message: "row values support =, <>, <, <=, > and >=", span: since(p, start) },
+    }
+}
+
+priv fn row_fold(mut p: Parser, start: u64, join: BinaryOp, item: BinaryOp, left: [ExprId], right: [ExprId]) -> ExprId {
+    let acc = push_expr(mut p, start, .Binary { op: item.clone(), left: left[0], right: right[0] })
+    for i in 1..left.len() {
+        let c = push_expr(mut p, start, .Binary { op: item.clone(), left: left[i], right: right[i] })
+        acc = push_expr(mut p, start, .Binary { op: join.clone(), left: acc, right: c })
+    }
+    acc
+}
+
+priv fn row_lex(mut p: Parser, start: u64, strict: BinaryOp, final: BinaryOp, left: [ExprId], right: [ExprId], i: u64) -> ExprId {
+    let last = i == left.len() - 1
+    let head = push_expr(mut p, start, .Binary { op: if last { final.clone() } else { strict.clone() }, left: left[i], right: right[i] })
+    if last { return head }
+    let eq = push_expr(mut p, start, .Binary { op: .Eq, left: left[i], right: right[i] })
+    let tail = row_lex(mut p, start, strict, final, left, right, i + 1)
+    let rest = push_expr(mut p, start, .Binary { op: .And, left: eq, right: tail })
+    push_expr(mut p, start, .Binary { op: .Or, left: head, right: rest })
 }
 
 priv fn allowed_in_between_low(p: Parser) -> bool {
@@ -247,6 +301,9 @@ priv fn parse_range(mut p: Parser, start: u64, left: ExprId) -> ExprId fails { S
 }
 
 priv fn parse_between(mut p: Parser, start: u64, operand: ExprId, negated: bool) -> ExprId fails { SyntaxError } {
+    if row_items(p, operand) is .Some(_) {
+        fail unsupported(p, "row values in BETWEEN are not supported yet; compare the columns one by one")
+    }
     advance(mut p)
     let symmetric = eat_keyword(mut p, .Symmetric)
     if !symmetric { let _ = eat_keyword(mut p, .Asymmetric) }
@@ -259,12 +316,46 @@ priv fn parse_between(mut p: Parser, start: u64, operand: ExprId, negated: bool)
 priv fn parse_in(mut p: Parser, start: u64, operand: ExprId, negated: bool) -> ExprId fails { SyntaxError } {
     advance(mut p)
     if starts_subquery(p) {
+        if row_items(p, operand) is .Some(_) {
+            fail unsupported(p, "a row value in IN (subquery) is not supported yet; use IN with a list of row values, as in (a, b) IN ((1, 2), (3, 4))")
+        }
         let query = parse_subquery(mut p)?
         return push_expr(mut p, start, .InSubquery { operand, query, negated })
     }
     expect(mut p, .LeftParen, "`(` and a list of values or a subquery after IN")?
     let items = parse_expr_list(mut p, "`,` or `)` in the IN list")?
+    if row_items(p, operand) is .Some(left) {
+        let inside = row_in(mut p, start, move left, items)?
+        if negated { return push_expr(mut p, start, .Unary { op: .Not, operand: inside }) }
+        return inside
+    }
+    for item in items {
+        if row_items(p, item) is .Some(_) {
+            fail SyntaxError { message: "the IN list has a row value but the left side is not one; write (a, b) IN ((1, 2), (3, 4))", span: since(p, start) }
+        }
+    }
     push_expr(mut p, start, .InList { operand, items, negated })
+}
+
+// `(l1, l2, ...) IN ((r1, s1, ...), ...)` is the OR of the per-row equalities.
+priv fn row_in(mut p: Parser, start: u64, move left: Vec<ExprId>, items: Vec<ExprId>) -> ExprId fails { SyntaxError } {
+    if items.is_empty() {
+        fail SyntaxError { message: "an IN list cannot be empty", span: since(p, start) }
+    }
+    let acc: ExprId = row_in_one(mut p, start, left.view_of(), items[0])?
+    for i in 1..items.len() {
+        let one = row_in_one(mut p, start, left.view_of(), items[i])?
+        acc = push_expr(mut p, start, .Binary { op: .Or, left: acc, right: one })
+    }
+    acc
+}
+
+priv fn row_in_one(mut p: Parser, start: u64, left: [ExprId], item: ExprId) -> ExprId fails { SyntaxError } {
+    let right = row_items(p, item) ?? fail SyntaxError { message: "the IN list mixes row values and plain values; write every entry as a row, as in ((1, 2), (3, 4))", span: since(p, start) }
+    if left.len() != right.len() {
+        fail SyntaxError { message: "cannot compare row values of different lengths: ${left.len()} and ${right.len()}; compare the same number of values", span: since(p, start) }
+    }
+    row_fold(mut p, start, .And, .Eq, left, right.view_of())
 }
 
 priv fn parse_similar(mut p: Parser, start: u64, operand: ExprId, negated: bool) -> ExprId fails { SyntaxError } {
@@ -327,12 +418,18 @@ priv fn parse_operand(mut p: Parser, place: ExprPlace) -> ExprId fails { SyntaxE
         }
         .LeftParen => {
             advance(mut p)
-            let inner = parse_expr(mut p, 0, .Anywhere)?
+            let first = parse_expr(mut p, 0, .Anywhere)?
             if kind(p) == .Comma {
-                fail unsupported(p, "row values such as (a, b) are not supported yet; compare the columns one by one")
+                let items: Vec<ExprId> = [first]
+                while eat(mut p, .Comma) {
+                    items.push(parse_expr(mut p, 0, .Anywhere)?)
+                }
+                expect(mut p, .RightParen, "`,` or `)` in the row value")?
+                push_expr(mut p, start, .Row { items })
+            } else {
+                expect(mut p, .RightParen, "an operator or `)`")?
+                first
             }
-            expect(mut p, .RightParen, "an operator or `)`")?
-            inner
         }
         .Plus => parse_unary(mut p, .Plus, place)?,
         .Minus => parse_unary(mut p, .Minus, place)?,
