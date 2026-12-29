@@ -18,6 +18,8 @@ priv enum FoundKind {
     Exists,
     /// `operand op ANY (subquery)`. `IN` is `= ANY`, and `x < ALL (...)` is `NOT x >= ANY (...)`.
     Any { operand: plasma.plan.BoundExpr, op: plasma.plan.Comparison, negated: bool },
+    /// `operand [NOT] [I]LIKE ANY (subquery)`. `x LIKE ALL (...)` is `NOT x NOT LIKE ANY (...)`.
+    AnyLike { operand: plasma.plan.BoundExpr, ignore_case: bool, like_negated: bool, all: bool },
 }
 
 // The columns of the outer queries that a subquery uses, one of these for each outer query.
@@ -74,7 +76,7 @@ priv fn outer_column(name: plasma.plan.ColumnName, outer: [view plasma.plan.Scop
 priv fn bind_subquery(ast: Ast, e: Expr, move args: Vec<plasma.plan.BoundExpr>, scope: plasma.plan.Scope, outer: [view plasma.plan.Scope], mut state: Lowering) -> plasma.plan.BoundExpr fails { BindError } {
     let query: QueryId = match e.kind {
         .Subquery(q) | .Exists(q) => q,
-        .InSubquery { query, .. } | .Quantified { query, .. } => query,
+        .InSubquery { query, .. } | .Quantified { query, .. } | .QuantifiedLike { query, .. } => query,
         _ => fail unsupported_at("this expression is not a subquery; simplify it", e.span),
     }
     let inside = with_scope(outer, scope)
@@ -97,6 +99,9 @@ priv fn bind_subquery(ast: Ast, e: Expr, move args: Vec<plasma.plan.BoundExpr>, 
         .Quantified { op, all, .. } => {
             let .Comparison(comparison) = binary_op(op, e.span)? else { fail unsupported_at("ANY and ALL need a comparison; use one such as =", e.span) }
             compared(id, move args, if all { opposite(comparison) } else { comparison }, all, plan, e.span)?
+        },
+        .QuantifiedLike { ignore_case, negated, all, .. } => {
+            liked(id, move args, ignore_case, negated != all, all, plan, e.span)?
         },
         _ => {
             let field = plan.schema().fields[0]
@@ -126,6 +131,15 @@ priv fn compared(id: u64, move args: Vec<plasma.plan.BoundExpr>, op: plasma.plan
     let sides = with_type_span(try plasma.plan.BoundExpr.binary(.Comparison(op), move left, move column), span)?.into_args()
     let operand = with_type_span(try first_of(move sides), span)?
     (.Any { operand, op, negated }, placeholder(id, "?column?", .Boolean, nullable))
+}
+
+priv fn liked(id: u64, move args: Vec<plasma.plan.BoundExpr>, ignore_case: bool, like_negated: bool, all: bool, plan: plasma.plan.Plan, span: Span) -> (FoundKind, plasma.plan.BoundExpr) fails { BindError } {
+    let left = args.pop() catch { NotFound => fail unsupported_at("LIKE ANY needs a value on its left; add one", span) }
+    let column = with_type_span(try plan.schema().column(0), span)?
+    let nullable = left.nullable() || column.nullable()
+    let sides = with_type_span(try plasma.plan.BoundExpr.like(move left, move column, .None, like_negated, ignore_case), span)?.into_args()
+    let operand = with_type_span(try first_of(move sides), span)?
+    (.AnyLike { operand, ignore_case, like_negated, all }, placeholder(id, "?column?", .Boolean, nullable))
 }
 
 priv fn first_of(move args: Vec<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
@@ -268,6 +282,10 @@ priv fn whole_subquery(part: plasma.plan.BoundExpr, found: [Found]) -> Option<(u
             if negated { wanted = !wanted }
             if uses_any(operand, found) || (!wanted && c.nullable) { .None } else { .Some((at, wanted)) }
         },
+        .AnyLike { operand, all, .. } => {
+            if all { wanted = !wanted }
+            if uses_any(operand, found) || (!wanted && c.nullable) { .None } else { .Some((at, wanted)) }
+        },
     }
 }
 
@@ -275,6 +293,9 @@ priv fn joined_to(move plan: plasma.plan.Plan, sub: Found, wanted: bool) -> plas
     let condition: Option<plasma.plan.BoundExpr> = .None
     if sub.kind is .Any { operand, op, .. } {
         condition = .Some(with_type_span(try compared_with(operand, op, sub.plan, plan.schema().len()), sub.span)?)
+    }
+    if sub.kind is .AnyLike { operand, ignore_case, like_negated, .. } {
+        condition = .Some(with_type_span(try liked_with(operand, ignore_case, like_negated, sub.plan, plan.schema().len()), sub.span)?)
     }
     let kind: plasma.plan.JoinKind = if wanted { .Semi } else { .Anti }
     with_type_span(try plasma.plan.Plan.apply(move plan, sub.plan.clone(), kind, sub.params.clone(), move condition), sub.span)?
@@ -285,6 +306,13 @@ priv fn compared_with(operand: plasma.plan.BoundExpr, op: plasma.plan.Comparison
     let field = plan.schema().fields[0].clone()
     let column = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: from, name: field.name, data_type: field.data_type, nullable: field.nullable })
     plasma.plan.BoundExpr.binary(.Comparison(op), operand.clone(), move column)?
+}
+
+// `operand [NOT] [I]LIKE column`, where the column is the only one of the subquery at `from`.
+priv fn liked_with(operand: plasma.plan.BoundExpr, ignore_case: bool, like_negated: bool, plan: plasma.plan.Plan, from: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let field = plan.schema().fields[0].clone()
+    let column = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: from, name: field.name, data_type: field.data_type, nullable: field.nullable })
+    plasma.plan.BoundExpr.like(operand.clone(), move column, .None, like_negated, ignore_case)?
 }
 
 // The subqueries that these expressions need as values, and what their placeholders stand for.
@@ -338,6 +366,30 @@ priv fn request(sub: Found, move written: Option<plasma.plan.BoundExpr>, mut kno
                 value = with_type_span(try three_valued(move value, own, total, filled), span)?
             }
             if negated { value = with_type_span(try plasma.plan.BoundExpr.not(move value), span)? }
+            known.values.insert(id, move value)
+        },
+        .AnyLike { operand, ignore_case, like_negated, all } => {
+            let own = with_type_span(try substituted(move operand, known), span)?
+            let constant = !plasma.plan.contains(own, { n => n.op() is .Column(_) | .Aggregate { .. } | .Window { .. } })
+            let compared_params = params.clone()
+            let inside = own.clone()
+            if !constant {
+                let param = new_id(mut state)
+                inside = placeholder(param, "operand", own.data_type(), own.nullable())
+                compared_params.push(plasma.plan.ApplyParam { id: param, value: own.clone() })
+            }
+            let nullable = plan.schema().fields[0].nullable
+            let condition = with_type_span(try liked_with(inside, ignore_case, like_negated, plan, 0), span)?
+            let matching = with_type_span(try plasma.plan.Plan.filter(plan.clone(), move condition), span)?
+            let matches = new_id(mut state)
+            let value = with_type_span(try positive(matches), span)?
+            requests.push(Request { ids: [matches], plan: with_type_span(try counts(move matching, false), span)?, params: move compared_params, guard: guard.clone(), span })
+            if nullable || own.nullable() {
+                let (total, filled) = (new_id(mut state), new_id(mut state))
+                requests.push(Request { ids: [total, filled], plan: with_type_span(try counts(move plan, true), span)?, params, guard, span })
+                value = with_type_span(try three_valued(move value, own, total, filled), span)?
+            }
+            if all { value = with_type_span(try plasma.plan.BoundExpr.not(move value), span)? }
             known.values.insert(id, move value)
         },
     }
@@ -394,7 +446,11 @@ priv fn guards_of(exprs: [plasma.plan.BoundExpr], found: [Found], mut state: Low
     // The left side of IN can have subqueries too. They come before the IN in `found`.
     for back in 0..found.len() {
         let at = found.len() - 1 - back
-        let .Any { operand, .. } = found[at].kind else { continue }
+        let operand = match found[at].kind {
+            .Any { operand, .. } => operand,
+            .AnyLike { operand, .. } => operand,
+            _ => continue,
+        }
         if out[at].clone() is .Some(guard) { note_guards(operand, move guard, found, mut out, mut state)? }
     }
     out
