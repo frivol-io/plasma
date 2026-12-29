@@ -5,7 +5,7 @@ Plasma is measured against other leading engines on the same machine, with the s
 | Suite | Scale | Status |
 |---|---|---|
 | Micro-benchmarks (`bench_*` in `pkg/**`) | n/a | `blood bench` |
-| [TPC-H](#tpc-h) | SF1, SF10, SF100 | all 22 queries give the right answer at SF1 |
+| [TPC-H](#tpc-h) | SF1, SF10, SF100 | all 22 queries give the right answer at SF1, also under a 64 MiB limit |
 | [Scaling](#scaling) | 8M rows, made in memory | runs; one worker against all cores |
 | ClickBench | full | planned (M2) |
 | H2O db-benchmark (groupby, join) | 0.5 GB to 50 GB | planned (M2) |
@@ -28,6 +28,19 @@ when you share numbers. Each query runs once as a warm-up and then five times. T
 the SQL text to the result, but not reading the files: the tables are in memory before the first query
 starts. Reading a whole table into memory also means that a large scale needs a lot of it. SF10 and SF100
 have not been run yet.
+
+**Under a memory limit.** `run.py --memory-limit 64MiB` leaves the tables in their files: each run reads what it
+needs from disk, and spills to disk what does not fit in the limit. The times then include reading the files.
+At SF1 (350 MB of Parquet files) all 22 queries give the right answer under 64 MiB. The peak memory
+footprint of the whole process (`/usr/bin/time -l`, the Apple M4 above), in MiB:
+
+| Workers | Highest queries | All others |
+|---|---|---|
+| 1 | 21: 68, 9: 66, 18: 66, 5: 65, 17: 61 | 36 or less |
+| 10 | 17: 112, 18: 106, 21: 87, 9: 73, 5: 68 | not measured |
+
+With many workers the process holds more than the limit; #429 tracks that. On macOS the peak RSS that `run.py`
+prints is much higher than the footprint, because it also counts memory that was freed.
 
 **Checks.** Every run is compared with the expected answer, including the warm-up:
 
