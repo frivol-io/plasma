@@ -6,8 +6,9 @@ query on a file with many row groups reads a few row groups at a time from disk,
 them, and drops them before it reads the next. A `LIMIT` stops reading once it has its rows.
 
 A CSV file is read the same way: registering it reads its first rows for the schema and finds where its rows
-end, and a query parses a few chunks of about 1 MiB at a time on all cores. Rows that break the CSV rules fail
-the query that reads them.
+end, and a query parses a few chunks of about 1 MiB at a time on all cores. Under a memory limit smaller than
+eight chunks, the chunks are cut smaller so that they fit. Rows that break the CSV rules fail the query that
+reads them.
 
 What a query must keep, it counts against a memory limit: the groups and rows of a `GROUP BY`, the rows it
 sorts, the rows a join builds its table from, the rows it returns, the row groups and CSV chunks it has read from disk, and the

@@ -354,7 +354,8 @@ memory, and the rows they count are the table's statistics. A scan streams like 
 unit joins up to eight chunks, so that each worker gets at least two units, and before each round the driver
 reads the bytes of the next units from disk. The workers parse them with `Reader.chunk` and push the batches
 through the pipeline. A round reads no more than half the memory that `memory_limit` leaves free, but at least
-one unit. A scan below a nested loop join parses the whole file on all workers before its pipeline starts.
+one unit. Under a limit, a unit takes at most an eighth of it: `csv_source` cuts a larger one again where rows
+end with `FileLayout.split`, which reads it a piece of that size at a time. A scan below a nested loop join parses the whole file on all workers before its pipeline starts.
 
 ### Filters as Parquet conditions
 
