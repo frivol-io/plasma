@@ -67,6 +67,22 @@ BC. A date that does not exist, such as February 30, is an error.
 |---|---|---|---|
 | `make_date(year, month, day)` | the `date` with these numbers | `make_date(2024, 2, 29)` | `2024-02-29` |
 
+## TO_DATE and TO_TIMESTAMP
+
+`to_date(text, format)` and `to_timestamp(text, format)` parse a text with a format pattern, with the PostgreSQL
+tokens `YYYY`, `YY`, `MM`, `DD`, `HH24`, `HH12`, `HH`, `MI`, `SS`, `MS`, `US`, `FF`, `AM` and `PM` (any case).
+Whitespace in the pattern matches any whitespace in the text; anything else in the pattern is a literal. `YY`
+is 2000–2068 for 00–68 and 1969–1999 for 69–99. `to_date` gives a `date`, `to_timestamp` a microsecond
+`timestamp`. Null in, null out. A text that does not fit the pattern, or a date that does not exist, is an error.
+
+| Expression | Result |
+|---|---|
+| `to_date('2024-02-29', 'YYYY-MM-DD')` | `2024-02-29` |
+| `to_date('29.02.2024', 'DD.MM.YYYY')` | `2024-02-29` |
+| `to_date('24-02-29', 'YY-MM-DD')` | `2024-02-29` |
+| `to_timestamp('2024-02-29 11:22:33 PM', 'YYYY-MM-DD HH12:MI:SS AM')` | `2024-02-29 23:22:33` |
+| `to_timestamp('2024-02-29 23:59:59.5', 'YYYY-MM-DD HH24:MI:SS.FF')` | `2024-02-29 23:59:59.5` |
+
 ## Differences from PostgreSQL
 
 The values are those of PostgreSQL 16. The differences are:
@@ -77,3 +93,6 @@ The values are those of PostgreSQL 16. The differences are:
 - `time`, `interval` and `timestamp with time zone` do not work yet, and neither do the fields `timezone`,
   `timezone_hour` and `timezone_minute`.
 - `date_trunc` of a `date` returns a microsecond `timestamp`. PostgreSQL returns a `timestamp with time zone`.
+- `to_date`/`to_timestamp` support the tokens listed above, not the full PostgreSQL set (no month names, `FX`,
+  `TM`, `BC`/`AD`, ...). Fields the pattern does not mention default to 1970-01-01 and 00:00:00; PostgreSQL uses
+  the current date for the missing fields.

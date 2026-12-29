@@ -42,6 +42,7 @@ The functions that only work with `OVER`, such as `rank` and `lag`, are on the p
 | `lower(text)`, `upper(text)` | the text in lower or upper case | the input is null |
 | `nullif(a, b)` | null when `a = b`, otherwise `a` | `a` is null, or `a = b` |
 | `substring(text, start [, length])` | the characters from position `start`, counting from 1; also written `substring(text FROM start FOR length)` | any input is null |
+| `to_date(text, format)`, `to_timestamp(text, format)` | the [date or timestamp](date-functions.md#to_date-and-to_timestamp) that the format pattern describes | any input is null |
 | `trim(text)` | the text without spaces at both ends | the input is null |
 
 `coalesce`, `greatest` and `least` return the [common type](data-types.md#common-type) of their
