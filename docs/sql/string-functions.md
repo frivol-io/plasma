@@ -73,6 +73,8 @@ A backslash before a character takes away its special meaning. `ESCAPE` chooses 
 | `'100%' LIKE '100#%' ESCAPE '#'` | true |
 | `'a\b' LIKE 'a\%' ESCAPE ''` | true |
 | `'日本語' LIKE '日_語'` | true |
+| `'AbC' ILIKE 'aBc'` | true |
+| `'Straße' ILIKE 'STRASSE'` | false; case folding is ASCII |
 
 ## Regular expressions
 
