@@ -46,6 +46,11 @@ looked up in this order: tables passed explicitly (`pm.sql(q, orders=df)`), tabl
 the session, the caller's local variables, then the caller's globals. The first match wins; a name
 that matches nothing raises an error listing the places it looked.
 
+The Python dataframe API does not go through SQL text: `LazyFrame` operations serialize their
+expression trees to JSON and `plasma_frame` in `pkg/bindings/capi` binds them in
+`pkg/frontend/dataframe` straight into the same logical plan, so dataframe queries get the same
+optimizer and executor as SQL.
+
 (design-execution)=
 ## Vectorized, morsel-driven execution
 
