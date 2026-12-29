@@ -214,6 +214,11 @@ partial states for the file read back, its batches, their chunks and the table t
 them, and each worker merges one partition from every worker's table or spilled partial states, in-memory
 chunks and spilled chunks.
 Only one round of spilled rows is in memory at once.
+As each round ends the merged groups are reserved while half the limit stays free, which leaves the merge
+room, and once a batch does not fit `write_spool` writes the rest of them to a run per round. When the merge is
+done it frees what the workers' tables reserved. The runs go to `spools` of the pipeline whose source is
+`Aggregated`, which then reads its input through `spooled_input`: the groups still in memory are written to a
+run too, their reservation is freed, and the runs feed the pipeline like a [spilled union](#spilling-a-union).
 
 The number of partitions is fixed when workers start to scatter, so with many groups one partition can be too
 large on its own. `merge_oversized` then writes that partition's in-memory chunks to its file and keeps it as a
@@ -283,7 +288,7 @@ doesn't fit on its own fails with an error.
 Under a memory limit the inputs of a union have a `Spool` sink instead of collecting their rows: workers reserve
 the batches they collect, and one that can't pauses like a [grouped aggregate](#spilling-a-grouped-aggregate).
 `spill_spooled` then writes the batches of all workers to one run, in unit order, with the columns as nullable as in the union's
-input, and `Progress.spools` keeps the runs for the union pipeline. When that pipeline runs, `spooled_union`
+input, and `Progress.spools` keeps the runs for the union pipeline. When that pipeline runs, `spooled_input`
 writes the rows that the other inputs hold to runs as well and frees them, and the pipeline reads all the runs
 as a `Runs` input, a round of batches at a time. A union that is the last pipeline streams its result from the
 runs the same way.
