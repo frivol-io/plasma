@@ -2,7 +2,7 @@
 
 Strings are UTF-8, and lengths and positions count characters (code points), not bytes: `'é'` typed as
 one code point has length 1, and `'e'` with a combining accent has length 2. The functions work on `text`
-in every Arrow layout. A null argument gives null, except in `concat` and `concat_ws`. Results follow PostgreSQL 16.
+in every Arrow layout. A null argument gives null, except in `concat` and `concat_ws`; `\|\|` is null when either side is null. Results follow PostgreSQL 16.
 
 | Function | Result |
 |---|---|
@@ -11,7 +11,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `substring(s FROM start FOR count)` | `count` characters from `start`; without `FOR`, the rest; without `FROM`, from the first; also written `substring(s, start, count)` |
 | `substring(s FROM pattern)` | the first match of the regular expression `pattern` in `s`, or null; also written `substring(s, pattern)` |
 | `trim([LEADING \| TRAILING \| BOTH] chars FROM s)` | `s` without the leading or trailing characters that occur in `chars` |
-| `a \|\| b` | `a` followed by `b` |
+| `a \|\| b` | `a` followed by `b`; null when either side is null | `'Post' \|\| 'gre' \|\| 'SQL'` | `'PostgreSQL'` |
 | `concat(a, b, ...)` | all arguments joined; a null counts as an empty string, and a boolean is written as `t` or `f` |
 | `strpos(s, part)` | where `part` first starts in `s`, counted from 1; 0 if it does not occur; 1 if it is empty |
 | `repeat(s, n)` | `s` `n` times; a negative `n` gives an empty string |
