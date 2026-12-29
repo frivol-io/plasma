@@ -428,14 +428,15 @@ a file twice reads it twice. A scan without columns, as in `count(*)`, takes the
 
 A file with at least two row groups per worker streams, and under a memory limit so does any file with more than
 one row group: a unit of the scan's pipeline is one row group, and the
-worker that takes it decodes it and pushes its batches through the pipeline before it takes the next. Workers
-can't do I/O (traits are pure), so the pipeline runs in rounds: before each round the driver thread reads the
-next two row groups per worker from disk, and drops those of the round before. Of each row group it reads only the
-range that holds the chunks of the scan's columns, and nothing of a row group that the statistics rule out for
-the scan's condition ([`needed_span`](../formats/parquet.md#parts-of-a-file)); the reader skips that row group by
-the same check, so the counts do not change. The workers keep their state from round to round
-(`plasma.exec.scheduler.run_on`), so an aggregate or sort goes on where it was. Only one round of row groups is in
-memory at any time, and counts against `memory_limit`; a `LIMIT` stops reading once it has its rows.
+worker that takes it reads it from disk, decodes it and pushes its batches through the pipeline before it takes
+the next. Of each row group it reads only the range that holds the chunks of the scan's columns, and nothing of a
+row group that the statistics rule out for the scan's condition
+([`needed_span`](../formats/parquet.md#parts-of-a-file)); the reader skips that row group by the same check, so the
+counts do not change. A trait method can't read files, so the driver runs these units in a loop of its own
+(`run_round`) rather than through `plasma.exec.scheduler.run_on`, with the same shared counter. All row groups
+are one round, which ends early only when an aggregate or sort stops to spill; the workers keep their state, so
+it goes on where it was. One row group per worker is in memory at a time, and counts against `memory_limit`; a
+`LIMIT` stops reading once it has its rows.
 
 Without a memory limit, a file with fewer row groups, or a scan below a nested loop join, is read whole and decoded with
 [`read_row_groups`](../formats/parquet.md#on-all-cores) before its pipeline starts, so that every worker still gets

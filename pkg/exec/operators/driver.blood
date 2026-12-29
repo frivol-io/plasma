@@ -120,75 +120,100 @@ priv struct PhaseJob {
     range_to: u64,
 }
 
-impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
-    fn start(job: PhaseJob, worker: u64) -> PhaseState {
-        let state = PhaseState { pieces: Vec.new<Piece>(), error: .None, agg: .None, sorted: Vec.new<SortedPiece>(), unit_rows: 0, unit_start: 0, scratch: new_scratch(job.operators), counts: plasma.formats.parquet.ReadCounts {}, last: 0, sink_held: 0, sink_paused: false }
-        if job.sink is .Aggregate(plan) {
-            let w = new_worker_agg(plan) catch {
-                Error { message } => {
-                    state.error = .Some(message)
-                    return state
-                },
-            }
-            if job.agg_partitions > 1 {
-                w.partitions = job.agg_partitions
-                w.scatter_after = if job.morsel_rows > std.u64.MAX / 2 { std.u64.MAX } else { 2 * job.morsel_rows }
-            }
-            w.limited = job.memory.budget() != std.u64.MAX
-            state.agg = .Some(w)
+priv fn start_phase(job: PhaseJob, worker: u64) -> PhaseState {
+    let state = PhaseState { pieces: Vec.new<Piece>(), error: .None, agg: .None, sorted: Vec.new<SortedPiece>(), unit_rows: 0, unit_start: 0, scratch: new_scratch(job.operators), counts: plasma.formats.parquet.ReadCounts {}, last: 0, sink_held: 0, sink_paused: false }
+    if job.sink is .Aggregate(plan) {
+        let w = new_worker_agg(plan) catch {
+            Error { message } => {
+                state.error = .Some(message)
+                return state
+            },
         }
-        state
+        if job.agg_partitions > 1 {
+            w.partitions = job.agg_partitions
+            w.scatter_after = if job.morsel_rows > std.u64.MAX / 2 { std.u64.MAX } else { 2 * job.morsel_rows }
+        }
+        w.limited = job.memory.budget() != std.u64.MAX
+        state.agg = .Some(w)
     }
+    state
+}
 
-    fn step(job: PhaseJob, mut state: PhaseState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
-        if state.error is .Some(_) {
-            return .Stop
+priv fn step_phase(job: PhaseJob, mut state: PhaseState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow needs { std.sys.Fs } {
+    if state.error is .Some(_) {
+        return .Stop
+    }
+    state.unit_rows = 0
+    state.unit_start = state.sorted.len()
+    state.last = m.index + 1
+    let at = job.start_at + m.index
+    try {
+        if job.groups is .Some(src) {
+            run_group(job, mut state, src, at)?
+        } else if job.chunks is .Some(src) {
+            run_chunk(job, mut state, src, at)?
+        } else if job.merge is .Some(merge) {
+            run_unit(job, mut state, copy_batch(merge_unit(merge, at)?)?, job.first_index + at)?
+        } else if job.spilled is .Some(src) {
+            run_unit(job, mut state, copy_batch(source_batch(src, at)?)?, job.first_index + at)?
+        } else {
+            let input = if job.scan is .Some(src) { read_slice(src, at)? } else { copy_batch(job.units[at])? }
+            run_unit(job, mut state, move input, job.first_index + at)?
         }
-        state.unit_rows = 0
-        state.unit_start = state.sorted.len()
-        state.last = m.index + 1
-        let at = job.start_at + m.index
-        try {
-            if job.groups is .Some(src) {
-                run_group(job, mut state, src, at)?
-            } else if job.chunks is .Some(src) {
-                run_chunk(job, mut state, src, at)?
-            } else if job.merge is .Some(merge) {
-                run_unit(job, mut state, copy_batch(merge_unit(merge, at)?)?, job.first_index + at)?
-            } else if job.spilled is .Some(src) {
-                run_unit(job, mut state, copy_batch(source_batch(src, at)?)?, job.first_index + at)?
-            } else {
-                let input = if job.scan is .Some(src) { read_slice(src, at)? } else { copy_batch(job.units[at])? }
-                run_unit(job, mut state, move input, job.first_index + at)?
-            }
-        } catch {
+    } catch {
+        Error { message } => {
+            state.error = .Some(message)
+            return .Stop
+        },
+    }
+    if job.sink is .Sort(plan) && state.sorted.len() > state.unit_start {
+        keep_first_held(plan, mut state, job.memory) catch {
             Error { message } => {
                 state.error = .Some(message)
                 return .Stop
             },
         }
-        if job.sink is .Sort(plan) && state.sorted.len() > state.unit_start {
-            keep_first_held(plan, mut state, job.memory) catch {
-                Error { message } => {
-                    state.error = .Some(message)
-                    return .Stop
-                },
+    }
+    if job.needed != std.u64.MAX && job.emitted.fetch_add(state.unit_rows, .AcqRel) + state.unit_rows >= job.needed {
+        return .Stop
+    }
+    if state.agg is .Some(w) && w.paused || state.sink_paused {
+        return .Stop
+    }
+    .Continue
+}
+
+// Runs units `0..units` of `job` like `plasma.exec.scheduler.run_on`, on `states` from the rounds before, in a loop
+// of its own because a step reads files and trait methods can't.
+priv fn run_round(job: PhaseJob, s: plasma.exec.scheduler.Settings, units: u64, mut states: Vec<PhaseState>) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { plasma.exec.scheduler.SettingsError } {
+    if states.is_empty() {
+        for w in 0..plasma.exec.scheduler.worker_count(s, units)? {
+            states.push(start_phase(job, w))
+        }
+    }
+    let next = std.sync.Atomic.new(0u64)
+    let stopped = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut states, 1, { _, mut one =>
+        loop {
+            if stopped.load(.Acquire) {
+                break
+            }
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= units {
+                break
+            }
+            if step_phase(job, mut one[0], plasma.exec.scheduler.morsel_at(units, 1, i)) == .Stop {
+                stopped.store(true, .Release)
+                break
             }
         }
-        if job.needed != std.u64.MAX && job.emitted.fetch_add(state.unit_rows, .AcqRel) + state.unit_rows >= job.needed {
-            return .Stop
-        }
-        if state.agg is .Some(w) && w.paused || state.sink_paused {
-            return .Stop
-        }
-        .Continue
-    }
+    })
 }
 
 // Decodes row group `g` and sends each of its batches through the operators as part of one unit.
-priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64) fails { Error } {
-    let at = g - job.start_at
-    let r = plasma.formats.parquet.Reader.over(known_bytes(src.file, job.loaded.parts[at], job.loaded.offsets[at]), src.file.metadata, one_group(src.plan.options, src.groups[g])) catch {
+priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64) needs { std.sys.Fs } fails { Error } {
+    let (part, offset) = read_group(src, g)?
+    let r = plasma.formats.parquet.Reader.over(known_bytes(src.file, part, offset), src.file.metadata, one_group(src.plan.options, src.groups[g])) catch {
         plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
     }
     while next_group_batch(src, mut r)? is .Some(batch) {
@@ -867,6 +892,7 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
     let round = count
     let rounds = job.groups is .Some(_) || job.chunks is .Some(_) || job.merge is .Some(_) || job.spilled is .Some(_)
     let run_settings = plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }
+    let readers: u64 = 1
     if rounds {
         let workers = plasma.exec.scheduler.worker_count(settings, count) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
         let per_unit = WORKING_COPIES * largest_unit(job, job.range_from, count)
@@ -874,7 +900,8 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
             workers = std.num.min(workers, std.num.max(job.memory.available() / 2 / per_unit, 1))
             run_settings.workers = workers
         }
-        round = GROUPS_PER_WORKER * workers
+        round = if job.groups is .Some(_) { count } else { GROUPS_PER_WORKER * workers }
+        readers = workers
     }
     let done = Vec.new<PhaseState>()
     let loaded: u64 = 0
@@ -885,10 +912,6 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
             job.memory.free(loaded)
             loaded = 0
             end = fitting_units(src, job.start_at, end, job.memory.available() / 2)
-        } else if job.groups is .Some(src) {
-            job.memory.free(loaded)
-            loaded = 0
-            end = fitting_groups(src, job.start_at, end, job.memory.available() / 2)?
         } else if job.spilled is .Some(src) {
             job.memory.free(loaded)
             loaded = 0
@@ -897,7 +920,7 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
         let buffers = LoadedGroups { parts: std.mem.take(mut job.loaded.parts), offsets: std.mem.take(mut job.loaded.offsets) }
         if rounds {
             job.memory.free(loaded)
-            loaded = if job.groups is .Some(src) { load_groups(src, mut buffers, job.start_at, end)? } else if job.chunks is .Some(src) { load_chunks(src, mut buffers, job.start_at, end)? } else { 0 }
+            loaded = if job.groups is .Some(src) { readers * largest_read(src, job.start_at, end)? } else if job.chunks is .Some(src) { load_chunks(src, mut buffers, job.start_at, end)? } else { 0 }
             if std.mem.take(mut job.merge) is .Some(m) {
                 end = try { fill_fitting(mut m, job.start_at, end, job.memory.available() / 2)? } catch { Error { message } => {
                     remove_merge(m)
@@ -922,7 +945,7 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
         for s in 0..done.len() {
             done[s].last = 0
         }
-        plasma.exec.scheduler.run_on(job, run_settings, end - job.start_at, mut done) catch {
+        run_round(job, run_settings, end - job.start_at, mut done) catch {
             plasma.exec.scheduler.SettingsError { message } => fail Error { message },
         }
         for i in 0..job.operators.len() {
