@@ -20,6 +20,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `lpad(s, n [, fill])`, `rpad(s, n [, fill])` | `s` padded on the left or right to `n` characters with `fill` (a space by default), truncated to `n` if it is longer |
 | `replace(s, from, to)` | every occurrence of `from` in `s` replaced by `to`; an empty `from` changes nothing |
 | `split_part(s, delim, n)` | the `n`-th part of `s` split at `delim`, counting from 1, or from the end when `n` is negative; out of range gives an empty string |
+| `overlay(s placing repl from start [for count])` | `repl` in place of `count` characters of `s` at the 1-based character `start`; without `for`, the length of `repl`; also written `overlay(s, repl, start [, count])` |
 | `starts_with(s, prefix)` | whether `s` starts with `prefix` |
 | `ascii(s)` | the code point of the first character of `s`, as `integer`; 0 for an empty string |
 | `chr(n)` | the character with code point `n`; outside 1 to 1114111, or a surrogate, is an error |
@@ -46,6 +47,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 - `left('hello', 2)` is `'he'` and `left('hello', -3)` is `'he'`; `right('hello', -3)` is `'lo'`.
 - `lpad('hi', 5, 'xy')` is `'xyxhi'` and `lpad('hello', 3)` is `'hel'`. A `fill` of zero characters
   cannot pad, so `lpad('hi', 5, '')` is `'hi'`.
+- `overlay('Txxxxas' placing 'hom' from 2 for 4)` is `'Thomas'`. A `start` below 1 counts into `count`, and a negative `count` is an error.
 - `replace` does not overlap: `replace('aaa', 'aa', 'b')` is `'ba'`. `split_part('a,b,c', ',', -1)` is
   `'c'` and `split_part('abc', '', 1)` is `'abc'`; position 0 is an error.
 
