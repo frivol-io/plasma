@@ -138,7 +138,32 @@ For a join it depends on the kind. "Left" means parts that read only the left in
 
 A side that the join fills with nulls accepts nothing from above, because the filter also has to see those
 nulls. A side whose rows are returned without a match accepts nothing from the join's condition, because
-the condition only decides what matches.
+the condition only decides what matches. A filter part that cannot raise moves into the right input of a
+right semi or right anti join, because it returns right rows.
+
+### Outer joins that a filter narrows
+
+`simplify_outer_joins` runs before `push_filters`. A filter part *rejects nulls* of a side when it is null or
+false for every row in which all columns of that side are null: replace those columns with `NULL`, fold the
+constants, and see if the result is `NULL` or `false`. `b.y > 9` and `a.x = b.x` reject nulls of `b`;
+`b.y IS NULL`, `COALESCE(b.y, 0) = 0` and `b.y > 9 OR a.x = 1` do not.
+
+| Join | The filter rejects nulls of | Becomes |
+|---|---|---|
+| left | right | inner |
+| right | left | inner |
+| full | left | left |
+| full | right | right |
+| full | both | inner |
+
+The rows the join filled with nulls are exactly the rows the filter drops, so nothing else changes, and the
+filter's parts can then move down as the new kind allows.
+
+A left join under a filter with `b.k IS NULL`, where a part of the join's condition rejects nulls of `b.k`
+alone (such as `a.k = b.k`, but not `a.k IS NOT DISTINCT FROM b.k`), returns only the left rows without a
+match: a match always has a value in `b.k`. It becomes an anti join under a projection that adds `NULL` for
+each column of `b`, with the filter above. A right join with `a.k IS NULL` becomes a right anti join the same
+way. This is how `LEFT JOIN ... WHERE b.k IS NULL`, a common way to write `NOT EXISTS`, gets the anti join.
 
 `FROM a, b WHERE a.x = b.x` therefore becomes a join on `a.x = b.x`, and each equality ends up in the lowest
 join that has both sides. These rules do not change the order of the
