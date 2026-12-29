@@ -154,7 +154,8 @@ keys that are plain columns, widened by 1 for rounding. Statistics can be old, s
 its range keeps the encoding above instead. That encoding is 9 bytes per key, never 8, so the two can't be
 mixed up, and equal keys always encode the same way. A table that meets such a key switches to reading
 where each key starts. All tables of one aggregate get the same ranges, because they merge, scatter and
-spill each other's keys; `merge` refuses tables with other ranges. Joins don't pack their keys yet.
+spill each other's keys; `merge` refuses tables with other ranges. Joins don't pack their keys; a join on
+one integer key takes the path described under hash join instead.
 
 An encoding of 8 to 16 bytes, such as one or two
 fixed-width keys, hashes from two 8-byte loads without a call. The table hashes and compares these encodings in
@@ -188,6 +189,11 @@ partitions reads each row once in total, not once per partition.
 from the key's hash, and writes one `(probe row, build row)` pair to `JoinMatches` for every match.
 The probe side must have the same key types as the build side. `JoinMatches` holds the buffers and
 is reused across batches, so each probe worker keeps its own.
+
+A join on a single integer or date key that never matches null (most foreign keys) skips the
+encoding. `insert` hashes the key's 64 bits directly, and `JoinTable.build` puts the keys into an
+integer table with the same slots as `GroupTable`. `probe` reads each probe key's bits from the
+column, hashes them and compares them as one integer. It encodes nothing and copies nothing per row.
 
 ## Aggregate functions
 
