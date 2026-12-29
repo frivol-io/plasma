@@ -16,6 +16,7 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `log(x)` | the base-10 logarithm of `x`, as `double precision` |
 | `log(base, x)` | the logarithm of `x` to base `base`, as `double precision` |
 | `power(a, b)`, `pow(a, b)` | `a` raised to the power `b`, as `double precision` |
+| `a ^ b` | the same as `pow(a, b)` | `2 ^ 10` | `1024.0` |
 | `mod(a, b)` | the remainder of `a / b`, with the sign of `a`: the same as `a % b`, but null when `b` is 0 |
 | `div(a, b)` | `a / b` rounded towards zero, of the common type; an error when `b` is 0 |
 | `factorial(n)` | `n!` as `bigint`, for `n` from 0 to 20; outside that, an error |
