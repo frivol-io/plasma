@@ -267,6 +267,31 @@ When the condition has a `leftover`, it runs on those pairs, and only pairs wher
 A key with `nulls_equal` (`IS NOT DISTINCT FROM`) matches null to null; with `=` a row with a null
 key matches nothing.
 
+(spilling-a-hash-join)=
+#### Spilling a hash join
+
+Under a memory limit a **HashTable** sink is a `Partition` sink: workers reserve the batches they collect, and
+one that can't pauses like a [grouped aggregate](#spilling-a-grouped-aggregate). `spill_partitioned` then files
+every collected row by `spill_partitions` of its key into 16 spill files, one per partition, and keeps them as
+runs. If the sink spilled, the rest is filed at the end too, and `Progress.spilled` holds a `SpilledBuild`
+instead of a hash table; run `k` belongs to partition `k % 16`. `spill_partitions` hashes the same encoded key
+bytes as the hash table, so equal keys on both sides land in the same partition, and mixes in the level, so
+the partitions don't follow the hash table's own.
+
+`run_probes` splits a pipeline at each `HashProbe` whose build side spilled. The operators before it run with a
+`Partition` sink that files every row by the probe keys, cast to the build key types. The rest of the pipeline
+then gets a `Partitions` input, and `run_partitions` runs it one partition at a time: it reads the partition's
+build rows, holds them, builds the hash table with `build_join` and puts it where the probe looks for it, then
+runs the partition's probe rows from their runs, a round of batches at a time like any other source. A
+partition whose build files take more than half of the free memory is split into 16 again first, at the next
+level, up to 4 levels. Each partition's files are removed as soon as it is done. Before the next partition,
+what the sink collected is spilled if less than half of the memory is free. Several spilled joins in one
+pipeline chain: the operators from one spilled probe up to the next file their rows for the next one.
+
+A partition without probe rows is skipped, and so is one without build rows for `Inner` and `Semi`. `Full`
+needs the build rows nobody matched, which this doesn't keep yet, so a `FULL JOIN` whose hash table doesn't
+fit fails with an error. A last pipeline with a spilled probe runs whole instead of as its result is read.
+
 A **KeepRows** sink puts its rows side by side in one batch, at most 2^32 rows.
 
 A **NestedLoop** operator makes at most `morsel_rows` pairs at a time and evaluates the condition on them. Each
