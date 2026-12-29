@@ -58,37 +58,129 @@ priv fn from_clause(ast: Ast, from: [TableId], span: Span, outer: [view plasma.p
         let row: Vec<Vec<plasma.plan.BoundExpr>> = [[]]
         return Source { scope: plasma.plan.Scope.empty(), plan: with_type_span(try plasma.plan.Plan.values(move row), span)? }
     }
-    // The sides of a join come before it in the list of tables, so they are ready when it is reached.
-    let ids = tables_below(ast, from)
-    let first = ids[0].index
-    let ready = Vec.with_capacity<Option<Source>>(ids[ids.len() - 1].index - first + 1)
-    for _ in first..ids[ids.len() - 1].index + 1 { ready.push(.None) }
+    // The items of FROM are lowered from left to right, so a LATERAL subquery can read the tables before it.
     let total: u64 = 0
-    for id in ids {
+    let acc: Option<Source> = .None
+    for id in from {
         let t = ast.table(id)
-        let source = match t.kind {
-            .Named(name) => named_source(ast, id, name, t.alias, mut state)?,
-            .Subquery(query) => derived_source(ast, query, t, outer, mut state)?,
-            .Function { args, .. } => series_source(ast, t, args, mut state)?,
+        let source = if t.kind is .Lateral(query) {
+            lateral_source(ast, query, t, outer, move acc, mut state)?
+        } else {
+            let source = table_source(ast, id, outer, mut total, mut state)?
+            match acc {
+                .None => move source,
+                .Some(before) => cross_source(t.span, move before, move source, mut total)?,
+            }
+        }
+        acc = .Some(move source)
+    }
+    acc ?? fail used_twice(ast.table(from[0]))
+}
+
+priv fn cross_source(span: Span, move before: Source, move source: Source, mut total: u64) -> Source fails { BindError } {
+    let Source { scope: scope_before, plan: plan_before } = move before
+    let Source { scope, plan } = move source
+    let both = with_span(try plasma.plan.Scope.cross(move scope_before, move scope), span)?
+    Source { scope: move both, plan: joined_plan(move plan_before, move plan, .Inner, .None, mut total, span)? }
+}
+
+// Lowers the join tree of one FROM item. The loop keeps it flat, because a long chain of joins must not recurse.
+priv fn table_source(ast: Ast, id: TableId, outer: [view plasma.plan.Scope], mut total: u64, mut state: Lowering) -> Source fails { BindError } {
+    let ready: Vec<Option<Source>> = Vec.filled(ast.tables.len(), .None)
+    let stack: Vec<TableId> = [id]
+    while !stack.is_empty() {
+        let cur = stack[stack.len() - 1]
+        let t = ast.table(cur)
+        match t.kind {
+            .Named(name) => {
+                ready[cur.index] = .Some(named_source(ast, cur, name, t.alias, mut state)?)
+                stack.truncate(stack.len() - 1)
+            },
+            .Subquery(query) => {
+                ready[cur.index] = .Some(derived_source(ast, query, t, outer, mut state)?)
+                stack.truncate(stack.len() - 1)
+            },
+            .Function { args, .. } => {
+                ready[cur.index] = .Some(series_source(ast, t, args, mut state)?)
+                stack.truncate(stack.len() - 1)
+            },
+            .Lateral(query) => {
+                let source = lateral_source(ast, query, t, outer, .None, mut state)?
+                ready[cur.index] = .Some(move source)
+                stack.truncate(stack.len() - 1)
+            },
             .Join { op, left, right } => {
-                let l = std.mem.take(mut ready[left.index - first]) ?? fail used_twice(t)
-                let r = std.mem.take(mut ready[right.index - first]) ?? fail used_twice(t)
-                let joined = joined_source(ast, t, op, right, move l, move r, mut total, outer, mut state)?
+                if ast.table(right).kind is .Lateral(_) {
+                    if ready[left.index] is .None { stack.push(left); continue }
+                } else if ready[left.index] is .None || ready[right.index] is .None {
+                    if ready[left.index] is .None { stack.push(left) } else { stack.push(right) }
+                    continue
+                }
+                let l = std.mem.take(mut ready[left.index]) ?? fail used_twice(t)
+                let joined = if ast.table(right).kind is .Lateral(query) {
+                    lateral_join(ast, query, ast.table(right), op, right, move l, outer, mut total, mut state)?
+                } else {
+                    let r = std.mem.take(mut ready[right.index]) ?? fail used_twice(t)
+                    joined_source(ast, t, op, right, move l, move r, mut total, outer, mut state)?
+                }
                 if t.alias is .Some(alias) { joined.scope = renamed(move joined.scope, alias)? }
-                joined
+                ready[cur.index] = .Some(move joined)
+                stack.truncate(stack.len() - 1)
             },
         }
-        ready[id.index - first] = .Some(move source)
     }
-    let all = std.mem.take(mut ready[from[0].index - first]) ?? fail used_twice(ast.table(from[0]))
-    for id in from[1..from.len()] {
-        let t = ast.table(id)
-        let Source { scope, plan } = std.mem.take(mut ready[id.index - first]) ?? fail used_twice(t)
-        let Source { scope: scope_before, plan: plan_before } = move all
-        let both = with_span(try plasma.plan.Scope.cross(move scope_before, move scope), t.span)?
-        all = Source { scope: move both, plan: joined_plan(move plan_before, move plan, .Inner, .None, mut total, t.span)? }
+    std.mem.take(mut ready[id.index]) ?? fail used_twice(ast.table(id))
+}
+
+// `LATERAL (query)`: the subquery may read the columns of the tables before it, which become parameters of an
+// apply of the subquery to them. The optimizer turns that apply into a join.
+priv fn lateral_source(ast: Ast, query: QueryId, t: TableRef, outer: [view plasma.plan.Scope], move prefix: Option<Source>, mut state: Lowering) -> Source fails { BindError } {
+    let before = match prefix {
+        .Some(b) => move b,
+        .None => Source { scope: plasma.plan.Scope.empty(), plan: with_type_span(try plasma.plan.Plan.values([[]]), t.span)? },
     }
-    all
+    let Source { scope: before_scope, plan: before_plan } = move before
+    let (sub, params, before_scope) = lateral_subquery(ast, query, t, outer, move before_scope, mut state)?
+    let both = with_span(try plasma.plan.Scope.cross(move before_scope, move sub.scope), t.span)?
+    let plan = with_type_span(try plasma.plan.Plan.apply(move before_plan, move sub.plan, .Inner, move params, .None), t.span)?
+    Source { scope: move both, plan }
+}
+
+// `left JOIN LATERAL (query) ON ...`. The subquery reads the columns of the left side only.
+priv fn lateral_join(ast: Ast, query: QueryId, t: TableRef, op: JoinOp, right_id: TableId, move left: Source, outer: [view plasma.plan.Scope], mut total: u64, mut state: Lowering) -> Source fails { BindError } {
+    let kind = join_kind(op)
+    if kind is .Right | .Full {
+        fail BindError { message: "a LATERAL subquery cannot be the right side of a RIGHT or FULL JOIN; put it on the left side, or use an inner or left join", span: t.span }
+    }
+    let Source { scope: left_scope, plan: left_plan } = move left
+    let (sub, params, left_scope) = lateral_subquery(ast, query, t, outer, move left_scope, mut state)?
+    let Source { scope: sub_scope, plan: sub_plan } = move sub
+    let (scope, condition) = bind_join(ast, op, move left_scope, move sub_scope, kind, ast.table(right_id).span, outer, mut state)?
+    let found = std.mem.take(mut state.found)
+    if !found.is_empty() {
+        fail BindError { message: "a subquery in the ON condition of a LATERAL join is not supported yet; move it into the LATERAL subquery", span: found[0].span }
+    }
+    total += left_plan.schema().len() + sub_plan.schema().len()
+    Source { scope: move scope, plan: with_type_span(try plasma.plan.Plan.apply(move left_plan, move sub_plan, kind, move params, move condition), t.span)? }
+}
+
+// Lowers the query of a LATERAL subquery, with `left` as the scope of the tables it may read. The second result
+// has, for every outer column the subquery uses, the parameter that feeds it.
+priv fn lateral_subquery(ast: Ast, query: QueryId, t: TableRef, outer: [view plasma.plan.Scope], move left_scope: plasma.plan.Scope, mut state: Lowering) -> (Source, Vec<plasma.plan.ApplyParam>, plasma.plan.Scope) fails { BindError } {
+    let .Some(alias) = t.alias else { fail BindError { message: "a LATERAL subquery in FROM needs a name; add one, for example AS t", span: t.span } }
+    let inside: Vec<view plasma.plan.Scope> = []
+    for i in 0..outer.len() { let around: view plasma.plan.Scope = outer[i]
+        inside.push(around) }
+    let left_view: view plasma.plan.Scope = left_scope
+    inside.push(left_view)
+    state.outer.push(OuterColumns { exprs: plasma.plan.ExprSet.new(), params: [] })
+    let plan = lower_query(ast, ast.subquery(query), false, inside, mut state)?
+    let own = state.outer.pop() catch { NotFound => fail unsupported_at("a LATERAL subquery has no outer query; parse the query again", t.span) }
+    let params = move own.params
+    let columns = [plasma.plan.TableColumn { name: f.name.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable } for f in plan.schema().fields]
+    let scope = aliased(plasma.plan.Table { name: [alias.name.text.clone()], source: "", columns }, alias)?
+    let source = Source { scope: move scope, plan: with_type_span(try plasma.plan.Plan.rename(move plan, alias.name.text, texts(alias.columns)), t.span)? }
+    (move source, move params, move left_scope)
 }
 
 priv fn tables_below(ast: Ast, from: [TableId]) -> Vec<TableId> {
