@@ -16,6 +16,9 @@ pub struct GroupTable {
     priv packed: Vec<Packed>,
     priv words: Vec<u64>,
     priv outside: Vec<bool>,
+    // A single fixed-width key column reads its bits straight from the array instead of encoding every row.
+    priv int_key: bool,
+    priv outside_any: bool,
 }
 
 /// The smallest and largest value that a key column is expected to hold, from statistics. A value outside it is
@@ -68,6 +71,8 @@ pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable f
         packed: Vec.new<Packed>(),
         words: Vec.new<u64>(),
         outside: Vec.new<bool>(),
+        int_key: width == FIXED_WIDTH,
+        outside_any: false,
     }
 }
 
@@ -79,6 +84,7 @@ pub fn GroupTable.with_ranges(move types: Vec<plasma.columnar.DataType>, ranges:
     if !packed.is_empty() {
         t.packed = move packed
         t.width = PACKED_WIDTH
+        t.int_key = false
     }
     t
 }
@@ -204,11 +210,102 @@ pub fn KeyRows.from_arrays(keys: plasma.columnar.Array, hashes: plasma.columnar.
 
 pub fn GroupTable.insert(mut t: GroupTable, keys: [plasma.columnar.Array], mut ids: Vec<u64>) fails { GroupError } {
     let n = check_group_keys(t.types, keys)?
+    if t.packed.len() == 1 {
+        if insert_packed_key(mut t, keys, n, mut ids) {
+            return
+        }
+    } else if t.int_key {
+        insert_fixed_key(mut t, keys, mut ids)
+        return
+    }
     encode_keys(mut t, keys, n)
     ids.clear()
     ids.reserve(n)
     for r in 0..n {
         let key = t.scratch[t.offsets[r]..t.offsets[r + 1]]
+        ids.push(find_or_add(mut t, key, hash_bytes(key)))
+    }
+}
+
+// One fixed-width key column: the row's key is one validity byte plus its bits, read from the array directly
+// instead of encoded into a scratch buffer first. The encoded bytes match `encode_fixed`, so hashes agree with
+// every other path that moves keys between tables.
+priv fn insert_fixed_key(mut t: GroupTable, keys: [plasma.columnar.Array], mut ids: Vec<u64>) {
+    let n = keys[0].len()
+    ids.clear()
+    ids.reserve(n)
+    std.Vec.resize_u8(mut t.scratch, FIXED_WIDTH, 0)
+    match keys[0] {
+        .I8(x) => insert_fixed(mut t, x.view(), mut ids),
+        .I16(x) => insert_fixed(mut t, x.view(), mut ids),
+        .I32(x) => insert_fixed(mut t, x.view(), mut ids),
+        .I64(x) => insert_fixed(mut t, x.view(), mut ids),
+        .U8(x) => insert_fixed(mut t, x.view(), mut ids),
+        .U16(x) => insert_fixed(mut t, x.view(), mut ids),
+        .U32(x) => insert_fixed(mut t, x.view(), mut ids),
+        .U64(x) => insert_fixed(mut t, x.view(), mut ids),
+        .F32(x) => insert_fixed(mut t, x.view(), mut ids),
+        .F64(x) => insert_fixed(mut t, x.view(), mut ids),
+        _ => {
+            encode_keys(mut t, keys, n)
+            for r in 0..n {
+                let key = t.scratch[t.offsets[r]..t.offsets[r + 1]]
+                ids.push(find_or_add(mut t, key, hash_bytes(key)))
+            }
+        },
+    }
+}
+
+priv fn insert_fixed<T: HashKey + Copy>(mut t: GroupTable, v: plasma.columnar.PrimitiveView<T>, mut ids: Vec<u64>) {
+    for r in 0..v.len() {
+        let valid = v.is_valid(r)
+        let bits = if valid { HashKey.key_bits(v.values[r]) } else { 0 }
+        t.scratch[0] = if valid { 1 } else { 0 }
+        t.scratch.put_u64_le(1, bits)
+        let key = t.scratch[0..FIXED_WIDTH]
+        ids.push(find_or_add(mut t, key, hash_bytes(key)))
+    }
+}
+
+// One packed key column: the row's word is its distance from the range's low, shifted, with a null bit. The word
+// is written straight to the scratch, matching `pack_column`, so hashes agree with every other path. Returns false
+// when a value falls outside the stated range, and the caller encodes the batch the slow way instead.
+priv fn insert_packed_key(mut t: GroupTable, keys: [plasma.columnar.Array], n: u64, mut ids: Vec<u64>) -> bool {
+    let p = t.packed[0]
+    let null_bit = 1u64 << (p.shift + p.bits)
+    ids.clear()
+    ids.reserve(n)
+    std.Vec.resize_u8(mut t.scratch, PACKED_WIDTH, 0)
+    match keys[0] {
+        .I8(x) => packed_column(mut t, x.view(), p, null_bit, mut ids),
+        .I16(x) => packed_column(mut t, x.view(), p, null_bit, mut ids),
+        .I32(x) => packed_column(mut t, x.view(), p, null_bit, mut ids),
+        .I64(x) => packed_column(mut t, x.view(), p, null_bit, mut ids),
+        .U8(x) => packed_column(mut t, x.view(), p, null_bit, mut ids),
+        .U16(x) => packed_column(mut t, x.view(), p, null_bit, mut ids),
+        .U32(x) => packed_column(mut t, x.view(), p, null_bit, mut ids),
+        .U64(x) => packed_column(mut t, x.view(), p, null_bit, mut ids),
+        _ => return false,
+    }
+    !t.outside_any
+}
+
+priv fn packed_column<T: HashKey + Copy>(mut t: GroupTable, v: plasma.columnar.PrimitiveView<T>, p: Packed, null_bit: u64, mut ids: Vec<u64>) {
+    t.outside_any = false
+    for r in 0..v.len() {
+        let valid = v.is_valid(r)
+        let word = if !valid {
+            null_bit
+        } else {
+            let x = HashKey.key_bits(v.values[r]).to_i64()
+            if x < p.low || x > p.high {
+                t.outside_any = true
+                return
+            }
+            (x - p.low).to_u64() << p.shift
+        }
+        t.scratch.put_u64_le(0, word)
+        let key = t.scratch[0..PACKED_WIDTH]
         ids.push(find_or_add(mut t, key, hash_bytes(key)))
     }
 }
@@ -356,6 +453,19 @@ priv fn partition_of(h: u64, partitions: u64) -> u64 requires partitions <= 0xff
     ((h >> 32) * partitions) >> 32
 }
 
+// A fixed-width key is one validity byte plus 8 key bytes, so it compares as two loads instead of a byte loop.
+@inline(always)
+priv fn key_eq(t: GroupTable, g: u64, key: [u8]) -> bool {
+    if t.width == FIXED_WIDTH && key.len() == FIXED_WIDTH {
+        let s = t.starts[g]
+        t.rows[s] == key[0] && std.bytes.load_u64_le(t.rows, s + 1) == std.bytes.load_u64_le(key, 1)
+    } else if t.width == PACKED_WIDTH && key.len() == PACKED_WIDTH {
+        std.bytes.load_u64_le(t.rows, t.starts[g]) == std.bytes.load_u64_le(key, 0)
+    } else {
+        std.bytes.eq(stored_key(t, g), key)
+    }
+}
+
 priv fn find_or_add(mut t: GroupTable, key: [u8], h: u64) -> u64 {
     let mask = t.slots.len() - 1
     let slot = h & mask
@@ -366,7 +476,7 @@ priv fn find_or_add(mut t: GroupTable, key: [u8], h: u64) -> u64 {
         }
         if same_tag(entry, h) {
             let g = (entry & ID_MASK) - 1
-            if std.bytes.eq(stored_key(t, g), key) {
+            if key_eq(t, g, key) {
                 return g
             }
         }
@@ -394,7 +504,7 @@ priv fn find_group(t: GroupTable, key: [u8], h: u64) -> Option<u64> {
         }
         if same_tag(entry, h) {
             let g = (entry & ID_MASK) - 1
-            if std.bytes.eq(stored_key(t, g), key) {
+            if key_eq(t, g, key) {
                 return .Some(g)
             }
         }
