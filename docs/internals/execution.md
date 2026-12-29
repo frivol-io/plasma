@@ -398,7 +398,8 @@ after the data to the end, and keeps only those in memory. It decodes no data. E
 groups from disk again, decodes its own columns, and hands the reader its filter as a condition. A query that scans
 a file twice reads it twice. A scan without columns, as in `count(*)`, takes the number of rows from the footer.
 
-A file with at least two row groups per worker streams: a unit of the scan's pipeline is one row group, and the
+A file with at least two row groups per worker streams, and under a memory limit so does any file with more than
+one row group: a unit of the scan's pipeline is one row group, and the
 worker that takes it decodes it and pushes its batches through the pipeline before it takes the next. Workers
 can't do I/O (traits are pure), so the pipeline runs in rounds: before each round the driver thread reads the
 next two row groups per worker from disk, and drops those of the round before. Of each row group it reads only the
@@ -408,7 +409,7 @@ the same check, so the counts do not change. The workers keep their state from r
 (`plasma.exec.scheduler.run_on`), so an aggregate or sort goes on where it was. Only one round of row groups is in
 memory at any time, and counts against `memory_limit`; a `LIMIT` stops reading once it has its rows.
 
-A file with fewer row groups, or a scan below a nested loop join, is read whole and decoded with
+Without a memory limit, a file with fewer row groups, or a scan below a nested loop join, is read whole and decoded with
 [`read_row_groups`](../formats/parquet.md#on-all-cores) before its pipeline starts, so that every worker still gets
 morsels. Its bytes are dropped after decoding.
 
