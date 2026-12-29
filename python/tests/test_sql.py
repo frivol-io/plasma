@@ -117,6 +117,22 @@ def test_sorting_more_rows_than_the_memory_limit_streams_them_in_order(tmp_path,
     assert _spill_files() == before
 
 
+def test_joining_tables_larger_than_the_memory_limit_spills_by_partition(tmp_path, monkeypatch):
+    rows = 2_000_000
+    keys = np.arange(rows, dtype=np.int64) * 7919 % rows
+    left, right = tmp_path / "left.parquet", tmp_path / "right.parquet"
+    pq.write_table(pa.table({"k": keys, "v": keys % 13}), left, row_group_size=50_000)
+    pq.write_table(pa.table({"k": np.arange(rows, dtype=np.int64), "w": np.arange(rows, dtype=np.int64) % 7}), right, row_group_size=50_000)
+    monkeypatch.setenv("PLASMA_MEMORY_LIMIT", "16MiB")
+    before = _spill_files()
+    query = "SELECT count(*) AS n, sum(l.v * r.w) AS s FROM l JOIN r ON l.k = r.k WHERE r.w > 0"
+    out = pm.sql(query, l=str(left), r=str(right)).to_arrow()
+    k = np.arange(rows, dtype=np.int64)
+    hit = k % 7 > 0
+    assert out.to_pydict() == {"n": [int(hit.sum())], "s": [int(((k % 13) * (k % 7))[hit].sum())]}
+    assert _spill_files() == before
+
+
 def test_empty_results_keep_their_columns():
     orders = pa.table({"id": [1]})
     out = pm.sql("SELECT id FROM orders WHERE id > 5")

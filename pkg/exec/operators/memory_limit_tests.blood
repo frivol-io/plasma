@@ -140,6 +140,28 @@ priv fn sorted_keys(path: str, workers: u64, limit: u64) -> str needs { std.task
     }
 }
 
+// Runs `source` over table `u` in the file at `path`.
+priv fn joined_query(path: str, source: str, limit: u64, workers: u64) -> (str, u64) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("u", path)?)?
+        let logical = plasma.sql.plan_query(source, catalog)?
+        let optimized = plasma.optimizer.optimize_with(move logical, plasma.optimizer.Statistics.new(), false) catch { plasma.optimizer.Error { message } => fail Error { message } }
+        let plasma.optimizer.Optimized { plan, .. } = move optimized
+        let tables = Tables.new()
+        tables.add_file("u", path)?
+        let done = execute_with_counts(plan_pipelines(move plan)?, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 256, memory_limit: limit })?
+        (file_text(done.batches.view_of()), done.spilled)
+    } catch {
+        Error { message } => ("error: $message", 0),
+        plasma.types.TypeError { message } => ("type: $message", 0),
+        plasma.sql.BindError { message, .. } => ("bind: $message", 0),
+        plasma.plan.NameError { message, .. } => ("name: $message", 0),
+        plasma.sql.SyntaxError { message, .. } => ("syntax: $message", 0),
+        std.sys.IoError { .. } => ("io error", 0),
+    }
+}
+
 // Spill files go to the shared TMPDIR, so the check that none are left runs in the same test as every other query that spills.
 test "queries over their memory limit spill, give the same answers and leave no files" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
@@ -197,6 +219,33 @@ test "queries over their memory limit spill, give the same answers and leave no 
         for workers in [1u64, 3, 10, 16] {
             std.test.assert_eq("a sort of many runs on $workers workers", sorted_keys(keys, workers, 64 * 1024), "20000 rows, 0 out of order, spilled: true")
         }
+        let joins = [
+            "SELECT count(*), sum(a.k), sum(b.v) FROM u a JOIN u b ON a.k = b.k",
+            "SELECT count(*), count(b.k), sum(a.k) FROM u a LEFT JOIN (SELECT k, v FROM u WHERE v < 11) b ON a.k = b.k",
+            "SELECT count(*), count(a.k) FROM (SELECT k, v FROM u WHERE v < 11) a RIGHT JOIN u b ON a.k = b.k",
+            "SELECT count(*), sum(k) FROM u WHERE k IN (SELECT k * 2 FROM u)",
+            "SELECT count(*), sum(k) FROM u a WHERE NOT EXISTS (SELECT 1 FROM u b WHERE b.k = a.k + 1 AND b.v <> 0)",
+            "SELECT count(*), sum(a.k) FROM u a JOIN u b ON a.k = b.k AND a.v <> (b.k + 1) % 13",
+            "SELECT count(*), sum(c.v) FROM u a JOIN u b ON a.k = b.k JOIN u c ON b.k = c.k",
+            "SELECT a.k, b.v FROM u a JOIN u b ON a.k = b.k WHERE a.k % 1000 = 7 ORDER BY 1",
+        ]
+        for q in joins {
+            let (free, none) = joined_query(keys, q, 0, 3)
+            assert none == 0 && !free.starts_with("error")
+            for workers in [1u64, 3, 10] {
+                let (tight, spilled) = joined_query(keys, q, 64 * 1024, workers)
+                std.test.assert_eq("$q on $workers workers: got $tight, want $free", tight, free)
+                assert spilled > 0
+            }
+        }
+        for k in 0..2u64 {
+            let q = joins[k]
+            let (free, _) = joined_query(keys, q, 0, 3)
+            let (split, _) = joined_query(keys, q, 24 * 1024, 3)
+            std.test.assert_eq("$q with partitions split again: got $split", split, free)
+        }
+        let (full, _) = joined_query(keys, "SELECT count(*) FROM u a FULL JOIN u b ON a.k = b.k + 5", 64 * 1024, 3)
+        assert full.starts_with("error: a FULL JOIN whose hash table does not fit in the memory limit isn't supported yet.")
         assert spill_files() == before
     }
 }

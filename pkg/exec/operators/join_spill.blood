@@ -1,0 +1,326 @@
+namespace plasma.exec.operators
+
+// A join whose hash table does not fit in memory splits both sides into this many partitions by key, and a
+// partition that still does not fit into as many again, up to this many levels.
+priv const JOIN_SPILL_PARTITIONS: u64 = 16
+priv const JOIN_SPILL_LEVELS: u64 = 4
+
+// Files the rows that reach a sink by the partition of their join key. Without `always`, only when they do not
+// fit in memory; then the pipeline's output stays in memory if nothing was filed.
+priv struct PartitionPlan {
+    keys: Vec<JoinKey>,
+    types: Vec<plasma.columnar.DataType>,
+    parts: u64,
+    level: u64,
+    always: bool,
+}
+
+// The build side of a join that was filed by partition: run `k` holds rows of partition `k % parts`.
+priv struct SpilledBuild {
+    runs: Vec<plasma.memory.SpillRun>,
+    keys: Vec<JoinKey>,
+    types: Vec<plasma.columnar.DataType>,
+    schema: plasma.plan.Schema,
+    parts: u64,
+}
+
+// One partition of both sides of a spilled join.
+priv struct PartitionWork {
+    build: Vec<plasma.memory.SpillRun>,
+    probe: Vec<plasma.memory.SpillRun>,
+    level: u64,
+}
+
+// The probe side of a spilled join, which runs from its `HashProbe` on, one partition at a time. Pipeline
+// `build` holds each partition's hash table while it runs.
+priv struct PartitionedProbe {
+    build: u64,
+    keys: Vec<JoinKey>,
+    probe_keys: Vec<JoinKey>,
+    types: Vec<plasma.columnar.DataType>,
+    schema: plasma.plan.Schema,
+    parts: u64,
+    // The next partition last.
+    stack: Vec<PartitionWork>,
+}
+
+// The batches of runs on disk, read a round at a time.
+priv struct RunSource {
+    runs: Vec<plasma.memory.SpillRun>,
+    run_of: Vec<u64>,
+    batch_of: Vec<u64>,
+    ready: Vec<plasma.columnar.RecordBatch>,
+    ready_from: u64,
+}
+
+priv fn partition_plan(keys: [JoinKey], types: [plasma.columnar.DataType], always: bool) -> PartitionPlan {
+    PartitionPlan { keys: clone_keys(keys), types: clone_types(types), parts: JOIN_SPILL_PARTITIONS, level: 0, always }
+}
+
+priv fn key_types(keys: [JoinKey]) -> Vec<plasma.columnar.DataType> {
+    [k.expr.data_type().to_arrow() for k in keys]
+}
+
+priv fn partitioned_probe(move spilled: SpilledBuild, build: u64, probe_keys: [JoinKey], move probe: Vec<plasma.memory.SpillRun>) -> PartitionedProbe {
+    let SpilledBuild { runs, keys, types, schema, parts } = move spilled
+    let works = Vec.with_capacity<PartitionWork>(parts)
+    for _ in 0..parts { works.push(PartitionWork { build: [], probe: [], level: 0 }) }
+    let k: u64 = 0
+    for r in move runs {
+        works[k % parts].build.push(r)
+        k += 1
+    }
+    k = 0
+    for r in move probe {
+        works[k % parts].probe.push(r)
+        k += 1
+    }
+    works.reverse()
+    PartitionedProbe { build, keys, probe_keys: clone_keys(probe_keys), types, schema, parts, stack: works }
+}
+
+priv fn remove_partitions(move pp: PartitionedProbe) needs { std.sys.Fs } {
+    for w in pp.stack { remove_work(w) }
+}
+
+priv fn remove_work(w: PartitionWork) needs { std.sys.Fs } {
+    for r in w.build { let _ = r.remove() }
+    for r in w.probe { let _ = r.remove() }
+}
+
+priv fn run_bytes(runs: [plasma.memory.SpillRun]) -> u64 {
+    let n: u64 = 0
+    for r in runs { n += r.bytes() }
+    n
+}
+
+// Writes the rows that `states` collected to one run per partition, and frees their memory.
+priv fn spill_partitioned(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.SpillRun>, plan: PartitionPlan, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let files = Vec.new_linear<plasma.memory.SpillFile>()
+    let failed = try {
+        for s in 0..states.len() {
+            let pieces = std.mem.take(mut states[s].pieces)
+            for piece in move pieces {
+                file_by_partition(mut files, piece.batch, plan.keys, plan.types, plan.parts, plan.level, memory)?
+            }
+            memory.free(states[s].sink_held)
+            states[s].sink_held = 0
+            states[s].sink_paused = false
+        }
+        ""
+    } catch { Error { message } => message }
+    if !failed.is_empty() {
+        remove_spills(move files)
+        fail Error { message: failed }
+    }
+    keep_partitions(move files, mut runs)?
+}
+
+// Files the rows of `batch` by the partition of their key, into `files`, which it creates as needed.
+priv fn file_by_partition(mut files: Vec<plasma.memory.SpillFile>, batch: plasma.columnar.RecordBatch, keys: [JoinKey], types: [plasma.columnar.DataType], parts: u64, level: u64, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if batch.rows() == 0 {
+        return
+    }
+    while files.len() < parts {
+        files.push_linear(plasma.memory.SpillFile.create(batch.schema()) catch { plasma.memory.SpillError { message } => fail Error { message } })
+    }
+    let keyed = key_arrays(keys, types, batch)?
+    let of = plasma.kernels.spill_partitions(keyed.view_of(), parts, level) catch { plasma.kernels.JoinError { message } => fail Error { message } }
+    let rows = Vec.with_capacity<Vec<u32>>(parts)
+    for _ in 0..parts { rows.push([]) }
+    for r in 0..of.len() { rows[of[r].to_u64()].push(r.to_u32()) }
+    for p in 0..parts {
+        if rows[p].is_empty() { continue }
+        let part = plasma.kernels.take_batch(batch, rows[p].view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+        let before = files[p].bytes()
+        files[p].write(part) catch { plasma.memory.SpillError { message } => fail Error { message } }
+        memory.add_spilled(files[p].bytes() - before)
+    }
+}
+
+// Keeps `files` as runs, in order, after those in `runs`.
+priv fn keep_partitions(move files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>) needs { std.sys.Fs } fails { Error } {
+    let kept = Vec.new<plasma.memory.SpillRun>()
+    let failure = ""
+    while !files.is_empty() {
+        let f = files.pop_linear() catch { std.NotFound { .. } => break }
+        if !failure.is_empty() {
+            f.remove()
+            continue
+        }
+        failure = try { kept.push(f.keep()?); "" } catch { plasma.memory.SpillError { message } => message }
+    }
+    remove_spills(move files)
+    if !failure.is_empty() {
+        for r in kept { let _ = r.remove() }
+        fail Error { message: failure }
+    }
+    kept.reverse()
+    runs.append_move(move kept)
+}
+
+// Splits the rows of `from` into `parts` runs by the partition of their key at `level`.
+priv fn repartition(from: [plasma.memory.SpillRun], keys: [JoinKey], types: [plasma.columnar.DataType], parts: u64, level: u64, memory: plasma.memory.Manager) -> Vec<Vec<plasma.memory.SpillRun>> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let files = Vec.new_linear<plasma.memory.SpillFile>()
+    let failed = try {
+        for r in from {
+            for b in 0..r.batches() {
+                let batch = r.read(b) catch { plasma.memory.SpillError { message } => fail Error { message } }
+                file_by_partition(mut files, batch, keys, types, parts, level, memory)?
+            }
+        }
+        ""
+    } catch { Error { message } => message }
+    if !failed.is_empty() {
+        remove_spills(move files)
+        fail Error { message: failed }
+    }
+    let runs = Vec.new<plasma.memory.SpillRun>()
+    keep_partitions(move files, mut runs)?
+    let out = Vec.with_capacity<Vec<plasma.memory.SpillRun>>(parts)
+    for _ in 0..parts { out.push([]) }
+    let k: u64 = 0
+    for r in move runs {
+        out[k % parts].push(r)
+        k += 1
+    }
+    out
+}
+
+priv fn run_source(move runs: Vec<plasma.memory.SpillRun>) -> RunSource {
+    let run_of = Vec.new<u64>()
+    let batch_of = Vec.new<u64>()
+    for r in 0..runs.len() {
+        for b in 0..runs[r].batches() {
+            run_of.push(r)
+            batch_of.push(b)
+        }
+    }
+    RunSource { runs, run_of, batch_of, ready: [], ready_from: 0 }
+}
+
+// The end of the batches from `from` on whose bytes on disk add up to at most `bytes`, and at least one, up to `to`.
+priv fn fitting_batches(src: RunSource, from: u64, to: u64, bytes: u64) -> u64 {
+    let total: u64 = 0
+    let end = from
+    while end < to {
+        total += src.runs[src.run_of[end]].batch_bytes(src.batch_of[end])
+        if total > bytes && end > from { break }
+        end += 1
+    }
+    end
+}
+
+// Reads batches `from` up to `to`, and drops those before `from`.
+priv fn fill_batches(mut src: RunSource, from: u64, to: u64) needs { std.sys.Fs } fails { Error } {
+    if from > src.ready_from {
+        let drop = std.num.min(from - src.ready_from, src.ready.len())
+        let kept = Vec.with_capacity<plasma.columnar.RecordBatch>(src.ready.len() - drop)
+        let j: u64 = 0
+        for b in move std.mem.take(mut src.ready) {
+            if j >= drop { kept.push(move b) }
+            j += 1
+        }
+        src.ready = move kept
+        src.ready_from += drop
+    }
+    while src.ready_from + src.ready.len() < to {
+        let at = src.ready_from + src.ready.len()
+        src.ready.push(read_run(src.runs[src.run_of[at]], src.batch_of[at])?)
+    }
+}
+
+priv fn source_batch(src: RunSource, at: u64) -> view plasma.columnar.RecordBatch fails { Error } {
+    if at < src.ready_from || at - src.ready_from >= src.ready.len() {
+        fail Error { message: "batch $at of a spilled join partition is not read" }
+    }
+    src.ready[at - src.ready_from]
+}
+
+priv fn ready_batch_bytes(src: RunSource) -> u64 {
+    let n: u64 = 0
+    for b in src.ready { n += b.byte_size() }
+    n
+}
+
+// Runs the probe side of a spilled join one partition at a time: builds the partition's hash table, then sends
+// the partition's probe rows through the operators. A partition whose build rows take more than half of the free
+// memory is split again first. Removes the files of each partition when it is done, and all of them if it fails.
+priv fn run_partitions(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, move pp: PartitionedProbe) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let failure = ""
+    while failure.is_empty() {
+        let work = pp.stack.pop() catch { std.NotFound { .. } => break }
+        failure = try {
+            run_partition(mut job, mut states, settings, mut files, mut runs, mut pp, mut work)?
+            ""
+        } catch { Error { message } => message }
+        if std.mem.take(mut job.spilled) is .Some(src) { for r in src.runs { let _ = r.remove() } }
+        if failure.is_empty() && job.memory.available() < job.memory.budget() / 2 {
+            failure = try { spill_all(mut states, mut files, mut runs, job)?; "" } catch { Error { message } => message }
+        }
+        remove_work(work)
+        if has_error(states) || job.emitted.load(.Acquire) >= job.needed { break }
+    }
+    job.spilled = .None
+    job.joins[pp.build] = .None
+    remove_partitions(move pp)
+    if !failure.is_empty() {
+        fail Error { message: failure }
+    }
+}
+
+// Whether a probe row can only be in the output if it matches a build row.
+priv fn needs_match(kind: plasma.plan.JoinKind) -> bool {
+    kind == .Inner || kind == .Semi
+}
+
+priv fn run_partition(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, mut pp: PartitionedProbe, mut work: PartitionWork) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let matched_only = if job.operators[job.first_operator] is .HashProbe(probe) { needs_match(probe.kind) } else { false }
+    if work.probe.is_empty() || work.build.is_empty() && matched_only {
+        return
+    }
+    if run_bytes(work.build) > job.memory.available() / 2 && work.level + 1 < JOIN_SPILL_LEVELS {
+        let build = repartition(work.build, pp.keys, pp.types, pp.parts, work.level + 1, job.memory)?
+        let probe = try { repartition(work.probe, pp.probe_keys, pp.types, pp.parts, work.level + 1, job.memory)? } catch { Error { message } => {
+            for side in build { for r in side { let _ = r.remove() } }
+            fail Error { message }
+        } }
+        for p in 0..pp.parts {
+            let q = pp.parts - 1 - p
+            pp.stack.push(PartitionWork { build: std.mem.take(mut build[q]), probe: std.mem.take(mut probe[q]), level: work.level + 1 })
+        }
+        return
+    }
+    let batches = Vec.new<plasma.columnar.RecordBatch>()
+    let held: u64 = 0
+    for r in work.build {
+        for b in 0..r.batches() {
+            let batch = read_run(r, b)?
+            held += batch.byte_size()
+            batches.push(batch)
+        }
+    }
+    hold(job.memory, held, job.advice)?
+    let built = try { build_join(move batches, pp.keys, pp.schema, settings)? } catch { Error { message } => {
+        job.memory.free(held)
+        fail Error { message }
+    } }
+    job.joins[pp.build] = .Some(built)
+    job.spilled = .Some(run_source(std.mem.take(mut work.probe)))
+    let ran = try { run_units(mut job, mut states, settings, mut files, mut runs)?; "" } catch { Error { message } => message }
+    job.joins[pp.build] = .None
+    job.memory.free(held)
+    if !ran.is_empty() {
+        fail Error { message: ran }
+    }
+}
+
+priv fn probes_spilled(p: Pipeline, done: Progress) -> bool {
+    for op in p.operators {
+        if op is .HashProbe(probe) && done.spilled[probe.build] is .Some(_) { return true }
+    }
+    false
+}

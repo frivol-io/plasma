@@ -43,5 +43,9 @@ result: read it with `to_reader()` to keep it out of memory in Python as well. W
 equal sort keys can come out in any order. The merge needs room for a batch of rows from each file, so a
 limit of only a few MiB can still be too small.
 
-Joins do not spill to disk yet, so for them the limit turns running out of memory into a clear error
-instead of a crash.
+A join whose hash table needs more than the limit spills too. Both of its inputs are split by the join key
+into 16 temporary files each, and the join runs one pair of files at a time, so only the rows of one part of
+the hash table are in memory at once. A part that is still too large is split again. A query that returns the
+rows of such a join holds its whole result, so it suits joins that are aggregated or filtered best. A
+`FULL JOIN` whose hash table does not fit stops with an error for now, and so does a join where very many rows
+have the same key, because splitting by key can't make their part smaller.
