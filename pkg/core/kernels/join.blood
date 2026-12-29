@@ -12,10 +12,12 @@ pub struct JoinBuilder {
     priv offsets: Vec<u64>,
     priv scratch: Vec<u8>,
     priv nulls_equal: Vec<bool>,
+    priv bits: Vec<u64>,
 }
 
 pub struct JoinTable {
     priv groups: GroupTable,
+    priv ints: Option<IntGroups>,
     priv offsets: Vec<u64>,
     priv rows: Vec<u64>,
     priv nulls_equal: Vec<bool>,
@@ -26,6 +28,7 @@ pub struct JoinMatches {
     pub build_rows: Vec<u64>,
     priv offsets: Vec<u64>,
     priv scratch: Vec<u8>,
+    priv bits: Vec<u64>,
 }
 
 /// A key with `nulls_equal` set matches null to null, as `IS NOT DISTINCT FROM` does. Rows are
@@ -50,6 +53,7 @@ pub fn JoinBuilder.new(move types: Vec<plasma.columnar.DataType>, move nulls_equ
         offsets: Vec.new<u64>(),
         scratch: Vec.new<u8>(),
         nulls_equal,
+        bits: Vec.new<u64>(),
     }
 }
 
@@ -58,8 +62,26 @@ pub fn JoinBuilder.insert(mut b: JoinBuilder, keys: [plasma.columnar.Array], fir
     if b.partitions == 0 || b.partitions > 0xffffffff {
         fail JoinError { message: "a hash table needs between 1 and 4294967295 partitions" }
     }
-    encode(keys, n, mut b.offsets, mut b.scratch)
     let check = may_have_null_key(keys, b.nulls_equal)
+    if int_keyed(b.types, b.nulls_equal) {
+        int_bits(keys[0], mut b.bits)
+        for r in 0..n {
+            if check && !keys[0].is_valid(r) {
+                continue
+            }
+            let v = b.bits[r]
+            let h = hash_value(v)
+            let p = partition_of(h, b.partitions)
+            let at = b.keys[p].rows.len()
+            std.Vec.resize_u8(mut b.keys[p].rows, at + 8, 0)
+            b.keys[p].rows.put_u64_le(at, v)
+            b.keys[p].starts.push(at + 8)
+            b.keys[p].hashes.push(h)
+            b.rows[p].push(first_row + r)
+        }
+        return
+    }
+    encode(keys, n, mut b.offsets, mut b.scratch)
     for r in 0..n {
         if check && has_null_key(keys, b.nulls_equal, r) {
             continue
@@ -79,6 +101,7 @@ pub fn JoinTable.build(builders: [JoinBuilder], partition: u64, partitions: u64)
     for t in builders[0].types {
         types.push(t.clone())
     }
+    let ints: Option<IntGroups> = if int_keyed(types, builders[0].nulls_equal) { .Some(new_int_groups()) } else { .None }
     let groups = GroupTable.new(move types) catch { GroupError { message } => fail JoinError { message } }
     let ids = Vec.new<u64>()
     let row_count: u64 = 0
@@ -91,25 +114,35 @@ pub fn JoinTable.build(builders: [JoinBuilder], partition: u64, partitions: u64)
     let pair_groups = Vec.with_capacity<u64>(row_count)
     let pair_rows = Vec.with_capacity<u64>(row_count)
     for b in builders {
-        groups.insert_rows(b.keys[partition], mut ids)
+        let k = b.keys[partition]
+        if std.mem.take(mut ints) is .Some(t) {
+            ids.clear()
+            for i in 0..k.len() {
+                ids.push(int_group_or_add(mut t, std.bytes.load_u64_le(k.rows.view_of(), k.starts[i]), k.hashes[i]))
+            }
+            ints = .Some(move t)
+        } else {
+            groups.insert_rows(k, mut ids)
+        }
         let rows = b.rows[partition]
         for i in 0..rows.len() {
             pair_groups.push(ids[i])
             pair_rows.push(rows[i])
         }
     }
-    if groups.len() > 0xffffffff {
+    let count = if ints is .Some(t) { t.keys.len() } else { groups.len() }
+    if count > 0xffffffff {
         fail JoinError { message: "a hash table holds at most 4294967295 distinct keys" }
     }
-    let offsets = Vec.filled<u64>(groups.len() + 1, 0)
+    let offsets = Vec.filled<u64>(count + 1, 0)
     for g in pair_groups {
         offsets[g + 1] = offsets[g + 1] + 1
     }
-    for g in 0..groups.len() {
+    for g in 0..count {
         offsets[g + 1] = offsets[g + 1] + offsets[g]
     }
-    let fill = Vec.with_capacity<u64>(groups.len())
-    for g in 0..groups.len() {
+    let fill = Vec.with_capacity<u64>(count)
+    for g in 0..count {
         fill.push(offsets[g])
     }
     let rows = Vec.filled<u64>(pair_rows.len(), 0)
@@ -118,7 +151,7 @@ pub fn JoinTable.build(builders: [JoinBuilder], partition: u64, partitions: u64)
         rows[fill[g]] = pair_rows[i]
         fill[g] = fill[g] + 1
     }
-    JoinTable { groups, offsets, rows, nulls_equal: builders[0].nulls_equal.clone() }
+    JoinTable { groups, ints, offsets, rows, nulls_equal: builders[0].nulls_equal.clone() }
 }
 
 // Which of `parts` partitions the key of each row falls in when a join spills: the same for equal keys on either
@@ -144,7 +177,7 @@ pub fn JoinTable.row_count(t: JoinTable) -> u64 {
 }
 
 pub fn JoinMatches.new() -> JoinMatches {
-    JoinMatches { probe_rows: Vec.new<u32>(), build_rows: Vec.new<u64>(), offsets: Vec.new<u64>(), scratch: Vec.new<u8>() }
+    JoinMatches { probe_rows: Vec.new<u32>(), build_rows: Vec.new<u64>(), offsets: Vec.new<u64>(), scratch: Vec.new<u8>(), bits: Vec.new<u64>() }
 }
 
 pub fn probe(parts: [JoinTable], keys: [plasma.columnar.Array], mut out: JoinMatches) fails { JoinError } requires parts.len() > 0 && parts.len() <= 0xffffffff {
@@ -166,9 +199,28 @@ pub fn probe(parts: [JoinTable], keys: [plasma.columnar.Array], mut out: JoinMat
     }
     out.probe_rows.clear()
     out.build_rows.clear()
-    encode(keys, n, mut out.offsets, mut out.scratch)
     let count = parts.len()
     let check = may_have_null_key(keys, parts[0].nulls_equal)
+    if parts[0].ints is .Some(_) {
+        int_bits(keys[0], mut out.bits)
+        for r in 0..n {
+            if check && !keys[0].is_valid(r) {
+                continue
+            }
+            let v = out.bits[r]
+            let h = hash_value(v)
+            let part = parts[partition_of(h, count)]
+            let .Some(t) = part.ints else { continue }
+            if int_group(t, v, h) is .Some(g) {
+                for i in part.offsets[g]..part.offsets[g + 1] {
+                    out.probe_rows.push(r.to_u32())
+                    out.build_rows.push(part.rows[i])
+                }
+            }
+        }
+        return
+    }
+    encode(keys, n, mut out.offsets, mut out.scratch)
     for r in 0..n {
         if check && has_null_key(keys, parts[0].nulls_equal, r) {
             continue
