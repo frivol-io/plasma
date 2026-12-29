@@ -62,7 +62,7 @@ them, until `plasma_result_close` frees it:
 | `plasma_result_schema(handle, out_schema, ...)` | Exports the schema of the result |
 | `plasma_result_rows(handle, &rows, ...)` | Writes the number of rows |
 | `plasma_result_next(handle, out_array, ..., &more, ...)` | Moves the next batch out and exports it; `more` is false after the last one |
-| `plasma_result_close(handle)` | Frees the result; closing twice does nothing |
+| `plasma_result_close(handle)` | Frees the result and removes the files of a sort it has not merged yet; closing twice does nothing |
 
 A result without rows has one batch without rows. A request may also name results as tables:
 `"results": [{"name": "totals", "handle": 7}]`. The engine copies their batches, so the result stays readable,

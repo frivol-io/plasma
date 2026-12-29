@@ -1,3 +1,8 @@
+import gc
+import os
+from pathlib import Path
+
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -88,6 +93,28 @@ def test_a_large_csv_file_with_line_ends_in_quotes_reads_whole(tmp_path):
     assert csv.stat().st_size > 2 << 20
     out = pm.sql("SELECT count(*) AS n, sum(id) AS s, max(note) AS last FROM notes", notes=str(csv)).to_arrow()
     assert out.to_pydict() == {"n": [rows], "s": [rows * (rows - 1) // 2], "last": ['line 99999\nnext, with "quotes"']}
+
+
+def _spill_files():
+    tmp = Path(os.environ.get("TMPDIR", "/tmp"))
+    return sorted(tmp.glob(f".plasma-spill.blood-tmp-{os.getpid()}-*"))
+
+
+def test_sorting_more_rows_than_the_memory_limit_streams_them_in_order(tmp_path, monkeypatch):
+    path = tmp_path / "keys.parquet"
+    rows = 2_000_000
+    keys = np.arange(rows, dtype=np.int64) * 7919 % rows
+    pq.write_table(pa.table({"k": keys, "v": keys % 13}), path, row_group_size=50_000)
+    monkeypatch.setenv("PLASMA_MEMORY_LIMIT", "16MiB")
+    before = _spill_files()
+    out = pa.Table.from_batches(list(pm.sql("SELECT k, v FROM t ORDER BY v, k DESC", t=str(path)).to_reader()))
+    want = keys[np.lexsort((-keys, keys % 13))]
+    assert np.array_equal(out.column("k").to_numpy(), want)
+    assert np.array_equal(out.column("v").to_numpy(), want % 13)
+    first = next(iter(pm.sql("SELECT k FROM t ORDER BY k", t=str(path)).to_reader()))
+    assert first.column("k")[0].as_py() == 0
+    gc.collect()
+    assert _spill_files() == before
 
 
 def test_empty_results_keep_their_columns():

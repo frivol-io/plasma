@@ -35,5 +35,12 @@ Other queries that need more than the limit stop with an error that says how muc
 the query needs more memory than its limit of 8192 MiB: it holds 8190 MiB and needs 64 MiB more. Raise memory_limit or PLASMA_MEMORY_LIMIT
 ```
 
-Sorts and joins do not spill to disk yet, so for them the limit turns running out of memory into a clear
-error instead of a crash.
+An `ORDER BY` that needs more than the limit spills too. Each core writes the rows it has sorted to a
+temporary file, and the files are merged as the result is read, a batch of each at a time. With many files,
+some are first merged into longer ones, so the merge fits in the limit. Plasma never holds the whole sorted
+result: read it with `to_reader()` to keep it out of memory in Python as well. When a sort spills, rows with
+equal sort keys can come out in any order. The merge needs room for a batch of rows from each file, so a
+limit of only a few MiB can still be too small.
+
+Joins do not spill to disk yet, so for them the limit turns running out of memory into a clear error
+instead of a crash.

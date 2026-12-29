@@ -1,0 +1,240 @@
+namespace plasma.exec.operators
+
+// The sorted runs that a sort spilled, merged into batches of `morsel_rows` rows as the pipeline that reads them
+// asks for them. Each run holds one of its batches at a time.
+priv struct SortMerge {
+    plan: SortPlan,
+    runs: Vec<plasma.memory.SpillRun>,
+    held: Vec<plasma.columnar.RecordBatch>,
+    sorted: Vec<plasma.kernels.SortedRun>,
+    // Per run, the first of its held rows in sorted order that is not merged yet, and the next batch to read.
+    starts: Vec<u64>,
+    read: Vec<u64>,
+    // Merged rows that do not fill a batch yet.
+    carry: Vec<plasma.columnar.RecordBatch>,
+    carry_rows: u64,
+    // Batches made and not dropped, the first of which is unit `ready_from`.
+    ready: Vec<plasma.columnar.RecordBatch>,
+    ready_from: u64,
+    morsel_rows: u64,
+    count: u64,
+    done: bool,
+}
+
+priv fn start_merge(move runs: Vec<plasma.memory.SpillRun>, plan: SortPlan, morsel_rows: u64) -> SortMerge needs { std.sys.Fs } fails { Error } {
+    let rows: u64 = 0
+    for r in runs { rows += r.rows() }
+    let size = std.num.max(morsel_rows, 1)
+    let count = if rows == 0 { 0 } else { (rows - 1) / size + 1 }
+    let m = SortMerge { plan: clone_sort_plan(plan), runs, held: [], sorted: [], starts: [], read: [], carry: [], carry_rows: 0, ready: [], ready_from: 0, morsel_rows: size, count, done: false }
+    for i in 0..m.runs.len() {
+        let batch = read_run(m.runs[i], 0)?
+        m.sorted.push(sort_unit(m.plan, batch)?)
+        m.held.push(move batch)
+        m.starts.push(0)
+        m.read.push(1)
+    }
+    m
+}
+
+priv fn read_run(r: plasma.memory.SpillRun, i: u64) -> plasma.columnar.RecordBatch needs { std.sys.Fs } fails { Error } {
+    r.read(i) catch { plasma.memory.SpillError { message } => fail Error { message } }
+}
+
+priv fn merge_unit(m: SortMerge, at: u64) -> view plasma.columnar.RecordBatch fails { Error } {
+    if at < m.ready_from || at - m.ready_from >= m.ready.len() {
+        fail Error { message: "batch $at of a merged sort is not ready" }
+    }
+    m.ready[at - m.ready_from]
+}
+
+// Bytes of the batches the merge holds.
+priv fn merge_bytes(m: SortMerge) -> u64 {
+    let bytes: u64 = 0
+    for b in m.held { bytes += b.byte_size() }
+    for b in m.carry { bytes += b.byte_size() }
+    for b in m.ready { bytes += b.byte_size() }
+    bytes
+}
+
+// Makes units `from` up to `to` ready, and drops those before `from`.
+priv fn fill_merge(mut m: SortMerge, from: u64, to: u64) needs { std.sys.Fs } fails { Error } {
+    if from > m.ready_from {
+        let drop = std.num.min(from - m.ready_from, m.ready.len())
+        let kept = Vec.with_capacity<plasma.columnar.RecordBatch>(m.ready.len() - drop)
+        let j: u64 = 0
+        for b in move std.mem.take(mut m.ready) {
+            if j >= drop { kept.push(move b) }
+            j += 1
+        }
+        m.ready = move kept
+        m.ready_from += drop
+    }
+    while m.ready_from + m.ready.len() < to && !m.done {
+        merge_window_of(mut m)?
+    }
+    if m.ready_from + m.ready.len() < to {
+        fail Error { message: "the spilled runs of a sort ran out at batch ${m.ready_from + m.ready.len()} of ${m.count}" }
+    }
+}
+
+// Makes units ready from `from` on, at least one and up to `to`, while what the merge holds and a copy of the
+// ready units take at most `bytes`. Returns the end of the units that are ready.
+priv fn fill_fitting(mut m: SortMerge, from: u64, to: u64, bytes: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let end = std.num.min(from + 1, to)
+    fill_merge(mut m, from, end)?
+    loop {
+        end = std.num.max(end, std.num.min(to, m.ready_from + m.ready.len()))
+        let ready: u64 = 0
+        for b in m.ready { ready += b.byte_size() }
+        if end >= to || merge_bytes(m) + ready > bytes { break }
+        fill_merge(mut m, from, end + 1)?
+    }
+    end
+}
+
+// Merges every held row that no unread row can come before, and cuts the merged rows into batches.
+priv fn merge_window_of(mut m: SortMerge) needs { std.sys.Fs } fails { Error } {
+    let more = Vec.with_capacity<bool>(m.runs.len())
+    for i in 0..m.runs.len() {
+        if m.starts[i] == m.held[i].rows() && m.read[i] < m.runs[i].batches() {
+            let batch = read_run(m.runs[i], m.read[i])?
+            m.sorted[i] = sort_unit(m.plan, batch)?
+            m.held[i] = move batch
+            m.starts[i] = 0
+            m.read[i] += 1
+        }
+        more.push(m.read[i] < m.runs[i].batches())
+    }
+    let (ends, order) = try {
+        let ends = plasma.kernels.merge_window(m.sorted.view_of(), m.starts.view_of(), more.view_of())?
+        let order = plasma.kernels.merge_between(m.sorted.view_of(), m.starts.view_of(), ends.view_of(), std.u64.MAX)?
+        (ends, order)
+    } catch { plasma.kernels.SortError { message } => fail Error { message } }
+    if order.is_empty() {
+        m.done = true
+        if m.carry_rows > 0 { m.ready.push(take_carry(mut m)?) }
+        return
+    }
+    let offsets = Vec.with_capacity<u64>(m.held.len())
+    let total: u64 = 0
+    for b in m.held {
+        offsets.push(total)
+        total += b.rows()
+    }
+    let all = plasma.kernels.concat_batches(m.held.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+    let rows = Vec.with_capacity<u32>(order.len())
+    for r in order { rows.push((offsets[r.run] + r.row).to_u32()) }
+    let at: u64 = 0
+    while at < rows.len() {
+        let len = std.num.min(m.morsel_rows - m.carry_rows, rows.len() - at)
+        let piece = plasma.kernels.take_batch(all, rows[at..at + len]) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+        m.carry.push(move piece)
+        m.carry_rows += len
+        at += len
+        if m.carry_rows == m.morsel_rows { m.ready.push(take_carry(mut m)?) }
+    }
+    m.starts = move ends
+}
+
+// The carried rows as one batch of their own, so that its size is only theirs.
+priv fn take_carry(mut m: SortMerge) -> plasma.columnar.RecordBatch fails { Error } {
+    let out = if m.carry.len() == 1 {
+        m.carry.pop() catch { std.NotFound { .. } => fail Error { message: "a merged batch is missing" } }
+    } else {
+        plasma.kernels.concat_batches(m.carry.view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+    }
+    m.carry.clear()
+    m.carry_rows = 0
+    out
+}
+
+// Merges runs into longer ones until a batch of each takes at most a quarter of the memory that is free, so that
+// merging them holds at most half of it. The files of new runs are added to `paths`.
+priv fn fit_runs(move runs: Vec<plasma.memory.SpillRun>, plan: SortPlan, morsel_rows: u64, memory: plasma.memory.Manager, mut paths: Vec<str>) -> Vec<plasma.memory.SpillRun> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let batches: u64 = 0
+    let bytes: u64 = 0
+    for r in runs {
+        batches += r.batches()
+        bytes += r.bytes()
+    }
+    if batches == 0 {
+        return runs
+    }
+    let fan_in = std.num.max(memory.available() / (4 * std.num.max(bytes / batches, 1)), 2)
+    while runs.len() > fan_in {
+        let group = Vec.with_capacity<plasma.memory.SpillRun>(fan_in)
+        let rest = Vec.with_capacity<plasma.memory.SpillRun>(runs.len() - fan_in + 1)
+        for r in move runs {
+            if group.len() < fan_in { group.push(r) } else { rest.push(r) }
+        }
+        let merged = merge_into_run(move group, plan, morsel_rows, memory)?
+        paths.push(merged.path())
+        rest.push(merged)
+        runs = move rest
+    }
+    runs
+}
+
+priv fn merge_into_run(move group: Vec<plasma.memory.SpillRun>, plan: SortPlan, morsel_rows: u64, memory: plasma.memory.Manager) -> plasma.memory.SpillRun needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let m = start_merge(move group, plan, morsel_rows)?
+    if m.held.is_empty() {
+        fail Error { message: "there are no sorted runs to merge" }
+    }
+    let file = plasma.memory.SpillFile.create(m.held[0].schema()) catch { plasma.memory.SpillError { message } => fail Error { message } }
+    let failure: Option<str> = .None
+    for i in 0..m.count {
+        let wrote = try {
+            fill_merge(mut m, i, i + 1)?
+            let batch = merge_unit(m, i)?
+            file.write(batch) catch { plasma.memory.SpillError { message } => fail Error { message } }
+            ""
+        } catch { Error { message } => message }
+        if !wrote.is_empty() {
+            failure = .Some(wrote)
+            break
+        }
+    }
+    remove_merge(m)
+    if failure is .Some(message) {
+        file.remove()
+        fail Error { message }
+    }
+    memory.add_spilled(file.bytes())
+    file.keep() catch { plasma.memory.SpillError { message } => fail Error { message } }
+}
+
+priv fn remove_merge(m: SortMerge) needs { std.sys.Fs } {
+    for r in m.runs { let _ = r.remove() }
+}
+
+// Writes the pieces one worker sorted into a run on disk, sorted as one.
+priv fn spill_run(move pieces: Vec<SortedPiece>, plan: SortPlan, morsel_rows: u64, memory: plasma.memory.Manager) -> Option<plasma.memory.SpillRun> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let batches = merge_sorted(move pieces, plan, std.num.max(morsel_rows, 1))?
+    if batches.is_empty() {
+        return .None
+    }
+    let run = try {
+        let file = plasma.memory.SpillFile.create(batches[0].schema())?
+        for b in batches {
+            file.write(b) catch {
+                plasma.memory.SpillError { message } => {
+                    file.remove()
+                    fail plasma.memory.SpillError { message }
+                },
+            }
+        }
+        memory.add_spilled(file.bytes())
+        file.keep()?
+    } catch { plasma.memory.SpillError { message } => fail Error { message } }
+    .Some(run)
+}

@@ -77,8 +77,71 @@ priv fn spilled_query(path: str, source: str, limit: u64, workers: u64) -> (str,
     }
 }
 
+// Takes at most `take` batches of the result as they are made, then closes it.
+priv fn sorted_query(path: str, source: str, limit: u64, workers: u64, take: u64) -> (str, u64) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("t", path)?)?
+        let plan = plasma.sql.plan_query(source, catalog)?
+        let tables = Tables.new()
+        tables.add_file("t", path)?
+        let running = start_query(plan_pipelines(plan)?, move tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 4, memory_limit: limit })?
+        let batches = Vec.new<plasma.columnar.RecordBatch>()
+        while batches.len() < take {
+            let next = running.next()?
+            let .Some(b) = move next else { break }
+            batches.push(b)
+        }
+        let spilled = running.memory.whole.spilled()
+        running.close()
+        (file_text(batches.view_of()), spilled)
+    } catch {
+        Error { message } => ("error: $message", 0),
+        plasma.types.TypeError { message } => ("type: $message", 0),
+        plasma.sql.BindError { message, .. } => ("bind: $message", 0),
+        plasma.plan.NameError { message, .. } => ("name: $message", 0),
+        plasma.sql.SyntaxError { message, .. } => ("syntax: $message", 0),
+        std.sys.IoError { .. } => ("io error", 0),
+    }
+}
+
+// Reads `v, k` of a sort by `v, k DESC` as it is made, and counts the rows that are out of that order.
+priv fn sorted_keys(path: str, workers: u64, limit: u64) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("t", path)?)?
+        let plan = plasma.sql.plan_query("SELECT v, k FROM t ORDER BY v, k DESC", catalog)?
+        let tables = Tables.new()
+        tables.add_file("t", path)?
+        let running = start_query(plan_pipelines(plan)?, move tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 256, memory_limit: limit })?
+        let rows: u64 = 0
+        let unordered: u64 = 0
+        let last_v: i64 = -1
+        let last_k: i64 = std.i64.MAX
+        while running.next()? is .Some(b) {
+            let (.I64(vs), .I64(ks)) = (b.column(0), b.column(1)) else { return "not two Int64 columns" }
+            for i in 0..b.rows() {
+                let v = vs.view().values[i]
+                let k = ks.view().values[i]
+                if v < last_v || v == last_v && k >= last_k { unordered += 1 }
+                last_v = v
+                last_k = k
+            }
+            rows += b.rows()
+        }
+        "$rows rows, $unordered out of order, spilled: ${running.memory.whole.spilled() > 0}"
+    } catch {
+        Error { message } => "error: $message",
+        plasma.types.TypeError { message } => "type: $message",
+        plasma.sql.BindError { message, .. } => "bind: $message",
+        plasma.plan.NameError { message, .. } => "name: $message",
+        plasma.sql.SyntaxError { message, .. } => "syntax: $message",
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
 // Spill files go to the shared TMPDIR, so the check that none are left runs in the same test as every other query that spills.
-test "a grouped aggregate over its memory limit spills, gives the same answer and leaves no files" {
+test "queries over their memory limit spill, give the same answers and leave no files" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("plasma-agg")?
         defer tmp.close_quiet()
@@ -106,6 +169,34 @@ test "a grouped aggregate over its memory limit spills, gives the same answer an
         assert spilled > 0
         let (failed, _) = spilled_query(path, "SELECT id, count(*) FROM t GROUP BY id ORDER BY id", 2048, 2)
         assert over_limit(failed, "2048 bytes")
+        let sorts = [
+            "SELECT id, grp FROM t ORDER BY grp DESC, id",
+            "SELECT id % 7 AS k, id FROM t WHERE id > 20 ORDER BY 1, 2 DESC",
+            "SELECT grp, id FROM t ORDER BY id * 37 % 101, id",
+        ]
+        for q in sorts {
+            let (free, none) = sorted_query(path, q, 0, 2, std.u64.MAX)
+            assert none == 0 && !free.starts_with("error")
+            for workers in [1u64, 2, 3] {
+                let (tight, spilled) = sorted_query(path, q, 2048, workers, std.u64.MAX)
+                std.test.assert_eq("$q on $workers workers: got $tight, want $free", tight, free)
+                assert spilled > 0
+            }
+        }
+        let (some, _) = sorted_query(path, sorts[0], 2048, 2, 2)
+        std.test.assert_eq("the first two batches", some, "2,2;5,2;8,2;11,2;14,2;17,2;20,2;23,2")
+        let below = "SELECT count(*), sum(id), min(k), max(k), sum(k * id) FROM (SELECT id, id % 7 AS k FROM t ORDER BY k, id) x"
+        let (free_below, _) = spilled_query(path, below, 0, 2)
+        let (tight_below, spilled_below) = spilled_query(path, below, 2048, 2)
+        std.test.assert_eq("an aggregate over a sorted subquery", tight_below, free_below)
+        assert spilled_below > 0
+        let (wide, _) = spilled_query(path, "SELECT id, grp FROM t ORDER BY id DESC", 2048, 2)
+        assert over_limit(wide, "2048 bytes")
+        let keys = tmp.join("keys.parquet")?
+        write_keys(keys, 20000)?
+        for workers in [1u64, 3, 10, 16] {
+            std.test.assert_eq("a sort of many runs on $workers workers", sorted_keys(keys, workers, 64 * 1024), "20000 rows, 0 out of order, spilled: true")
+        }
         assert spill_files() == before
     }
 }

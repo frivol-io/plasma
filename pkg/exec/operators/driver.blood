@@ -83,6 +83,9 @@ priv struct PhaseState {
     counts: plasma.formats.parquet.ReadCounts,
     // One past the last morsel this worker ran in the current round.
     last: u64,
+    // Bytes of `sorted` that are reserved, and whether the worker stopped because no more could be.
+    sort_held: u64,
+    sort_paused: bool,
 }
 
 priv struct PhaseJob {
@@ -90,6 +93,7 @@ priv struct PhaseJob {
     scan: Option<ScanSource>,
     groups: Option<GroupSource>,
     chunks: Option<CsvSource>,
+    merge: Option<SortMerge>,
     // Units go through `operators` from this one on, and their output comes after that of earlier runs.
     first_operator: u64,
     first_index: u64,
@@ -113,7 +117,7 @@ priv struct PhaseJob {
 
 impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
     fn start(job: PhaseJob, worker: u64) -> PhaseState {
-        let state = PhaseState { pieces: Vec.new<Piece>(), error: .None, agg: .None, sorted: Vec.new<SortedPiece>(), unit_rows: 0, unit_start: 0, scratch: new_scratch(job.operators), counts: plasma.formats.parquet.ReadCounts {}, last: 0 }
+        let state = PhaseState { pieces: Vec.new<Piece>(), error: .None, agg: .None, sorted: Vec.new<SortedPiece>(), unit_rows: 0, unit_start: 0, scratch: new_scratch(job.operators), counts: plasma.formats.parquet.ReadCounts {}, last: 0, sort_held: 0, sort_paused: false }
         if job.sink is .Aggregate(plan) {
             let w = new_worker_agg(plan) catch {
                 Error { message } => {
@@ -144,6 +148,8 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
                 run_group(job, mut state, src, at)?
             } else if job.chunks is .Some(src) {
                 run_chunk(job, mut state, src, at)?
+            } else if job.merge is .Some(merge) {
+                run_unit(job, mut state, copy_batch(merge_unit(merge, at)?)?, job.first_index + at)?
             } else {
                 let input = if job.scan is .Some(src) { read_slice(src, at)? } else { copy_batch(job.units[at])? }
                 run_unit(job, mut state, move input, job.first_index + at)?
@@ -165,7 +171,7 @@ impl plasma.exec.scheduler.MorselWork<PhaseState> for PhaseJob {
         if job.needed != std.u64.MAX && job.emitted.fetch_add(state.unit_rows, .AcqRel) + state.unit_rows >= job.needed {
             return .Stop
         }
-        if state.agg is .Some(w) && w.paused {
+        if state.agg is .Some(w) && w.paused || state.sort_paused {
             return .Stop
         }
         .Continue
@@ -237,7 +243,13 @@ priv fn built_join(joins: [Option<BuiltJoin>], build: u64) -> view BuiltJoin fai
 priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.columnar.RecordBatch, index: u64) -> plasma.exec.scheduler.Flow fails { Error } {
     match job.sink {
         .Sort(plan) => {
-            hold(job.memory, batch.byte_size(), job.advice)?
+            if plan.first is .None {
+                let bytes = batch.byte_size()
+                let fits = try { let _ = job.memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+                if fits { state.sort_held += bytes } else { state.sort_paused = true }
+            } else {
+                hold(job.memory, batch.byte_size(), job.advice)?
+            }
             let run = sort_unit(plan, batch)?
             state.sorted.push(SortedPiece { index, batch, run })
             if state.sorted.len() - state.unit_start >= MAX_UNIT_PIECES { keep_first(plan, mut state.sorted, state.unit_start)? }
@@ -281,7 +293,13 @@ pub fn execute_with_counts(plan: PhysicalPlan, tables: Tables, settings: plasma.
 priv fn execute_within(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings, limits: RecursionLimits) -> Executed needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let memory = query_memory(plan, settings, limits)?
     let done = new_progress(plan, limits)
-    run_pipelines(plan, plan.pipelines.len(), tables, settings, memory, mut done)?
+    try { run_pipelines(plan, plan.pipelines.len(), tables, settings, memory, mut done)? } catch {
+        Error { message } => {
+            remove_runs(mut done)
+            fail Error { message }
+        },
+    }
+    remove_runs(mut done)
     let scans = [ScanCounts { pipeline: i, counts: done.counts[i] } for i in 0..plan.pipelines.len() if done.from_file[i]]
     let Progress { result, .. } = move done
     Executed { batches: move result, scans, spilled: memory.whole.spilled() + memory.rounds.spilled() }
@@ -325,6 +343,9 @@ priv struct Progress {
     held: Vec<u64>,
     kept: Vec<u64>,
     limits: RecursionLimits,
+    // The runs a sort spilled, for the pipeline that reads its rows, and every file of runs the query has kept.
+    merges: Vec<Option<SortMerge>>,
+    run_paths: Vec<str>,
 }
 
 priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
@@ -332,10 +353,12 @@ priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
     let outputs: Vec<Vec<plasma.columnar.RecordBatch>> = []
     let joins: Vec<Option<BuiltJoin>> = []
     let recursions: Vec<Option<RecursionState>> = []
+    let merges: Vec<Option<SortMerge>> = []
     for _ in 0..count {
         outputs.push([])
         joins.push(.None)
         recursions.push(.None)
+        merges.push(.None)
     }
     Progress {
         outputs,
@@ -350,7 +373,17 @@ priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
         held: Vec.filled(count, 0),
         kept: Vec.filled(count, 0),
         limits,
+        merges,
+        run_paths: [],
     }
+}
+
+priv fn remove_runs(mut done: Progress) needs { std.sys.Fs } {
+    for path in done.run_paths {
+        let _ = plasma.memory.remove_spilled(path)
+    }
+    done.run_paths.clear()
+    for i in 0..done.merges.len() { done.merges[i] = .None }
 }
 
 priv fn sink_plan(p: Pipeline) -> SinkPlan fails { Error } {
@@ -414,22 +447,35 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         streamed = group_source(file, table, columns, filter, settings)?
     }
     let needed: u64 = std.u64.MAX
+    let sort_copy: Option<SortPlan> = if sink is .Sort(sort) { .Some(clone_sort_plan(sort)) } else { .None }
+    let runs = Vec.new<plasma.memory.SpillRun>()
     if p.sink is .Round { into } && plan.pipelines[into].source is .Recursion(spec) {
         if i == spec.first { done.recursions[into] = .Some(start_recursion(spec, plan.pipelines[into].input.fields)?) }
         if done.recursions[into] is .Some(state) { needed = rows_left(state, spec) }
     }
     let batches = if move streamed is .Some(groups) {
-        run_pipeline(p.operators, .Groups(move groups), settings, move sink, needed, mut done.joins, mut done.counts[i], manager, advice)?
+        run_pipeline(p.operators, .Groups(move groups), settings, move sink, needed, mut done.joins, mut done.counts[i], manager, advice, mut runs)?
     } else if read.is_empty() && !has_nested_loop(p.operators) && p.source is .Scan { source, table, columns, .. } && find_table(tables, source) is .Some(t) && tables.csv[t] is .Some(file) {
-        run_pipeline(p.operators, .Chunks(csv_source(file, table, columns, settings)?), settings, move sink, needed, mut done.joins, mut done.counts[i], manager, advice)?
+        run_pipeline(p.operators, .Chunks(csv_source(file, table, columns, settings)?), settings, move sink, needed, mut done.joins, mut done.counts[i], manager, advice, mut runs)?
+    } else if p.source is .Sorted { of } && done.merges[of] is .Some(_) {
+        let merge = std.mem.take(mut done.merges[of]) ?? fail Error { message: "the sorted runs of pipeline ${of + 1} are gone" }
+        run_pipeline(p.operators, .Merge(move merge), settings, move sink, needed, mut done.joins, mut done.counts[i], manager, advice, mut runs)?
     } else if p.source is .Scan { source, table, columns, .. } && !has_nested_loop(p.operators) {
-        run_pipeline(p.operators, .Scan(scan_source(tables, read, source, table, columns, settings)?), settings, move sink, needed, mut done.joins, mut done.counts[i], manager, advice)?
+        run_pipeline(p.operators, .Scan(scan_source(tables, read, source, table, columns, settings)?), settings, move sink, needed, mut done.joins, mut done.counts[i], manager, advice, mut runs)?
     } else {
         let units = source_units(p, i, tables, read, mut done.outputs, mut done.recursions, done.joins, settings)?
         if p.source is .LastRound { .. } { for b in units { hold(manager, b.byte_size(), advice)? } }
-        run_pipeline(p.operators, .Batches(move units), settings, move sink, needed, mut done.joins, mut done.counts[i], manager, advice)?
+        run_pipeline(p.operators, .Batches(move units), settings, move sink, needed, mut done.joins, mut done.counts[i], manager, advice, mut runs)?
     }
     done.held[i] = manager.used() - before
+    if !runs.is_empty() {
+        for r in runs { done.run_paths.push(r.path()) }
+        if std.mem.take(mut done.merges[i]) is .Some(old) { remove_merge(old) }
+        if sort_copy is .Some(sort) {
+            let fitted = fit_runs(move runs, sort, settings.morsel_rows, manager, mut done.run_paths)?
+            done.merges[i] = .Some(start_merge(move fitted, sort, settings.morsel_rows)?)
+        }
+    }
     if p.sink is .Round { into } { return finish_round(plan, i, into, move batches, memory, mut done)? }
     finish_pipeline(p, i, move batches, settings, mut done)?
     .None
@@ -540,26 +586,29 @@ priv fn check_expressions(plan: PhysicalPlan) fails { Error } {
     }
 }
 
-priv fn run_pipeline(operators: [Operator], move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, last_needed: u64, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn run_pipeline(operators: [Operator], move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, last_needed: u64, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let start: u64 = 0
     for i in 0..operators.len() {
         if operators[i] is .Limit { count, offset } {
             let phase = clone_operators(operators[start..i])
             let needed = if count is .Some(c) { offset + c } else { std.u64.MAX }
-            let limited = limit_rows(run_phase(move phase, move input, needed, settings, .Collect, mut joins, mut counts, memory, advice)?, count, offset)?
+            let limited = limit_rows(run_phase(move phase, move input, needed, settings, .Collect, mut joins, mut counts, memory, advice, mut runs)?, count, offset)?
             input = .Batches(move limited)
             start = i + 1
         }
     }
-    run_phase(clone_operators(operators[start..operators.len()]), move input, last_needed, settings, move sink, mut joins, mut counts, memory, advice)?
+    run_phase(clone_operators(operators[start..operators.len()]), move input, last_needed, settings, move sink, mut joins, mut counts, memory, advice, mut runs)?
 }
 
-// Spill files live only as long as the phase that writes them; they are removed however it ends.
-priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+// Spill files live only as long as the phase that writes them; they are removed however it ends. The runs a sort
+// spills outlive it, unless it fails.
+priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let files = Vec.new_linear<plasma.memory.SpillFile>()
-    let out = try { phase_with(move operators, move input, needed, settings, move sink, mut joins, mut counts, memory, advice, mut files)? } catch {
+    let out = try { phase_with(move operators, move input, needed, settings, move sink, mut joins, mut counts, memory, advice, mut files, mut runs)? } catch {
         Error { message } => {
             remove_spills(move files)
+            for r in runs { let _ = r.remove() }
+            runs.clear()
             fail Error { message }
         },
     }
@@ -571,10 +620,10 @@ priv fn remove_spills(move files: Vec<plasma.memory.SpillFile>) needs { std.sys.
     files.drain_with { move f => f.remove() }
 }
 
-priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, mut files: Vec<plasma.memory.SpillFile>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let plan_copy: Option<AggPlan> = if sink is .Aggregate(plan) { .Some(clone_plan(plan)) } else { .None }
     let sort_copy: Option<SortPlan> = if sink is .Sort(plan) { .Some(clone_sort_plan(plan)) } else { .None }
-    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, chunks: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: advice.clone(), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: 0, range_to: std.u64.MAX }
+    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, chunks: .None, merge: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: advice.clone(), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: 0, range_to: std.u64.MAX }
     if plan_copy is .Some(_) {
         job.agg_partitions = plasma.exec.scheduler.worker_count(settings, 0xffffffff) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
         if memory.budget() != std.u64.MAX { job.agg_partitions = job.agg_partitions * SPILL_PARTITIONS_PER_WORKER }
@@ -585,8 +634,10 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
         .Scan(source) => job.scan = .Some(move source),
         .Groups(source) => job.groups = .Some(move source),
         .Chunks(source) => job.chunks = .Some(move source),
+        .Merge(merge) => job.merge = .Some(move merge),
     }
-    run_units(mut job, mut states, settings, mut files)?
+    run_units(mut job, mut states, settings, mut files, mut runs)?
+    if std.mem.take(mut job.merge) is .Some(merge) { remove_merge(merge) }
     for s in states {
         add_counts(mut counts, s.counts)
     }
@@ -598,7 +649,7 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
             let unmatched = unmatched_units(spec.output, built_join(job.joins, spec.build)?, settings.morsel_rows)?
             job.units = cut_for_pairs(move unmatched, job.operators[i + 1..job.operators.len()], job.joins)?
             job.first_operator = i + 1
-            run_units(mut job, mut states, settings, mut files)?
+            run_units(mut job, mut states, settings, mut files, mut runs)?
         }
     }
     joins.append_move(std.mem.take(mut job.joins))
@@ -614,6 +665,13 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
             }
         }
         return merge_workers(move workers, plan, settings, mut files)?
+    }
+    if sort_copy is .Some(plan) && (!runs.is_empty() || plan.first is .None && !merged_copy_fits(states, memory)) {
+        if has_error(states) {
+            for s in states { if s.error is .Some(message) { fail Error { message: message.clone() } } }
+        }
+        spill_sorted(mut states, mut runs, plan, settings.morsel_rows, memory)?
+        return []
     }
     if sort_copy is .Some(plan) {
         let sorted_slots = Vec.with_capacity<Vec<SortedPiece>>(count)
@@ -634,7 +692,9 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
         for pieces in move sorted_slots {
             ordered.append_move(move pieces)
         }
-        return merge_sorted_parallel(move ordered, plan, settings)?
+        let merged = merge_sorted_parallel(move ordered, plan, settings)?
+        for st in states { memory.free(st.sort_held) }
+        return merged
     }
     let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(count)
     for _ in 0..count {
@@ -659,8 +719,8 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
 
 // Runs the units of `job` and records which rows of full joins they matched. When aggregating workers pause
 // because their memory is used up, their scattered rows are spilled and the rest of the units run in another round.
-priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
-    let total = if job.groups is .Some(src) { src.groups.len() } else if job.chunks is .Some(src) { src.units.len() } else if job.scan is .Some(src) { src.slices.len() } else { job.units.len() }
+priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let total = if job.groups is .Some(src) { src.groups.len() } else if job.chunks is .Some(src) { src.units.len() } else if job.merge is .Some(m) { m.count } else if job.scan is .Some(src) { src.slices.len() } else { job.units.len() }
     let count = std.num.min(total, job.range_to)
     if count <= job.range_from {
         job.scan = .None
@@ -669,7 +729,8 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
         return
     }
     let round = count
-    if job.groups is .Some(_) || job.chunks is .Some(_) {
+    let rounds = job.groups is .Some(_) || job.chunks is .Some(_) || job.merge is .Some(_)
+    if rounds {
         let workers = plasma.exec.scheduler.worker_count(settings, count) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
         round = GROUPS_PER_WORKER * workers
     }
@@ -688,12 +749,20 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
             end = fitting_groups(src, job.start_at, end, job.memory.available() / 2)?
         }
         let buffers = LoadedGroups { parts: std.mem.take(mut job.loaded.parts), offsets: std.mem.take(mut job.loaded.offsets) }
-        if job.groups is .Some(_) || job.chunks is .Some(_) {
+        if rounds {
             job.memory.free(loaded)
             loaded = if job.groups is .Some(src) { load_groups(src, mut buffers, job.start_at, end)? } else if job.chunks is .Some(src) { load_chunks(src, mut buffers, job.start_at, end)? } else { 0 }
+            if std.mem.take(mut job.merge) is .Some(m) {
+                end = try { fill_fitting(mut m, job.start_at, end, job.memory.available() / 2)? } catch { Error { message } => {
+                    remove_merge(m)
+                    fail Error { message }
+                } }
+                loaded = merge_bytes(m)
+                job.merge = .Some(m)
+            }
             let fits = try { let _ = job.memory.reserve(loaded)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
             if !fits {
-                spill_all(mut done, mut files, job.memory)?
+                spill_all(mut done, mut files, mut runs, job)?
                 hold(job.memory, loaded, job.advice)?
             }
         }
@@ -721,11 +790,11 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
         let paused = false
         for s in done {
             reached = std.num.max(reached, job.start_at + s.last)
-            if s.agg is .Some(w) && w.paused { paused = true }
+            if s.agg is .Some(w) && w.paused || s.sort_paused { paused = true }
         }
         let failed = has_error(done)
         if paused && !failed {
-            spill_all(mut done, mut files, job.memory)?
+            spill_all(mut done, mut files, mut runs, job)?
         }
         if failed || job.emitted.load(.Acquire) >= job.needed {
             break
@@ -742,12 +811,34 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
     job.chunks = .None
 }
 
-priv fn spill_all(mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.SpillFile>, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn spill_all(mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, job: PhaseJob) needs { std.sys.Env, std.sys.Fs } fails { Error } {
     for s in 0..states.len() {
         if std.mem.take(mut states[s].agg) is .Some(w) {
-            spill_chunks(mut w, mut files, memory)?
+            spill_chunks(mut w, mut files, job.memory)?
             states[s].agg = .Some(w)
         }
+    }
+    if job.sink is .Sort(plan) && plan.first is .None {
+        spill_sorted(mut states, mut runs, plan, job.morsel_rows, job.memory)?
+    }
+}
+
+// Merging in memory holds the sorted pieces and their merged copy at once, so it reserves the copy first.
+priv fn merged_copy_fits(states: [PhaseState], memory: plasma.memory.Manager) -> bool {
+    let held: u64 = 0
+    for s in states { held += s.sort_held }
+    try { let _ = memory.reserve(held)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+}
+
+// Writes what each worker has sorted into a run of its own and frees its memory.
+priv fn spill_sorted(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.SpillRun>, plan: SortPlan, morsel_rows: u64, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    for s in 0..states.len() {
+        let pieces = std.mem.take(mut states[s].sorted)
+        states[s].unit_start = 0
+        states[s].sort_paused = false
+        if spill_run(move pieces, plan, morsel_rows, memory)? is .Some(run) { runs.push(run) }
+        memory.free(states[s].sort_held)
+        states[s].sort_held = 0
     }
 }
 
