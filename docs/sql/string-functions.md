@@ -23,6 +23,8 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `starts_with(s, prefix)` | whether `s` starts with `prefix` |
 | `ascii(s)` | the code point of the first character of `s`, as `integer`; 0 for an empty string |
 | `chr(n)` | the character with code point `n`; outside 1 to 1114111, or a surrogate, is an error |
+| `to_hex(n)` | `n` in lowercase hexadecimal; 8 digits, or 16 for a `bigint` |
+| `md5(s)` | the MD5 digest of `s` as 32 lowercase hexadecimal characters |
 
 | Function | Result | Example | Gives |
 |---|---|---|---|
