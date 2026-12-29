@@ -359,6 +359,15 @@ A pipeline that scans a table and has such a probe then reads none of its input,
 the build side empty also saves reading the probe side. `Anti` returns each unit as it is, without
 evaluating its keys.
 
+A hash table that is not empty passes the range of its keys to the scan of the probe pipeline. `scan_filter` adds
+`key BETWEEN smallest AND largest` to the scan's filter for each key of a probe of kind `Inner`, `Semi`, `RightSemi`
+or `RightAnti` that is a column of the scan, through filters, projections and earlier probes that leave every row
+in, and that does not match nulls. The Parquet reader then skips the row groups outside the range, so a filter on
+the build side also saves reading the probe side. Only integer, date and decimal keys of the same type on both sides
+count, and only hash tables that are in memory; a probe after one that marks build rows or fails on a second match
+gets no range, because the rows it would leave out still count there. Rows inside the kept row groups still reach
+the probe.
+
 (spilling-a-hash-join)=
 #### Spilling a hash join
 
