@@ -201,17 +201,25 @@ is done, so `run_units` spills on the driver thread and starts another round at 
 inputs) and appends them to one `SpillFile` per partition, and frees their reservations. Workers of the new
 round start with empty tables.
 
+Before the merge, a spilled aggregate writes the workers' tables to disk too, unless it has a
+`COUNT(DISTINCT)`, whose state is a set of values. `spill_tables` writes, for every worker and partition, one
+batch of the groups' encoded keys and their partial states from `Accumulator.state`: counts, sums, minimums
+and maximums, or the 128-bit parts of a decimal sum. It keeps each batch as a run and frees the tables, so the
+merge has the memory they held. A round reads the runs of its partitions back and merges them with
+`Accumulator.merge_state`; split partitions split those runs by key hash like their spilled rows.
+
 `merge_workers` then merges the partitions a round at a time, from the last down, at most as many as there
-are workers and as fit in half the free memory, counting four times a spill file's bytes for the file read
-back, its batches, their chunks and the table they merge into. It reads back their spill files, which removes
-them, and each worker merges one partition from every worker's table, in-memory chunks and spilled chunks.
+are workers and as fit in half the free memory, counting four times the bytes of a spill file and its
+partial states for the file read back, its batches, their chunks and the table they merge into. It reads back their spill files, which removes
+them, and each worker merges one partition from every worker's table or spilled partial states, in-memory
+chunks and spilled chunks.
 Only one round of spilled rows is in memory at once.
 
 The number of partitions is fixed when workers start to scatter, so with many groups one partition can be too
 large on its own. `merge_oversized` then writes that partition's in-memory chunks to its file and keeps it as a
 run, and `merge_split` splits the run's rows into 16 runs by `subpartition_of` their key hash at the next level,
-reading as many batches as fit in half the free memory at a time so that each sub-partition gets one batch
-from them. `GroupTable.split_groups` splits the partition's groups in every worker's table the same way, and
+reading as many batches as fit in an eighth of the free memory at a time, as it concatenates them and copies
+them per sub-partition, so that each sub-partition gets one batch from them. `GroupTable.split_groups` splits the partition's groups in every worker's table the same way, and
 each sub-partition is merged on the driver thread, or split again while it does not fit, for up to three
 levels like a [spilled join](#spilling-a-hash-join).
 `run_phase` removes any spill file still left when the phase fails. `Executed.spilled` counts the bytes
