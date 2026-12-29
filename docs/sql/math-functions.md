@@ -20,6 +20,7 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `div(a, b)` | `a / b` rounded towards zero, of the common type; an error when `b` is 0 |
 | `factorial(n)` | `n!` as `bigint`, for `n` from 0 to 20; outside that, an error |
 | `width_bucket(v, lo, hi, count)` | the 1-based bucket `v` falls in between `lo` and `hi`; 0 below `lo`, `count + 1` at or above `hi`, as `integer` |
+| `bit_count(n)` | the number of set bits in `n`, as `bigint`; negative numbers count their two's complement bits |
 
 `round` moves a half away from zero. Only `round(x)` of a `real` or `double precision` takes the nearest even
 number: `round(2.5)` is `3`, but `round(CAST(2.5 AS double precision))` is `2`.
