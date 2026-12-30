@@ -491,7 +491,12 @@ runs when the round stops, except on a worker that stopped because it had no roo
 
 Without a memory limit, a file with fewer row groups, or a scan below a nested loop join, is read whole and decoded with
 [`read_row_groups`](../formats/parquet.md#on-all-cores) before its pipeline starts, so that every worker still gets
-morsels. Its bytes are dropped after decoding.
+morsels. Its bytes are dropped after decoding. With fewer than two row groups per worker, a task of that read is one
+column of a row group rather than the whole row group, so a file with one large row group still decodes on as many
+workers as it has columns. Each task opens its own `Reader` for one column; the readers keep the same rows of the row
+group, as they check the same condition, so their batches line up and are put back together column by column. Nested
+columns are not split, because the reader skips pages only in flat ones and their readers could keep different rows;
+nor are columns that share a name, which a reader of one column cannot pick out.
 
 The Parquet reader itself reuses its read buffers across row groups: when a row group ends, the reader returns the
 decompression buffers of its column cursors (the decompressed page, the decoded values and the unpacked definition

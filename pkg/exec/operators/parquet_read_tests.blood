@@ -65,3 +65,55 @@ test "a bad option fails before any worker starts" {
         assert out.starts_with("the file has no top-level column `missing`")
     }
 }
+
+priv fn one_group_file() -> Vec<u8> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error } {
+    let batches = driver_table()?
+    let w = plasma.formats.parquet.Writer.new(batches[0].schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: 1 << 20, page_rows: 1000 })?
+    for b in batches {
+        w.write(b)?
+    }
+    w.finish()?
+}
+
+priv fn counts_text(c: plasma.formats.parquet.ReadCounts) -> str {
+    "${c.row_groups_read} ${c.row_groups_skipped_by_statistics} ${c.row_groups_skipped_by_page_index} ${c.pages_read} ${c.pages_skipped}"
+}
+
+test "the columns of one large row group are decoded on several workers" {
+    let file = one_group_file() catch { _ => return assert false }
+    let metadata = plasma.formats.parquet.read_metadata(file, 1 << 30) catch { _ => return assert false }
+    assert metadata.row_groups.len() == 1
+    let k_below = plasma.formats.parquet.Condition.Compare { column: "k", comparison: .Less, value: .Exact { unscaled: plasma.columnar.Int128.from_i64(2500), scale: 0 } }
+    let k_negative = plasma.formats.parquet.Condition.Compare { column: "k", comparison: .Less, value: .Exact { unscaled: plasma.columnar.Int128.from_i64(0), scale: 0 } }
+    let cases: Vec<plasma.formats.parquet.ReadOptions> = [
+        plasma.formats.parquet.ReadOptions { batch_rows: 999 },
+        plasma.formats.parquet.ReadOptions { columns: .Some(["s", "k"]), batch_rows: 4096 },
+        plasma.formats.parquet.ReadOptions { columns: .Some(["v", "s"]), batch_rows: 700, condition: .Some(k_below) },
+        plasma.formats.parquet.ReadOptions { columns: .Some(["v", "s"]), condition: .Some(k_negative) },
+    ]
+    for options in cases {
+        let want = sequential(file, metadata, options) catch { _ => return assert false }
+        provide { std.tasks.PoolTasks, std.sys.Host } {
+            for workers in [1u64, 4] {
+                let got = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers, morsel_rows: 1 }, 4) catch { _ => return assert false }
+                assert batch_sizes(got.batches) == batch_sizes(want)
+                assert driver_text(got.batches) == driver_text(want)
+                let whole = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers, morsel_rows: 1 }, 1) catch { _ => return assert false }
+                assert counts_text(got.counts) == counts_text(whole.counts)
+                assert got.counts.row_groups_read + got.counts.row_groups_skipped_by_statistics == 1
+            }
+        }
+    }
+}
+
+test "only flat columns with names of their own are split" {
+    let file = one_group_file() catch { _ => return assert false }
+    let metadata = plasma.formats.parquet.read_metadata(file, 1 << 30) catch { _ => return assert false }
+    let both = plasma.formats.parquet.Reader.new(file, metadata, plasma.formats.parquet.ReadOptions { columns: .Some(["k", "s"]) }) catch { _ => return assert false }
+    let one = plasma.formats.parquet.Reader.new(file, metadata, plasma.formats.parquet.ReadOptions { columns: .Some(["k"]) }) catch { _ => return assert false }
+    assert splits_by_column(metadata, both.schema().to_owned())
+    assert !splits_by_column(metadata, one.schema().to_owned())
+    let twice = both.schema().to_owned()
+    twice.fields[1].name = "k"
+    assert !splits_by_column(metadata, twice)
+}

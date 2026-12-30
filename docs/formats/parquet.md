@@ -72,7 +72,14 @@ worker. Each worker takes one row group at a time and reads it with its own `Rea
 come back in row group order, the same batches one `Reader` returns. It also sums the readers'
 `counts`. `settings.workers` and `PLASMA_MAX_THREADS` cap the workers as for queries (see
 [Threads](../user-guide/threads.md)). `max_memory` holds for each worker's reader, so a read can
-hold up to that many times `max_memory`. A file with one row group still reads on one worker.
+hold up to that many times `max_memory`.
+
+A file with fewer than two row groups per worker would leave workers idle, so its row groups are
+split by column: each worker takes one column of a row group at a time, and the columns of each
+batch are put back side by side. A file with one large row group and several columns therefore
+reads on several workers. This needs every selected column to be flat and to have a name of its
+own; otherwise each worker takes whole row groups. A row group skipped by its statistics counts
+once, not once per column.
 
 ## Skipping data
 
