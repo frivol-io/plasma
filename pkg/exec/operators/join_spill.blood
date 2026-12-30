@@ -42,6 +42,9 @@ priv struct PartitionedProbe {
     parts: u64,
     // The next partition last.
     stack: Vec<PartitionWork>,
+    // Set when the sides were swapped because the build side turned out larger than the probe side: `keys` and
+    // `schema` are then those of the probe side, and each partition's `build` runs are its own probe rows.
+    flipped: bool = false,
 }
 
 // The batches of runs on disk, read a round at a time.
@@ -258,6 +261,7 @@ priv fn ready_batch_bytes(src: RunSource) -> u64 {
 // the partition's probe rows through the operators. A partition whose build rows take more than half of the free
 // memory is split again first. Removes the files of each partition when it is done, and all of them if it fails.
 priv fn run_partitions(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, move pp: PartitionedProbe) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    swap_sides(mut job, mut pp)?
     let failure = ""
     while failure.is_empty() {
         let work = pp.stack.pop() catch { std.NotFound { .. } => break }
@@ -278,6 +282,75 @@ priv fn run_partitions(mut job: PhaseJob, mut states: Vec<PhaseState>, settings:
     if !failure.is_empty() {
         fail Error { message: failure }
     }
+}
+
+// Whether a join of this kind can swap its sides: the kinds that only return matching pairs, or rows of one
+// side with or without a match, look the same from either side once the kind is turned into its mirror.
+priv fn swappable(kind: plasma.plan.JoinKind) -> bool {
+    kind is .Inner | .Semi | .Anti | .RightSemi | .RightAnti
+}
+
+// The kind of a join whose sides were swapped: what was looked up in the hash table is now in it.
+priv fn swapped_kind(kind: plasma.plan.JoinKind) -> plasma.plan.JoinKind {
+    match kind {
+        .Inner => .Inner,
+        .Semi => .RightSemi,
+        .Anti => .RightAnti,
+        .RightSemi => .Semi,
+        .RightAnti => .Anti,
+        other => move other,
+    }
+}
+
+// The schema of the probe side's rows, from the first batch its runs hold.
+priv fn probe_schema(stack: [PartitionWork]) -> Option<plasma.plan.Schema> needs { std.sys.Fs } fails { Error } {
+    for i in 0..stack.len() {
+        for j in 0..stack[i].probe.len() {
+            let r = stack[i].probe[j]
+            if r.batches() > 0 {
+                let b = read_run(r, 0)?
+                let fields = Vec.with_capacity<plasma.plan.Field>(b.schema().fields.len())
+                for f in b.schema().fields {
+                    fields.push(plasma.plan.Field { name: plasma.plan.ColumnName.new(f.name), data_type: plasma.types.SqlType.from_arrow(f.data_type) catch { plasma.types.TypeError { message } => fail Error { message } }, nullable: f.nullable })
+                }
+                return .Some(plasma.plan.Schema { fields })
+            }
+        }
+    }
+    .None
+}
+
+// Swaps the sides of a spilled join whose build side turned out larger than its probe side, before any of its
+// hash tables is built: the hash table is then built on the probe side, and the build side's rows are probed.
+// The keys keep the build side's types, so equal keys still land in the same partition and compare the same.
+priv fn swap_sides(mut job: PhaseJob, mut pp: PartitionedProbe) needs { std.sys.Fs } fails { Error } {
+    if job.first_operator >= job.operators.len() { return }
+    let probe = if job.operators[job.first_operator] is .HashProbe(p) { p } else { return }
+    if !swappable(probe.kind) { return }
+    let (build_rows, probe_rows) = (0u64, 0u64)
+    for i in 0..pp.stack.len() {
+        for r in pp.stack[i].build { build_rows += r.rows() }
+        for r in pp.stack[i].probe { probe_rows += r.rows() }
+    }
+    if probe_rows == 0 || build_rows <= probe_rows { return }
+    let schema = probe_schema(pp.stack.view_of())?
+    let .Some(schema) = schema else { return }
+    let keys = std.mem.take(mut pp.keys)
+    let probe_keys = std.mem.take(mut pp.probe_keys)
+    pp.keys = move probe_keys
+    pp.probe_keys = move keys
+    pp.schema = move schema
+    pp.flipped = true
+    for i in 0..pp.stack.len() {
+        let build = std.mem.take(mut pp.stack[i].build)
+        let probe_runs = std.mem.take(mut pp.stack[i].probe)
+        pp.stack[i].build = move probe_runs
+        pp.stack[i].probe = move build
+    }
+    let swapped = probe.clone()
+    swapped.kind = swapped_kind(probe.kind)
+    swapped.keys = clone_keys(pp.probe_keys.view_of())
+    job.operators[job.first_operator] = .HashProbe(move swapped)
 }
 
 // Whether a probe row can only be in the output if it matches a build row.
@@ -315,11 +388,12 @@ priv fn run_partition(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: 
         }
     }
     hold_spilling(mut job, mut states, mut files, mut runs, held)?
-    let built = try { build_join(move batches, pp.keys, pp.schema, settings)? } catch { Error { message } => {
+    let built = try { build_join_with_types(move batches, pp.keys, clone_types(pp.types.view_of()), pp.schema, settings)? } catch { Error { message } => {
         job.memory.free(held)
         fail Error { message }
     } }
-    job.joins[pp.build] = .Some(built)
+    built.swapped = pp.flipped
+    job.joins[pp.build] = .Some(move built)
     job.spilled = .Some(run_source(std.mem.take(mut work.probe)))
     for s in 0..states.len() { states[s].scratch.marks[job.first_operator] = [] }
     let ran = try {

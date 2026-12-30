@@ -61,6 +61,11 @@ matches, so it must run inside the join: an outer join still returns a row whose
 
 The physical planner does not look at the size of the tables; the optimizer has already chosen which side is
 which from estimates and [samples](optimizer.md#samples). Left columns always come before right columns.
+When a join runs with both sides filed by partition (see [spilling](#spilling-a-hash-join)), it compares their
+row counts first and, if the build side turned out larger than the probe side, swaps the two before any hash
+table is built: the probe side is hashed instead, and `Inner`, `Semi`, `Anti`, `RightSemi` and `RightAnti`
+turn into themselves or their mirror kinds, which read the kept side from the hash table. Outer joins keep
+their sides, because their unmatched rows decide which one has to be in the table.
 A full join needs a pipeline of its own for the right rows without a match (`Unmatched`). It runs after
 the lookups, and a union combines the two. `RightSemi` and `RightAnti` return nothing from the lookups, only
 from that pipeline: the build rows that matched, or those that did not. A join of these kinds needs a key.
@@ -397,9 +402,14 @@ the partitions don't follow the hash table's own.
 
 `run_probes` splits a pipeline at each `HashProbe` whose build side spilled. The operators before it run with a
 `Partition` sink that files every row by the probe keys, cast to the build key types. The rest of the pipeline
-then gets a `Partitions` input, and `run_partitions` runs it one partition at a time: it reads the partition's
-build rows, holds them, builds the hash table with `build_join` and puts it where the probe looks for it, then
-runs the partition's probe rows from their runs, a round of batches at a time like any other source. A
+then gets a `Partitions` input, and `run_partitions` runs it one partition at a time. Before the first partition,
+`swap_sides` counts the rows of both sides' runs and, when the build side has more of them, swaps the sides:
+`keys` become the probe keys (still encoded as the build key types, so equal keys still share a partition and
+compare the same), each partition's `build` runs become its `probe` runs and back, and the `HashProbe` turns
+into its mirror kind with the build side's keys. The hash table of each partition is then built on the smaller
+side. `run_partitions` reads the partition's build rows, holds them, builds the hash table with
+`build_join_with_types` and puts it where the probe looks for it, then runs the partition's probe rows from
+their runs, a round of batches at a time like any other source. A
 partition whose build files take more than half of the free memory is split into 16 again first, at the next
 level, up to 4 levels. Each partition's files are removed as soon as it is done. Before the next partition,
 what the sink collected is spilled if less than half of the memory is free. Several spilled joins in one
