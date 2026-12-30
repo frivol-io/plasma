@@ -1,0 +1,319 @@
+namespace plasma.plan
+
+priv fn json_field(name: str, t: plasma.types.SqlType, nullable: bool) -> Field {
+    Field { name: ColumnName.qualified(["t"], name), data_type: t.clone(), nullable }
+}
+
+priv fn json_table_fields() -> Vec<Field> fails { plasma.types.TypeError } {
+    [
+        json_field("id", .Integer, false),
+        json_field("price", plasma.types.SqlType.decimal(10, 2)?, true),
+        json_field("ok", .Boolean, false),
+        json_field("name", .Text, true),
+    ]
+}
+
+priv fn json_table() -> Plan fails { plasma.types.TypeError } {
+    Plan.scan("t", json_table_fields()?, [0, 1, 2, 3])?
+}
+
+priv fn json_other() -> Plan fails { plasma.types.TypeError } {
+    let fields: Vec<Field> = [Field { name: ColumnName.qualified(["u"], "id"), data_type: .BigInt, nullable: false }]
+    Plan.scan("u", move fields, [0])?
+}
+
+priv fn json_schema_text(p: Plan) -> str {
+    let columns = ["${f.name.to_sql()} ${f.data_type.name()}${if f.nullable { "" } else { " not null" }}" for f in p.schema().fields]
+    std.text.join(columns, ", ")
+}
+
+priv fn json_number(text: str) -> BoundExpr fails { plasma.types.TypeError } {
+    BoundExpr.literal(Literal.number(text)?)
+}
+
+priv fn json_outer_id() -> BoundExpr {
+    BoundExpr.column(BoundColumn { index: 0, name: ColumnName.qualified(["t"], "id"), data_type: .Integer, nullable: false, outer: true })
+}
+
+/// A plan and its JSON must say the same twice: the decoded plan equals the original, and encoding it
+/// again gives the same text.
+priv fn assert_round_trip(p: Plan) -> Plan fails { PlanFormatError } {
+    let text = p.to_json()
+    let back = Plan.from_json(text)?
+    assert back == p
+    assert back.to_json() == text
+    assert json_schema_text(back) == json_schema_text(p)
+    assert back.outline(100) == p.outline(100)
+    back
+}
+
+priv fn assert_expr_round_trip(e: BoundExpr) fails { PlanFormatError } {
+    let text = e.to_json()
+    let back = BoundExpr.from_json(text)?
+    assert back == e
+    assert back.to_json() == text
+    assert back.to_sql() == e.to_sql()
+    assert back.data_type() == e.data_type() && back.nullable() == e.nullable()
+}
+
+test "every plan node round-trips through JSON" {
+    let t = json_table()?
+    let u = json_other()?
+    let id = t.schema().column(0)?
+    let price = t.schema().column(1)?
+    let ok = t.schema().column(2)?
+    let name = t.schema().column(3)?
+
+    // Scan without and with a filter.
+    assert_round_trip(t)?
+    let scan_filter = Plan.from_parts(.Scan { source: "t", table: json_table_fields()?, columns: [0, 1], filter: .Some(BoundExpr.binary(.Comparison(.Gt), price.clone(), json_number("10")?)?) }, [])?
+    assert_round_trip(scan_filter)?
+
+    // Values, Filter, Project.
+    assert_round_trip(Plan.values([[json_number("1")?, BoundExpr.literal(Literal.text("a"))], [json_number("2")?, BoundExpr.literal(Literal.text("b"))]])?)?
+    assert_round_trip(Plan.filter(t.clone(), move ok.clone())?)?
+    let projected = Plan.project(t.clone(), [
+        BoundExpr.alias(move id.clone(), "key")?,
+        BoundExpr.binary(.Arithmetic(.Add), move price.clone(), json_number("1.5")?)?,
+        BoundExpr.case(.Some(move id.clone()), [(json_number("1")?, BoundExpr.literal(Literal.text("yes")))], .Some(BoundExpr.literal(Literal.text("no"))))?,
+    ])?
+    assert_round_trip(projected)?
+
+    // Aggregate, with a distinct call that has a FILTER.
+    let count = BoundExpr.aggregate(BoundFunction { name: "count", returns: .BigInt, nulls: .Never }, [move id.clone()], true, .Some(move ok.clone()))?
+    assert_round_trip(Plan.aggregate(t.clone(), [move name.clone()], [move count])?)?
+
+    // Join of every kind, with and without a condition.
+    // In a join's condition the right input's columns follow the left's.
+    let u_id = BoundExpr.column(BoundColumn { index: t.schema().len(), name: ColumnName.qualified(["u"], "id"), data_type: .BigInt, nullable: false })
+    let on = BoundExpr.binary(.Comparison(.Eq), t.schema().column(0)?, move u_id)?
+    let kinds: [JoinKind] = [.Inner, .Left, .Right, .Full, .Semi, .Anti, .Single, .RightSemi, .RightAnti]
+    for kind in kinds {
+        assert_round_trip(Plan.join(t.clone(), move u.clone(), kind, .Some(on.clone()))?)?
+        assert_round_trip(Plan.join(t.clone(), move u.clone(), kind, .None)?)?
+    }
+
+    // Apply with a parameter and an outer column in the condition.
+    let equal = BoundExpr.binary(.Comparison(.Eq), u.schema().column(0)?, json_outer_id())?
+    let right = Plan.filter(json_other()?, move equal)?
+    let param = ApplyParam { id: 0, value: t.schema().column(0)? }
+    assert_round_trip(Plan.apply(t.clone(), move right, .Semi, [move param], .None)?)?
+    let param = ApplyParam { id: 7, value: t.schema().column(2)? }
+    assert_round_trip(Plan.apply(t.clone(), json_other()?, .Single, [move param], .Some(t.schema().column(2)?))?)?
+
+    // Window with a partition, an order and a frame.
+    let shape = WindowShape { inputs: 1, has_filter: false, partitions: 1, orders: [WindowOrder { descending: true, nulls_first: true }], frame: WindowFrame { units: .Rows, start: .Preceding, end: .Following, exclude: .Ties }, ignore_nulls: false }
+    let sum = bind_window("sum", move shape, [price.clone(), id.clone(), json_number("3")?, json_number("1")?, json_number("2")?]) catch { NameError { message, .. } => return std.test.fail_msg(message), plasma.types.TypeError { message } => return std.test.fail_msg(message) }
+    assert_round_trip(Plan.window(t.clone(), [sum])?)?
+
+    // Sort and Limit.
+    let key = SortKey { expr: price.clone(), descending: true, nulls_first: false }
+    assert_round_trip(Plan.sort(t.clone(), [move key])?)?
+    assert_round_trip(Plan.limit(t.clone(), .Some(0), std.u64.MAX)?)?
+    assert_round_trip(Plan.limit(t.clone(), .None, 3)?)?
+
+    // Union, Intersect, Except.
+    let projected_id = Plan.project(t.clone(), [t.schema().column(0)?])?
+    let projected_u = Plan.project(json_other()?, [json_other()?.schema().column(0)?])?
+    assert_round_trip(Plan.union([move projected_id.clone(), move projected_u.clone()])?)?
+    assert_round_trip(Plan.union([move projected_id.clone(), move projected_u.clone(), move projected_id.clone()])?)?
+    assert_round_trip(Plan.intersect(move projected_id.clone(), move projected_u.clone(), true)?)?
+    assert_round_trip(Plan.intersect(move projected_id.clone(), move projected_u.clone(), false)?)?
+    assert_round_trip(Plan.except(move projected_id, move projected_u, false)?)?
+
+    // Recursive with a search, and the LastRound inside it.
+    let first = Plan.values([[json_number("1")?]])?
+    let rounds = Plan.project(Plan.last_round(first, 9, "r")?, [BoundExpr.binary(.Arithmetic(.Add), Plan.last_round(first, 9, "r")?.schema().column(0)?, json_number("1")?)?])?
+    assert_round_trip(Plan.recursive_search(move first, move rounds, 9, "r", true, .Some(PlanSearch { by: [0], set: "ord" }))?)?
+    assert_round_trip(Plan.last_round(json_table()?, 9, "r")?)?;
+    assert true
+}
+
+test "every expression kind round-trips through JSON" {
+    let t = json_table()?
+    let id = t.schema().column(0)?
+    let price = t.schema().column(1)?
+    let ok = t.schema().column(2)?
+    let name = t.schema().column(3)?
+
+    assert_expr_round_trip(id)?
+    assert_expr_round_trip(json_outer_id())?
+
+    // Literals of every value kind, including NaN, infinities and negative zero as bit patterns.
+    let doubles: [f64] = [std.f64.from_bits(0x7ff8000000000001), std.f64.from_bits(0x7ff0000000000000), std.f64.from_bits(0xfff0000000000000), std.f64.from_bits(0x8000000000000000), 0.1]
+    for d in doubles { assert_expr_round_trip(BoundExpr.literal(Literal.double(d)))? }
+    let reals: [f32] = [std.f32.from_bits(0x7fc00000), std.f32.from_bits(0xff800000), 1.5]
+    for r in reals { assert_expr_round_trip(BoundExpr.literal(Literal.real(r)))? }
+    assert_expr_round_trip(BoundExpr.literal(Literal.null(.Unknown)))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.null(.Boolean)))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.boolean(true)))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.number("42")?))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.number("-12.50")?))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.exact(plasma.columnar.Int128 { lo: 0xffffffffffffffff, hi: 42 }, plasma.types.SqlType.decimal(38, 0)?)?))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.text("hi 'there'\n")))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.quoted("2024-01-31")))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.bytea([0, 1, 255])))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.date(19000)))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.time(3600 * 1000000, .Microsecond)?))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.timestamp(1700000000123456789, .Nanosecond, .Some("Europe/Oslo"))?))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.timestamp(-1, .Second, .None)?))?
+    assert_expr_round_trip(BoundExpr.literal(Literal.interval(-90, .Second)))?
+
+    // Every operator and predicate shape.
+    assert_expr_round_trip(BoundExpr.not(move ok.clone())?)?
+    assert_expr_round_trip(BoundExpr.negate(move price.clone())?)?
+    assert_expr_round_trip(BoundExpr.binary(.Arithmetic(.Add), id.clone(), json_number("1")?))?
+    assert_expr_round_trip(BoundExpr.binary(.Arithmetic(.Rem), id.clone(), json_number("2")?))?
+    assert_expr_round_trip(BoundExpr.binary(.Comparison(.IsNotDistinctFrom), move id.clone(), json_number("1")?))?
+    assert_expr_round_trip(BoundExpr.binary(.And, move ok.clone(), BoundExpr.binary(.Comparison(.LtEq), price.clone(), json_number("9.99")?))?)?
+    assert_expr_round_trip(BoundExpr.binary(.Or, move ok.clone(), BoundExpr.is_null(name.clone(), false)?))?
+    assert_expr_round_trip(BoundExpr.is_null(move name.clone(), true)?)?
+    assert_expr_round_trip(BoundExpr.between(move price.clone(), json_number("1")?, json_number("9")?, false)?)?
+    assert_expr_round_trip(BoundExpr.between(price.clone(), json_number("1")?, json_number("9")?, true)?)?
+    assert_expr_round_trip(BoundExpr.in_list(move id.clone(), [json_number("1")?, json_number("2")?, json_number("3")?], false)?)?
+    assert_expr_round_trip(BoundExpr.in_list(id.clone(), [json_number("1")?], true)?)?
+    assert_expr_round_trip(BoundExpr.like(move name.clone(), BoundExpr.literal(Literal.text("a%")), .None, false, false)?)?
+    assert_expr_round_trip(BoundExpr.like(name.clone(), BoundExpr.literal(Literal.text("a_b")), .Some(BoundExpr.literal(Literal.text("\\"))), true, true)?)?
+    assert_expr_round_trip(BoundExpr.similar(move name.clone(), BoundExpr.literal(Literal.text("a%")), .Some(BoundExpr.literal(Literal.text("\\"))), false)?)?
+    assert_expr_round_trip(BoundExpr.regex(move name.clone(), BoundExpr.literal(Literal.text("^a")), true, false)?)?
+    assert_expr_round_trip(BoundExpr.cast(move price.clone(), .Double, false)?)?
+    assert_expr_round_trip(BoundExpr.cast(id.clone(), .Text, true)?)?
+    assert_expr_round_trip(BoundExpr.case(.Some(move id.clone()), [(json_number("1")?, BoundExpr.literal(Literal.text("one"))), (json_number("2")?, BoundExpr.literal(Literal.text("two")) )], .Some(BoundExpr.literal(Literal.text("many")))))?
+    assert_expr_round_trip(BoundExpr.case(.None, [(move ok.clone(), json_number("1")? )], .None)?)?
+    let upper = BoundFunction { name: "upper", returns: .Text, nulls: .AnyArgument }
+    assert_expr_round_trip(BoundExpr.function(upper, [move name.clone()])?)?
+    let count = BoundFunction { name: "count", returns: .BigInt, nulls: .Never }
+    assert_expr_round_trip(BoundExpr.aggregate(move count.clone(), [move id.clone()], false, .None)?)?
+    assert_expr_round_trip(BoundExpr.aggregate(move count.clone(), [move id.clone()], true, .Some(move ok.clone()))?)?
+    let shape = WindowShape { inputs: 1, has_filter: false, partitions: 0, orders: [], frame: WindowFrame.standard(), ignore_nulls: true }
+    let lag = bind_window("lag", move shape, [move price.clone()]) catch { NameError { message, .. } => return std.test.fail_msg(message), plasma.types.TypeError { message } => return std.test.fail_msg(message) }
+    assert_expr_round_trip(lag)?
+    assert_expr_round_trip(BoundExpr.alias(move id.clone(), "key")?)?
+}
+
+test "a fragment of a plan round-trips on its own" {
+    let t = json_table()?
+    let p = Plan.limit(Plan.sort(t.clone(), [SortKey { expr: t.schema().column(1)?, descending: false, nulls_first: true }])?, .Some(5), 1)?
+    let input = p.inputs()[0].clone()
+    let text = input.to_json()
+    let back = Plan.from_json(text)?
+    assert back == input
+    assert back.to_json() == text
+    let expr = t.schema().column(0)?
+    let etext = expr.to_json()
+    assert BoundExpr.from_json(etext)? == expr
+}
+
+test "pretty JSON is readable and round-trips" {
+    let p = Plan.limit(json_table()?, .Some(5), 1)?
+    let pretty = p.to_json_pretty()
+    assert pretty.contains("\n") && pretty.contains("\"version\": 1")
+    assert Plan.from_json(pretty)? == p
+}
+
+test "documents that are not plans are refused with a reason" {
+    let p = json_table()?
+    let text = p.to_json()
+
+    let empty = try Plan.from_json("")
+    assert empty is .Err(PlanFormatError { message }) && message.contains("not a plan")
+    let not_json = try Plan.from_json("not json at all")
+    assert not_json is .Err(PlanFormatError { .. })
+    let wrong_shape = try Plan.from_json("{\"version\":1}")
+    assert wrong_shape is .Err(PlanFormatError { .. })
+
+    let other_version = text.replace("\"version\":1", "\"version\":2")
+    let err = try Plan.from_json(other_version)
+    assert err is .Err(PlanFormatError { message }) && message.contains("version 2") && message.contains("version 1")
+
+    let unknown_op = text.replace("\"Scan\"", "\"Skan\"")
+    assert (try Plan.from_json(unknown_op)) is .Err(PlanFormatError { .. })
+
+    let wrong_arity = std.json.encode(JsonPlan {
+        version: 1,
+        op: .Filter { condition: JsonExpr { op: .Literal { literal: JsonLiteral { value: .Boolean { value: true }, data_type: .Boolean } }, args: [] } },
+        inputs: [],
+    })
+    let err = try Plan.from_json(wrong_arity)
+    assert err is .Err(PlanFormatError { message }) && message.contains("plan node has 0 inputs but needs 1")
+
+    let bad_arg_count = std.json.encode(JsonPlan {
+        version: 1,
+        op: .Filter { condition: JsonExpr { op: .Not, args: [] } },
+        inputs: [std.json.decode<JsonPlan>(text.clone())?],
+    })
+    let err = try Plan.from_json(bad_arg_count)
+    assert err is .Err(PlanFormatError { message }) && message.contains("NOT has 0 arguments, expected 1")
+
+    let bad_decimal = std.json.encode(JsonPlan {
+        version: 1,
+        op: .Scan {
+            source: "t",
+            table: [JsonField { name: JsonColumnName { qualifier: [], name: "a" }, data_type: .Decimal { precision: 99, scale: 0 }, nullable: false }],
+            columns: [0],
+            filter: .None,
+        },
+        inputs: [],
+    })
+    let err = try Plan.from_json(bad_decimal)
+    assert err is .Err(PlanFormatError { message }) && message.contains("precision 99")
+
+    let bad_literal_type = std.json.encode(JsonPlan {
+        version: 1,
+        op: .Filter { condition: JsonExpr { op: .Literal { literal: JsonLiteral { value: .Time { value: 5 }, data_type: .Integer } }, args: [] } },
+        inputs: [std.json.decode<JsonPlan>(text.clone())?],
+    })
+    let err = try Plan.from_json(bad_literal_type)
+    assert err is .Err(PlanFormatError { message }) && message.contains("a time literal is not of type integer")
+
+    assert (try BoundExpr.from_json("")) is .Err(PlanFormatError { .. })
+    assert (try BoundExpr.from_json(p.to_json())) is .Err(PlanFormatError { .. })
+}
+
+priv fn json_catalog() -> MemoryCatalog fails { NameError, plasma.types.TypeError } {
+    let c = MemoryCatalog.new()
+    let money = plasma.types.SqlType.decimal(10, 2)?
+    c.add(Table {
+        name: ["public", "t"],
+        source: "t",
+        columns: [
+            TableColumn { name: "id", data_type: .Integer, nullable: false },
+            TableColumn { name: "price", data_type: money.clone(), nullable: true },
+            TableColumn { name: "ok", data_type: .Boolean, nullable: false },
+            TableColumn { name: "name", data_type: .Text, nullable: true },
+        ],
+    })?
+    c.add(Table {
+        name: ["public", "u"],
+        source: "u",
+        columns: [
+            TableColumn { name: "id", data_type: .BigInt, nullable: false },
+            TableColumn { name: "city", data_type: .Text, nullable: true },
+        ],
+    })?
+    c
+}
+
+priv fn json_of(source: str) -> str {
+    try {
+        let tables = json_catalog()?
+        match move plasma.sql.parse_statement(source)? {
+            .Query(ast) => {
+                let plan = plasma.sql.lower(move ast, tables)?
+                "${plan.to_json_pretty()}\n"
+            },
+            _ => "not a query\n",
+        }
+    } catch {
+        plasma.sql.SyntaxError { message, span } => "Error at `${source[span.start..span.end]}`: $message\n",
+        plasma.sql.BindError { message, span } => "Error at `${source[span.start..span.end]}`: $message\n",
+        NameError { message, .. } => "Name error: $message\n",
+        plasma.types.TypeError { message } => "Type error: $message\n",
+    }
+}
+
+test "plans of a few queries serialize to tests/golden/plan_json" {
+    provide { std.sys.Host } {
+        golden.check_folder("plan_json", ".sql", { source => json_of(source) })
+    }
+}

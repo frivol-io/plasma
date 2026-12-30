@@ -1,0 +1,1 @@
+SELECT CASE WHEN price > 5 THEN 'big' ELSE 'small' END AS size, id IN (1, 2, 3), name LIKE 'a%' ESCAPE '\\', CAST(price AS double precision), price BETWEEN 1 AND 10, NOT ok, -id, id IS NOT DISTINCT FROM 2 FROM t
