@@ -181,62 +181,106 @@ pub fn Reader.new(move source: str, move data: Vec<u8>, move options: ReadOption
     Reader { source, data, schema, options, at: start, line }
 }
 
+/// The columns that `Reader.new` gives `data`: `options.schema`, or the types of the first `options.sample_rows`
+/// rows.
+pub fn schema_of(source: str, data: [u8], options: ReadOptions) -> plasma.columnar.Schema fails { Error } {
+    if options.schema is .Some(given) { return given.clone() }
+    infer_schema(data, 0, 1, options) catch { ParseError { at: pos, message } =>
+        fail Error { source: source.clone(), line: line_of(data, pos), message }
+    }
+}
+
+/// Cuts NDJSON `data` into pieces of about `bytes` bytes that end where a line ends.
+pub fn ndjson_chunks(data: [u8], bytes: u64) -> Vec<(u64, u64)> requires bytes > 0 {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < data.len() {
+        let to = std.num.min(from + bytes, data.len())
+        while to < data.len() && data[to - 1] != 10 { to += 1 }
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// Reads the NDJSON lines of `data[from..to]` as rows of `schema`, where `from` is the start of a line.
+/// Errors give the line in all of `data`.
+pub fn read_lines(source: str, data: [u8], from: u64, to: u64, schema: plasma.columnar.Schema, options: ReadOptions) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    let at = from
+    let line: u64 = 1
+    loop {
+        let next = next_rows(source, data[0..to], mut at, mut line, schema, options) catch {
+            Error { source: named, line: at_line, message } => fail Error { source: named, line: at_line + line_of(data, from) - 1, message },
+        }
+        match next {
+            .Some(b) => out.push(b),
+            .None => break,
+        }
+    }
+    out
+}
+
 pub fn Reader.schema(r: Reader) -> view plasma.columnar.Schema {
     r.schema
 }
 
 pub fn Reader.next_batch(mut r: Reader) -> Option<plasma.columnar.RecordBatch> fails { Error } {
-    if r.at >= r.data.len() {
+    next_rows(r.source, r.data, mut r.at, mut r.line, r.schema, r.options)?
+}
+
+priv fn next_rows(source: str, data: [u8], mut at: u64, mut line: u64, schema: plasma.columnar.Schema, options: ReadOptions) -> Option<plasma.columnar.RecordBatch> fails { Error } {
+    if at >= data.len() {
         return .None
     }
     let values: Vec<Value> = []
     let lines: Vec<u64> = []
-    while values.len() < r.options.batch_rows && r.at < r.data.len() {
-        r.at = skip_ws(r.data, r.at)
-        if r.at >= r.data.len() { break }
-        if r.data[r.at] == 10 {
-            r.at += 1
-            r.line += 1
+    while values.len() < options.batch_rows && at < data.len() {
+        at = skip_ws(data, at)
+        if at >= data.len() { break }
+        if data[at] == 10 {
+            at += 1
+            line += 1
             continue
         }
-        if r.options.format == .Array && r.data[r.at] == 93 {
-            r.at += 1
+        if options.format == .Array && data[at] == 93 {
+            at += 1
             break
         }
-        let value = parse_value(r.data, r.at) catch { ParseError { at: pos, message } =>
-            fail Error { source: r.source.clone(), line: r.line, message }
+        let value = parse_value(data, at) catch { ParseError { at: pos, message } =>
+            fail Error { source: source.clone(), line: line, message }
         }
-        r.at = value.end
+        at = value.end
         if value.kind != .Object {
-            fail Error { source: r.source.clone(), line: r.line, message: "expected a JSON object per line, got ${value.kind}" }
+            fail Error { source: source.clone(), line: line, message: "expected a JSON object per line, got ${value.kind}" }
         }
         values.push(value)
-        lines.push(r.line)
-        if r.options.format == .Array {
-            r.at = skip_ws(r.data, r.at)
-            if r.at < r.data.len() && r.data[r.at] == 44 {
-                r.at += 1
-            } else if r.at < r.data.len() && r.data[r.at] == 93 {
-                r.at += 1
-            } else if r.at < r.data.len() {
-                fail Error { source: r.source.clone(), line: r.line, message: "expected ',' or ']' after array element" }
+        lines.push(line)
+        if options.format == .Array {
+            at = skip_ws(data, at)
+            if at < data.len() && data[at] == 44 {
+                at += 1
+            } else if at < data.len() && data[at] == 93 {
+                at += 1
+            } else if at < data.len() {
+                fail Error { source: source.clone(), line: line, message: "expected ',' or ']' after array element" }
             }
         } else {
-            if r.at < r.data.len() && r.data[r.at] == 13 { r.at += 1 }
-            if r.at < r.data.len() && r.data[r.at] == 10 {
-                r.at += 1
-                r.line += 1
-            } else if r.at < r.data.len() && r.data[r.at] != 32 && r.data[r.at] != 9 {
-                fail Error { source: r.source.clone(), line: r.line, message: "trailing bytes after JSON value; NDJSON needs one value per line" }
+            if at < data.len() && data[at] == 13 { at += 1 }
+            if at < data.len() && data[at] == 10 {
+                at += 1
+                line += 1
+            } else if at < data.len() && data[at] != 32 && data[at] != 9 {
+                fail Error { source: source.clone(), line: line, message: "trailing bytes after JSON value; NDJSON needs one value per line" }
             }
         }
     }
     if values.len() == 0 {
         return .None
     }
-    let columns = build_columns(r.data, values, lines, r.schema, r.source)?
-    let batch = plasma.columnar.RecordBatch.new(r.schema.clone(), move columns) catch { plasma.columnar.InvalidBatch { message } =>
-        fail Error { source: r.source.clone(), line: r.line, message }
+    let columns = build_columns(data, values, lines, schema, source)?
+    let batch = plasma.columnar.RecordBatch.new(schema.clone(), move columns) catch { plasma.columnar.InvalidBatch { message } =>
+        fail Error { source: source.clone(), line: line, message }
     }
     .Some(batch)
 }
