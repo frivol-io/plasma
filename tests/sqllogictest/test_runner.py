@@ -1,5 +1,6 @@
 """Unit tests for the sqllogictest runner, with a fake session (no engine needed)."""
 
+import io
 import sys
 from pathlib import Path
 
@@ -8,6 +9,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 from runner import (  # noqa: E402
+    FileReport,
+    Outcome,
     PlasmaSession,
     Unsupported,
     compare_query,
@@ -15,10 +18,12 @@ from runner import (  # noqa: E402
     format_value,
     load_skip_list,
     parse,
+    print_report,
     run_file,
     run_files,
     skip_reason_for,
     sort_values,
+    type_token,
 )
 
 
@@ -77,6 +82,19 @@ def test_parse_query_error() -> None:
     assert rec.expect_error
 
 
+def test_parse_type_words_and_blob() -> None:
+    (rec,) = parse("query integer text rowsort\nSELECT 1, 'a'\n----\n1\na\n")
+    assert rec.types == "IT"
+    assert rec.sort == "rowsort"
+    (rec,) = parse("query blob\nSELECT x'00ff'\n----\nX'00FF'\n")
+    assert rec.types == "B"
+    assert rec.sort == "nosort"
+    assert type_token("Real") == "R"
+    assert type_token("x0") is None
+    with pytest.raises(Exception):
+        parse("query integer x0\nSELECT 1\n----\n1\n")
+
+
 # --- formatting and comparison ---
 
 
@@ -93,6 +111,12 @@ def test_format_value_plasma_profile() -> None:
     assert format_value(2**40, "I", "plasma") == str(2**40)
     assert format_value(1.0, "R", "plasma") == "1.0"
     assert format_value(1.5, "R", "plasma") == "1.5"
+
+
+def test_format_value_blob() -> None:
+    assert format_value(bytes.fromhex("dead"), "B") == "X'DEAD'"
+    assert format_value(None, "B") == "NULL"
+    assert sort_values([(bytes.fromhex("01"),)], "B", "nosort") == ["X'01'"]
 
 
 def test_sort_values_modes() -> None:
@@ -206,6 +230,47 @@ def test_load_skip_list(tmp_path: Path) -> None:
     p = tmp_path / "skip.list"
     p.write_text("# comment\n\nsqlite/test/x.test # reason here\nsqlite/test/index/\n")
     assert load_skip_list(p) == {"sqlite/test/x.test": "reason here", "sqlite/test/index/": ""}
+
+
+# --- reporting ---
+
+
+def _report_with_outcomes() -> FileReport:
+    return FileReport(
+        "smoke/basic.test",
+        outcomes=[
+            Outcome(10, "statement", "pass", sql="CREATE TABLE t (a INTEGER)"),
+            Outcome(20, "query", "fail", "wrong result value 0: expected [3], got [2]", "SELECT a FROM t"),
+            Outcome(30, "query", "skip", "skipif condition", "SELECT b FROM t"),
+        ],
+    )
+
+
+def test_print_report_failure_shows_file_line_sql_expected_actual() -> None:
+    out = io.StringIO()
+    code = print_report([_report_with_outcomes()], out=out)
+    text = out.getvalue()
+    assert code == 1
+    assert "FAIL smoke/basic.test:20 query:" in text
+    assert "expected [3], got [2]" in text
+    assert "[sql: SELECT a FROM t]" in text
+    assert "1 fail" in text
+    assert "failures: 1" in text
+    assert "PASS" not in text
+
+
+def test_print_report_verbose_lists_every_record_and_green_code() -> None:
+    green = FileReport("a.test", outcomes=[Outcome(1, "statement", "pass"), Outcome(2, "query", "skip", "onlyif condition")])
+    out = io.StringIO()
+    code = print_report([green, _report_with_outcomes()], out=out, verbose=True)
+    text = out.getvalue()
+    assert code == 1
+    assert "PASS a.test:1 statement" in text
+    assert "SKIP a.test:2 query" in text
+    assert "FAIL smoke/basic.test:20 query:" in text
+    out = io.StringIO()
+    assert print_report([green], out=out, verbose=True) == 0
+    assert "failures: 0" in out.getvalue()
 
 
 # --- the Plasma session's catalog emulation (queries faked) ---
