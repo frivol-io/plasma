@@ -11,8 +11,10 @@ compile to one logical plan and one executor that runs on all cores and streams 
 memory.
 
 Every `python` code block in this skill is extracted and run in CI, so anything shown as available
-really works. Keep new examples self-contained: import what the block uses, and create any files it
-needs in a temporary directory.
+really works. The `skill-examples` prek hook (pre-push stage, so also in CI) runs each block with
+`uv run --no-sync python` in a fresh temporary directory that contains a small `fixture.csv`;
+run it locally with `prek run skill-examples --all-files --stage pre-push`. Keep new examples
+self-contained: import what the block uses, and create any files it needs in a temporary directory.
 
 ## Status (M1)
 
