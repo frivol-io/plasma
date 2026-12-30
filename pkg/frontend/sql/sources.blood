@@ -8,12 +8,14 @@ priv const MAX_JOINED_COLUMNS: u64 = 2000000
 priv struct Lowering {
     // Matches `Ast.tables`. Only a table of the catalog has one.
     tables: Vec<Option<plasma.plan.Table>>,
+    // Matches `Ast.tables`. Only a view has one.
+    views: Vec<Option<plasma.plan.View>>,
     // Matches `Ast.tables`.
     targets: Vec<Target>,
     ctes: Vec<CommonTable>,
     // The common table expressions whose recursive part is lowered, the innermost last.
     recursive: Vec<u64>,
-    // Nodes in the copies of common table expressions.
+    // Nodes in the copies of common table expressions and views.
     copied_nodes: u64,
     // The last id given to a subquery or to an outer column.
     next: u64,
@@ -36,21 +38,32 @@ priv struct Source {
 }
 
 priv fn start_lowering<C: plasma.plan.Catalog>(ast: Ast, catalog: C) -> Lowering fails { BindError } {
-    let targets = with_targets(ast)?
+    start_lowering_with(ast, catalog, plasma.plan.NoViews {})?
+}
+
+priv fn start_lowering_with<C: plasma.plan.Catalog, V: plasma.plan.Views>(ast: Ast, catalog: C, views: V) -> Lowering fails { BindError } {
+    let targets = with_targets(ast, V.view_names(views))?
     let tables = Vec.with_capacity<Option<plasma.plan.Table>>(ast.tables.len())
+    let found_views: Vec<Option<plasma.plan.View>> = Vec.filled(ast.tables.len(), .None)
     for i in 0..ast.tables.len() {
         let found: Option<plasma.plan.Table> = .None
         if ast.tables[i].kind is .Named(name) && !(targets[i] is .Common(_)) {
-            found = .Some(plasma.plan.require_table(catalog, texts(name)) catch {
-                plasma.plan.NameError { message, .. } => {
-                    let why = if targets[i] is .Hidden { "a common table expression can only refer to itself or to later ones in WITH RECURSIVE; add RECURSIVE after WITH, or define the other one first" } else { message }
-                    fail BindError { message: why.clone(), span: whole(name) }
-                },
-            })
+            if targets[i] is .View {
+                found_views[i] = V.find_view(views, texts(name)) catch {
+                    plasma.plan.NameError { message, .. } => fail BindError { message, span: whole(name) }
+                }
+            } else {
+                found = .Some(plasma.plan.require_table(catalog, texts(name)) catch {
+                    plasma.plan.NameError { message, .. } => {
+                        let why = if targets[i] is .Hidden { "a common table expression can only refer to itself or to later ones in WITH RECURSIVE; add RECURSIVE after WITH, or define the other one first" } else { message }
+                        fail BindError { message: why.clone(), span: whole(name) }
+                    },
+                })
+            }
         }
         tables.push(move found)
     }
-    Lowering { tables, targets, ctes: [], recursive: [], copied_nodes: 0, next: 0, found: [], outer: [], windows: [], used: std.Set.new(), guard_nodes: 0, joined_columns: 0 }
+    Lowering { tables, views: move found_views, targets, ctes: [], recursive: [], copied_nodes: 0, next: 0, found: [], outer: [], windows: [], used: std.Set.new(), guard_nodes: 0, joined_columns: 0 }
 }
 
 priv fn from_clause(ast: Ast, from: [TableId], span: Span, outer: [view plasma.plan.Scope], mut state: Lowering) -> Source fails { BindError } {
@@ -204,6 +217,10 @@ priv fn used_twice(t: TableRef) -> BindError {
 
 priv fn named_source(ast: Ast, id: TableId, name: [Name], alias: Option<TableAlias>, mut state: Lowering) -> Source fails { BindError } {
     if state.targets[id.index] is .Common(key) { return common_source(ast, id, key, name, alias, mut state)? }
+    if state.targets[id.index] is .View {
+        let .Some(view) = state.views[id.index].clone() else { fail used_twice(ast.table(id)) }
+        return view_source(ast, id, name, alias, move view, mut state)?
+    }
     let .Some(table) = state.tables[id.index] else { fail used_twice(ast.table(id)) }
     let scope = match alias {
         .None => with_span(try plasma.plan.Scope.table(table, .None, []), whole(name))?,
@@ -212,6 +229,30 @@ priv fn named_source(ast: Ast, id: TableId, name: [Name], alias: Option<TableAli
     let columns = [i for i in 0..table.columns.len()]
     let fields = scope.fields().to_vec()
     Source { scope: move scope, plan: with_type_span(try plasma.plan.Plan.scan(table.source, move fields, move columns), ast.table(id).span)? }
+}
+
+// A stored view: like a common table expression that the whole statement can see, its plan is copied for
+// each reference, so a query that reads a view often is refused when the copies get too many.
+priv fn view_source(ast: Ast, id: TableId, name: [Name], alias: Option<TableAlias>, move view: plasma.plan.View, mut state: Lowering) -> Source fails { BindError } {
+    state.copied_nodes += plan_nodes(view.plan)
+    if state.copied_nodes > MAX_COPIED_NODES {
+        fail BindError { message: "the views of this query are used so often that the plan gets more than $MAX_COPIED_NODES steps, because each use is a copy; use them fewer times", span: whole(name) }
+    }
+    let table = view.table()
+    let scope = match alias {
+        .None => with_span(try plasma.plan.Scope.table(table, .None, []), whole(name))?,
+        .Some(a) => aliased(table, a)?,
+    }
+    Source { scope: move scope, plan: view.plan.clone() }
+}
+
+priv fn plan_nodes(p: plasma.plan.Plan) -> u64 {
+    let nodes: u64 = 0
+    plasma.plan.walk(p) { _ =>
+        nodes += 1
+        .Continue
+    }
+    nodes
 }
 
 // generate_series(start, stop [, step]) runs as a recursive query: the first round is the start, and

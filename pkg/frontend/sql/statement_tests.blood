@@ -1,0 +1,104 @@
+namespace plasma.sql
+
+priv fn table(name: str, columns: [(str, plasma.types.SqlType)]) -> plasma.plan.Table {
+    plasma.plan.Table { name: ["public", name.clone()], source: name.clone(), columns: [plasma.plan.TableColumn { name: c.0.clone(), data_type: c.1.clone(), nullable: true } for c in columns] }
+}
+
+priv fn catalog() -> plasma.plan.MemoryCatalog fails { plasma.plan.NameError } {
+    let c = plasma.plan.MemoryCatalog.new()
+    c.add(table("items", [("id", .Integer), ("kind", .Text), ("price", .Integer)]))?
+    c
+}
+
+priv fn lines(plan: plasma.plan.Plan) -> str {
+    std.text.join([line.trim().clone() for line in plan.outline(100).split("\n")], " <- ")
+}
+
+priv fn statement_of(source: str, catalog: plasma.plan.MemoryCatalog, views: plasma.plan.MemoryViews) -> str {
+    let planned = plan_statement(source, catalog, views) catch {
+        SyntaxError { message, .. } => return "syntax $message",
+        BindError { message, .. } => return "error $message",
+    }
+    match planned {
+        .Query(plan) => "query ${lines(plan)}"
+        .CreateView { or_replace, view } => "create view ${std.text.join(view.name, ".")}(${std.text.join(view.columns, ", ")})${if or_replace { " or replace" } else { "" }} ${lines(view.plan)}"
+        .DropView { names, if_exists } => "drop view ${std.text.join([std.text.join(n, ".") for n in names], ", ")}${if if_exists { " if exists" } else { "" }}"
+        .CreateTableAs { name, plan } => "create table ${std.text.join(name, ".")} ${lines(plan)}"
+    }
+}
+
+priv fn query_lines(source: str, catalog: plasma.plan.MemoryCatalog, views: plasma.plan.MemoryViews) -> str {
+    let plan = plan_query_with_views(source, catalog, views) catch {
+        SyntaxError { message, .. } => return "syntax $message",
+        BindError { message, .. } => return "error $message",
+    }
+    lines(plan)
+}
+
+priv fn with_view(sql: str, move views: plasma.plan.MemoryViews, catalog: plasma.plan.MemoryCatalog) -> plasma.plan.MemoryViews fails { SyntaxError, BindError, plasma.plan.NameError } {
+    match plan_statement(sql, catalog, views)? {
+        .CreateView { view, .. } => { views.add(move view)?; views }
+        _ => fail BindError { message: "not a create view", span: Span { start: 0, end: 0 } }
+    }
+}
+
+test "CREATE VIEW lowers its query and renames it to the view" {
+    let views = plasma.plan.MemoryViews.new()
+    let created = statement_of("CREATE VIEW big AS SELECT id, price FROM items WHERE price > 10", catalog()?, views)
+
+    assert created.starts_with("create view big() Project items.id AS big.id, items.price AS big.price <- Project items.id, items.price <- Filter items.price > 10 <- Scan items (id, kind, price)")
+
+
+    assert statement_of("CREATE OR REPLACE VIEW s.v(n, p) AS SELECT id, price FROM items", catalog()?, views).starts_with("create view s.v(n, p) or replace Project items.id AS v.n, items.price AS v.p")
+    assert statement_of("CREATE TABLE t AS SELECT kind, sum(price) AS total FROM items GROUP BY kind", catalog()?, views).starts_with("create table t Project items.kind, sum AS total <- Aggregate sum(items.price) AS sum by items.kind <- Scan items")
+    assert statement_of("DROP VIEW IF EXISTS a, s.b", catalog()?, views) == "drop view a, s.b if exists"
+    assert statement_of("EXPLAIN SELECT 1", catalog()?, views) == "error EXPLAIN shows the plans of a query instead of running it and returns no rows; run the query itself"
+}
+
+test "a query can read a view like a table" {
+    let views = with_view("CREATE VIEW big AS SELECT id, price FROM items WHERE price > 10", move plasma.plan.MemoryViews.new(), catalog()?)?
+    let plain = query_lines("SELECT id FROM big ORDER BY id", catalog()?, views)
+    assert plain.starts_with("Sort big.id <- Project big.id <- Project items.id AS big.id, items.price AS big.price")
+    assert plain.contains("Filter items.price > 10 <- Scan items (id, kind, price)")
+    let aliased = query_lines("SELECT v.id FROM big v WHERE v.price > 20", catalog()?, views)
+    assert aliased.starts_with("Project v.id <- Filter v.price > 20 <- Project items.id AS big.id, items.price AS big.price")
+    assert aliased.contains("Filter items.price > 10 <- Scan items")
+    let joined = query_lines("SELECT b.id FROM big b JOIN items ON b.id = items.id", catalog()?, views)
+    assert joined.contains("Join inner on b.id = items.id") && joined.contains("Scan items (id, kind, price)")
+}
+
+test "a view's column list renames its columns" {
+    let views = with_view("CREATE VIEW v(n, p) AS SELECT id, price FROM items", move plasma.plan.MemoryViews.new(), catalog()?)?
+    let renamed = query_lines("SELECT n, p FROM v ORDER BY n", catalog()?, views)
+    assert renamed.starts_with("Sort v.n <- Project v.n, v.p <- Project items.id AS v.n, items.price AS v.p")
+    let alias = query_lines("SELECT n FROM v AS x", catalog()?, views)
+    assert alias.starts_with("Project x.n <- Project items.id AS v.n, items.price AS v.p")
+}
+
+test "a common table expression shadows a view of the same name" {
+    let views = with_view("CREATE VIEW v AS SELECT 1 AS a", move plasma.plan.MemoryViews.new(), catalog()?)?
+    let shadowed = query_lines("WITH v AS (SELECT 2 AS a) SELECT a FROM v", catalog()?, views)
+    assert shadowed.contains("Project 2 AS a <- Values, 1 rows") && !shadowed.contains("Scan")
+    let plain = query_lines("SELECT a FROM v", catalog()?, views)
+    assert plain.contains("Project v.a <- Project a AS v.a <- Project 1 AS a <- Values, 1 rows")
+}
+
+test "a view can read another view, and a missing name says so" {
+    let views = with_view("CREATE VIEW big AS SELECT id, price FROM items WHERE price > 10", move plasma.plan.MemoryViews.new(), catalog()?)?
+    let views = with_view("CREATE VIEW pricy AS SELECT id FROM big WHERE price > 100", move views, catalog()?)?
+    let nested = query_lines("SELECT id FROM pricy", catalog()?, views)
+    assert nested.starts_with("Project pricy.id <- Project big.id AS pricy.id <- Project big.id <- Filter big.price > 100 <- Project items.id AS big.id")
+
+    assert nested.contains("Filter items.price > 10 <- Scan items")
+    assert query_lines("SELECT * FROM nosuch", catalog()?, views) == "error table nosuch does not exist; the tables are items"
+}
+
+test "a view used in its own definition is not found" {
+    let views = plasma.plan.MemoryViews.new()
+    assert statement_of("CREATE VIEW v AS SELECT * FROM v", catalog()?, views) == "error table v does not exist; the tables are items"
+}
+
+test "too many column names for a view are refused" {
+    let views = plasma.plan.MemoryViews.new()
+    assert statement_of("CREATE VIEW v(a, b, c) AS SELECT 1, 2", catalog()?, views) == "error v has 2 columns, but 3 column names were given; remove the extra names"
+}
