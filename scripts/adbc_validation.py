@@ -55,6 +55,13 @@ def consume(handle) -> str:
     return "OK"
 
 
+def read_table(handle):
+    """Read a metadata stream handle to a pyarrow Table."""
+    import pyarrow as pa
+
+    return pa.RecordBatchReader._import_from_c(handle.address).read_all()
+
+
 # One SELECT per SQL type the validation suite's type queries cover, with the Arrow type it should come back as.
 TYPE_QUERIES = [
     ("boolean", "SELECT true AS v", "bool"),
@@ -109,6 +116,10 @@ def main() -> None:
     results: list[tuple[str, str, bool, str]] = []
 
     with tempfile.TemporaryDirectory() as tmp:
+        # One Parquet file in the uri directory: it is a table of the connection, so the metadata
+        # probes have something to list and describe.
+        import pyarrow.parquet as pq
+        pq.write_table(pa.table({"id": [1, 2], "tag": ["x", "y"]}), pathlib.Path(tmp) / "probe_t.parquet")
         database = adbc_driver_manager.AdbcDatabase(driver=str(DRIVER.resolve()))
         results.append(("database", "SetOption(uri)", *probe(database.set_options, uri=tmp)))
         results.append(("database", "SetOption(username/password)", *probe(database.set_options, username="u", password="p")))
@@ -118,11 +129,84 @@ def main() -> None:
         connection = adbc_driver_manager.AdbcConnection(database)
         results.append(("connection", "SetOption(autocommit/readonly)",
                         *probe(connection.set_options, **{"adbc.connection.autocommit": "true", "adbc.connection.readonly": "false"})))
-        results.append(("connection", "GetInfo()", *probe(lambda: consume(connection.get_info()))))
-        results.append(("connection", "GetInfo(codes)", *probe(lambda: consume(connection.get_info([0, 100, 101])))))
-        results.append(("connection", "GetObjects(depth=all)", *probe(lambda: consume(connection.get_objects(depth=adbc_driver_manager.GetObjectsDepth.ALL)))))
-        results.append(("connection", "GetTableSchema", *probe(connection.get_table_schema, None, None, "t")))
-        results.append(("connection", "GetTableTypes", *probe(lambda: consume(connection.get_table_types()))))
+        def info_probe():
+            table = read_table(connection.get_info())
+            values = {int(row["info_name"]): row["info_value"] for row in table.to_pylist()}
+            assert values[0] == "Plasma" and values[100] == "plasma" and values[103] == "1.1.0", values
+            assert values[3] is True and values[4] is False, values
+            return f"{table.num_rows} infos, driver_name={values[100]!r}, adbc={values[103]!r}"
+
+        results.append(("connection", "GetInfo()", *probe(info_probe)))
+
+        def info_codes_probe():
+            table = read_table(connection.get_info([100, 101]))
+            codes = sorted(int(row["info_name"]) for row in table.to_pylist())
+            assert codes == [100, 101], codes
+            return f"only the asked codes: {codes}"
+
+        results.append(("connection", "GetInfo(codes)", *probe(info_codes_probe)))
+
+        def objects_probe():
+            table = read_table(connection.get_objects(depth=adbc_driver_manager.GetObjectsDepth.ALL))
+            rows = table.to_pylist()
+            assert [obj["catalog_name"] for obj in rows] == ["plasma"], rows
+            tables = [
+                (schema["db_schema_name"], t["table_name"], t["table_type"])
+                for obj in rows for schema in obj["catalog_db_schemas"] for t in schema["db_schema_tables"]
+            ]
+            assert tables == [("public", "probe_t", "table")], tables
+            columns = [
+                (c["column_name"], c["ordinal_position"], c["xdbc_type_name"])
+                for obj in rows for schema in obj["catalog_db_schemas"]
+                for t in schema["db_schema_tables"] for c in t["table_columns"]
+            ]
+            assert columns == [("id", 1, "bigint"), ("tag", 2, "text")], columns
+            return f"1 catalog, tables={tables}"
+
+        results.append(("connection", "GetObjects(depth=all)", *probe(objects_probe)))
+
+        def objects_depth_probe():
+            catalogs = read_table(connection.get_objects(depth=adbc_driver_manager.GetObjectsDepth.CATALOGS)).to_pylist()
+            assert catalogs[0]["catalog_db_schemas"] is None, catalogs
+            tables = read_table(connection.get_objects(depth=adbc_driver_manager.GetObjectsDepth.TABLES)).to_pylist()
+            listed = [t for obj in tables for s in obj["catalog_db_schemas"] for t in s["db_schema_tables"]]
+            assert listed and all(t["table_columns"] is None for t in listed), listed
+            return "depth catalogs/tables null the deeper levels"
+
+        results.append(("connection", "GetObjects(depth variants)", *probe(objects_depth_probe)))
+
+        def objects_filter_probe():
+            rows = read_table(connection.get_objects(
+                depth=adbc_driver_manager.GetObjectsDepth.TABLES, table_name="probe_%")).to_pylist()
+            names = [t["table_name"] for obj in rows for s in obj["catalog_db_schemas"] for t in s["db_schema_tables"]]
+            assert names == ["probe_t"], names
+            none = read_table(connection.get_objects(
+                depth=adbc_driver_manager.GetObjectsDepth.TABLES, catalog="no_such_catalog")).to_pylist()
+            assert none == [], none
+            return "pattern and catalog filters work"
+
+        results.append(("connection", "GetObjects(filters)", *probe(objects_filter_probe)))
+
+        def table_schema_probe():
+            import pyarrow as pa
+
+            handle = connection.get_table_schema(None, None, "probe_t")
+            schema = pa.Schema._import_from_c(handle.address)
+            assert schema.names == ["id", "tag"], schema.names
+            assert str(schema.field("id").type) == "int64"
+            return f"schema of probe_t: {schema.names}"
+
+        results.append(("connection", "GetTableSchema", *probe(table_schema_probe)))
+        results.append(("connection", "GetTableSchema(missing) -> NOT_FOUND",
+                        *probe(connection.get_table_schema, None, None, "no_such_table_xyz", expect_not_found=True)))
+
+        def table_types_probe():
+            table = read_table(connection.get_table_types())
+            values = [row["table_type"] if isinstance(row, dict) else row for row in table.to_pylist()]
+            assert values == ["table", "view"], values
+            return f"{values}"
+
+        results.append(("connection", "GetTableTypes", *probe(table_types_probe)))
         results.append(("connection", "ReadPartition", *probe(lambda: consume(connection.read_partition(b"\x00")))))
         results.append(("connection", "GetStatistics", *probe(lambda: consume(connection.get_statistics()))))
         results.append(("connection", "Commit", *probe(connection.commit)))
