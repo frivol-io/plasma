@@ -475,13 +475,6 @@ a file twice reads it twice. A scan without columns, as in `count(*)`, takes the
 An aggregate without groups over such a scan goes further: the [optimizer](../internals/optimizer.md#answering-aggregates-from-statistics)
 answers `min`, `max` and `count` from the footer's row-group statistics and reads no page at all.
 
-Before a pipeline runs, `footer_answer` checks whether its result is in the footer: an aggregate without groups
-on an unfiltered scan of a flat Parquet file, through projections that only pick columns, where every call is
-`count(*)`, or `count`, `min` or `max` of a column that
-[`exact_column`](../formats/parquet.md#table-statistics) knows. The driver then hands that one row to the next
-pipeline and reads no row group. Float, string and boolean bounds are not used: the writer may round or shorten
-them, and their order is not the one SQL compares by.
-
 A file with at least two row groups per worker streams, and under a memory limit so does any file with more than
 one row group: a unit of the scan's pipeline is one row group, and the
 worker that takes it reads it from disk, decodes it and pushes its batches through the pipeline before it takes
