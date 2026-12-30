@@ -1,0 +1,267 @@
+namespace plasma.capi
+
+priv const PEOPLE_SCHEMA: plasma.columnar.Schema = plasma.columnar.Schema { fields: [
+    plasma.columnar.Field { name: "id", data_type: .Int64, nullable: false },
+    plasma.columnar.Field { name: "name", data_type: .Utf8, nullable: true },
+    plasma.columnar.Field { name: "day", data_type: .Int32, nullable: false },
+] }
+
+priv fn people_rows(rows: [(i64, str, i32)]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows.len())
+    let names = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(rows.len())
+    let days = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(rows.len())
+    for (id, name, day) in rows {
+        ids.push(id)
+        names.push(name)?
+        days.push(day)
+    }
+    let columns: Vec<plasma.columnar.Array> = [
+        .I64(ids.finish(.Int64)?),
+        .Offsets32(names.finish(.Utf8)?),
+        .I32(days.finish(.Int32)?),
+    ]
+    plasma.columnar.RecordBatch.new(PEOPLE_SCHEMA.clone(), move columns)?
+}
+
+// Appends `rows` to the table `t` and gives the version of the commit.
+priv fn append(move table: plasma.formats.delta.Snapshot, rows: [(i64, str, i32)]) -> u64 needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { plasma.formats.delta.Error, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let w = plasma.formats.delta.TableWriter.new(table, plasma.formats.delta.WriteOptions {})?
+    w.add(people_rows(rows)?)?
+    let c = w.commit()?
+    if c.checkpoint_error is .Some(e) { fail plasma.formats.delta.Error { kind: e.kind, message: e.message.clone() } }
+    c.version
+}
+
+priv fn all_rows(batches: [plasma.columnar.RecordBatch]) -> str {
+    let lines: Vec<str> = []
+    for b in batches {
+        for r in 0..b.rows() {
+            let cells: Vec<str> = []
+            for c in 0..b.column_count() {
+                let a = b.column(c)
+                cells.push(if !a.is_valid(r) { "null" } else {
+                    match a {
+                        .I64(x) => "${x.values()[r]}",
+                        .I32(x) => "${x.values()[r]}",
+                        .Views(x) => std.text.from_utf8_lossy(x.get(r) ?? b""),
+                        _ => "?",
+                    }
+                })
+            }
+            lines.push(std.text.join(cells, ","))
+        }
+    }
+    lines.sort()
+    std.text.join(lines, ";")
+}
+
+priv fn delta_source(name: str, path: str) -> DeltaSource {
+    DeltaSource { name: name.clone(), path: path.clone(), version: .None, at: .None }
+}
+
+test "a query reads the rows of a Delta table" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi-delta")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t")?
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let first = plasma.formats.delta.create_table("t", PEOPLE_SCHEMA, plasma.formats.delta.TableOptions { partition_columns: ["day"] })?
+            assert append(move first, [(1, "ann", 1), (2, "bob", 1)])? == 1
+            let s = plasma.formats.delta.Snapshot.open("t")?
+            assert append(move s, [(3, "cy", 2)])? == 2
+        }
+        let deltas: Vec<DeltaSource> = [delta_source("t", path)]
+        let (batches, reports) = run_sql_delta_batches("SELECT id, name, day FROM t ORDER BY id", deltas.view_of(), [], [], [], plasma.exec.scheduler.Settings {})?
+        assert all_rows(batches.view_of()) == "1,ann,1;2,bob,1;3,cy,2"
+        assert reports.len() == 1 && reports[0].version == 2 && reports[0].files == 2 && reports[0].skipped_files == 0 && reports[0].rows == 3
+    }
+}
+
+test "a query reads an older version of a Delta table" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi-delta")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t")?
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let first = plasma.formats.delta.create_table("t", PEOPLE_SCHEMA, plasma.formats.delta.TableOptions { partition_columns: ["day"] })?
+            assert append(move first, [(1, "ann", 1)])? == 1
+            let s = plasma.formats.delta.Snapshot.open("t")?
+            assert append(move s, [(2, "bob", 2)])? == 2
+        }
+        let deltas: Vec<DeltaSource> = [DeltaSource { name: "t", path: path.clone(), version: .Some(1), at: .None }]
+        let (batches, reports) = run_sql_delta_batches("SELECT id FROM t", deltas.view_of(), [], [], [], plasma.exec.scheduler.Settings {})?
+        assert all_rows(batches.view_of()) == "1"
+        assert reports[0].version == 1 && reports[0].files == 1 && reports[0].rows == 1
+    }
+}
+
+test "a filter on a partition column skips files of a Delta table" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi-delta")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t")?
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let first = plasma.formats.delta.create_table("t", PEOPLE_SCHEMA, plasma.formats.delta.TableOptions { partition_columns: ["day"] })?
+            let s = plasma.formats.delta.Snapshot.open_version("t", append(move first, [(1, "ann", 1), (2, "bob", 1)])?)?
+            s = plasma.formats.delta.Snapshot.open_version("t", append(move s, [(3, "cy", 2), (4, "dee", 2)])?)?
+            s = plasma.formats.delta.Snapshot.open_version("t", append(move s, [(5, "eli", 3)])?)?
+        }
+        let deltas: Vec<DeltaSource> = [delta_source("t", path)]
+        let (batches, reports) = run_sql_delta_batches("SELECT id FROM t WHERE day = 2 ORDER BY id", deltas.view_of(), [], [], [], plasma.exec.scheduler.Settings {})?
+        assert all_rows(batches.view_of()) == "3;4"
+        assert reports.len() == 1 && reports[0].files == 1 && reports[0].skipped_files == 2 && reports[0].skipped_bytes > 0 && reports[0].rows == 2
+    }
+}
+
+test "a query that no file of a Delta table matches reads no rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi-delta")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t")?
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let first = plasma.formats.delta.create_table("t", PEOPLE_SCHEMA, plasma.formats.delta.TableOptions { partition_columns: ["day"] })?
+            assert append(move first, [(1, "ann", 1)])? == 1
+        }
+        let deltas: Vec<DeltaSource> = [delta_source("t", path)]
+        let (batches, reports) = run_sql_delta_batches("SELECT id FROM t WHERE day = 99", deltas.view_of(), [], [], [], plasma.exec.scheduler.Settings {})?
+        assert batches.len() == 0 || all_rows(batches.view_of()) == ""
+        assert reports[0].skipped_files == 1 && reports[0].rows == 0
+    }
+}
+
+// The bytes of a deletion vector that deletes the rows `deleted` of a file, in the stored Roaring form.
+priv fn vector_bytes(deleted: [u64]) -> (Vec<u8>, u64) {
+    let bitmap = Vec.with_capacity<u8>(4 + 4 + 4 + 4 + 2 * deleted.len())
+    for b in little([12346, 1], 4) { bitmap.push(b) }
+    for b in little([0, deleted.len() - 1], 2) { bitmap.push(b) }
+    for b in little([16], 4) { bitmap.push(b) }
+    for b in little(deleted.to_vec(), 2) { bitmap.push(b) }
+    let out = Vec.with_capacity<u8>(4 + 8 + 4 + bitmap.len())
+    for b in little([1681511377], 4) { out.push(b) }
+    for b in little([1], 8) { out.push(b) }
+    for b in little([0], 4) { out.push(b) }
+    for b in bitmap { out.push(b) }
+    let size = out.len()
+    while out.len() % 4 != 0 { out.push(0) }
+    (out, size)
+}
+
+priv fn little(values: [u64], width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values {
+        for k in 0..width { out.push(((v >> 8 * k) & 255).to_u8()) }
+    }
+    out
+}
+
+priv const Z85: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$$#"
+
+priv fn z85(bytes: [u8]) -> str {
+    let out = ""
+    for g in 0..bytes.len() / 4 {
+        let word = bytes[g * 4].to_u64() << 24 | bytes[g * 4 + 1].to_u64() << 16 | bytes[g * 4 + 2].to_u64() << 8 | bytes[g * 4 + 3].to_u64()
+        let shift: u64 = 52200625
+        for _ in 0..5 {
+            let digit = word / shift
+            out.push(Z85[digit..digit + 1])
+            word -= digit * shift
+            shift /= 85
+        }
+    }
+    out
+}
+
+// Rewrites the log so that the table allows deletion vectors, and the commit of `version` gives its one
+// added file a deletion vector that deletes the rows `deleted`.
+priv fn add_deletion_vector(table: str, version: u64, deleted: [u64]) needs { objstore.ObjectStore } fails { plasma.formats.delta.Error, objstore.Error, std.Malformed } {
+    let (vector, size) = vector_bytes(deleted)
+    let dv = ",\"deletionVector\":{\"storageType\":\"i\",\"pathOrInlineDv\":\"${z85(vector.view_of())}\",\"sizeInBytes\":$size,\"cardinality\":${deleted.len()}}"
+    rewrite_log(table, 0, { line => if line.starts_with("{\"protocol\":") { "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"deletionVectors\"]}}" } else { line.clone() } })?
+    rewrite_log(table, version, { line =>
+        let at = line.find("\"dataChange\":true") catch { std.NotFound { .. } => line.len() }
+        if line.starts_with("{\"add\":") && at < line.len() { "${line[..at + 17]}$dv${line[at + 17..]}" } else { line.clone() }
+    })?
+}
+
+priv fn rewrite_log(table: str, version: u64, rule: str -> str) needs { objstore.ObjectStore } fails { objstore.Error, std.Malformed } {
+    let key = "$table/_delta_log/${commit_name(version)}"
+    let text = std.text.from_utf8(objstore.ObjectStore.get(key, 1_000_000)?)?
+    let out: Vec<str> = [rule(line.clone()) for line in text.split("\n")]
+    objstore.ObjectStore.put(key, std.bytes.of_str(std.text.join(out, "\n")), .Overwrite)?
+}
+
+priv fn commit_name(version: u64) -> str {
+    let digits = "$version"
+    "${"0".repeat(20 - digits.len())}$digits.json"
+}
+
+test "a query reads a Delta table with a deletion vector" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi-delta")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t")?
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let first = plasma.formats.delta.create_table("t", PEOPLE_SCHEMA, plasma.formats.delta.TableOptions {})?
+            assert append(move first, [(1, "ann", 1), (2, "bob", 1), (3, "cy", 1)])? == 1
+            add_deletion_vector("t", 1, [1])?
+        }
+        let deltas: Vec<DeltaSource> = [delta_source("t", path)]
+        let (batches, reports) = run_sql_delta_batches("SELECT id, name FROM t ORDER BY id", deltas.view_of(), [], [], [], plasma.exec.scheduler.Settings {})?
+        assert all_rows(batches.view_of()) == "1,ann;3,cy"
+        assert reports[0].rows == 2
+    }
+}
+
+test "a frame scans a Delta table and filters it" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi-delta")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t")?
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let first = plasma.formats.delta.create_table("t", PEOPLE_SCHEMA, plasma.formats.delta.TableOptions { partition_columns: ["day"] })?
+            let s = plasma.formats.delta.Snapshot.open_version("t", append(move first, [(1, "ann", 1), (2, "bob", 1)])?)?
+            s = plasma.formats.delta.Snapshot.open_version("t", append(move s, [(3, "cy", 2), (4, "dee", 2)])?)?
+        }
+        let filter = "{\"filter\": {\"Bin\": {\"op\": \"=\", \"args\": [{\"Col\": {\"name\": \"day\"}}, {\"Lit\": {\"value\": {\"Int\": {\"value\": 2}}}}]}}}"
+        let select = "{\"select\": [{\"expr\": {\"Col\": {\"name\": \"id\"}}, \"name\": \"id\"}]}"
+        let request = std.bytes.of_str("{\"source\": \"t\", \"ops\": [$filter, $select], \"delta\": [{\"name\": \"t\", \"path\": \"$path\"}], \"files\": [], \"tables\": [], \"results\": []}")
+        let back = answer_frame(request.view_of(), [], [])?
+        assert names_text(back) == "id"
+        let one: Vec<plasma.columnar.RecordBatch> = [back]
+        assert all_rows(one.view_of()) == "3;4"
+    }
+}
+
+test "a Delta table that is not there says so" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi-delta")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t")?
+        let deltas: Vec<DeltaSource> = [delta_source("t", path)]
+        match try run_sql_delta_batches("SELECT id FROM t", deltas.view_of(), [], [], [], plasma.exec.scheduler.Settings {}) {
+            .Ok(_) => fail QueryError { message: "expected an error" },
+            .Err(e) => assert e.message.contains("_delta_log` does not exist") && e.message.contains("table `t`"),
+        }
+        let bad: Vec<DeltaSource> = [DeltaSource { name: "t", path: path.clone(), version: .Some(1), at: .Some("2026-01-31T12:00:00Z") }]
+        match try run_sql_delta_batches("SELECT id FROM t", bad.view_of(), [], [], [], plasma.exec.scheduler.Settings {}) {
+            .Ok(_) => fail QueryError { message: "expected an error" },
+            .Err(e) => assert e.message.contains("give either `version` or `at`"),
+        }
+    }
+}
+
+test "a filter that cannot prune a Delta table still returns the right rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi-delta")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t")?
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let first = plasma.formats.delta.create_table("t", PEOPLE_SCHEMA, plasma.formats.delta.TableOptions { partition_columns: ["day"] })?
+            assert append(move first, [(1, "ann", 1), (2, "bob", 2)])? == 1
+        }
+        let deltas: Vec<DeltaSource> = [delta_source("t", path)]
+        let (batches, reports) = run_sql_delta_batches("SELECT id FROM t WHERE id + 0 = 2 ORDER BY id", deltas.view_of(), [], [], [], plasma.exec.scheduler.Settings {})?
+        assert all_rows(batches.view_of()) == "2"
+        assert reports[0].skipped_files == 0 && reports[0].rows == 2
+    }
+}
