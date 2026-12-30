@@ -72,7 +72,7 @@ build-capi:
 [group('build')]
 [doc('Remove build outputs')]
 clean:
-    rm -rf build docs/_build .pytest_cache
+    rm -rf build docs/_build site/.vitepress/dist site/pages .pytest_cache
 
 [group('perf')]
 [doc('Micro-benchmarks; save a baseline with --save base, compare with --compare base')]
@@ -101,14 +101,15 @@ bench-compare *args:
     uv run --script bench/compare/run.py {{args}}
 
 [group('docs')]
-[doc('Build the docs with warnings as errors, then run the doc examples')]
+[doc('Build the docs and the website with warnings as errors, then run the doc examples')]
 docs:
-    prek run docs doctest --all-files --stage pre-push
+    prek run docs doctest site --all-files --stage pre-push
 
 [group('docs')]
-[doc('Build and serve the docs on http://localhost:8000')]
+[doc('Build and serve the website on http://localhost:8000/plasma/ (needs Node.js)')]
 docs-serve: docs
-    uv run python -m http.server -d docs/_build/html 8000
+    site/add-api.sh
+    npm --prefix site run preview -- --port 8000
 
 [group('git')]
 [doc('Check commits on this branch: Conventional Commits, DCO sign-off, no AI attribution')]
