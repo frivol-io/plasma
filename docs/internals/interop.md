@@ -48,7 +48,8 @@ as CSV. `tables` names the table of each record batch passed in `schemas` and `a
 memory may arrive as several batches with the same columns. The query runs on all cores, capped by
 `PLASMA_MAX_THREADS`, and the result is written into `out_schema` and `out_array`, with its columns even
 when there are no rows. An optional `"memory_limit"` in the request caps the bytes the query holds, as
-`Settings.memory_limit` does; `PLASMA_MEMORY_LIMIT` overrides it. The call returns 0, or the length of the message it wrote into `error` for a
+`Settings.memory_limit` does; `PLASMA_MEMORY_LIMIT` overrides it, and when neither is set the budget defaults
+to 80% of the machine's memory. The call returns 0, or the length of the message it wrote into `error` for a
 syntax error, an unknown table, an unreadable file or a malformed request.
 
 ## Results that stay in the engine
