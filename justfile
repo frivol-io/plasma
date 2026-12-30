@@ -79,6 +79,11 @@ bench *args:
 bench-scaling *args:
     bench/scaling/run.py {{args}}
 
+[group('perf')]
+[doc('Run the 43 ClickBench queries on the hits data, downloaded on first use; see bench/README.md')]
+bench-clickbench *args:
+    uv run --script bench/clickbench/run.py {{args}}
+
 [group('docs')]
 [doc('Build the docs with warnings as errors, then run the doc examples')]
 docs:

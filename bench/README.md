@@ -7,7 +7,7 @@ Plasma is measured against other leading engines on the same machine, with the s
 | Micro-benchmarks (`bench_*` in `pkg/**`) | n/a | `blood bench` |
 | [TPC-H](#tpc-h) | SF1, SF10, SF100 | all 22 queries give the right answer at SF1, also under a 64 MiB limit |
 | [Scaling](#scaling) | 8M rows, made in memory | runs; one worker against all cores |
-| ClickBench | full | planned (M2) |
+| [ClickBench](#clickbench) | 1M rows by default, up to 100M | 42 of 43 queries run |
 | H2O db-benchmark (groupby, join) | 0.5 GB to 50 GB | planned (M2) |
 
 ## TPC-H
@@ -104,6 +104,59 @@ workload. On an Apple M4 (4 performance and 6 efficiency cores), macOS 15, at co
 | ORDER BY with LIMIT | 100 | 218.0 | 44.7 | 4.8× |
 
 Until #290, one worker merged all sorted runs of a full `ORDER BY`.
+
+## ClickBench
+
+[ClickBench](https://github.com/ClickHouse/ClickBench) runs 43 queries on `hits`, one table of 100M rows
+and 105 columns of web analytics. You need [uv](https://docs.astral.sh/uv/) and the Blood compiler.
+
+```sh
+uv run --script bench/clickbench/run.py               # or: just bench-clickbench
+uv run --script bench/clickbench/run.py --files 10    # 10M rows
+uv run --script bench/clickbench/run.py --single      # all 100M rows, from one 14 GB file
+```
+
+`run.py` downloads the Parquet files that ClickBench publishes into `bench/data/clickbench`, which git ignores,
+and keeps them for the next run. The default is the first of the 100 files of 1M rows (117 MB); `--files` takes
+up to 100 of them, and `--single` the whole dataset as the single `hits.parquet` that ClickBench's Parquet entries
+read. `--queries 1,3,6` runs only those, and `run.py --help` lists the other options.
+
+As in ClickBench, each query runs 3 times, in a new process for each query, and each run reads the files. Unless
+`--drop-caches` clears the file cache of the OS before each query (it needs `sudo`), the first run is not a cold
+run. `run.py` prints the machine, OS, Plasma commit and data above the times, and saves them as JSON in
+`bench/results/clickbench`, in ClickBench's result format with Plasma's details, and for each query the number of
+rows, the first 100 rows and the error of a query that failed. ClickBench has no expected answers, so the rows are
+there to compare by hand or with other engines; the counts of queries 2, 5, 6 and 21 on the first file were checked
+against those of pyarrow.
+
+**The `hits` table.** `run.py` also downloads the queries of ClickBench to `bench/data/clickbench/queries.sql` and
+runs them unchanged. Like the `CREATE VIEW` of ClickBench's Parquet entries, the harness puts a `WITH hits AS (...)`
+in front of each query that reads the files and gives the columns the names and types of the original table:
+
+- The column names are in lower case, since unquoted names such as `UserID` fold to lower case.
+- Texts are stored as bytes without a UTF-8 annotation, so they are read as `bytea` and converted with
+  `convert_from(column, 'UTF8')`.
+- `EventDate` is stored as days since 1970 and becomes `DATE '1970-01-01' + EventDate`; `EventTime` is stored as
+  seconds and becomes `TIMESTAMP '1970-01-01 00:00:00' + make_interval(0, 0, 0, 0, 0, 0, EventTime)`.
+
+A Plasma table is one file, so with `--files` above 1 the files are joined with `UNION ALL`, which collects what
+each file gives before the query goes on. The times of several files include that step; those of one file and of
+`--single` do not.
+
+**Results.** On an Apple M4 (4 performance and 6 efficiency cores, 16 GiB), macOS 15, Plasma at `bb55715`, on the
+default first file of 1M rows with every core, 42 of the 43 queries run. Their first runs take 3.0 s together, and
+so do their fastest runs. The slowest are 24 (`SELECT *` with `ORDER BY`, 0.35 s), 40 (0.23 s), 23 (0.19 s) and
+21 (0.18 s); 28 take under 0.05 s. With the first 2 files, the first runs take 7.5 s together. The full
+dataset has not been run yet.
+
+**Failures.** Query 29 groups by `REGEXP_REPLACE(Referer, ...)` and fails with `key column 0 is Utf8, expected
+Utf8View`: the function returns a text array of another layout than the one the hash aggregate expects. Selecting
+the same expression without `GROUP BY` works.
+
+**Sources.** The queries are
+[`clickhouse/queries.sql`](https://github.com/ClickHouse/ClickBench/blob/33f74b7ddde8b9acfa6fdb398f2dd092b8d008d5/clickhouse/queries.sql)
+in ClickBench at commit `33f74b7`, and the data is ClickBench's, from `datasets.clickhouse.com`. The query texts are
+not in this repository, because their terms have not been checked. These are not official ClickBench results.
 
 ## Kernel baseline
 
