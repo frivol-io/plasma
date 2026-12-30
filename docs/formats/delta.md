@@ -1,8 +1,8 @@
 # Delta Lake
 
 :::{note}
-Status: `pkg/formats/delta` reads tables, creates them, and appends and overwrites rows. It cannot update,
-delete or merge rows, or change the schema. There is no SQL or Python API.
+Status: `pkg/formats/delta` reads tables, creates them, and appends, overwrites and changes rows (DELETE,
+UPDATE and MERGE). It cannot change the schema. There is no SQL or Python API.
 :::
 
 ## Open a table
@@ -168,6 +168,38 @@ cannot be stored. An empty text in a partition column is an error, because Delta
 `file_bytes` sets the size at which a data file ends, 128 MiB by default. Each set of partition values has its
 own files. If the open files take more than `memory_bytes`, 512 MiB by default, the largest one ends early.
 
+## Change rows: DELETE, UPDATE and MERGE
+
+`DmlWriter` changes the rows that are already in a table, in the way the DuckDB delta extension does: it
+rewrites the files that a change touches instead of writing deletion vectors. The commit has a remove
+action for every rewritten file and an add action for every new one.
+
+```text
+let table = plasma.formats.delta.Snapshot.open("sales")?
+let writer = plasma.formats.delta.DmlWriter.new(table, plasma.formats.delta.WriteOptions {})?
+writer.delete_where(plasma.formats.delta.Filter.compare("day", .Lt, .Date(20_000)))?
+let version = writer.commit()?.version
+```
+
+- `delete_where(filter)` deletes every row for which the filter is true. Files that the filter skips by
+  their partition values or statistics are not read.
+- `update_where(filter, values)` replaces every selected row with a row of `values`, the first replacement
+  for the first matching row in file and row order, and so on. The new rows are partitioned again, so an
+  update of a partition column moves its rows to the files of the new value.
+- `merge(source, matches, actions, clauses)` merges source rows into the table. `matches` and `actions` have
+  one entry per row of `source`: `matches[k]` is the target row that source row k matched, a `MergeTarget`
+  with the index of the file in `Snapshot.files` and the row in it, or nothing when it matched none, and
+  `actions[k]` says what happens to a matched row: `.Update` replaces it with the next row of
+  `clauses.update_values`, `.Delete` removes it and `.Keep` leaves it as it is. Source rows without a match
+  are inserted when `clauses.insert_unmatched` is set. A source row may match at most one target row, and a
+  target row at most one source row; otherwise the write fails.
+
+One commit does one kind of change: a writer that deleted and then updated rows fails with an error. A
+change that matches nothing still commits, without actions. `commit` writes the operation (`DELETE`,
+`UPDATE` or `MERGE`) with the predicate or the row counts into `commitInfo`.
+
+Tables with `delta.appendOnly` refuse every `DmlWriter`, like they refuse an overwrite.
+
 ### Several writers at once
 
 A commit file is only created if it does not exist yet, so two writers can never make the same version. The
@@ -175,6 +207,8 @@ writer that comes second looks at the commit that won:
 
 - An append goes after it, unless it changed the schema, the properties or the protocol of the table.
 - An overwrite only goes after it if it also did not add or remove files.
+- A change of rows (DELETE, UPDATE or MERGE) only goes after it if it also did not remove a file that the
+  change rewrites.
 
 Otherwise `commit` fails with an error of kind `Conflict`. Open the table again and repeat the write.
 
@@ -201,7 +235,7 @@ old log files or data files.
 
 | Property | Default |
 |---|---|
-| `delta.appendOnly` | `false`; with `true`, an overwrite is an error |
+| `delta.appendOnly` | `false`; with `true`, an overwrite and every change of rows are an error |
 | `delta.checkpointInterval` | `10` |
 | `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct` | `true`, `false` |
 | `delta.dataSkippingNumIndexedCols` | `32`; `-1` is all columns |
