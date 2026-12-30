@@ -1,0 +1,214 @@
+namespace plasma.bench.realworld
+
+priv const BUNDLE: str = "/rw"
+
+// A bundle with one CSV table `t` of four rows: queries 1 has an answer, query 2 has none.
+priv fn write_csv_bundle() -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$BUNDLE/queries")?
+    std.sys.Fs.make_dir_all("$BUNDLE/answers")?
+    std.sys.write_text("$BUNDLE/tables.txt", "# a bundle\nt\tfile\tt.csv\n")?
+    std.sys.write_text("$BUNDLE/t.csv", "id,grp\n1,10\n2,20\n3,10\n4,20\n")?
+    std.sys.write_text("$BUNDLE/queries/1.sql", "SELECT grp, count(*) AS n FROM t GROUP BY grp ORDER BY grp\n")?
+    std.sys.write_text("$BUNDLE/answers/1.txt", "grp|n\n10|2\n20|2\n")?
+    std.sys.write_text("$BUNDLE/queries/2.sql", "SELECT sum(id) AS s FROM t\n")?
+}
+
+// Runs the bundle in memory and returns whether every query ran, plus the output.
+priv fn run_bundle(queries: str, runs: u64) -> (bool, str) needs { std.sys.Env, std.tasks.Tasks } fails { Failure, std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_csv_bundle()?
+        let right = run_queries(Arguments { folder: BUNDLE, queries: queries.clone(), runs, workers: 1, memory_limit: "", morsel_rows: 0 })?
+        (right, std.sys.Stdio.Capture.stdout_text()?)
+    }
+}
+
+priv fn outcome_of(text: str, query: u64) -> Option<Outcome> {
+    for line in text.split("\n") {
+        if !line.starts_with("{") { continue }
+        let decoded: Option<Outcome> = try std.json.decode<Outcome>(line)
+        match decoded {
+            .Some(out) => { if out.query == query { return .Some(out) } },
+            .None => {},
+        }
+    }
+    .None
+}
+
+priv fn must_outcome(text: str, query: u64) -> Outcome needs { std.test.Asserts } {
+    let found = outcome_of(text, query)
+    std.test.assert_eq("a JSON line for the query", found is .Some(_), true)
+    match found {
+        .Some(out) => out,
+        .None => Outcome { query: 0, nanoseconds: [], spilled_bytes: [], rows: 0, result: "missing", note: "" },
+    }
+}
+
+test "queries run, answers are checked and unchecked ones are marked" {
+    provide { std.sys.Env.Test, std.tasks.PoolTasks } {
+        let (right, text) = run_bundle("1,2", 2)?
+        assert right
+        assert text.contains("2 of 2 queries ran, 1 of them checked, all right.")
+        let one = must_outcome(text, 1)
+        assert one.result == "ok" && one.rows == 2 && one.nanoseconds.len() == 2
+        let two = must_outcome(text, 2)
+        assert two.result == "unchecked" && two.rows == 1
+    }
+}
+
+test "a wrong answer is reported" {
+    provide { std.sys.Env.Test, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            write_csv_bundle()?
+            std.sys.write_text("$BUNDLE/answers/1.txt", "grp|n\n10|3\n20|2\n")?
+            let right = run_queries(Arguments { folder: BUNDLE, queries: "1", runs: 1, workers: 1, memory_limit: "", morsel_rows: 0 })?
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert !right
+            let one = must_outcome(text, 1)
+            assert one.result == "wrong"
+            assert one.note.contains("row 1")
+        }
+    }
+}
+
+test "a query the bundle does not have is refused" {
+    provide { std.sys.Env.Test, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            write_csv_bundle()?
+            for list in ["3", "0", "x", "1,,2"] {
+                let missing: Option<Vec<Query>> = try chosen(BUNDLE, list)
+                assert missing is .None
+            }
+            let all = chosen(BUNDLE, "") ?? []
+            std.test.assert_eq("both queries", all.len(), 2)
+            let some = chosen(BUNDLE, "2, 1") ?? []
+            std.test.assert_eq("in the given order", [q.number for q in some], [2, 1])
+        }
+    }
+}
+
+test "tables.txt is parsed and checked" {
+    let sources = parse_sources("# comment\n\nt\tfile\tt.csv\ns\tglob\ts-*.parquet\nd\tdelta\twarehouse/d\ni\ticeberg\twarehouse/i\n")?
+    std.test.assert_eq("count", sources.len(), 4)
+    std.test.assert_eq("kind", sources[2].kind, "delta")
+    std.test.assert_eq("path", sources[3].path, "warehouse/i")
+    for bad in ["t file t.csv", "t\tnope\tt.csv", "t\tfile"] {
+        std.test.assert_eq(bad, (try parse_sources(bad)).is_err(), true)
+    }
+}
+
+test "answers are compared in order with ORDER BY and as a set without it" {
+    let want = parse_answer("a|n\n1|2\n1|3\n2|4\n")
+    let same_set = parse_answer("a|n\n2|4\n1|3\n1|2\n")
+    let other_order = parse_answer("a|n\n1|3\n1|2\n2|4\n")
+    std.test.assert_eq("a set matches", difference(same_set, want, false).is_none(), true)
+    std.test.assert_eq("another order matches without ORDER BY", difference(other_order, want, false).is_none(), true)
+    std.test.assert_eq("another order fails with ORDER BY", difference(other_order, want, true).is_some(), true)
+    let close = parse_answer("a|n\n1|2\n1|3.0000000001\n2|4\n")
+    std.test.assert_eq("numbers may differ in the last digits", difference(close, want, true).is_none(), true)
+    let fewer = parse_answer("a|n\n1|2\n2|4\n")
+    let note = difference(fewer, want, false)
+    assert note is .Some(_)
+    match note { .Some(text) => std.test.assert_eq("a row count difference is found", text, "2 rows instead of 3"), .None => {} }
+}
+
+// A bundle whose table is several Parquet files matched by a glob.
+priv fn write_glob_bundle() -> () needs { std.sys.Fs } fails { std.sys.IoError, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error } {
+    std.sys.Fs.make_dir_all("$BUNDLE/queries")?
+    std.sys.Fs.make_dir_all("$BUNDLE/answers")?
+    std.sys.write_text("$BUNDLE/tables.txt", "t\tglob\tt-*.parquet\n")?
+    std.sys.Fs.write("$BUNDLE/t-0.parquet", parquet_t(0, 2000))?
+    std.sys.Fs.write("$BUNDLE/t-1.parquet", parquet_t(2000, 4000))?
+    std.sys.write_text("$BUNDLE/queries/1.sql", "SELECT count(*) AS n, sum(id) AS s FROM t\n")?
+    std.sys.write_text("$BUNDLE/answers/1.txt", "n|s\n4000|8002000\n")?
+}
+
+priv fn parquet_t(start: u64, stop: u64) -> Vec<u8> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error } {
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(stop - start)
+    for i in start..stop { ids.push((i + 1).to_i64()) }
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "id", data_type: .Int64 }]
+    let columns: Vec<plasma.columnar.Array> = [.I64(ids.finish(.Int64)?)]
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: 500 })?
+    w.write(batch)?
+    w.finish()?
+}
+
+test "a glob of Parquet files is one table" {
+    provide { std.sys.Env.Test, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            write_glob_bundle()?
+            let right = run_queries(Arguments { folder: BUNDLE, queries: "1", runs: 1, workers: 1, memory_limit: "", morsel_rows: 0 })?
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert right
+            let one = must_outcome(text, 1)
+            assert one.result == "ok" && one.rows == 1
+        }
+    }
+}
+
+// A Delta table is written with the writer of plasma.formats.delta, then read through its log.
+priv fn write_delta_bundle(folder: str, table_path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, objstore.ObjectStore } fails { std.sys.IoError, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.delta.Error } {
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(4)
+    let groups = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(4)
+    for i in 0..4u64 {
+        ids.push((i + 1).to_i64())
+        groups.push((if i % 2 == 0 { 10i64 } else { 20i64 }))
+    }
+    let fields: Vec<plasma.columnar.Field> = [
+        plasma.columnar.Field { name: "id", data_type: .Int64 },
+        plasma.columnar.Field { name: "grp", data_type: .Int64 },
+    ]
+    let columns: Vec<plasma.columnar.Array> = [.I64(ids.finish(.Int64)?), .I64(groups.finish(.Int64)?)]
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+    let snapshot = plasma.formats.delta.create_table("t", batch.schema().to_owned(), plasma.formats.delta.TableOptions {})?
+    let writer = plasma.formats.delta.TableWriter.new(move snapshot, plasma.formats.delta.WriteOptions { mode: .Append })?
+    writer.add(batch)?
+    let _ = writer.commit()?
+    std.sys.Fs.make_dir_all("${folder}/queries")?
+    std.sys.Fs.make_dir_all("${folder}/answers")?
+    std.sys.write_text("${folder}/tables.txt", "t\tdelta\t$table_path\n")?
+    std.sys.write_text("${folder}/queries/1.sql", "SELECT grp, count(*) AS n FROM t GROUP BY grp ORDER BY grp\n")?
+    std.sys.write_text("${folder}/answers/1.txt", "grp|n\n10|2\n20|2\n")?
+}
+
+test "a Delta table is read through its log" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-rw-delta")?
+        defer tmp.close_quiet()
+        let store = tmp.path()
+        let table = tmp.join("t")?
+        provide { objstore.Local(objstore.LocalRoot.open(store)?) } {
+            write_delta_bundle(tmp.join("bundle")?, table)?
+        }
+        provide { std.sys.Stdio.Capture } {
+            let right = run_queries(Arguments { folder: tmp.join("bundle")?, queries: "1", runs: 1, workers: 1, memory_limit: "", morsel_rows: 0 })?
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert right
+            let one = must_outcome(text, 1)
+            assert one.result == "ok" && one.rows == 2
+        }
+    }
+}
+
+// The Iceberg table that pkg/formats/iceberg ships as a fixture, read through its metadata.
+priv const ICEBERG: str = "pkg/formats/iceberg/testdata/tables/events_v1"
+
+test "an Iceberg table is read through its metadata" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-rw-iceberg")?
+        defer tmp.close_quiet()
+        let folder = tmp.join("bundle")?
+        std.sys.Fs.make_dir_all("${folder}/queries")?
+        let absolute = std.sys.Fs.resolve(ICEBERG)?
+        std.sys.write_text("${folder}/tables.txt", "events\ticeberg\t$absolute\n")?
+        std.sys.write_text("${folder}/queries/1.sql", "SELECT count(*) AS n FROM events\n")?
+        provide { std.sys.Stdio.Capture } {
+            let right = run_queries(Arguments { folder, queries: "1", runs: 1, workers: 1, memory_limit: "", morsel_rows: 0 })?
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert right
+            let one = must_outcome(text, 1)
+            assert one.result == "unchecked" && one.rows == 1
+            assert one.note.is_empty()
+        }
+    }
+}
