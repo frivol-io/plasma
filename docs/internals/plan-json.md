@@ -6,10 +6,8 @@ A logical plan, or any fragment of one, serializes to JSON and back: `Plan.to_js
 processes later ([distributed execution](design.md#distributed-execution-later)); the network
 transport itself is not built yet.
 
-```{note}
 Plasma is pre-alpha and the format is versioned but not yet stable across releases: `JSON_VERSION`
 goes up when the fields change.
-```
 
 ## Shape
 
