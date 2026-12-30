@@ -90,6 +90,11 @@ bench-h2o size="0.5GB" *args:
     uv run --script bench/h2o/prepare.py --size {{size}}
     bench/h2o/run.py --size {{size}} {{args}}
 
+[group('perf')]
+[doc('Run the TPC-H or ClickBench queries on DuckDB and Polars for comparison tables; see bench/README.md')]
+bench-compare *args:
+    uv run --script bench/compare/run.py {{args}}
+
 [group('docs')]
 [doc('Build the docs with warnings as errors, then run the doc examples')]
 docs:
