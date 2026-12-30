@@ -2,6 +2,7 @@
 // lib.blood, which forwards here); every callback runs queries through this driver's plasma_adbc_* entry
 // points, which wrap the libplasma engine linked into this same library, and hands the result out as an
 // Arrow C Stream.
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdarg.h>
