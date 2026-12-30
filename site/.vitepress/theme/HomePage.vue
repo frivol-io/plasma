@@ -26,34 +26,42 @@ function time(name) {
 const sqlSample = `import pandas as pd
 import plasma as pm
 
-orders = pd.read_excel("orders.xlsx")
+orders = pd.read_csv("orders.csv")
 
-pm.sql("""
+totals = pm.sql("""
     SELECT city, sum(qty) AS total
     FROM orders
-    JOIN shops USING (shop)
     GROUP BY city
-""", shops="shops.parquet")`
+    ORDER BY total DESC
+""")
+
+print(totals.to_pandas())`
 
 const frameSample = `import plasma as pm
 
-orders = pm.scan_parquet("orders.parquet")
-total = pm.sum(pm.col("qty")).alias("total")
+city = pm.col("city")
+qty = pm.col("qty")
 
-(
-    orders.filter(pm.col("qty") > 1)
-    .group_by(pm.col("city"))
-    .agg(total)
+totals = (
+    pm.scan_csv("orders.csv")
+    .filter(qty > 1)
+    .group_by(city)
+    .agg(pm.sum(qty).alias("total"))
     .sort(pm.col("total").desc())
-    .collect()
-)`
+)
+
+print(totals.collect().to_pandas())`
+
+const resultSample = `   city  total
+0  Oslo      9
+1  Lima      5`
 
 const memorySample = `export PLASMA_MEMORY_LIMIT=8GB
 python report.py`
 
 const sections = [
   { title: 'Getting started', text: 'Install Plasma and run a query', art: drop, link: '/getting-started' },
-  { title: 'User guide', text: 'SQL, dataframes, memory and threads', art: flask, link: '/user-guide/sql-from-python' },
+  { title: 'User guide', text: 'SQL, dataframes, memory and threads', art: flask, link: '/user-guide/quickstart' },
   { title: 'SQL reference', text: 'Statements, types and functions', art: book, link: '/sql/' },
   { title: 'File formats', text: 'Parquet, Delta Lake, CSV and JSON', art: tubes, link: '/formats/' },
   { title: 'Internals', text: 'How the engine works', art: cell, link: '/internals/' },
@@ -102,12 +110,12 @@ onBeforeUnmount(() => stop?.())
           <div class="words">
             <h2>Query with SQL</h2>
             <p>
-              Use the name of a pandas DataFrame or Arrow table as the table name. To query a file, pass its path as a
-              keyword argument.
+              Load your data into a variable, then use the name of that variable as the table name. It can be a pandas
+              DataFrame or an Arrow table. You can also query a file directly.
             </p>
             <p><a :href="withBase('/user-guide/sql-from-python')">SQL from Python</a></p>
           </div>
-          <CodeSample class="wide dark" :code="sqlSample" />
+          <CodeSample class="wide dark" :code="sqlSample" :result="resultSample" />
         </div>
       </section>
 
@@ -115,12 +123,12 @@ onBeforeUnmount(() => stop?.())
         <div class="words">
           <h2>Query with dataframes</h2>
           <p>
-            <code>scan_parquet</code> opens a file without loading its rows. Add steps, then call
-            <code>collect()</code> to run the query.
+            Start with a file, then add steps: filter, group, add up, sort. Plasma runs them when you call
+            <code>collect()</code>.
           </p>
           <p><a :href="withBase('/user-guide/dataframes')">Dataframes from Python</a></p>
         </div>
-        <CodeSample class="wide" :code="frameSample" />
+        <CodeSample class="wide" :code="frameSample" :result="resultSample" />
       </section>
 
       <section class="ink">
@@ -333,8 +341,10 @@ h1 {
   padding-bottom: 88px;
 }
 
-.flip > .words {
-  order: 1;
+@media (min-width: 965px) {
+  .flip > .words {
+    order: 1;
+  }
 }
 
 .words {
@@ -374,8 +384,7 @@ h1 {
   font: 400 0.86em/1 var(--code);
 }
 
-.light {
-  color: var(--ink);
+.words > .sample {
   width: 100%;
 }
 
@@ -395,39 +404,6 @@ h1 {
 .red {
   background: var(--red);
   color: var(--white);
-}
-
-.sample {
-  box-sizing: border-box;
-  margin: 0;
-  border: 3px solid var(--ink);
-  border-radius: var(--drawn);
-  padding: 38px 40px;
-  font: 400 17px/1.65 var(--code);
-  background: var(--white);
-  overflow-x: auto;
-}
-
-.sample :deep(code) {
-  font: inherit;
-}
-
-.sample :deep(.word) {
-  color: var(--red);
-}
-
-.sample :deep(.string) {
-  color: #80530a;
-}
-
-.dark {
-  background: var(--ink);
-  color: var(--paper);
-}
-
-.dark :deep(.word),
-.dark :deep(.string) {
-  color: #f2bc45;
 }
 
 .chart {

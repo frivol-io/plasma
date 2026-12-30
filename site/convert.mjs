@@ -37,9 +37,35 @@ function fixLinks(text, file) {
   })
 }
 
+// Shows code without prompts, so that it can be copied, and what it prints in a block below it.
+function doctest(body) {
+  const blocks = []
+  let last
+  for (const line of body.trimEnd().split('\n')) {
+    const [, code] = line.match(/^(?:>>>|\.\.\.)(?: (.*))?$/) ?? []
+    const isCode = line.startsWith('>>>') || (line.startsWith('...') && last?.isCode)
+    if (isCode !== last?.isCode) blocks.push((last = { isCode, lines: [] }))
+    if (isCode && line.startsWith('>>>') && /^(import|from) /.test(last.lines.at(-1)) && !/^(import|from) /.test(code)) {
+      last.lines.push('')
+    }
+    last.lines.push(isCode ? (code ?? '') : line === '<BLANKLINE>' ? '' : line)
+  }
+  return blocks
+    .map(({ isCode, lines }) => {
+      if (isCode) return '```python\n' + lines.join('\n') + '\n```'
+      const output = lines
+        .join('\n')
+        .trimEnd()
+        .replace(/^\n+/, '')
+        .replace(/^Traceback.*\n +\.\.\.\n([\s\S]*)/, (_, error) => error.replace(/\n +/g, ' '))
+      return output && '<div class="result">\n\n```text\n' + output + '\n```\n\n</div>'
+    })
+    .join('\n\n')
+}
+
 function convertDirective(file, name, argument, body) {
-  if (name === 'toctree') return ''
-  if (name === 'doctest') return '```python\n' + body.replace(/^<BLANKLINE>$/gm, '') + '```'
+  if (['toctree', 'testsetup', 'testcleanup'].includes(name)) return ''
+  if (name === 'doctest') return doctest(body)
   if (name === 'literalinclude') return literalInclude(file, argument, body)
   if (name === 'include') {
     const target = resolve(dirname(file), argument)

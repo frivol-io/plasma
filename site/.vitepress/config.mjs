@@ -6,6 +6,27 @@ const overview = (folder) => page('Overview', `/${folder}/`)
 const api = { ...page('Python API', '/api/'), target: '_self' }
 const doc = (path) => readFileSync(new URL(`../../docs/${path}.md`, import.meta.url), 'utf8')
 
+// Lets a long line continue at its own indentation.
+function setIndent(node, line) {
+  const text = this.source.split('\n')[line - 1]
+  node.properties.style = `--indent: ${text.length - text.trimStart().length}`
+}
+
+// On a phone, a table shows its cells below each other, each with the name of its column.
+function labelCells({ tokens }) {
+  let names = []
+  let column = 0
+  tokens.forEach((token, i) => {
+    if (token.type === 'thead_open') names = []
+    if (token.type === 'th_open') names.push(tokens[i + 1].content.replace(/[`*]/g, ''))
+    if (token.type === 'tr_open') column = 0
+    if (token.type === 'td_open') {
+      if (column > 0 && names.length > 2 && names[column]) token.attrSet('data-label', names[column])
+      column += 1
+    }
+  })
+}
+
 function section(text, folder, ...first) {
   const [, names] = doc(`${folder}/index`).match(/^```\{toctree\}\n(?::.*\n)*\n([\s\S]*?)^```$/m)
   const pages = names
@@ -28,7 +49,11 @@ export default defineConfig({
     ['meta', { name: 'theme-color', content: '#E3A51E' }],
   ],
   ignoreDeadLinks: [/^\/api\//],
-  markdown: { theme: 'vesper' },
+  markdown: {
+    theme: 'vesper',
+    config: (md) => md.core.ruler.push('table-labels', labelCells),
+    codeTransformers: [{ line: setIndent }],
+  },
   themeConfig: {
     nav: [
       page('Guide', '/user-guide/sql-from-python'),
