@@ -1,0 +1,358 @@
+namespace plasma.kernels
+
+priv const POW10_256: [u64; 20] = [
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+    10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+    1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000,
+]
+
+priv fn dec256_label(precision: u8, scale: i8) -> str {
+    "Decimal256($precision, $scale)"
+}
+
+/// Casts a plain array to `Decimal256(precision, scale)`. Dictionary columns are decoded first.
+/// With `safe`, values that do not fit the precision become NULL; otherwise they fail the cast.
+pub fn cast_to_decimal256(a: plasma.columnar.Array, precision: u8, scale: i8, safe: bool) -> plasma.columnar.Decimal256Array fails { CastError } {
+    if precision < 1 || precision > plasma.columnar.MAX_DECIMAL256_PRECISION {
+        fail CastError { message: "Decimal256 precision $precision is outside 1..=${plasma.columnar.MAX_DECIMAL256_PRECISION}" }
+    }
+    if a is .Dictionary(d) {
+        let plain = decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } }
+        return cast_to_decimal256(plain, precision, scale, safe)?
+    }
+    let from = a.data_type()
+    let from_scale: i64 = if from is .Decimal128 { scale, .. } { scale.to_i64() } else { 0 }
+    let bound = pow10_limbs(precision.to_u64()) ?? fail CastError { message: "cannot build the precision bound of ${dec256_label(precision, scale)}" }
+    let label = dec256_label(precision, scale)
+    let b = plasma.columnar.Decimal256Builder.with_capacity(precision, scale, a.len())
+    let b = match a {
+        .I8(x) => fill_dec256(x.view(), from_scale, scale, bound, move b, safe, label, { v => plasma.columnar.Int256.from_i64(v.to_i64()) })?,
+        .I16(x) => fill_dec256(x.view(), from_scale, scale, bound, move b, safe, label, { v => plasma.columnar.Int256.from_i64(v.to_i64()) })?,
+        .I32(x) => fill_dec256(x.view(), from_scale, scale, bound, move b, safe, label, { v => plasma.columnar.Int256.from_i64(v.to_i64()) })?,
+        .I64(x) => fill_dec256(x.view(), from_scale, scale, bound, move b, safe, label, { v => plasma.columnar.Int256.from_i64(v) })?,
+        .U8(x) => fill_dec256(x.view(), from_scale, scale, bound, move b, safe, label, { v => plasma.columnar.Int256.from_u64(v.to_u64()) })?,
+        .U16(x) => fill_dec256(x.view(), from_scale, scale, bound, move b, safe, label, { v => plasma.columnar.Int256.from_u64(v.to_u64()) })?,
+        .U32(x) => fill_dec256(x.view(), from_scale, scale, bound, move b, safe, label, { v => plasma.columnar.Int256.from_u64(v.to_u64()) })?,
+        .U64(x) => fill_dec256(x.view(), from_scale, scale, bound, move b, safe, label, { v => plasma.columnar.Int256.from_u64(v) })?,
+        .I128(x) => fill_dec256(x.view(), from_scale, scale, bound, move b, safe, label, { v => plasma.columnar.Int256.from_i128(v) })?,
+        _ => fail CastError { message: "cannot cast ${type_label(from)} to $label; this conversion is not supported" },
+    }
+    b.finish() catch { plasma.columnar.InvalidArray { message } => fail CastError { message } }
+}
+
+/// Casts a `Decimal256` column to another type. With `safe`, values that do not fit the target
+/// become NULL; otherwise they fail the cast.
+pub fn cast_from_decimal256(a: plasma.columnar.Decimal256Array, to: plasma.columnar.DataType, safe: bool) -> plasma.columnar.Array fails { CastError } {
+    let scale = a.scale().to_i64()
+    let from = dec256_label(a.precision(), a.scale())
+    let v = a.view()
+    match to {
+        .Int8 => .I8(dec256_to_int<i8>(v, scale, to, safe)?),
+        .Int16 => .I16(dec256_to_int<i16>(v, scale, to, safe)?),
+        .Int32 => .I32(dec256_to_int<i32>(v, scale, to, safe)?),
+        .Int64 => .I64(dec256_to_int<i64>(v, scale, to, safe)?),
+        .UInt8 => .U8(dec256_to_int<u8>(v, scale, to, safe)?),
+        .UInt16 => .U16(dec256_to_int<u16>(v, scale, to, safe)?),
+        .UInt32 => .U32(dec256_to_int<u32>(v, scale, to, safe)?),
+        .UInt64 => .U64(dec256_to_int<u64>(v, scale, to, safe)?),
+        .Decimal128 { precision, scale: to_scale } => .I128(dec256_to_dec128(v, scale, precision, to_scale, to, safe)?),
+        .Float32 => .F32(dec256_to_f32(v, scale)?),
+        .Float64 => .F64(dec256_to_f64(v, scale)?),
+        .Utf8 | .LargeUtf8 | .Utf8View => dec256_to_text(v, scale, to)?,
+        _ => fail CastError { message: "cannot cast $from to ${type_label(to)}; this conversion is not supported" },
+    }
+}
+
+priv fn fill_dec256<S: plasma.columnar.Native + Copy>(v: plasma.columnar.PrimitiveView<S>, from_scale: i64, scale: i8, bound: [u64; 4], move b: plasma.columnar.Decimal256Builder, safe: bool, label: str, to_x: S -> plasma.columnar.Int256) -> plasma.columnar.Decimal256Builder fails { CastError } {
+    let net = scale.to_i64() - from_scale
+    for i in 0..v.len() {
+        if !v.is_valid(i) {
+            b.push_null()
+            continue
+        }
+        let x = to_x(v.values[i])
+        if rescaled(x, net, bound) is .Some(y) {
+            b.push(y)
+        } else if safe {
+            b.push_null()
+        } else {
+            let text = Vec.new<u8>()
+            push_dec256(mut text, x, scale.to_i64())
+            fail CastError { message: "cannot cast ${std.text.from_utf8_lossy(text.view_of())} to $label; use TRY_CAST to get NULL instead" }
+        }
+    }
+    b
+}
+
+/// `x * 10^net` (or `x / 10^-net`, rounded half away from zero), when the result fits `bound`.
+priv fn rescaled(x: plasma.columnar.Int256, net: i64, bound: [u64; 4]) -> Option<plasma.columnar.Int256> {
+    let negative = plasma.columnar.Int256.sign(x) < 0
+    let m = plasma.columnar.Int256.magnitude(x)
+    let (m2, round_up) = if net >= 0 { (mul_pow10(m, net.to_u64())?, false) } else { div_pow10(m, (-net).to_u64()) }
+    let m2 = if round_up { add_one(m2) } else { m2 }
+    if !less_limbs(m2, bound) { return .None }
+    .Some(plasma.columnar.Int256.from_magnitude(m2, negative))
+}
+
+/// The whole part of `x / 10^scale` as limbs: `x` divided by `10^scale` rounded half up for a
+/// positive scale, multiplied out exactly for a negative one.
+priv fn whole_of(x: plasma.columnar.Int256, scale: i64) -> Option<[u64; 4]> {
+    let m = plasma.columnar.Int256.magnitude(x)
+    if scale >= 0 {
+        let (q, round_up) = div_pow10(m, scale.to_u64())
+        .Some(if round_up { add_one(q) } else { q })
+    } else {
+        mul_pow10(m, (-scale).to_u64())
+    }
+}
+
+priv fn dec256_to_int<D: CastNative + plasma.columnar.Native + Copy>(v: plasma.columnar.Decimal256View, scale: i64, to: plasma.columnar.DataType, safe: bool) -> plasma.columnar.PrimitiveArray<D> fails { CastError } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<D>(v.len())
+    for i in 0..v.len() {
+        if !v.is_valid(i) {
+            b.push_null()
+            continue
+        }
+        let x = v.values[i]
+        let whole = whole_of(x, scale)
+        let narrowed: Option<D> = if whole is .Some(w) && w[1] == 0 && w[2] == 0 && w[3] == 0 {
+            let negative = plasma.columnar.Int256.sign(x) < 0
+            if !negative {
+                CastNative.narrow<D>(.Unsigned(w[0]))
+            } else if w[0] <= 1u64 << 63 {
+                CastNative.narrow<D>(.Signed(w[0].wrapping_neg().to_i64()))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if narrowed is .Some(y) {
+            b.push(y)
+        } else if safe {
+            b.push_null()
+        } else {
+            let text = Vec.new<u8>()
+            push_dec256(mut text, x, scale)
+            fail CastError { message: "cannot cast ${std.text.from_utf8_lossy(text.view_of())} to ${type_label(to)}; use TRY_CAST to get NULL instead" }
+        }
+    }
+    b.finish(to.clone()) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } }
+}
+
+priv fn dec256_to_dec128(v: plasma.columnar.Decimal256View, from_scale: i64, precision: u8, to_scale: i8, to: plasma.columnar.DataType, safe: bool) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { CastError } {
+    let bound = pow10_limbs(precision.to_u64()) ?? fail CastError { message: "cannot build the precision bound of ${type_label(to)}" }
+    let net = to_scale.to_i64() - from_scale
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(v.len())
+    for i in 0..v.len() {
+        if !v.is_valid(i) {
+            b.push_null()
+            continue
+        }
+        let x = v.values[i]
+        let y = rescaled(x, net, bound)
+        let narrowed: Option<plasma.columnar.Int128> = if y is .Some(z) { to_i128(z) } else { .None }
+        if narrowed is .Some(z) {
+            b.push(z)
+        } else if safe {
+            b.push_null()
+        } else {
+            let text = Vec.new<u8>()
+            push_dec256(mut text, x, from_scale)
+            fail CastError { message: "cannot cast ${std.text.from_utf8_lossy(text.view_of())} to ${type_label(to)}; use TRY_CAST to get NULL instead" }
+        }
+    }
+    b.finish(to.clone()) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } }
+}
+
+priv fn to_i128(x: plasma.columnar.Int256) -> Option<plasma.columnar.Int128> {
+    let w = plasma.columnar.Int256.limbs(x)
+    if w[2] != 0 || w[3] != 0 { return .None }
+    .Some(plasma.columnar.Int128 { lo: w[0], hi: w[1].to_i64() })
+}
+
+priv fn dec256_to_f64(v: plasma.columnar.Decimal256View, scale: i64) -> plasma.columnar.PrimitiveArray<f64> fails { CastError } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(v.len())
+    for i in 0..v.len() {
+        if v.is_valid(i) { b.push(dec256_f64(v.values[i], scale)) } else { b.push_null() }
+    }
+    b.finish(.Float64) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } }
+}
+
+priv fn dec256_to_f32(v: plasma.columnar.Decimal256View, scale: i64) -> plasma.columnar.PrimitiveArray<f32> fails { CastError } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<f32>(v.len())
+    for i in 0..v.len() {
+        if v.is_valid(i) { b.push(dec256_f64(v.values[i], scale).to_f32()) } else { b.push_null() }
+    }
+    b.finish(.Float32) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } }
+}
+
+/// The nearest double, both sides of the quick division exact when it is taken.
+priv fn dec256_f64(x: plasma.columnar.Int256, scale: i64) -> f64 {
+    let negative = plasma.columnar.Int256.sign(x) < 0
+    let m = plasma.columnar.Int256.magnitude(x)
+    let v = if m[1] == 0 && m[2] == 0 && m[3] == 0 && scale >= 0 && scale <= 19 {
+        m[0].to_f64() / POW10_256[scale.to_u64()].to_f64()
+    } else if scale >= 0 {
+        let text = Vec.new<u8>()
+        push_dec256(mut text, x, scale)
+        std.num.parse_f64_bytes(text.view_of()) catch { std.Malformed { .. } => std.f64.NAN }
+    } else {
+        plasma.columnar.Int256.to_f64(x) * pow10f64((-scale).to_u64())
+    }
+    if negative { -v } else { v }
+}
+
+priv fn dec256_to_text(v: plasma.columnar.Decimal256View, scale: i64, to: plasma.columnar.DataType) -> plasma.columnar.Array fails { CastError } {
+    let b = plasma.columnar.ViewBuilder.with_capacity(v.len())
+    for i in 0..v.len() {
+        if v.is_valid(i) {
+            let text = Vec.new<u8>()
+            push_dec256(mut text, v.values[i], scale)
+            b.push(text.view_of())
+        } else {
+            b.push_null()
+        }
+    }
+    try {
+        let views = b.finish(.Utf8View)?
+        match to {
+            .Utf8 => .Offsets32(views.to_offsets<i32>(.Utf8)?),
+            .LargeUtf8 => .Offsets64(views.to_offsets<i64>(.LargeUtf8)?),
+            _ => .Views(views),
+        }
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail CastError { message },
+    }
+}
+
+/// Renders `x / 10^scale` in decimal, for a negative scale with trailing zeros.
+priv fn push_dec256(mut out: Vec<u8>, x: plasma.columnar.Int256, scale: i64) {
+    let negative = plasma.columnar.Int256.sign(x) < 0
+    let m = plasma.columnar.Int256.magnitude(x)
+    let digits = Vec.new<u8>()
+    if is_zero_limbs(m) {
+        digits.push('0')
+    } else {
+        let groups = Vec.new<u64>()
+        while !is_zero_limbs(m) {
+            let (q, r) = div_small(m, POW10_256[19])
+            groups.push(r)
+            m = q
+        }
+        for g in 0..groups.len() {
+            let v = groups[g]
+            if g == groups.len() - 1 {
+                while v > 0 {
+                    digits.push('0' + (v % 10).to_u8())
+                    v = v / 10
+                }
+            } else {
+                for _ in 0..19u64 {
+                    digits.push('0' + (v % 10).to_u8())
+                    v = v / 10
+                }
+            }
+        }
+    }
+    let point = if scale > 0 { scale.to_u64() } else { 0 }
+    let n = std.num.max(digits.len(), point + 1)
+    if negative { out.push('-') }
+    for i in 0..n {
+        if i == n - point && point > 0 { out.push('.') }
+        let at = n - 1 - i
+        out.push(if at < digits.len() { digits[at] } else { '0' })
+    }
+    if scale < 0 {
+        for _ in 0..(-scale).to_u64() {
+            out.push('0')
+        }
+    }
+}
+
+priv fn pow10f64(digits: u64) -> f64 {
+    let v: f64 = 1.0
+    for _ in 0..digits {
+        v = v * 10.0
+    }
+    v
+}
+
+priv fn is_zero_limbs(m: [u64; 4]) -> bool {
+    m[0] == 0 && m[1] == 0 && m[2] == 0 && m[3] == 0
+}
+
+priv fn less_limbs(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] < b[3] }
+    if a[2] != b[2] { return a[2] < b[2] }
+    if a[1] != b[1] { return a[1] < b[1] }
+    a[0] < b[0]
+}
+
+priv fn add_one(m: [u64; 4]) -> [u64; 4] {
+    let (v0, c0) = std.u64.carrying_add(m[0], 1, false)
+    let (v1, c1) = std.u64.carrying_add(m[1], 0, c0)
+    let (v2, c2) = std.u64.carrying_add(m[2], 0, c1)
+    let (v3, _) = std.u64.carrying_add(m[3], 0, c2)
+    [v0, v1, v2, v3]
+}
+
+priv fn pow10_limbs(digits: u64) -> Option<[u64; 4]> {
+    mul_pow10([1, 0, 0, 0], digits)
+}
+
+/// `m * 10^digits`, or nothing on overflow.
+priv fn mul_pow10(m: [u64; 4], digits: u64) -> Option<[u64; 4]> {
+    let out = m
+    let left = digits
+    while left > 0 {
+        let step = std.num.min(left, 19u64)
+        out = mul_small(out, POW10_256[step])?
+        left = left - step
+    }
+    .Some(out)
+}
+
+/// `m / 10^digits` rounded half up. The round-up flag comes from the last chunk only: the
+/// remainders of the chunks before it are too small to cross the rounding boundary.
+priv fn div_pow10(m: [u64; 4], digits: u64) -> ([u64; 4], bool) {
+    let q = m
+    let left = digits
+    while left > 19 {
+        let (nq, _) = div_small(q, POW10_256[19])
+        q = nq
+        left = left - 19
+    }
+    let (q2, r) = div_small(q, POW10_256[left])
+    (q2, r >= POW10_256[left] - r)
+}
+
+priv fn mul_small(m: [u64; 4], f: u64) -> Option<[u64; 4]> {
+    let out: [u64; 4] = [0; 4]
+    let carry: u64 = 0
+    for i in 0..4u64 {
+        let w = std.u64.mul_wide(m[i], f)
+        let (s, c) = std.u64.carrying_add(w.lo, carry, false)
+        out[i] = s
+        carry = w.hi + if c { 1u64 } else { 0u64 }
+    }
+    if carry != 0 { return .None }
+    .Some(out)
+}
+
+/// `m / d` and the remainder, by long division from the most significant limb.
+priv fn div_small(n: [u64; 4], d: u64) -> ([u64; 4], u64) requires d > 0 {
+    let q: [u64; 4] = [0; 4]
+    let rem: u64 = 0
+    let k: u64 = 4
+    while k > 0 {
+        k = k - 1
+        let (qq, rr) = std.u64.div_rem_wide(.{ hi: rem, lo: n[k] }, d) catch {
+            std.DivByZero { .. } => (0u64, 0u64),
+            std.Overflow { .. } => (0u64, 0u64),
+        }
+        q[k] = qq
+        rem = rr
+    }
+    (q, rem)
+}
