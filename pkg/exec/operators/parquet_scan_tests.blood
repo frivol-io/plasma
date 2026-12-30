@@ -272,3 +272,91 @@ test "random filters give the same rows with and without skipping" {
     }
     std.test.assert_eq("$answered answered, $skipping skipped, $rowful of them with rows", answered > 600 && skipping > 300 && rowful > 150, true)
 }
+
+// The rows of a query and what its scans read, planned the way the SQL path plans it: with the statistics
+// of the tables, so that an aggregate the footer answers never opens the file.
+priv fn ran_from_footer<C: plasma.plan.Catalog>(query: str, catalog: view C, tables: Tables, workers: u64) -> (str, plasma.formats.parquet.ReadCounts) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
+    let total = plasma.formats.parquet.ReadCounts {}
+    try {
+        let logical = plasma.sql.plan_query(query, catalog) catch {
+            plasma.sql.SyntaxError { message } => return ("syntax error: $message", total),
+            plasma.sql.BindError { message } => return ("bind error: $message", total),
+        }
+        let statistics = plasma.optimizer.Statistics.new()
+        if tables.statistics_of("t") is .Some(known) { statistics.add("t", known) }
+        let optimized = plasma.optimizer.optimize_with(logical, statistics, false) catch {
+            plasma.optimizer.Error { message } => return ("error: $message", total),
+        }
+        let physical = plan_pipelines_with(optimized.plan, statistics) catch { Error { message } => return ("error: $message", total) }
+        let done = execute_with_counts(physical, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 3 })?
+        for s in done.scans { add_counts(mut total, s.counts) }
+        (result_text(done.batches), total)
+    } catch { Error { message } => ("error: $message", total) }
+}
+
+test "min, max and count come from the footer without reading a page" {
+    let on = kinds()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-footer")?
+        defer tmp.close_quiet()
+        let files = on_disk(tmp, on.file, "t")?
+        // (query, rows, whether the footer answered it)
+        let cases: Vec<(str, str, bool)> = [
+            ("SELECT min(id), max(id), count(*) FROM t", "1,10,10", true),
+            ("SELECT count(small) FROM t", "8", true),
+            ("SELECT min(name), max(name) FROM t", "Zoe,é", true),
+            ("SELECT min(money), max(money) FROM t", "-9999999999,9999999999", true),
+            ("SELECT min(day), max(day) FROM t", "-719162,2932896", true),
+            ("SELECT min(at), max(at) FROM t", "-62135596800000000,253402214400000000", true),
+            ("SELECT count(*) FROM t WHERE id > 100", "0", true),
+            ("SELECT count(*) FROM t WHERE id > 0", "10", true),
+            ("SELECT min(id) FROM t WHERE id > 100", "null", true),
+            ("SELECT min(id) FROM t WHERE id > 5", "6", false),
+            ("SELECT count(*) FROM t WHERE small IS NOT NULL", "8", false),
+            ("SELECT sum(id) FROM t", "55", false),
+        ]
+        let catalog_view = on.catalog.clone()
+        for (query, want, from_footer) in cases {
+            for workers in [1u64, 4] {
+                let (rows, counts) = ran_from_footer(query, catalog_view, files, workers)
+                expect(query, rows, want)
+                let read = counts.pages_read + counts.row_groups_read
+                if from_footer {
+                    std.test.assert_eq("$query read $read pages and row groups", read, 0)
+                } else {
+                    std.test.assert_eq("$query read nothing", read > 0, true)
+                }
+                // The table in memory gives the same rows.
+                let (memory, _) = ran_from_footer(query, catalog_view, on.tables, workers)
+                expect("in memory, $query", memory, want)
+            }
+        }
+    }
+}
+
+test "a file without statistics still answers, by reading it" {
+    let columns: Vec<(str, plasma.types.SqlType, Vec<Option<str>>)> = [
+        ("id", .BigInt, cells("1 2 3 4 5 6 7 8 9 10")),
+        ("note", .Text, cells("a b c d e f g h i j")),
+    ]
+    let fields: Vec<plasma.columnar.Field> = []
+    let arrays: Vec<plasma.columnar.Array> = []
+    for (name, t, values) in columns {
+        fields.push(plasma.columnar.Field { name: name.clone(), data_type: t.to_arrow() })
+        arrays.push(items_column(t, values)?)
+    }
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, arrays)?
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { statistics: false, row_group_rows: 2 })?
+    w.write(batch)?
+    let file = w.finish()?
+    let catalog = plasma.plan.MemoryCatalog.new()
+    catalog.add(plasma.plan.Table { name: ["t"], source: "t", columns: [plasma.plan.TableColumn { name: c.0.clone(), data_type: c.1.clone(), nullable: true } for c in columns] })?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-nostats")?
+        defer tmp.close_quiet()
+        let files = on_disk(tmp, file, "t")?
+        let (rows, counts) = ran_from_footer("SELECT min(id), max(id), count(*), count(note) FROM t", catalog, files, 2)
+        expect("no statistics", rows, "1,10,10,10")
+        std.test.assert_eq("read ${counts.row_groups_read} row groups", counts.row_groups_read > 0, true)
+    }
+}
