@@ -10,7 +10,7 @@ Status: design only, except for the formats with a page of their own below.
 | Parquet | [Blood API only](parquet.md) | [Blood API only](parquet.md#writing-a-file) |
 | JSON / NDJSON | [NDJSON read, Blood API only](json.md) | [NDJSON and array write, Blood API only](json.md#writing) |
 | Delta Lake | [SQL, Python and Blood API](delta.md#query-a-table-from-sql-and-python) | [append and overwrite, Blood API only](delta.md#write-to-a-table) |
-| Apache Iceberg | planned (M8) | planned (M8) |
+| Apache Iceberg | [Blood API](iceberg.md) | planned (M8) |
 
 | Storage | Status |
 |---|---|
@@ -22,6 +22,7 @@ Status: design only, except for the formats with a page of their own below.
 
 parquet
 delta
+iceberg
 storage
 csv
 json
