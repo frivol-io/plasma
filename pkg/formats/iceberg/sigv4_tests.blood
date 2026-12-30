@@ -1,0 +1,140 @@
+namespace plasma.formats.iceberg
+
+priv const DOC_KEY: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+
+priv fn doc_creds() -> AwsCredentials {
+    AwsCredentials { access_key: "AKIDEXAMPLE", secret_key: DOC_KEY.clone() }
+}
+
+priv fn glue_target(url: str) -> SignTarget {
+    SignTarget { r#region: "us-east-1", service: "glue", method: "POST", url: url.clone() }
+}
+
+priv fn sign(url: str, move headers: Vec<(str, str)>, body: str, when: std.time.Timestamp) -> SigV4Headers fails { Error } {
+    sign_v4(doc_creds(), glue_target(url), move headers, std.bytes.of_str(body), when)?
+}
+
+test "the AWS documentation example signs to the documented signature" {
+    // https://docs.aws.amazon.com/general/latest/gr/sigv4-signed-request-examples.html
+    let when = std.time.parse_rfc3339("2015-08-30T12:36:00Z")?
+    let signed = sign_v4(
+        doc_creds(),
+        SignTarget {
+            r#region: "us-east-1",
+            service: "iam",
+            method: "GET",
+            url: "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
+        },
+        [("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")],
+        [],
+        when,
+    )?
+    assert signed.amz_date == "20150830T123600Z"
+    // SHA-256 of the empty body.
+    assert signed.payload_hash == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert signed.session_token is .None
+    assert signed.authorization == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+    let headers = signed.to_header_vec()
+    assert headers.len() == 2u64
+    assert headers[0u64] == ("X-Amz-Date", "20150830T123600Z")
+    assert headers[1u64].0 == "Authorization"
+}
+
+test "the canonical request of the documentation example hashes to the documented value" {
+    let canonical = canonical_request(
+        "GET",
+        "/",
+        .Some("Action=ListUsers&Version=2010-05-08"),
+        "content-type:application/x-www-form-urlencoded; charset=utf-8\nhost:iam.amazonaws.com\nx-amz-date:20150830T123600Z\n",
+        "content-type;host;x-amz-date",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    )
+    assert std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical))) == "f536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59"
+    let sts = string_to_sign("20150830T123600Z", "20150830/us-east-1/iam/aws4_request", canonical)
+    assert sts == "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/iam/aws4_request\nf536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59"
+    let sig = signing_signature(DOC_KEY.clone(), CredentialScope { date_stamp: "20150830", r#region: "us-east-1", service: "iam" }, sts)
+    assert std.enc.hex_32(sig) == "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+}
+
+test "the payload hash is the SHA-256 of the body" {
+    let when = std.time.parse_rfc3339("2024-01-02T03:04:05Z")?
+    let signed = sign("https://glue.us-east-1.amazonaws.com/", [], "hello", when)?
+    assert signed.payload_hash == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert signed.amz_date == "20240102T030405Z"
+}
+
+test "signing includes the session token and signs it" {
+    let when = std.time.parse_rfc3339("2024-01-02T03:04:05Z")?
+    let signed = sign_v4(
+        AwsCredentials { access_key: "ASIAEXAMPLE", secret_key: DOC_KEY.clone(), session_token: .Some("tok/en+ x") },
+        SignTarget { r#region: "eu-west-1", service: "glue", method: "POST", url: "https://glue.eu-west-1.amazonaws.com/" },
+        [],
+        [],
+        when,
+    )?
+    assert signed.session_token == .Some("tok/en+ x")
+    assert signed.authorization.contains("SignedHeaders=host;x-amz-date;x-amz-security-token")
+    assert signed.authorization.contains("Credential=ASIAEXAMPLE/20240102/eu-west-1/glue/aws4_request")
+    let headers = signed.to_header_vec()
+    assert headers.len() == 3u64
+    assert headers[1u64] == ("X-Amz-Security-Token", "tok/en+ x")
+}
+
+test "the host header carries a non-default port and skips the default one" {
+    let when = std.time.parse_rfc3339("2024-01-02T03:04:05Z")?
+    let signed = sign("http://localhost:8181/", [], "", when)?
+    let again = sign("http://localhost:8181/", [], "", when)?
+    assert again.authorization == signed.authorization
+    // :443 on https signs as host `glue.us-east-1.amazonaws.com`, like without the port
+    let default_port = sign("https://glue.us-east-1.amazonaws.com:443/", [], "", when)?
+    let no_port = sign("https://glue.us-east-1.amazonaws.com/", [], "", when)?
+    assert default_port.authorization == no_port.authorization
+    assert default_port.authorization.contains("host;") && !default_port.authorization.contains("host:443")
+}
+
+test "header names are lowercased and values trimmed and collapsed before signing" {
+    let when = std.time.parse_rfc3339("2024-01-02T03:04:05Z")?
+    let signed = sign(
+        "https://glue.us-east-1.amazonaws.com/",
+        [("X-Amz-Target", "  AWSGlue.GetDatabases "), ("Content-Type", "application/x-amz-json-1.1")],
+        "",
+        when,
+    )?
+    assert signed.authorization.contains("SignedHeaders=content-type;host;x-amz-date;x-amz-target")
+    // the same request with tidy headers signs identically
+    let tidy = sign(
+        "https://glue.us-east-1.amazonaws.com/",
+        [("x-amz-target", "AWSGlue.GetDatabases"), ("content-type", "application/x-amz-json-1.1")],
+        "",
+        when,
+    )?
+    assert tidy.authorization == signed.authorization
+}
+
+test "canonical query sorts and percent-encodes parameters" {
+    assert canonical_query("") == ""
+    assert canonical_query("b=2&a=1&a=0") == "a=0&a=1&b=2"
+    assert canonical_query("q=a b&empty=&flag") == "empty=&flag=&q=a%20b"
+    assert canonical_query("x=%2F&y=~") == "x=%252F&y=~"
+}
+
+test "the canonical URI encodes every byte but the unreserved set and slashes" {
+    assert uri_encode_path("") == "/"
+    assert uri_encode_path("/") == "/"
+    assert uri_encode_path("/a b/~c-d_e.f/") == "/a%20b/~c-d_e.f/"
+    assert uri_encode_path("/x?y#z") == "/x%3Fy%23z"
+}
+
+test "an invalid URL to sign is a catalog error" {
+    let when = std.time.parse_rfc3339("2024-01-02T03:04:05Z")?
+    let e = match try sign("not a url", [], "", when) {
+        .Err(e) => e,
+        .Ok(_) => Error { kind: .Damaged, message: "expected an error" },
+    }
+    assert e.kind == .Catalog && e.message.contains("not a valid URL")
+    let e2 = match try sign("https://", [], "", when) {
+        .Err(e) => e,
+        .Ok(_) => Error { kind: .Damaged, message: "expected an error" },
+    }
+    assert e2.kind == .Catalog && e2.message.contains("no host")
+}
