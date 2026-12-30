@@ -42,14 +42,17 @@ plasma._sql.SqlError: cannot cast 'abc' to Int32; use TRY_CAST to get NULL inste
 | String | Timestamp | `YYYY-MM-DD HH:MM[:SS[.fraction]]`, with a space or `T` between date and time, or a date alone for midnight. Up to nine fraction digits. An offset may follow, also after a space: `Z`, `UTC`, `+02`, `+0230`, `+02:30` or `+02:30:15`. A `timestamp with time zone` uses it, and the column's zone when there is none; a `timestamp` ignores it, as in PostgreSQL. |
 | Date or timestamp | String | `YYYY-MM-DD` and `YYYY-MM-DD HH:MM:SS[.fraction]`, with trailing zeros of the fraction removed. A `timestamp with time zone` is shown in its zone with the offset, as in PostgreSQL: `2024-03-01 10:00:00+00`, `2024-03-01 15:30:00+05:30`. |
 | Date or timestamp | Date or timestamp | A timestamp keeps its date when cast to a date; a date becomes midnight. Between a `timestamp with time zone` and a date or `timestamp`, the wall clock time in the zone is kept; between two zones, the point in time is. |
+| String | Interval | quantities with units, as in `1 day 02:03:04.5`, or a clock time, as in `26:03:04`; `ago` negates. Months and years are refused. |
+| Interval | String | the way PostgreSQL prints an interval, `1 day 02:03:04.5`; a zero clock is left out when there are days, as in `1 day`, and a negative interval negates both parts, as in `-1 day -02:03:04` |
+| Interval | Interval | the target's `n`; finer digits are cut off when it is coarser |
 
 ```{doctest}
->>> pm.sql("SELECT CAST(1.5 AS text) AS a, CAST(CAST(1e20 AS double precision) AS text) AS b, CAST('NaN'::double precision AS text) AS c, CAST(DATE '2024-01-31' AS text) AS d, CAST(TIMESTAMP '2024-01-31 08:30:00' AS text) AS e, CAST(CAST('2024-02-29' AS date) AS text) AS f").to_arrow().to_pydict()
-{'a': ['1.5'], 'b': ['1e+20'], 'c': ['NaN'], 'd': ['2024-01-31'], 'e': ['2024-01-31 08:30:00'], 'f': ['2024-02-29']}
+>>> pm.sql("SELECT CAST(1.5 AS text) AS a, CAST(CAST(1e20 AS double precision) AS text) AS b, CAST('NaN'::double precision AS text) AS c, CAST(DATE '2024-01-31' AS text) AS d, CAST(TIMESTAMP '2024-01-31 08:30:00' AS text) AS e, CAST(CAST('2024-02-29' AS date) AS text) AS f, CAST(INTERVAL '1 day 02:03:04.5' AS text) AS g, CAST(CAST('26:03:04' AS interval) AS text) AS h").to_arrow().to_pydict()
+{'a': ['1.5'], 'b': ['1e+20'], 'c': ['NaN'], 'd': ['2024-01-31'], 'e': ['2024-01-31 08:30:00'], 'f': ['2024-02-29'], 'g': ['1 day 02:03:04.5'], 'h': ['1 day 02:03:04']}
 ```
 
 Not every cast exists yet; these are errors that say so, for example casting a string without a
-type to `bytea` (`'\x61'::bytea`; use `decode('61', 'hex')` instead), or an `interval` or `time` to
+type to `bytea` (`'\x61'::bytea`; use `decode('61', 'hex')` instead), or a `time` to
 `text`:
 
 ```{doctest}
@@ -65,8 +68,9 @@ come from Parquet or Arrow data, casts to other zones, but a cast that needs its
 ## Differences from PostgreSQL
 
 - `TRY_CAST` does not exist yet.
-- A string without a type cannot be cast to `bytea`, and `interval`, `time` and `time with time
-  zone` cannot be cast to `text`; those casts are errors. `date` and `timestamp` cast to `text` as
-  shown above.
+- A string without a type cannot be cast to `bytea`, and `time` and `time with time zone` cannot
+  be cast to `text`; those casts are errors. `date`, `timestamp` and `interval` cast to `text` as
+  shown above. Casting text to an `interval` reads the same text that an interval prints, and
+  `CAST('1.5 seconds' AS interval(0))` cuts the fraction to whole seconds.
 - PostgreSQL casts between more type pairs implicitly in some places; Plasma's implicit casts are
   exactly the ones in the [table](data-types.md#casts).
