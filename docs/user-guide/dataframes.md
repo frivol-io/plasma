@@ -26,6 +26,9 @@ query, held in the engine's buffers. Arrow and pandas are interop edges only: bu
   both also with `version=` or `at=` for an older commit or a time; see
   [the Delta page](../formats/delta.md#query-a-table-from-sql-and-python).
 
+See [Reading data](reading-data.md) for scans of CSV, Parquet and Delta Lake, including file paths
+as tables in `pm.sql`.
+
 ```{doctest}
 >>> import plasma as pm
 >>> pm.DataFrame([{"a": 1}, {"a": 2}]).to_pylist()
@@ -104,6 +107,8 @@ reports what the run produced. See [Inspecting queries](inspecting-queries.md).
 >>> os.unlink(path)
 ```
 
+See [Writing data](writing-data.md) for the sinks and everything they accept.
+
 ## Errors
 
 A name that does not exist is an error that names the columns that do:
@@ -115,3 +120,5 @@ Traceback (most recent call last):
   ...
 plasma._sql.SqlError: column nope does not exist; the columns here are a
 ```
+
+See [Errors](errors.md) for the whole list and how to read them.
