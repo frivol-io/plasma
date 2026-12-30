@@ -1,0 +1,809 @@
+namespace objstore
+
+/// How object URLs carry the bucket: path-style `http://host:9000/bucket/key`, or
+/// virtual-hosted `http://bucket.host:9000/key` (needed by some S3-compatible servers and by
+/// AWS for buckets with dots in their name over HTTPS).
+@derive(Copy, Eq, Show)
+pub enum AddressStyle {
+    Path,
+    VirtualHosted,
+}
+
+/// Configuration of an S3-compatible store: the bucket, the endpoint, the region and the
+/// credentials, plus an optional key prefix that acts as the store root inside the bucket.
+///
+/// Build it from the environment with [`S3Config.from_env`], or fill the fields directly and
+/// validate with [`S3Config.new`]:
+///
+/// | Variable | Meaning |
+/// |---|---|
+/// | `AWS_ACCESS_KEY_ID` | access key, required |
+/// | `AWS_SECRET_ACCESS_KEY` | secret key, required |
+/// | `AWS_SESSION_TOKEN` | session token for temporary credentials, optional |
+/// | `AWS_REGION` or `AWS_DEFAULT_REGION` | region, default `us-east-1` |
+/// | `AWS_ENDPOINT_URL_S3` or `AWS_ENDPOINT_URL` | endpoint override, e.g. `http://localhost:9000`; default `https://s3.{region}.amazonaws.com` |
+/// | `AWS_S3_BUCKET` | the bucket, required |
+/// | `AWS_S3_PREFIX` | store root inside the bucket, optional, e.g. `warehouse/` |
+///
+/// ```blood
+/// provide { std.sys.Env.Test } {
+///     std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+///     std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "secret")
+///     std.sys.Env.Test.set("AWS_ENDPOINT_URL", "http://localhost:9000")
+///     std.sys.Env.Test.set("AWS_S3_BUCKET", "warehouse")
+///     std.sys.Env.Test.set("AWS_REGION", "eu-west-1")
+///     let config = objstore.S3Config.from_env()?
+///     assert config.bucket == "warehouse"
+///     assert config.r#region == "eu-west-1"
+///     assert config.endpoint == "http://localhost:9000"
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct S3Config {
+    /// The endpoint base URL, e.g. `https://s3.us-east-1.amazonaws.com` or `http://localhost:9000`.
+    pub endpoint: str,
+    pub bucket: str,
+    pub r#region: str = "us-east-1",
+    pub credentials: Credentials,
+    pub address: AddressStyle = .Path,
+    /// The store root inside the bucket, e.g. `warehouse/`; keys are relative to it. A
+    /// non-empty prefix without a trailing `/` gets one appended.
+    pub prefix: str = "",
+}
+
+/// Validates `config` (endpoint URL, bucket name, credentials, region) and normalizes `prefix`
+/// to end with `/` when non-empty. The [`S3`] layer re-checks the endpoint on every request, so
+/// an invalid configuration fails on the first store operation even without calling this.
+pub fn S3Config.new(move config: S3Config) -> S3Config fails { Error } {
+    let _ = parse_endpoint(config.endpoint)?
+    check_bucket(config.bucket)?
+    if config.credentials.access_key.is_empty() || config.credentials.secret_key.is_empty() {
+        fail .Failed {
+            key: config.bucket.clone(),
+            reason: "the credentials have an empty access key or secret key; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY or fill S3Config.credentials",
+        }
+    }
+    if config.r#region.is_empty() {
+        fail .Failed { key: config.bucket.clone(), reason: "the region cannot be empty" }
+    }
+    let prefix = if config.prefix.is_empty() || config.prefix.ends_with("/") {
+        config.prefix
+    } else {
+        "${config.prefix}/"
+    }
+    S3Config {
+        endpoint: config.endpoint,
+        bucket: config.bucket,
+        r#region: config.r#region,
+        credentials: config.credentials,
+        address: config.address,
+        prefix,
+    }
+}
+
+/// Builds a configuration from the `AWS_*` environment variables listed on [`S3Config`].
+pub fn S3Config.from_env() -> S3Config needs { std.sys.Env } fails { Error } {
+    let access_key = env_required("AWS_ACCESS_KEY_ID")?
+    let secret_key = env_required("AWS_SECRET_ACCESS_KEY")?
+    let session_token = std.sys.Env.var("AWS_SESSION_TOKEN")
+    let r#region = std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? "us-east-1"
+    let endpoint = std.sys.Env.var("AWS_ENDPOINT_URL_S3")
+        ?? std.sys.Env.var("AWS_ENDPOINT_URL")
+        ?? "https://s3.${r#region}.amazonaws.com"
+    let bucket = env_required("AWS_S3_BUCKET")?
+    let prefix = std.sys.Env.var("AWS_S3_PREFIX") ?? ""
+    S3Config.new(S3Config {
+        endpoint,
+        bucket,
+        r#region,
+        credentials: Credentials { access_key, secret_key, session_token },
+        address: .Path,
+        prefix,
+    })?
+}
+
+/// An S3-compatible object store: bucket `config.bucket` at `config.endpoint`, addressed
+/// path-style or virtual-hosted ([`AddressStyle`]), with every request signed with AWS
+/// Signature Version 4 ([`sign`]). `list` is ListObjectsV2, `get_range` sends a `Range` header, so
+/// the coalescing reader [`get_ranges`] works on it like on any remote store, and large writes
+/// can go through the multipart API. Like every remote backend in this package it sends requests
+/// through an [`Transport`] transport; **HTTPS endpoints go over Blood's TLS, which is unaudited and
+/// not for production until audited or replaced** (see `docs/internals/design.md`, "Remote
+/// storage and TLS").
+///
+/// ```blood
+/// provide { std.sys.Env.Test } {
+///     std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+///     std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "secret")
+///     std.sys.Env.Test.set("AWS_ENDPOINT_URL", "http://localhost:9000")
+///     std.sys.Env.Test.set("AWS_S3_BUCKET", "warehouse")
+///     let config = objstore.S3Config.from_env()?
+///     // provide { <an Transport transport>, std.sys.Clock.Live, objstore.S3(config) } { … }
+///     assert config.prefix == ""
+/// }
+/// ```
+pub layer S3(move config: S3Config): ObjectStore needs { Transport, std.sys.Clock } {
+    fn get(key: str, limit: u64) -> Vec<u8> fails { Error } {
+        let ep = ready(config)?
+        let meta = head_via(ep, config, key)?
+        if meta.size > limit {
+            fail .TooLarge { key: key.clone(), size: meta.size, limit }
+        }
+        let resp = send(config, "GET", object_target(ep, config, key, [])?, [], [], Vec.new<u8>())?
+        if resp.status == 200u16 { return resp.body }
+        fail status_error(key, resp)
+    }
+
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        let ep = ready(config)?
+        if len == 0u64 {
+            let meta = head_via(ep, config, key)?
+            if offset > meta.size {
+                fail .InvalidRange { key: key.clone(), offset, len, size: meta.size }
+            }
+            return Vec.new<u8>()
+        }
+        if len - 1u64 > std.u64.MAX - offset {
+            // The range end overflows u64, so no object can hold it.
+            let meta = head_via(ep, config, key)?
+            fail .InvalidRange { key: key.clone(), offset, len, size: meta.size }
+        }
+        let end = offset + len - 1u64
+        let range = "bytes=${offset}-${end}"
+        let resp = send(
+            config, "GET", object_target(ep, config, key, [])?,
+            [("range", range.clone())], [], Vec.new<u8>(),
+        )?
+        if resp.status == 206u16 {
+            if resp.body.len() != len {
+                fail .Failed {
+                    key: key.clone(),
+                    reason: "the store returned ${resp.body.len()} bytes for range $range, expected $len",
+                }
+            }
+            return resp.body
+        }
+        if resp.status == 200u16 {
+            // The server ignored the Range header and sent the whole object.
+            if offset + len <= resp.body.len() { return resp.body[offset..offset + len].to_vec() }
+            fail .InvalidRange { key: key.clone(), offset, len, size: resp.body.len() }
+        }
+        if resp.status == 416u16 {
+            let size = match content_range_size(resp.header("Content-Range") ?? "") {
+                .Some(s) => s,
+                .None => head_via(ep, config, key)?.size,
+            }
+            fail .InvalidRange { key: key.clone(), offset, len, size }
+        }
+        fail status_error(key, resp)
+    }
+
+    fn head(key: str) -> ObjectMeta fails { Error } {
+        let ep = ready(config)?
+        head_via(ep, config, key)?
+    }
+
+    fn put(key: str, bytes: [u8], mode: PutMode) fails { Error } {
+        let ep = ready(config)?
+        let plain: Vec<(str, str)> = [("Content-Type", "application/octet-stream")]
+        if mode is .Create { plain.push(("If-None-Match", "*")) }
+        let resp = send(config, "PUT", object_target(ep, config, key, [])?, [], plain, bytes.to_vec())?
+        if resp.status >= 200u16 && resp.status < 300u16 { return }
+        fail status_error(key, resp)
+    }
+
+    fn delete(key: str) fails { Error } {
+        let ep = ready(config)?
+        let resp = send(config, "DELETE", object_target(ep, config, key, [])?, [], [], Vec.new<u8>())?
+        if resp.status >= 200u16 && resp.status < 300u16 { return }
+        fail status_error(key, resp)
+    }
+
+    fn list(prefix: str, depth: Depth, cursor: Option<str>, limit: u64) -> ListPage fails { Error } {
+        let ep = ready(config)?
+        check_prefix(prefix)?
+        let query: Vec<(str, str)> = [("list-type", "2")]
+        query.push(("prefix", "${store_prefix(config)}${prefix}"))
+        let max_keys = if limit == 0u64 || limit > 1000u64 { 1000u64 } else { limit }
+        query.push(("max-keys", "${max_keys}"))
+        if depth is .Shallow { query.push(("delimiter", "/")) }
+        match cursor {
+            .Some(c) => query.push(("continuation-token", c.clone())),
+            .None => {},
+        }
+        let resp = send(config, "GET", bucket_target(ep, config, move query), [], [], Vec.new<u8>())?
+        if resp.status == 200u16 {
+            let xml = try {
+                std.text.from_utf8(resp.body)?
+            } catch {
+                _ => fail .Failed { key: prefix.clone(), reason: "the listing answer is not valid UTF-8" },
+            }
+            return parse_listing(xml, store_prefix(config), prefix)?
+        }
+        fail status_error(prefix, resp)
+    }
+
+    fn create_multipart(key: str) -> Upload fails { Error } {
+        let ep = ready(config)?
+        let resp = send(config, "POST", object_target(ep, config, key, [("uploads", "")])?, [], [], Vec.new<u8>())?
+        if resp.status == 200u16 {
+            let xml = utf8_or_fail(resp.body, key, "the create-multipart answer")?
+            let id = xml_text(xml, "UploadId")
+                ?? fail .Failed { key: key.clone(), reason: "the create-multipart answer has no <UploadId>" }
+            return Upload { key: key.clone(), id }
+        }
+        fail status_error(key, resp)
+    }
+
+    fn put_part(upload: Upload, number: u32, bytes: [u8]) -> Part fails { Error } {
+        if number == 0u32 || number > MAX_PARTS {
+            fail .InvalidUpload {
+                key: upload.key.clone(),
+                reason: "part number $number is not between 1 and $MAX_PARTS",
+            }
+        }
+        let ep = ready(config)?
+        let query: Vec<(str, str)> = [("partNumber", "${number}"), ("uploadId", upload.id.clone())]
+        let resp = send(config, "PUT", object_target(ep, config, upload.key, query)?, [], [], bytes.to_vec())?
+        if resp.status == 200u16 {
+            let etag = resp.header("ETag")
+                ?? fail .Failed { key: upload.key.clone(), reason: "the put-part answer has no ETag header" }
+            return Part { number, tag: strip_quotes(etag) }
+        }
+        fail status_error(upload.key, resp)
+    }
+
+    fn complete_multipart(upload: Upload, parts: [Part], mode: PutMode) fails { Error } {
+        if parts.len() == 0u64 {
+            fail .InvalidUpload { key: upload.key.clone(), reason: "an upload needs at least one part" }
+        }
+        let owned: Vec<Part> = parts.to_vec()
+        let seen: std.Set<u32> = std.Set.new<u32>()
+        for i in 0..owned.len() {
+            let p = owned[i]
+            if p.number == 0u32 || p.number > MAX_PARTS {
+                fail .InvalidUpload {
+                    key: upload.key.clone(),
+                    reason: "part number ${p.number} is not between 1 and $MAX_PARTS",
+                }
+            }
+            if !seen.insert(p.number) {
+                fail .InvalidUpload { key: upload.key.clone(), reason: "part ${p.number} appears twice" }
+            }
+            if p.tag.is_empty() {
+                fail .InvalidUpload { key: upload.key.clone(), reason: "part ${p.number} has an empty ETag" }
+            }
+        }
+        owned.sort_by({ a, b => u32_order(a.number, b.number) })
+        let body = complete_xml(owned.view_of())
+        let plain: Vec<(str, str)> = [("Content-Type", "application/xml")]
+        if mode is .Create { plain.push(("If-None-Match", "*")) }
+        let ep = ready(config)?
+        let resp = send(
+            config, "POST",
+            object_target(ep, config, upload.key, [("uploadId", upload.id.clone())])?,
+            [], plain, body,
+        )?
+        if resp.status == 200u16 {
+            // CompleteMultipartUpload can answer 200 with an <Error> in the body.
+            let xml = utf8_or_fail(resp.body, upload.key, "the complete-multipart answer")?
+            if xml.contains("<Error>") { fail status_error(upload.key, resp) }
+            return
+        }
+        fail status_error(upload.key, resp)
+    }
+
+    fn abort_multipart(upload: Upload) fails { Error } {
+        let ep = ready(config)?
+        let resp = send(
+            config, "DELETE",
+            object_target(ep, config, upload.key, [("uploadId", upload.id.clone())])?,
+            [], [], Vec.new<u8>(),
+        )?
+        if resp.status >= 200u16 && resp.status < 300u16 { return }
+        fail status_error(upload.key, resp)
+    }
+}
+
+/// The parsed endpoint: the lowercased scheme, the `Host` header value (with a non-default
+/// port) and the origin `scheme://host`.
+priv struct Endpoint {
+    scheme: str,
+    host: str,
+    origin: str,
+}
+
+/// A built request target: the full URL, the canonical path and the `Host` header value to sign,
+/// plus the raw query parameters (kept for signing).
+priv struct Target {
+    url: str,
+    path: str,
+    host: str,
+    query: Vec<(str, str)>,
+}
+
+/// Validates the endpoint, bucket and credentials, returning the parsed endpoint.
+priv fn ready(config: S3Config) -> Endpoint fails { Error } {
+    let ep = parse_endpoint(config.endpoint)?
+    check_bucket(config.bucket)?
+    if config.credentials.access_key.is_empty() || config.credentials.secret_key.is_empty() {
+        fail .Failed {
+            key: config.bucket.clone(),
+            reason: "the credentials have an empty access key or secret key; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY or fill S3Config.credentials",
+        }
+    }
+    ep
+}
+
+priv fn parse_endpoint(endpoint: str) -> Endpoint fails { Error } {
+    let v = try {
+        std.url.parse_view(endpoint)?
+    } catch {
+        std.Malformed { .. } => fail .Failed {
+            key: endpoint.clone(),
+            reason: "the endpoint `$endpoint` is not a valid URL; use e.g. `http://localhost:9000`",
+        },
+    }
+    let is_http = std.text.eq_ignore_ascii_case(v.scheme, "http")
+    let is_https = std.text.eq_ignore_ascii_case(v.scheme, "https")
+    if !is_http && !is_https {
+        fail .Failed {
+            key: endpoint.clone(),
+            reason: "the endpoint `$endpoint` must be an `http://` or `https://` URL",
+        }
+    }
+    let scheme = if is_http { "http" } else { "https" }
+    if v.host.is_empty() {
+        fail .Failed { key: endpoint.clone(), reason: "the endpoint `$endpoint` has no host" }
+    }
+    let host = match v.port {
+        .Some(p) => {
+            let is_default = (scheme == "http" && p == 80u16) || (scheme == "https" && p == 443u16)
+            if is_default { v.host.to_owned() } else { "${v.host}:${p}" }
+        },
+        .None => v.host.to_owned(),
+    }
+    Endpoint { scheme: scheme.clone(), host: host.clone(), origin: "${scheme}://${host}" }
+}
+
+priv fn check_bucket(bucket: str) fails { Error } {
+    let b: [u8] = bucket
+    if b.len() < 3u64 || b.len() > 63u64 {
+        fail .Failed { key: bucket.clone(), reason: "the bucket name `$bucket` must be 3 to 63 characters long" }
+    }
+    for i in 0..b.len() {
+        if !is_bucket_char(b[i]) {
+            fail .Failed {
+                key: bucket.clone(),
+                reason: "the bucket name `$bucket` may only contain lowercase letters, digits, `-` and `.`",
+            }
+        }
+    }
+    if !is_alnum_lower(b[0u64]) || !is_alnum_lower(b[b.len() - 1u64]) {
+        fail .Failed { key: bucket.clone(), reason: "the bucket name `$bucket` must start and end with a letter or digit" }
+    }
+}
+
+priv fn is_bucket_char(c: u8) -> bool {
+    is_alnum_lower(c) || c == '-' || c == '.'
+}
+
+priv fn is_alnum_lower(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+/// The store root inside the bucket, with a trailing `/` when non-empty.
+priv fn store_prefix(config: S3Config) -> str {
+    if config.prefix.is_empty() || config.prefix.ends_with("/") {
+        config.prefix.clone()
+    } else {
+        "${config.prefix}/"
+    }
+}
+
+/// Keys are relative to the store root: non-empty, no leading `/`, no empty, `.` or `..`
+/// segments, no NUL, at most 1024 bytes (the S3 limit).
+priv fn s3_check_key(key: str) fails { Error } {
+    if key.is_empty() {
+        fail .InvalidKey { key: key.clone(), reason: "keys cannot be empty" }
+    }
+    if key.starts_with("/") {
+        fail .InvalidKey { key: key.clone(), reason: "keys are relative to the store root and cannot start with `/`" }
+    }
+    let b: [u8] = key
+    if b.len() > 1024u64 {
+        fail .InvalidKey { key: key.clone(), reason: "S3 keys are at most 1024 bytes, this one has ${b.len()}" }
+    }
+    for name in std.text.split_views(key, "/") {
+        if name.is_empty() {
+            fail .InvalidKey { key: key.clone(), reason: "keys cannot end with `/` or contain `//`" }
+        }
+        if name == "." || name == ".." {
+            fail .InvalidKey { key: key.clone(), reason: "keys cannot contain `.` or `..` segments" }
+        }
+    }
+    if key.contains("\0") {
+        fail .InvalidKey { key: key.clone(), reason: "keys cannot contain NUL characters" }
+    }
+}
+
+/// Like [`s3_check_key`], but a listing prefix may be empty and end with `/`.
+priv fn check_prefix(prefix: str) fails { Error } {
+    if prefix.starts_with("/") {
+        fail .InvalidKey { key: prefix.clone(), reason: "prefixes are relative to the store root and cannot start with `/`" }
+    }
+    if prefix.contains("\0") {
+        fail .InvalidKey { key: prefix.clone(), reason: "prefixes cannot contain NUL characters" }
+    }
+    let parts = std.text.split_views(prefix, "/")
+    for i in 0..parts.len() {
+        let name = parts[i]
+        if name.is_empty() && i + 1u64 != parts.len() {
+            fail .InvalidKey { key: prefix.clone(), reason: "prefixes cannot contain `//`" }
+        }
+        if name == "." || name == ".." {
+            fail .InvalidKey { key: prefix.clone(), reason: "prefixes cannot contain `.` or `..` segments" }
+        }
+    }
+}
+
+/// The target of an object request: the canonical path and the URL, path-style or
+/// virtual-hosted, with the raw query parameters.
+priv fn object_target(ep: Endpoint, config: S3Config, key: str, move query: Vec<(str, str)>) -> Target fails { Error } {
+    s3_check_key(key)?
+    let full = "${store_prefix(config)}${key}"
+    let path = ""
+    match config.address {
+        .Path => {
+            path.push("/")
+            path.push(config.bucket)
+            path.push("/")
+            encode_key_into(full, mut path)
+            target(ep, config, false, move path, move query)
+        },
+        .VirtualHosted => {
+            path.push("/")
+            encode_key_into(full, mut path)
+            target(ep, config, true, move path, move query)
+        },
+    }
+}
+
+/// The target of a bucket-level request (listing): path-style `/bucket` or virtual-hosted `/`.
+priv fn bucket_target(ep: Endpoint, config: S3Config, move query: Vec<(str, str)>) -> Target {
+    match config.address {
+        .Path => target(ep, config, false, "/${config.bucket}", move query),
+        .VirtualHosted => target(ep, config, true, "/", move query),
+    }
+}
+
+priv fn target(ep: Endpoint, config: S3Config, bucket_in_host: bool, move path: str, move query: Vec<(str, str)>) -> Target {
+    let (origin, host) = if bucket_in_host {
+        ("${ep.scheme}://${config.bucket}.${ep.host}", "${config.bucket}.${ep.host}")
+    } else {
+        (ep.origin.clone(), ep.host.clone())
+    }
+    let qs = encode_query(query.view_of())
+    let url = if qs.is_empty() { "${origin}${path}" } else { "${origin}${path}?${qs}" }
+    Target { url, path, host, query }
+}
+
+/// Appends `key` to `out`, percent-encoding every byte outside the RFC 3986 unreserved set per
+/// path segment, keeping `/` separators — the canonical URI path S3 signs (single-encoded).
+priv fn encode_key_into(key: str, mut out: str) {
+    let parts = std.text.split_views(key, "/")
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push("/") }
+        std.url.encode_component(mut out, parts[i])
+    }
+}
+
+/// Signs and sends one request through `Transport`, stamping `x-amz-date`, `x-amz-content-sha256`,
+/// the session token if any, the `Authorization` header and the caller's plain headers.
+/// `signed` extra headers (e.g. `range`) take part in the signature; `plain` ones (e.g.
+/// `If-None-Match`) are sent unsigned.
+priv fn send(
+    config: S3Config,
+    method: str,
+    move t: Target,
+    move signed: Vec<(str, str)>,
+    move plain: Vec<(str, str)>,
+    move body: Vec<u8>,
+) -> TransportResponse needs { Transport, std.sys.Clock } fails { Error } {
+    let amz_date = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%dT%H%M%SZ")
+    let payload_hash = sha256_hex(body.view_of())
+    let auth = sign(SignRequest {
+        method: method.clone(),
+        host: t.host.clone(),
+        path: t.path.clone(),
+        query: t.query.clone(),
+        headers: signed.clone(),
+        payload_hash: payload_hash.clone(),
+        amz_date: amz_date.clone(),
+        r#region: config.r#region.clone(),
+        service: "s3",
+        access_key: config.credentials.access_key.clone(),
+        secret_key: config.credentials.secret_key.clone(),
+        session_token: config.credentials.session_token.clone(),
+    })
+    let headers: Vec<(str, str)> = []
+    headers.push(("Authorization", auth))
+    headers.push(("x-amz-date", amz_date))
+    headers.push(("x-amz-content-sha256", payload_hash))
+    match config.credentials.session_token {
+        .Some(tok) => headers.push(("x-amz-security-token", tok.clone())),
+        .None => {},
+    }
+    for i in 0..plain.len() {
+        headers.push((plain[i].0.clone(), plain[i].1.clone()))
+    }
+    for i in 0..signed.len() {
+        headers.push((signed[i].0.clone(), signed[i].1.clone()))
+    }
+    let req = TransportRequest { method: method.clone(), url: t.url.clone(), headers, body }
+    try {
+        Transport.request(req)?
+    } catch {
+        e => fail .Failed { key: t.path.clone(), reason: "the request to ${t.url} failed before a response arrived: $e" },
+    }
+}
+
+priv fn head_via(ep: Endpoint, config: S3Config, key: str) -> ObjectMeta needs { Transport, std.sys.Clock } fails { Error } {
+    let resp = send(config, "HEAD", object_target(ep, config, key, [])?, [], [], Vec.new<u8>())?
+    if resp.status == 200u16 {
+        let size = match resp.header("Content-Length") {
+            .Some(v) => try {
+                std.num.parse_u64(v.trim())?
+            } catch {
+                _ => fail .Failed { key: key.clone(), reason: "the store sent an invalid Content-Length `${v}`" },
+            },
+            .None => fail .Failed { key: key.clone(), reason: "the store's HEAD answer has no Content-Length header" },
+        }
+        let modified: Option<std.time.Timestamp> = match resp.header("Last-Modified") {
+            .Some(v) => parse_http_date(v),
+            .None => .None,
+        }
+        return ObjectMeta { key: key.clone(), size, modified }
+    }
+    fail status_error(key, resp)
+}
+
+/// Maps a non-2xx S3 answer to an [`Error`]: 404 is `NotFound`, 403 `PermissionDenied`, 412
+/// `AlreadyExists`, anything else `Failed` with the status, the S3 error code and message.
+priv fn status_error(key: str, resp: TransportResponse) -> Error {
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    let code = xml_text(text, "Code") ?? ""
+    let message = xml_text(text, "Message") ?? ""
+    let reason = "HTTP ${resp.status}"
+    if !code.is_empty() {
+        reason.push(": $code")
+        if !message.is_empty() { reason.push(" $message") }
+    } else if !message.is_empty() {
+        reason.push(": $message")
+    }
+    match resp.status {
+        404u16 => .NotFound { key: key.clone() },
+        403u16 => .PermissionDenied { key: key.clone() },
+        412u16 => .AlreadyExists { key: key.clone() },
+        _ => .Failed { key: key.clone(), reason },
+    }
+}
+
+priv fn env_required(name: str) -> str needs { std.sys.Env } fails { Error } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => fail .Failed {
+            key: name.clone(),
+            reason: "$name is not set; point the S3 backend at it in the environment or fill S3Config directly",
+        },
+    }
+}
+
+priv fn u32_order(a: u32, b: u32) -> std.Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+/// The size in a `Content-Range: bytes */1234` header of a 416 answer.
+priv fn content_range_size(v: str) -> Option<u64> {
+    let at = v.find("*/") catch { std.NotFound {} => return .None }
+    let s = v[at + 2u64..].trim()
+    .Some(std.num.parse_u64(s) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+
+/// Parses an IMF-fixdate `Last-Modified` header, e.g. `Sun, 30 Aug 2015 12:36:00 GMT`.
+priv fn parse_http_date(s: str) -> Option<std.time.Timestamp> {
+    let parts = s.split(" ")
+    if parts.len() != 6u64 { return .None }
+    if parts[5] != "GMT" { return .None }
+    let mm = month_number(parts[2].clone())?
+    let date = "${parts[3]}-${mm}-${parts[1]}T${parts[4]}Z"
+    match try std.time.parse_rfc3339(date) {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+}
+
+priv fn month_number(name: str) -> Option<str> {
+    match name {
+        "Jan" => .Some("01"),
+        "Feb" => .Some("02"),
+        "Mar" => .Some("03"),
+        "Apr" => .Some("04"),
+        "May" => .Some("05"),
+        "Jun" => .Some("06"),
+        "Jul" => .Some("07"),
+        "Aug" => .Some("08"),
+        "Sep" => .Some("09"),
+        "Oct" => .Some("10"),
+        "Nov" => .Some("11"),
+        "Dec" => .Some("12"),
+        _ => .None,
+    }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let b: [u8] = s
+    if b.len() >= 2u64 && b[0u64] == '"' && b[b.len() - 1u64] == '"' {
+        s[1u64..b.len() - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn utf8_or_fail(body: Vec<u8>, key: str, what: str) -> str fails { Error } {
+    try {
+        std.text.from_utf8(body)?
+    } catch {
+        _ => fail .Failed { key: key.clone(), reason: "$what is not valid UTF-8" },
+    }
+}
+
+/// The `CompleteMultipartUpload` request body for `parts` (sorted by part number).
+priv fn complete_xml(parts: [Part]) -> Vec<u8> {
+    let xml = "<CompleteMultipartUpload>"
+    for i in 0..parts.len() {
+        xml.push("<Part><PartNumber>${parts[i].number}</PartNumber><ETag>\"${xml_escape(parts[i].tag)}\"</ETag></Part>")
+    }
+    xml.push("</CompleteMultipartUpload>")
+    std.bytes.of_str(xml)
+}
+
+priv fn xml_escape(s: str) -> str {
+    let out = ""
+    let b: [u8] = s
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '&' {
+            out.push("&amp;")
+        } else if c == '<' {
+            out.push("&lt;")
+        } else if c == '>' {
+            out.push("&gt;")
+        } else {
+            let next = s.floor_char_boundary(i + 1u64)
+            out.push(s[i..next])
+            i = next
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parses a ListObjectsV2 answer (`ListBucketResult`) into a page, stripping the store root
+/// `strip` from keys and prefixes.
+priv fn parse_listing(xml: str, strip: str, key: str) -> ListPage fails { Error } {
+    let page = ListPage { objects: [], prefixes: [], next: .None }
+    for block in xml_all_blocks(xml, "Contents") {
+        let b = block.clone()
+        let raw = xml_text(b, "Key")
+            ?? fail .Failed { key: key.clone(), reason: "a <Contents> entry has no <Key>" }
+        if !raw.starts_with(strip) {
+            fail .Failed {
+                key: key.clone(),
+                reason: "the listing returned `$raw`, which is outside the store root `$strip`",
+            }
+        }
+        let size_text = xml_text(b, "Size")
+            ?? fail .Failed { key: key.clone(), reason: "the object `$raw` has no <Size>" }
+        let size = try {
+            std.num.parse_u64(size_text)?
+        } catch {
+            _ => fail .Failed { key: key.clone(), reason: "the object `$raw` has an invalid size `$size_text`" },
+        }
+        let modified: Option<std.time.Timestamp> = match xml_text(b, "LastModified") {
+            .Some(s) => match try std.time.parse_rfc3339(s) {
+                .Ok(t) => .Some(t),
+                .Err(_) => .None,
+            },
+            .None => .None,
+        }
+        page.objects.push(ObjectMeta { key: raw[strip.len()..].clone(), size, modified })
+    }
+    for block in xml_all_blocks(xml, "CommonPrefixes") {
+        let b = block.clone()
+        let raw = xml_text(b, "Prefix")
+            ?? fail .Failed { key: key.clone(), reason: "a <CommonPrefixes> entry has no <Prefix>" }
+        if !raw.starts_with(strip) {
+            fail .Failed {
+                key: key.clone(),
+                reason: "the listing returned the prefix `$raw`, which is outside the store root `$strip`",
+            }
+        }
+        page.prefixes.push(raw[strip.len()..].clone())
+    }
+    if (xml_text(xml, "IsTruncated") ?? "false") == "true" {
+        page.next = match xml_text(xml, "NextContinuationToken") {
+            .Some(t) => .Some(t),
+            .None => fail .Failed {
+                key: key.clone(),
+                reason: "the listing says it is truncated but has no <NextContinuationToken>",
+            },
+        }
+    }
+    page
+}
+
+/// The inner text of the first `<tag>…</tag>` in `xml` after `from`, as byte offsets.
+priv fn xml_find_inner(xml: str, tag: str, from: u64) -> Option<(u64, u64)> {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let at = try { xml.find_from(open, from)? } catch { std.NotFound {} => return .None }
+    let inner = at + open.len()
+    let end = try { xml.find_from(close, inner)? } catch { std.NotFound {} => return .None }
+    .Some((inner, end))
+}
+
+/// The decoded inner text of the first `<tag>…</tag>` in `xml`, if present.
+pub fn xml_text(xml: str, tag: str) -> Option<str> {
+    let (a, b) = xml_find_inner(xml, tag, 0u64)?
+    .Some(xml_decode(xml[a..b].clone()))
+}
+
+/// The raw inner texts of every `<tag>…</tag>` block in `xml`, in order; decode them with
+/// [`xml_text`] (which applies [`xml_decode`] once).
+priv fn xml_all_blocks(xml: str, tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let close = "</${tag}>"
+    let at = 0u64
+    while true {
+        match xml_find_inner(xml, tag, at) {
+            .Some((a, b)) => {
+                out.push(xml[a..b].clone())
+                at = b + close.len()
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Decodes the five predefined XML entities; anything else is kept verbatim.
+priv fn xml_decode(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let b: [u8] = s
+    let out = ""
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '&' {
+            let semi = try { s.find_from(";", i)? } catch { std.NotFound {} => break }
+            match s[i + 1u64..semi].clone() {
+                "amp" => out.push("&"),
+                "lt" => out.push("<"),
+                "gt" => out.push(">"),
+                "quot" => out.push("\""),
+                "apos" => out.push("'"),
+                _ => out.push(s[i..semi + 1u64].clone()),
+            }
+            i = semi + 1u64
+        } else {
+            let next = s.floor_char_boundary(i + 1u64)
+            out.push(s[i..next])
+            i = next
+        }
+    }
+    out
+}
