@@ -1,0 +1,387 @@
+namespace plasma.formats.iceberg
+
+priv const ENDPOINT: str = "http://catalog.test"
+
+priv const METADATA_JSON: str = r#"{
+    "format-version": 2,
+    "table-uuid": "9c2f0b6a-1111-4a2b-8c3d-0123456789ab",
+    "location": "wh/db/events",
+    "last-updated-ms": 1700000200000,
+    "last-column-id": 2,
+    "last-sequence-number": 3,
+    "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+        {"id": 1, "name": "id", "required": false, "type": "long"},
+        {"id": 2, "name": "name", "required": false, "type": "string"}
+    ]}],
+    "current-schema-id": 0,
+    "partition-specs": [{"spec-id": 0, "fields": []}],
+    "default-spec-id": 0,
+    "last-partition-id": 1000,
+    "properties": {"owner": "plasma"},
+    "current-snapshot-id": -1
+}"#
+
+priv const SCHEMA_JSON: str = r#"{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"}]}"#
+
+priv fn test_catalog() -> RestCatalog fails { Error } {
+    RestCatalog.new(RestConfig { endpoint: ENDPOINT })?
+}
+
+priv fn one_request() -> http.ClientRequest needs { http.ClientStubCtrl } {
+    let reqs = http.ClientStubCtrl.requests()
+    assert reqs.len() == 1u64
+    let found: Option<http.ClientRequest> = .None
+    for r in reqs {
+        if found is .None { found = .Some(r.clone()) }
+    }
+    found ?? http.ClientRequest.get("http://unused.test")
+}
+
+priv fn body_text(move r: http.ClientRequest) -> str {
+    let http.ClientRequest { body, .. } = move r
+    match body {
+        http.ClientBody.Json { data } => data,
+        http.ClientBody.Text { data } => data,
+        _ => "",
+    }
+}
+
+priv fn rest_err<T>(move r: Result<T, Error>) -> Error {
+    match r {
+        .Err(e) => e,
+        .Ok(_) => Error { kind: .Damaged, message: "expected an error, got a value" },
+    }
+}
+
+test "namespace encoding: path segment, wire form, and levels" {
+    let ns = Namespace.of(["accounting", "tax paid"])?
+    assert Namespace.encode(ns) == "accounting%1Ftax%20paid"
+    assert Namespace.wire(ns) == "accounting\x1ftax paid"
+    assert Namespace.encode(Namespace.single("a/b")) == "a%2Fb"
+    assert (try Namespace.of([])).err() is .Some(_)
+}
+
+test "an invalid endpoint is a catalog error" {
+    assert (try RestCatalog.new(RestConfig { endpoint: "not a url" })).err() is .Some(e) && e.kind == .Catalog
+    assert (try RestCatalog.new(RestConfig { endpoint: "ftp://x" })).err() is .Some(e) && e.kind == .Catalog
+    assert (try RestCatalog.new(RestConfig { endpoint: "http://" })).err() is .Some(e) && e.kind == .Catalog
+    let c = RestCatalog.new(RestConfig { endpoint: "http://localhost:8181/" })?
+    let _ = c
+}
+
+test "list namespaces sends GET /v1/namespaces and parses the response" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces", 200u16, r#"{"namespaces":[["accounting"],["accounting","tax"]],"next-page-token":"tok2"}"#)
+        let c = test_catalog()?
+        let r = c.list_namespaces(.None, .None, .None)?
+        assert r.namespaces.len() == 2u64
+        assert r.namespaces[0u64].levels == ["accounting"]
+        assert r.namespaces[1u64].levels == ["accounting", "tax"]
+        assert r.next_page_token == .Some("tok2")
+        let req = one_request()
+        assert req.url == "${ENDPOINT}/v1/namespaces"
+        assert req.method == http.Method.Get
+        assert req.headers.get("Authorization") is .None
+    }
+}
+
+test "list namespaces encodes parent, pageToken and pageSize in the query" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces", 200u16, r#"{"namespaces":[["accounting","tax","paid"]]}"#)
+        let c = test_catalog()?
+        let r = c.list_namespaces(.Some(Namespace.of(["accounting", "tax"])?), .Some("tok 1"), .Some(50u64))?
+        assert r.namespaces.len() == 1u64
+        assert r.next_page_token is .None
+        let req = one_request()
+        assert req.url == "${ENDPOINT}/v1/namespaces?parent=accounting%1Ftax&pageToken=tok%201&pageSize=50"
+    }
+}
+
+test "the configured prefix becomes a path segment" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/wh1/namespaces", 200u16, r#"{"namespaces":[]}"#)
+        let c = RestCatalog.new(RestConfig { endpoint: ENDPOINT, prefix: "/wh1/" })?
+        let r = c.list_namespaces(.None, .None, .None)?
+        assert r.namespaces.is_empty()
+        assert one_request().url == "${ENDPOINT}/v1/wh1/namespaces"
+    }
+}
+
+test "create namespace posts the namespace and properties as JSON" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/namespaces", 200u16, r#"{"namespace":["accounting","tax"],"properties":{"owner":"data-team"}}"#)
+        let c = test_catalog()?
+        let props = std.Map.new<str, str>()
+        props.insert("owner", "data-team")
+        let r = c.create_namespace(Namespace.of(["accounting", "tax"])?, move props)?
+        assert r.r#namespace.levels == ["accounting", "tax"]
+        match r.properties {
+            .Some(p) => assert p.lookup("owner") == .Some("data-team"),
+            .None => assert false,
+        }
+        let req = one_request()
+        assert req.url == "${ENDPOINT}/v1/namespaces"
+        assert req.method == http.Method.Post
+        assert body_text(req) == r#"{"namespace":["accounting","tax"],"properties":{"owner":"data-team"}}"#
+    }
+}
+
+test "namespace levels are percent-encoded in table URLs" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces/a%20b%1Fc%2Fd/tables", 200u16, r#"{"identifiers":[]}"#)
+        let c = test_catalog()?
+        let r = c.list_tables(Namespace.of(["a b", "c/d"])?, .None, .None)?
+        assert r.identifiers.is_empty()
+        assert one_request().url == "${ENDPOINT}/v1/namespaces/a%20b%1Fc%2Fd/tables"
+    }
+}
+
+test "list tables parses identifiers" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces/db/tables", 200u16, r#"{"identifiers":[{"namespace":["db"],"name":"events"},{"namespace":["db"],"name":"metrics"}]}"#)
+        let c = test_catalog()?
+        let r = c.list_tables(Namespace.single("db"), .None, .None)?
+        assert r.identifiers.len() == 2u64
+        assert r.identifiers[0u64].r#namespace.levels == ["db"] && r.identifiers[0u64].name == "events"
+        assert r.identifiers[1u64].name == "metrics"
+    }
+}
+
+priv fn load_table_body() -> str {
+    "{\"metadata-location\":\"s3://wh/db/events/metadata/00001.metadata.json\",\"metadata\":${METADATA_JSON},\"config\":{\"token\":\"t\"}}"
+}
+
+test "load table parses metadata-location, typed metadata and config" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces/db/tables/events", 200u16, load_table_body())
+        let c = test_catalog()?
+        let r = c.load_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "events" })?
+        assert r.metadata_location == .Some("s3://wh/db/events/metadata/00001.metadata.json")
+        assert r.metadata.format_version == 2
+        assert r.metadata.table_uuid == "9c2f0b6a-1111-4a2b-8c3d-0123456789ab"
+        assert r.metadata.location == "wh/db/events"
+        assert r.metadata.schemas.len() == 1u64 && r.metadata.schemas[0u64].fields.len() == 2u64
+        assert r.config.lookup("token") == .Some("t")
+        let req = one_request()
+        assert req.url == "${ENDPOINT}/v1/namespaces/db/tables/events"
+    }
+}
+
+test "a table name is percent-encoded in the path" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces/db/tables/a%20b%2Fc", 404u16, r#"{"error":{"message":"Table does not exist","type":"NoSuchTableException","code":404}}"#)
+        let c = test_catalog()?
+        let e = rest_err(try c.load_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "a b/c" }))
+        assert e.kind == .Catalog
+        assert e.message.contains("HTTP 404") && e.message.contains("NoSuchTableException") && e.message.contains("Table does not exist")
+        assert one_request().url == "${ENDPOINT}/v1/namespaces/db/tables/a%20b%2Fc"
+    }
+}
+
+test "create table posts name, schema, stage-create and properties" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/namespaces/db/tables", 200u16, load_table_body())
+        let c = test_catalog()?
+        let schema: std.json.Value = std.json.decode<std.json.Value>(SCHEMA_JSON)?
+        let props = std.Map.new<str, str>()
+        props.insert("owner", "plasma")
+        let request = CreateTableRequest {
+            name: "events",
+            schema,
+            stage_create: .Some(true),
+            properties: move props,
+        }
+        let r = c.create_table(Namespace.single("db"), move request)?
+        assert r.metadata.format_version == 2
+        let req = one_request()
+        assert req.url == "${ENDPOINT}/v1/namespaces/db/tables"
+        assert body_text(req) == "{\"name\":\"events\",\"schema\":${SCHEMA_JSON},\"stage-create\":true,\"properties\":{\"owner\":\"plasma\"}}"
+    }
+}
+
+test "commit table posts requirements and updates and returns the new metadata" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/namespaces/db/tables/events", 200u16, load_table_body())
+        let c = test_catalog()?
+        let req_json: std.json.Value = std.json.decode<std.json.Value>(r#"{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":30}"#)?
+        let upd_json: std.json.Value = std.json.decode<std.json.Value>(r#"{"action":"set-snapshot-ref","ref-name":"main","snapshot-id":31}"#)?
+        let request = CommitTableRequest { requirements: [move req_json], updates: [move upd_json] }
+        let r = c.commit_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "events" }, move request)?
+        assert r.metadata.last_sequence_number == 3
+        let req = one_request()
+        assert req.url == "${ENDPOINT}/v1/namespaces/db/tables/events"
+        assert body_text(req) == r#"{"requirements":[{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":30}],"updates":[{"action":"set-snapshot-ref","ref-name":"main","snapshot-id":31}]}"#
+    }
+}
+
+test "bearer token auth sends the Authorization header and nothing else" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces", 200u16, r#"{"namespaces":[]}"#)
+        let c = RestCatalog.new(RestConfig { endpoint: ENDPOINT, auth: .Bearer { token: "sekret" } })?
+        let _ = c.list_namespaces(.None, .None, .None)?
+        let req = one_request()
+        assert req.headers.get("Authorization") == .Some("Bearer sekret")
+    }
+}
+
+test "extra config headers are sent with every request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces", 200u16, r#"{"namespaces":[]}"#)
+        let c = RestCatalog.new(RestConfig { endpoint: ENDPOINT, headers: [("X-Team", "data")] })?
+        let _ = c.list_namespaces(.None, .None, .None)?
+        assert one_request().headers.get("X-Team") == .Some("data")
+    }
+}
+
+test "OAuth2 client credentials: fetch a token once, then send it as a bearer" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/oauth/tokens", 200u16, r#"{"access_token":"tok-1","token_type":"bearer","expires_in":3600}"#)
+        http.ClientStubCtrl.on_get("/v1/namespaces", 200u16, r#"{"namespaces":[["db"]]}"#)
+        let c = RestCatalog.new(RestConfig {
+            endpoint: ENDPOINT,
+            auth: .OAuth2 {
+                client_id: "my id",
+                client_secret: "s3cret&",
+                token_endpoint: "${ENDPOINT}/v1/oauth/tokens",
+                scope: .Some("catalog"),
+            },
+        })?
+        let r1 = c.list_namespaces(.None, .None, .None)?
+        assert r1.namespaces.len() == 1u64
+        let r2 = c.list_namespaces(.None, .None, .None)?
+        assert r2.namespaces.len() == 1u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0u64].url == "${ENDPOINT}/v1/oauth/tokens" && reqs[0u64].method == http.Method.Post
+        assert reqs[0u64].headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        assert body_text(reqs[0u64].clone()) == "grant_type=client_credentials&client_id=my+id&client_secret=s3cret%26&scope=catalog"
+        assert reqs[1u64].headers.get("Authorization") == .Some("Bearer tok-1")
+        assert reqs[2u64].headers.get("Authorization") == .Some("Bearer tok-1")
+    }
+}
+
+test "OAuth2 refetches the token after a 401 and retries once" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/oauth/tokens", 200u16, r#"{"access_token":"tok-2","token_type":"bearer"}"#)
+        http.ClientStubCtrl.on_get("/v1/namespaces", 401u16, r#"{"error":{"message":"token expired","type":"UnauthorizedException","code":401}}"#)
+        let c = RestCatalog.new(RestConfig {
+            endpoint: ENDPOINT,
+            auth: .OAuth2 {
+                client_id: "id",
+                client_secret: "secret",
+                token_endpoint: "${ENDPOINT}/v1/oauth/tokens",
+                scope: .None,
+            },
+        })?
+        let e = rest_err(try c.list_namespaces(.None, .None, .None))
+        assert e.kind == .Catalog && e.message.contains("HTTP 401") && e.message.contains("token expired")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[0u64].method == http.Method.Post && reqs[0u64].url.contains("/oauth/tokens")
+        assert reqs[1u64].method == http.Method.Get
+        assert reqs[2u64].method == http.Method.Post && reqs[2u64].url.contains("/oauth/tokens")
+        assert reqs[3u64].method == http.Method.Get
+    }
+}
+
+test "an OAuth2 error response names the error and description" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/oauth/tokens", 400u16, r#"{"error":"invalid_client","error_description":"bad credentials"}"#)
+        let c = RestCatalog.new(RestConfig {
+            endpoint: ENDPOINT,
+            auth: .OAuth2 {
+                client_id: "id",
+                client_secret: "wrong",
+                token_endpoint: "${ENDPOINT}/v1/oauth/tokens",
+                scope: .None,
+            },
+        })?
+        let e = rest_err(try c.list_namespaces(.None, .None, .None))
+        assert e.kind == .Catalog
+        assert e.message.contains("HTTP 400") && e.message.contains("invalid_client") && e.message.contains("bad credentials")
+    }
+}
+
+test "a transport failure is a catalog error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = test_catalog()?
+        let e = rest_err(try c.list_namespaces(.None, .None, .None))
+        assert e.kind == .Catalog && e.message.contains("failed before a response arrived")
+    }
+}
+
+test "a response that is not JSON is a catalog error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces", 200u16, "not json")
+        let c = test_catalog()?
+        let e = rest_err(try c.list_namespaces(.None, .None, .None))
+        assert e.kind == .Catalog && e.message.contains("not the expected JSON")
+    }
+}
+
+test "a non-JSON error body still reports the status" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/namespaces", 503u16, "maintenance")
+        let c = test_catalog()?
+        let e = rest_err(try c.list_namespaces(.None, .None, .None))
+        assert e.kind == .Catalog && e.message.contains("HTTP 503") && e.message.contains("maintenance")
+    }
+}
+
+test "server config GET /v1/config sends the warehouse and parses defaults and overrides" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/config", 200u16, r#"{"defaults":{"a":"1"},"overrides":{"prefix":"wh1"},"endpoints":["GET /v1/{prefix}/namespaces"]}"#)
+        let c = RestCatalog.new(RestConfig { endpoint: ENDPOINT, warehouse: "wh-42" })?
+        let cfg = c.server_config()?
+        assert cfg.defaults.lookup("a") == .Some("1")
+        assert cfg.overrides.lookup("prefix") == .Some("wh1")
+        assert cfg.endpoints == ["GET /v1/{prefix}/namespaces"]
+        assert one_request().url == "${ENDPOINT}/v1/config?warehouse=wh-42"
+    }
+}
+
+test "config from the environment" {
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("ICEBERG_REST_URI", "http://env-catalog.test:8181/"),
+        ("ICEBERG_REST_PREFIX", "wh9"),
+        ("ICEBERG_WAREHOUSE", "wh-1"),
+        ("ICEBERG_TOKEN", "env-tok"),
+    ])?
+    provide { std.sys.Env.Fixed(move env) } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_get("/v1/wh9/namespaces", 200u16, r#"{"namespaces":[["db"]]}"#)
+            let c = RestCatalog.from_env()?
+            let r = c.list_namespaces(.None, .None, .None)?
+            assert r.namespaces.len() == 1u64
+            let req = one_request()
+            assert req.url == "http://env-catalog.test:8181/v1/wh9/namespaces"
+            assert req.headers.get("Authorization") == .Some("Bearer env-tok")
+        }
+        let missing = std.sys.EnvMap.from_in(.Exact, [("OTHER", "x")])?
+        provide { std.sys.Env.Fixed(move missing) } {
+            let e = rest_err(try RestCatalog.from_env())
+            assert e.kind == .Catalog && e.message.contains("ICEBERG_REST_URI")
+        }
+    }
+}
+
+test "OAuth2 config from the environment uses the default token endpoint" {
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("ICEBERG_REST_URI", ENDPOINT),
+        ("ICEBERG_CLIENT_ID", "cid"),
+        ("ICEBERG_CLIENT_SECRET", "csecret"),
+    ])?
+    provide { std.sys.Env.Fixed(move env) } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/v1/oauth/tokens", 200u16, r#"{"access_token":"env-oauth-tok","token_type":"bearer"}"#)
+            http.ClientStubCtrl.on_get("/v1/namespaces", 200u16, r#"{"namespaces":[]}"#)
+            let c = RestCatalog.from_env()?
+            let _ = c.list_namespaces(.None, .None, .None)?
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            assert reqs[0u64].url == "${ENDPOINT}/v1/oauth/tokens"
+            assert body_text(reqs[0u64].clone()) == "grant_type=client_credentials&client_id=cid&client_secret=csecret"
+            assert reqs[1u64].headers.get("Authorization") == .Some("Bearer env-oauth-tok")
+        }
+    }
+}

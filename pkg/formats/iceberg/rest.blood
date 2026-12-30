@@ -1,0 +1,534 @@
+namespace plasma.formats.iceberg
+
+/// A namespace: one or more levels. In JSON it is an array of strings; in a URL path the levels
+/// are percent-encoded and joined with the unit separator `%1F`
+/// ([REST spec](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml)).
+@derive(Eq, Show, std.Json)
+@std.Json(transparent: true)
+pub struct Namespace {
+    pub levels: Vec<str>,
+}
+
+pub fn Namespace.single(move name: str) -> Namespace {
+    Namespace { levels: [name] }
+}
+
+pub fn Namespace.of(levels: [str]) -> Namespace fails { Error } {
+    if levels.len == 0u64 {
+        fail catalog_error("a namespace needs at least one level")
+    }
+    Namespace { levels: levels.to_vec() }
+}
+
+/// The namespace as one URL path segment: each level percent-encoded, joined with `%1F`.
+pub fn Namespace.encode(ns: Namespace) -> str {
+    let out = ""
+    for i in 0..ns.levels.len() {
+        if i > 0u64 { out.push("%1F") }
+        std.url.encode_component(mut out, ns.levels[i])
+    }
+    out
+}
+
+/// The namespace as a query value (the `parent` parameter): raw levels joined with the unit
+/// separator; the caller percent-encodes the whole value.
+pub fn Namespace.wire(ns: Namespace) -> str {
+    let out = ""
+    for i in 0..ns.levels.len() {
+        if i > 0u64 { out.push("\x1f") }
+        out.push(ns.levels[i])
+    }
+    out
+}
+
+/// A table in a namespace: `{"namespace": ["accounting"], "name": "tax"}` in JSON, and
+/// `/namespaces/accounting/tables/tax` in a URL path.
+@derive(Eq, Show, std.Json)
+pub struct TableIdentifier {
+    @std.Json(rename: "namespace") pub r#namespace: Namespace,
+    pub name: str,
+}
+
+/// How the client authenticates to the catalog.
+@derive(Eq, Show)
+pub enum Auth {
+    /// No authentication.
+    None,
+    /// A static bearer token, sent as `Authorization: Bearer <token>`.
+    Bearer { token: str },
+    /// OAuth2 client credentials: the client exchanges `client_id`/`client_secret` for an access
+    /// token at `token_endpoint` (default `{endpoint}/v1/oauth/tokens`) and sends that as a bearer
+    /// token. The token is cached on the catalog and refetched after a `401`.
+    OAuth2 {
+        client_id: str,
+        client_secret: str,
+        token_endpoint: str,
+        scope: Option<str>,
+    },
+}
+
+/// Configuration of a REST catalog: where it is and how to authenticate.
+///
+/// `endpoint` is the catalog base URL, for example `http://localhost:8181`; the API paths are
+/// appended to it (`{endpoint}/v1/...`). `prefix` is the optional `{prefix}` path segment the
+/// server may advertise through `/v1/config`. `warehouse` is sent as the `warehouse` query
+/// parameter of `/v1/config`. `headers` are sent with every request.
+@derive(Eq, Show)
+pub struct RestConfig {
+    pub endpoint: str,
+    pub prefix: str = "",
+    pub warehouse: str = "",
+    pub auth: Auth = .None,
+    pub headers: Vec<(str, str)> = [],
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len
+    while end > 0u64 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[..end].clone()
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let start = 0u64
+    while start < s.len && s.byte(start) == '/' { start += 1u64 }
+    let end = s.len
+    while end > start && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[start..end].clone()
+}
+
+/// Builds a configuration from the environment:
+///
+/// | Variable | Meaning |
+/// |---|---|
+/// | `ICEBERG_REST_URI` | catalog endpoint, required, e.g. `http://localhost:8181` |
+/// | `ICEBERG_REST_PREFIX` | optional `{prefix}` path segment |
+/// | `ICEBERG_WAREHOUSE` | warehouse identifier for `/v1/config` |
+/// | `ICEBERG_TOKEN` | static bearer token |
+/// | `ICEBERG_CLIENT_ID`, `ICEBERG_CLIENT_SECRET` | OAuth2 client credentials (used when no `ICEBERG_TOKEN`) |
+/// | `ICEBERG_SCOPE` | optional OAuth2 scope |
+/// | `ICEBERG_OAUTH2_TOKEN_ENDPOINT` | optional token endpoint override, default `{uri}/v1/oauth/tokens` |
+pub fn RestConfig.from_env() -> RestConfig needs { std.sys.Env } fails { Error } {
+    let uri: str = match std.sys.Env.var("ICEBERG_REST_URI") {
+        .Some(v) => v,
+        .None => fail catalog_error(
+            "ICEBERG_REST_URI is not set; point it at the REST catalog, e.g. `http://localhost:8181`",
+        ),
+    }
+    let auth: Auth = match std.sys.Env.var("ICEBERG_TOKEN") {
+        .Some(token) => .Bearer { token },
+        .None => {
+            let id = std.sys.Env.var("ICEBERG_CLIENT_ID")
+            let secret = std.sys.Env.var("ICEBERG_CLIENT_SECRET")
+            match (id, secret) {
+                (.Some(client_id), .Some(client_secret)) => {
+                    let token_endpoint = std.sys.Env.var("ICEBERG_OAUTH2_TOKEN_ENDPOINT")
+                        ?? "${trim_trailing_slashes(uri)}/v1/oauth/tokens"
+                    .OAuth2 {
+                        client_id,
+                        client_secret,
+                        token_endpoint,
+                        scope: std.sys.Env.var("ICEBERG_SCOPE"),
+                    }
+                },
+                _ => .None,
+            }
+        },
+    }
+    RestConfig {
+        endpoint: uri,
+        prefix: std.sys.Env.var("ICEBERG_REST_PREFIX") ?? "",
+        warehouse: std.sys.Env.var("ICEBERG_WAREHOUSE") ?? "",
+        auth,
+        headers: [],
+    }
+}
+
+/// A REST catalog client. Every call needs an `http.Client` (any layer stack over a transport);
+/// tests provide `http.Client.Stub`, an in-process fake.
+///
+/// HTTPS endpoints go over Blood's unaudited TLS: **not for production** until it is audited or
+/// replaced.
+pub struct RestCatalog {
+    priv endpoint: str,
+    priv prefix: str,
+    priv warehouse: str,
+    priv auth: Auth,
+    priv headers: Vec<(str, str)>,
+    priv token: Option<str>,
+}
+
+pub fn RestCatalog.new(move config: RestConfig) -> RestCatalog fails { Error } {
+    let view = try {
+        std.url.parse_view(config.endpoint)?
+    } catch {
+        std.Malformed { .. } => fail catalog_error(
+            "the catalog endpoint `${config.endpoint}` is not a valid URL; use e.g. `http://localhost:8181`",
+        ),
+    }
+    let is_http = std.text.eq_ignore_ascii_case(view.scheme, "http")
+    let is_https = std.text.eq_ignore_ascii_case(view.scheme, "https")
+    if !is_http && !is_https {
+        fail catalog_error("the catalog endpoint `${config.endpoint}` must be an `http://` or `https://` URL")
+    }
+    if view.host.len == 0u64 {
+        fail catalog_error("the catalog endpoint `${config.endpoint}` has no host; use e.g. `http://localhost:8181`")
+    }
+    RestCatalog {
+        endpoint: trim_trailing_slashes(config.endpoint),
+        prefix: trim_slashes(config.prefix),
+        warehouse: config.warehouse,
+        auth: config.auth,
+        headers: config.headers,
+        token: .None,
+    }
+}
+
+pub fn RestCatalog.from_env() -> RestCatalog needs { std.sys.Env } fails { Error } {
+    RestCatalog.new(RestConfig.from_env()?)?
+}
+
+priv fn api_base(c: RestCatalog) -> str {
+    let base = "${c.endpoint}/v1"
+    if c.prefix.is_empty() { base } else { "$base/${c.prefix}" }
+}
+
+priv fn namespaces_url(c: RestCatalog) -> str {
+    "${api_base(c)}/namespaces"
+}
+
+priv fn namespace_url(c: RestCatalog, ns: Namespace) -> str {
+    "${namespaces_url(c)}/${Namespace.encode(ns)}"
+}
+
+priv fn tables_url(c: RestCatalog, ns: Namespace) -> str {
+    "${namespace_url(c, ns)}/tables"
+}
+
+priv fn table_url(c: RestCatalog, ident: TableIdentifier) -> str {
+    let enc = ""
+    std.url.encode_component(mut enc, ident.name)
+    "${tables_url(c, ident.r#namespace)}/$enc"
+}
+
+priv fn with_query(move url: str, params: [(str, str)]) -> str {
+    let out = url
+    let first = true
+    for (k, v) in params {
+        if v.is_empty() { continue }
+        if first { out.push("?") } else { out.push("&") }
+        first = false
+        std.url.encode_component(mut out, k)
+        out.push("=")
+        std.url.encode_component(mut out, v)
+    }
+    out
+}
+
+priv fn get(url: str, options: http.RequestOptions) -> http.ClientResponse needs { http.Client } fails { Error } {
+    try {
+        http.Client.get(url, options)?
+    } catch {
+        e => fail catalog_error("the request to $url failed before a response arrived: ${http.ClientError.describe(e)}"),
+    }
+}
+
+priv fn post(url: str, move body: http.ClientBody, options: http.RequestOptions) -> http.ClientResponse needs { http.Client } fails { Error } {
+    try {
+        http.Client.post(url, move body, options)?
+    } catch {
+        e => fail catalog_error("the request to $url failed before a response arrived: ${http.ClientError.describe(e)}"),
+    }
+}
+
+priv fn options_of(c: RestCatalog, move token: Option<str>) -> http.RequestOptions {
+    http.RequestOptions { bearer: token, headers: c.headers.clone() }
+}
+
+priv fn send_once(c: RestCatalog, move token: Option<str>, move url: str, move body: Option<str>) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let options = options_of(c, move token)
+    match body {
+        .Some(json) => post(url, http.ClientBody.Json { data: json }, options)?,
+        .None => get(url, options)?,
+    }
+}
+
+priv fn auth_token(mut c: RestCatalog) -> Option<str> needs { http.Client } fails { Error } {
+    match c.auth.clone() {
+        .None => .None,
+        .Bearer { token } => .Some(token),
+        .OAuth2 { client_id, client_secret, token_endpoint, scope } => {
+            if c.token is .Some(t) { return .Some(t.clone()) }
+            let token = fetch_oauth_token(client_id, client_secret, token_endpoint, scope)?
+            c.token = .Some(token.clone())
+            .Some(token)
+        },
+    }
+}
+
+/// Sends one request with the catalog's auth. A `401` under OAuth2 invalidates the cached token,
+/// fetches a new one and retries the request once.
+priv fn send(mut c: RestCatalog, move url: str, move body: Option<str>) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let token = auth_token(mut c)?
+    let resp = send_once(c, token, url.clone(), body.clone())?
+    if resp.status == 401u16 && c.auth is .OAuth2 {
+        c.token = .None
+        let token = auth_token(mut c)?
+        return send_once(c, token, url, body)?
+    }
+    resp
+}
+
+priv fn fetch_oauth_token(client_id: str, client_secret: str, token_endpoint: str, scope: Option<str>) -> str needs { http.Client } fails { Error } {
+    let form = ""
+    form.push("grant_type=")
+    std.url.encode_form(mut form, "client_credentials")
+    form.push("&client_id=")
+    std.url.encode_form(mut form, client_id)
+    form.push("&client_secret=")
+    std.url.encode_form(mut form, client_secret)
+    if scope is .Some(s) {
+        form.push("&scope=")
+        std.url.encode_form(mut form, s)
+    }
+    let options = http.RequestOptions { headers: [("Content-Type", "application/x-www-form-urlencoded")] }
+    let resp = post(token_endpoint, http.ClientBody.Text { data: form }, options)?
+    if !resp.is_ok() {
+        fail oauth_error(resp)
+    }
+    let tok: OAuthTokenResponse = try {
+        std.json.decode_bytes<OAuthTokenResponse>(resp.body)?
+    } catch {
+        b => fail catalog_error("the OAuth2 token response is not the expected JSON: ${std.json.Bad.format_in(b, resp.body)}"),
+    }
+    tok.access_token
+}
+
+priv fn oauth_error(resp: http.ClientResponse) -> Error {
+    match (try std.json.decode_bytes<OAuthErrorResponse>(resp.body)) {
+        .Ok(e) => catalog_error(
+            "the OAuth2 token endpoint answered HTTP ${resp.status} (${e.error}): ${e.error_description ?? "the request was rejected"}"
+        ),
+        .Err(_) => http_error(resp),
+    }
+}
+
+priv fn http_error(resp: http.ClientResponse) -> Error {
+    match (try std.json.decode_bytes<ErrorResponse>(resp.body)) {
+        .Ok(e) => catalog_error(
+            "the catalog answered HTTP ${resp.status} (${e.error.error_type}): ${e.error.message}"
+        ),
+        .Err(_) => {
+            let n = std.num.min(resp.body.len(), 200u64)
+            let snippet = std.text.from_utf8_lossy(resp.body[..n])
+            catalog_error("the catalog answered HTTP ${resp.status} with a body that is not an Iceberg error object: $snippet")
+        },
+    }
+}
+
+priv fn decode_ok<T: std.Json>(resp: http.ClientResponse, what: str) -> T fails { Error } {
+    if !resp.is_ok() {
+        fail http_error(resp)
+    }
+    let v: T = try {
+        std.json.decode_bytes<T>(resp.body)?
+    } catch {
+        b => fail catalog_error("$what: the response is not the expected JSON: ${std.json.Bad.format_in(b, resp.body)}"),
+    }
+    v
+}
+
+/// `GET /v1/config` (optionally with `?warehouse=...`): the server's defaults and overrides.
+pub fn RestCatalog.server_config(mut c: RestCatalog) -> CatalogConfig needs { http.Client } fails { Error } {
+    let url = if c.warehouse.is_empty() {
+        "${api_base(c)}/config"
+    } else {
+        with_query("${api_base(c)}/config", [("warehouse", c.warehouse.clone())])
+    }
+    let resp = send(mut c, url, .None)?
+    decode_ok(resp, "GET /v1/config")?
+}
+
+/// `GET /v1/{prefix}/namespaces?parent=...&pageToken=...&pageSize=...`
+pub fn RestCatalog.list_namespaces(mut c: RestCatalog, move parent: Option<Namespace>, move page_token: Option<str>, move page_size: Option<u64>) -> ListNamespacesResponse needs { http.Client } fails { Error } {
+    let params: Vec<(str, str)> = []
+    match parent {
+        .Some(ns) => params.push(("parent", Namespace.wire(ns))),
+        .None => (),
+    }
+    match page_token {
+        .Some(t) => params.push(("pageToken", t)),
+        .None => (),
+    }
+    match page_size {
+        .Some(n) => params.push(("pageSize", "${n}")),
+        .None => (),
+    }
+    let url = with_query(namespaces_url(c), params)
+    let resp = send(mut c, url, .None)?
+    decode_ok(resp, "list namespaces")?
+}
+
+/// `POST /v1/{prefix}/namespaces` with `{"namespace": [...], "properties": {...}}`
+pub fn RestCatalog.create_namespace(mut c: RestCatalog, move ns: Namespace, move properties: std.Map<str, str>) -> NamespaceProperties needs { http.Client } fails { Error } {
+    let request = CreateNamespaceRequest { r#namespace: move ns, properties }
+    let body = std.json.encode(request)
+    let url = namespaces_url(c)
+    let resp = send(mut c, url, .Some(body))?
+    decode_ok(resp, "create namespace")?
+}
+
+/// `GET /v1/{prefix}/namespaces/{namespace}/tables?pageToken=...&pageSize=...` — lists the tables of a namespace.
+pub fn RestCatalog.list_tables(mut c: RestCatalog, move ns: Namespace, move page_token: Option<str>, move page_size: Option<u64>) -> ListTablesResponse needs { http.Client } fails { Error } {
+    let params: Vec<(str, str)> = []
+    match page_token {
+        .Some(t) => params.push(("pageToken", t)),
+        .None => (),
+    }
+    match page_size {
+        .Some(n) => params.push(("pageSize", "${n}")),
+        .None => (),
+    }
+    let url = with_query(tables_url(c, ns), params)
+    let resp = send(mut c, url, .None)?
+    decode_ok(resp, "list tables")?
+}
+
+/// `GET /v1/{prefix}/namespaces/{namespace}/tables/{table}` — loads the table's metadata.
+pub fn RestCatalog.load_table(mut c: RestCatalog, move identifier: TableIdentifier) -> LoadTableResponse needs { http.Client } fails { Error } {
+    let what = "load table ${identifier.r#namespace.wire()}.${identifier.name}"
+    let url = table_url(c, identifier)
+    let resp = send(mut c, url, .None)?
+    parse_load_table(resp, what)?
+}
+
+/// `POST /v1/{prefix}/namespaces/{namespace}/tables` — creates a table (or stages it with
+/// `stage-create: true`).
+pub fn RestCatalog.create_table(mut c: RestCatalog, move ns: Namespace, move request: CreateTableRequest) -> LoadTableResponse needs { http.Client } fails { Error } {
+    let what = "create table ${ns.wire()}.${request.name}"
+    let body = std.json.encode(request)
+    let url = tables_url(c, ns)
+    let resp = send(mut c, url, .Some(body))?
+    parse_load_table(resp, what)?
+}
+
+/// `POST /v1/{prefix}/namespaces/{namespace}/tables/{table}` — commits requirements and updates
+/// and returns the new metadata.
+pub fn RestCatalog.commit_table(mut c: RestCatalog, move identifier: TableIdentifier, move request: CommitTableRequest) -> LoadTableResponse needs { http.Client } fails { Error } {
+    let what = "commit table ${identifier.r#namespace.wire()}.${identifier.name}"
+    let body = std.json.encode(request)
+    let url = table_url(c, identifier)
+    let resp = send(mut c, url, .Some(body))?
+    parse_load_table(resp, what)?
+}
+
+priv fn parse_load_table(resp: http.ClientResponse, what: str) -> LoadTableResponse fails { Error } {
+    let wire: LoadTableWire = decode_ok(resp, what)?
+    let metadata = parse_metadata(std.bytes.of_str(std.json.encode(wire.metadata)), "$what: the `metadata` member")?
+    LoadTableResponse { metadata_location: wire.metadata_location, metadata, config: wire.config }
+}
+
+/// `GET /v1/{prefix}/namespaces` response: `{"namespaces": [[...]], "next-page-token": ...}`
+@derive(Eq, Show, std.Json)
+pub struct ListNamespacesResponse {
+    @std.Json(omit_empty) pub namespaces: Vec<Namespace> = [],
+    @std.Json(rename: "next-page-token", omit_empty) pub next_page_token: Option<str> = .None,
+}
+
+/// `POST /v1/{prefix}/namespaces` request: `{"namespace": [...], "properties": {...}}`
+@derive(Eq, Show, std.Json)
+pub struct CreateNamespaceRequest {
+    @std.Json(rename: "namespace") pub r#namespace: Namespace,
+    @std.Json(omit_empty) pub properties: std.Map<str, str>,
+}
+
+/// `POST /v1/{prefix}/namespaces` response: `{"namespace": [...], "properties": {...}}`
+@derive(Eq, Show, std.Json)
+pub struct NamespaceProperties {
+    @std.Json(rename: "namespace") pub r#namespace: Namespace,
+    @std.Json(omit_empty) pub properties: Option<std.Map<str, str>>,
+}
+
+/// `GET /v1/{prefix}/namespaces/{namespace}/tables` response:
+/// `{"identifiers": [{"namespace": [...], "name": ...}], "next-page-token": ...}`
+@derive(Eq, Show, std.Json)
+pub struct ListTablesResponse {
+    @std.Json(omit_empty) pub identifiers: Vec<TableIdentifier> = [],
+    @std.Json(rename: "next-page-token", omit_empty) pub next_page_token: Option<str> = .None,
+}
+
+/// `POST /v1/{prefix}/namespaces/{namespace}/tables` request. `schema`, `partition-spec` and
+/// `write-order` are Iceberg JSON documents, passed through as JSON values.
+@derive(Eq, Show, std.Json)
+pub struct CreateTableRequest {
+    pub name: str,
+    @std.Json(omit_empty) pub location: Option<str> = .None,
+    pub schema: std.json.Value,
+    @std.Json(rename: "partition-spec", omit_empty) pub partition_spec: Option<std.json.Value> = .None,
+    @std.Json(rename: "write-order", omit_empty) pub write_order: Option<std.json.Value> = .None,
+    @std.Json(rename: "stage-create", omit_empty) pub stage_create: Option<bool> = .None,
+    @std.Json(omit_empty) pub properties: std.Map<str, str>,
+}
+
+/// A successful `GET .../tables/{table}`, `POST .../tables` or `POST .../tables/{table}`:
+/// `{"metadata-location": ..., "metadata": {...}, "config": {...}}`, with `metadata` parsed
+/// into a [`Metadata`](metadata.blood).
+pub struct LoadTableResponse {
+    pub metadata_location: Option<str>,
+    pub metadata: Metadata,
+    pub config: std.Map<str, str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LoadTableWire {
+    @std.Json(rename: "metadata-location", omit_empty) metadata_location: Option<str>,
+    metadata: std.json.Value,
+    @std.Json(omit_empty) config: std.Map<str, str>,
+}
+
+/// `POST .../tables/{table}` request: optimistic-concurrency `requirements` and the `updates`
+/// to apply, both as Iceberg JSON documents.
+@derive(Eq, Show, std.Json)
+pub struct CommitTableRequest {
+    @std.Json(omit_empty) pub identifier: Option<TableIdentifier> = .None,
+    pub requirements: Vec<std.json.Value>,
+    pub updates: Vec<std.json.Value>,
+}
+
+/// `GET /v1/config` response: `{"defaults": {...}, "overrides": {...}, "endpoints": [...]}`
+@derive(Eq, Show, std.Json)
+pub struct CatalogConfig {
+    @std.Json(omit_empty) pub defaults: std.Map<str, str>,
+    @std.Json(omit_empty) pub overrides: std.Map<str, str>,
+    @std.Json(omit_empty) pub endpoints: Vec<str> = [],
+}
+
+/// `POST /v1/oauth/tokens` (client credentials flow) response.
+@derive(Eq, Show, std.Json)
+pub struct OAuthTokenResponse {
+    pub access_token: str,
+    pub token_type: str,
+    @std.Json(rename: "issued_token_type", omit_empty) pub issued_token_type: Option<str> = .None,
+    @std.Json(omit_empty) pub expires_in: Option<u64> = .None,
+    @std.Json(omit_empty) pub refresh_token: Option<str> = .None,
+    @std.Json(omit_empty) pub scope: Option<str> = .None,
+}
+
+/// A non-2xx catalog response: `{"error": {"message": ..., "type": ..., "code": ...}}`
+@derive(Eq, Show, std.Json)
+pub struct ErrorResponse {
+    pub error: ErrorModel,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorModel {
+    pub message: str,
+    @std.Json(rename: "type") pub error_type: str,
+    pub code: u16,
+}
+
+/// A non-2xx `oauth/tokens` response: `{"error": "invalid_client", "error_description": ...}`
+@derive(Eq, Show, std.Json)
+pub struct OAuthErrorResponse {
+    pub error: str,
+    @std.Json(omit_empty) pub error_description: Option<str> = .None,
+}
