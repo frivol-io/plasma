@@ -59,6 +59,15 @@ Plasma owns its Parquet and CSV readers rather than building on Blood's first-pa
 reasons are in [the design notes](design.md#arrow-compatible-columnar-core). Readers are fuzzed with
 damaged input: [Fuzzing](fuzzing.md).
 
+### Decoding Parquet pages
+
+- Bit-packed runs, which hold dictionary codes and levels, unpack 32 values at a time: 32 values of `w` bits
+  fill exactly `4w` bytes, and `unpack32` (`hybrid.blood`) has one copy of the loop per width from 1 to 32, so
+  the shifts are constants. Values go into a buffer the reader keeps across pages. A run that starts in the
+  middle of a byte, and the last few values of a page, take the one-value-at-a-time path. Codes are checked
+  against the size of the dictionary once per page, so a corrupt code is an error and never an index out of
+  bounds.
+
 ## Tests
 
 Unit tests sit next to the code in each package (`*_tests.blood`, plus fuzz tests); format round-trips
