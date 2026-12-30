@@ -1,0 +1,530 @@
+namespace plasma.formats.iceberg
+
+priv fn w_schema() -> Schema {
+    Schema {
+        id: 0,
+        fields: [
+            Field { id: 1, name: "id", required: true, data_type: .Long },
+            Field { id: 2, name: "name", required: false, data_type: .String },
+            Field { id: 3, name: "qty", required: false, data_type: .Int },
+        ],
+    }
+}
+
+priv fn w_spec() -> PartitionSpec {
+    PartitionSpec { id: 0, fields: [] }
+}
+
+priv fn w_longs(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    w_typed_longs(values, .Int64)?
+}
+
+priv fn w_typed_longs(values: [Option<i64>], move data_type: plasma.columnar.DataType) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values { b.push_option(v) }
+    .I64(b.finish(move data_type)?)
+}
+
+priv fn w_ints(values: [Option<i32>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(values.len())
+    for v in values { b.push_option(v) }
+    .I32(b.finish(.Int32)?)
+}
+
+priv fn w_texts(values: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(values.len())
+    for v in values {
+        match v {
+            .Some(s) => b.push(std.bytes.of_str(s))?,
+            .None => b.push_null(),
+        }
+    }
+    .Offsets32(b.finish(.Utf8)?)
+}
+
+// Rows of (id, name, qty); a .None is a null.
+priv fn w_batch(rows: [(i64, Option<str>, Option<i32>)]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidBatch, plasma.columnar.InvalidArray } {
+    let schema = plasma.columnar.Schema {
+        fields: [
+            plasma.columnar.Field { name: "id", data_type: .Int64, nullable: false },
+            plasma.columnar.Field { name: "name", data_type: .Utf8, nullable: true },
+            plasma.columnar.Field { name: "qty", data_type: .Int32, nullable: true },
+        ],
+    }
+    let ids: Vec<Option<i64>> = [.Some(r.0) for r in rows]
+    let names: Vec<Option<str>> = [r.1.clone() for r in rows]
+    let qtys: Vec<Option<i32>> = [r.2 for r in rows]
+    plasma.columnar.RecordBatch.with_rows(schema, [w_longs(ids)?, w_texts(names)?, w_ints(qtys)?], rows.len())?
+}
+
+priv fn w_plain(move v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Boolean(b) => if b { "true" } else { "false" },
+        .Integer(x) => "$x",
+        .Float(x) => "${x}",
+        .Double(x) => "$x",
+        .Decimal(d) => "dec(${d.lo},${d.hi})",
+        .Date(d) => "date($d)",
+        .Time(t) => "time($t)",
+        .Timestamp(t) => "ts($t)",
+        .Text(s) => s,
+        .Binary(b) => std.enc.hex_str(b),
+    }
+}
+
+// Every row of the batches, one `id name qty` line per row, joined and sorted.
+priv fn w_render_batches(batches: [plasma.columnar.RecordBatch]) -> Vec<str> {
+    let lines: Vec<str> = []
+    for b in batches {
+        for i in 0..b.rows() {
+            let cells: Vec<str> = []
+            for k in 0..b.column_count() {
+                let a = b.column(k)
+                if plasma.columnar.Array.is_valid(a, i) { cells.push(w_plain(value_at(a, i))) } else { cells.push("null") }
+            }
+            lines.push(std.text.join(cells, " "))
+        }
+    }
+    lines.sort()
+    lines
+}
+
+priv fn w_render_snapshot(s: Snapshot) -> Vec<str> needs { objstore.ObjectStore } fails { Error } {
+    let lines: Vec<str> = []
+    for i in 0..s.files.len() {
+        let rendered = w_render_batches(s.read_file(i)?);
+        for line in move rendered { lines.push(move line) }
+    }
+    lines.sort()
+    lines
+}
+
+priv fn w_err<T>(move r: Result<T, Error>) -> str {
+    match r {
+        .Ok(_) => "no error",
+        .Err(e) => "${e.kind}: ${e.message}",
+    }
+}
+
+priv fn w_keys(prefix: str) -> Vec<str> needs { objstore.ObjectStore } fails { objstore.Error } {
+    [o.key.clone() for o in objstore.ObjectStore.list(prefix, .Recursive, .None, 1000)?.objects]
+}
+
+test "create and append an unpartitioned table in a local store, and read it back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-write")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let t0 = Table.create("t", w_schema(), w_spec(), CreateOptions {})?
+            assert t0.metadata.format_version == 2
+            assert t0.metadata.location == "t"
+            assert t0.metadata.current_snapshot_id is .None
+            assert t0.metadata.last_column_id == 3 && t0.metadata.last_partition_id == 999
+            assert t0.current()? is .None
+            let names = w_keys("t/metadata/")?
+            assert names.contains("t/metadata/version-hint.text")
+            assert names.any({ n => n.starts_with("t/metadata/00000-") && n.ends_with(".metadata.json") })
+            assert std.text.from_utf8(objstore.ObjectStore.get("t/metadata/version-hint.text", 100)?)? == "0"
+
+            let a = Appender.new(t0, AppendOptions {})?
+            a.write(w_batch([(1, .Some("a"), .Some(10)), (2, .Some("b"), .None)])?)?
+            a.write(w_batch([(3, .None, .Some(30))])?)?
+            let t1 = a.commit_local()?
+            assert t1.metadata.snapshots.len() == 1
+            assert t1.metadata.current_snapshot_id is .Some(_)
+            assert t1.metadata.last_sequence_number == 1
+            let s1 = t1.current()? ?? t1.snapshot(0)?
+            assert s1.id == (t1.metadata.current_snapshot_id ?? 0)
+            assert s1.sequence_number == 1 && s1.files.len() == 2
+            assert s1.manifests.len() == 1 && s1.manifests[0].content == 0
+            assert s1.manifests[0].added_files == 2 && s1.manifests[0].added_rows == 3
+            assert s1.summary.contains(("operation", "append")) && s1.summary.contains(("added-data-files", "2")) && s1.summary.contains(("added-records", "3"))
+            assert s1.files[0].path.starts_with("t/data/") && s1.files[0].path.ends_with("-0.parquet")
+            // The Parquet file carries the Iceberg field ids, so other engines map columns by id.
+            let data = objstore.ObjectStore.get(s1.file_key(0)?, 100_000_000)?
+            let meta = plasma.formats.parquet.read_metadata(data, plasma.formats.parquet.DEFAULT_MAX_MEMORY)?
+            assert meta.columns[0].field_id == .Some(1) && meta.columns[1].field_id == .Some(2) && meta.columns[2].field_id == .Some(3)
+            assert meta.columns[0].name == "id" && meta.rows == 2
+            assert s1.files[0].record_count == 2 && s1.files[1].record_count == 1
+            assert s1.files[0].sequence_number == .Some(1) && s1.files[0].content == 0
+            assert s1.files[0].partition.is_empty()
+            assert s1.files[0].value_counts == [(1, 2), (2, 2), (3, 2)]
+            assert s1.files[0].null_counts == [(1, 0), (2, 0), (3, 1)]
+            assert s1.files[1].null_counts == [(1, 0), (2, 1), (3, 0)]
+            assert s1.files[0].lower_bounds == [(1, .Integer(1)), (2, .Text("a")), (3, .Integer(10))]
+            assert s1.files[0].upper_bounds == [(1, .Integer(2)), (2, .Text("b")), (3, .Integer(10))]
+            assert w_render_snapshot(s1)? == ["1 a 10", "2 b null", "3 null 30"]
+            // Statistics prune the written files.
+            assert s1.prune(Filter.compare("id", .Gt, .Integer(2)))?.files == [1]
+            assert s1.prune(Filter.compare("id", .Gt, .Integer(3)))?.files == []
+            assert s1.prune(Filter.is_null("name", false))?.files == [1]
+            assert s1.prune(Filter.is_null("name", true))?.files == [0]
+            assert s1.prune(Filter.compare("qty", .Lt, .Integer(20)))?.files == [0]
+            // The new metadata file and hint are there.
+            let names = w_keys("t/metadata/")?
+            assert names.any({ n => n.starts_with("t/metadata/00001-") && n.ends_with(".metadata.json") })
+            assert std.text.from_utf8(objstore.ObjectStore.get("t/metadata/version-hint.text", 100)?)? == "1"
+
+            // A second append adds a snapshot on top, keeping the files of the first.
+            let a2 = Appender.new(t1.clone(), AppendOptions {})?
+            a2.write(w_batch([(4, .Some("d"), .Some(40))])?)?
+            let t2 = a2.commit_local()?
+            assert t2.metadata.snapshots.len() == 2
+            assert t2.metadata.last_sequence_number == 2
+            assert t2.metadata.snapshots[1].parent_id == .Some(s1.id)
+            assert t2.metadata.snapshots[1].schema_id == .Some(0)
+            let s2 = t2.current()? ?? t2.snapshot(0)?
+            assert s2.files.len() == 3 && s2.manifests.len() == 2
+            assert s2.files[2].sequence_number == .Some(2)
+            assert w_render_snapshot(s2)? == ["1 a 10", "2 b null", "3 null 30", "4 d 40"]
+            assert w_render_snapshot(t2.snapshot(s1.id)?)? == ["1 a 10", "2 b null", "3 null 30"]
+            assert std.text.from_utf8(objstore.ObjectStore.get("t/metadata/version-hint.text", 100)?)? == "2"
+        }
+    }
+}
+
+test "append to a partitioned table writes one file per partition value" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-write")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let spec = PartitionSpec {
+                id: 0,
+                fields: [PartitionField { name: "name", source_id: 2, field_id: 1000, transform: .Identity }],
+            }
+            let t0 = Table.create("p", w_schema(), spec, CreateOptions {})?
+            assert t0.metadata.last_partition_id == 1000
+            let a = Appender.new(t0, AppendOptions {})?
+            a.write(w_batch([(1, .Some("a"), .Some(1)), (2, .Some("b"), .Some(2)), (3, .Some("a"), .Some(3)), (4, .None, .Some(4))])?)?
+            let t1 = a.commit_local()?
+            let s = t1.current()? ?? t1.snapshot(0)?
+            assert s.files.len() == 3
+            let paths = [f.path.clone() for f in s.files]
+            paths.sort()
+            assert paths[0].contains("data/name=a/") && paths[1].contains("data/name=b/") && paths[2].contains("data/name=null/")
+            assert s.files[0].partition == [(1000, .Some(.Text("a")))]
+            assert s.files[1].partition == [(1000, .Some(.Text("b")))]
+            assert s.files[2].partition == [(1000, .Some(.Null))]
+            assert s.files[0].record_count == 2 && s.files[1].record_count == 1 && s.files[2].record_count == 1
+            assert w_render_snapshot(s)? == ["1 a 1", "2 b 2", "3 a 3", "4 null 4"]
+            // The partition value prunes.
+            let pr = s.prune(Filter.compare("name", .Eq, .Text("a")))?
+            assert pr.files == [0]
+            assert s.prune(Filter.is_null("name", false))?.files == [2]
+            assert w_render_batches(s.read_file(0)?) == ["1 a 1", "3 a 3"]
+        }
+    }
+}
+
+test "partition transforms compute their values" {
+    provide { std.sys.Host } {
+        let day = PartitionField { name: "at_day", source_id: 4, field_id: 1001, transform: .Day }
+        let source = Type.Timestamp
+        // 2024-01-02 00:00:00 UTC: day 19724, in micros.
+        let ts = 1_704_153_600_000_000i64
+        assert transform_value(day, source, .Some(.Timestamp(ts)))? == .Some(.Integer(19_724))
+        let year = PartitionField { name: "at_year", source_id: 4, field_id: 1002, transform: .Year }
+        assert transform_value(year, source, .Some(.Timestamp(ts)))? == .Some(.Integer(2024))
+        let month = PartitionField { name: "at_month", source_id: 4, field_id: 1003, transform: .Month }
+        assert transform_value(month, source, .Some(.Timestamp(ts)))? == .Some(.Integer(2024 * 12))
+        let hour = PartitionField { name: "at_hour", source_id: 4, field_id: 1004, transform: .Hour }
+        assert transform_value(hour, source, .Some(.Timestamp(ts)))? == .Some(.Integer(473_376))
+        assert transform_value(day, source, .Some(.Date(19_724)))? == .Some(.Integer(19_724))
+        // A null stays null; void is always null.
+        assert transform_value(day, source, .None)? is .None
+        let void = PartitionField { name: "gone", source_id: 1, field_id: 1005, transform: .Void }
+        assert transform_value(void, .Long, .Some(.Integer(5)))? is .None
+        // bucket is the positive Murmur3 hash modulo N: "hello" hashes to 613153351, bucket[16] is 7.
+        let bucket = PartitionField { name: "h", source_id: 2, field_id: 1006, transform: .Bucket(16) }
+        assert transform_value(bucket, .String, .Some(.Text("hello")))? == .Some(.Integer(7))
+        assert transform_value(bucket, .String, .Some(.Text("")))? == .Some(.Integer(0))
+        // bucket[1] is always 0.
+        let bucket1 = PartitionField { name: "h1", source_id: 1, field_id: 1007, transform: .Bucket(1) }
+        assert transform_value(bucket1, .Long, .Some(.Integer(1)))? == .Some(.Integer(0))
+        // truncate floors toward negative infinity and cuts w_texts to a char boundary.
+        let trunc = PartitionField { name: "t", source_id: 1, field_id: 1008, transform: .Truncate(10) }
+        assert transform_value(trunc, .Long, .Some(.Integer(123)))? == .Some(.Integer(120))
+        assert transform_value(trunc, .Long, .Some(.Integer(-123)))? == .Some(.Integer(-130))
+        let truncs = PartitionField { name: "ts", source_id: 2, field_id: 1009, transform: .Truncate(2) }
+        assert transform_value(truncs, .String, .Some(.Text("hello")))? == .Some(.Text("he"))
+        // Path segments encode the value; a null is `null`.
+        assert partition_path_segment(day, .Some(.Integer(19_724))) == "at_day=19724"
+        assert partition_path_segment(day, .None) == "at_day=null"
+        assert partition_path_segment(PartitionField { name: "name", source_id: 2, field_id: 1000, transform: .Identity }, .Some(.Text("a/b c"))) == "name=a%2Fb%20c"
+        assert value_path_text(.Date(19_724)) == "2024-01-02"
+        assert value_path_text(.Date(-1)) == "1969-12-31"
+    }
+}
+
+test "a day-partitioned append writes the transformed value in the manifest and the path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-write")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            let schema = Schema {
+                id: 0,
+                fields: [
+                    Field { id: 1, name: "id", required: true, data_type: .Long },
+                    Field { id: 4, name: "at", required: false, data_type: .Timestamp },
+                ],
+            }
+            let spec = PartitionSpec {
+                id: 0,
+                fields: [PartitionField { name: "at_day", source_id: 4, field_id: 1000, transform: .Day }],
+            }
+            let t0 = Table.create("d", schema, spec, CreateOptions {})?
+            let ts_type = plasma.columnar.DataType.Timestamp { unit: .Microsecond, timezone: .None }
+            let batch = plasma.columnar.RecordBatch.with_rows(
+                plasma.columnar.Schema {
+                    fields: [
+                        plasma.columnar.Field { name: "id", data_type: .Int64, nullable: false },
+                        plasma.columnar.Field { name: "at", data_type: ts_type.clone(), nullable: true },
+                    ],
+                },
+                [w_longs([.Some(1i64), .Some(2i64)])?, w_typed_longs([.Some(1_704_153_600_000_000i64), .Some(1_704_240_000_000_000i64)], ts_type)?],
+                2,
+            )?
+            let a = Appender.new(t0, AppendOptions {})?
+            a.write(batch)?
+            let t1 = a.commit_local()?
+            let s = t1.current()? ?? t1.snapshot(0)?
+            assert s.files.len() == 2
+            assert s.files[0].partition == [(1000, .Some(.Integer(19_724)))]
+            assert s.files[1].partition == [(1000, .Some(.Integer(19_725)))]
+            assert s.files[0].path.contains("data/at_day=19724/")
+            assert s.files[1].path.contains("data/at_day=19725/")
+            assert w_render_snapshot(s)? == ["1 ts(1704153600000000)", "2 ts(1704240000000000)"]
+            assert s.prune(Filter.compare("at", .Gt, .Timestamp(1_704_200_000_000_000)))?.files == [1]
+        }
+    }
+}
+
+test "a manifest and a manifest list written by Plasma read back" {
+    provide { std.sys.Host } {
+        let spec = PartitionSpec {
+            id: 0,
+            fields: [PartitionField { name: "name", source_id: 2, field_id: 1000, transform: .Identity }],
+        }
+        let schema = w_schema()
+        let files: Vec<NewDataFile> = [
+            NewDataFile {
+                path: "data/f0.parquet",
+                partition: [(1000, .Some(.Text("eu")))],
+                rows: 2,
+                size: 100,
+                value_counts: [(1, 2), (2, 2)],
+                null_counts: [(1, 0), (2, 1)],
+                nan_counts: [],
+                lower_bounds: [(1, bytes_of_value(.Long, .Integer(1)) ?? []), (2, bytes_of_value(.String, .Text("a")) ?? [])],
+                upper_bounds: [(1, bytes_of_value(.Long, .Integer(9)) ?? []), (2, bytes_of_value(.String, .Text("z")) ?? [])],
+            },
+            NewDataFile {
+                path: "data/f1.parquet",
+                partition: [(1000, .None)],
+                rows: 1,
+                size: 50,
+                value_counts: [(1, 1)],
+                null_counts: [(1, 0)],
+                nan_counts: [],
+                lower_bounds: [],
+                upper_bounds: [],
+            },
+        ]
+        let manifest = write_manifest(spec, schema, 42, 7, files)?
+        let entries = read_manifest(manifest, "test.avro", schema, spec)?
+        assert entries.len() == 2
+        assert entries[0].status == 1
+        assert entries[0].file.path == "data/f0.parquet"
+        assert entries[0].file.format == "PARQUET"
+        assert entries[0].file.content == 0
+        assert entries[0].file.snapshot_id == .Some(42)
+        assert entries[0].file.sequence_number == .Some(7) && entries[0].file.file_sequence_number == .Some(7)
+        assert entries[0].file.partition == [(1000, .Some(.Text("eu")))]
+        assert entries[0].file.record_count == 2 && entries[0].file.size == 100
+        assert entries[0].file.value_counts == [(1, 2), (2, 2)]
+        assert entries[0].file.null_counts == [(1, 0), (2, 1)]
+        assert entries[0].file.lower_bounds == [(1, .Integer(1)), (2, .Text("a"))]
+        assert entries[0].file.upper_bounds == [(1, .Integer(9)), (2, .Text("z"))]
+        assert entries[1].file.partition == [(1000, .Some(.Null))]
+        assert entries[1].file.lower_bounds.is_empty()
+
+        let manifests: Vec<ManifestFile> = [
+            ManifestFile {
+                path: "metadata/m0.avro",
+                length: manifest.len(),
+                partition_spec_id: 0,
+                content: 0,
+                sequence_number: .Some(7),
+                min_sequence_number: .Some(7),
+                added_snapshot_id: 42,
+                added_files: 2,
+                existing_files: 0,
+                deleted_files: 0,
+                added_rows: 3,
+                existing_rows: 0,
+                deleted_rows: 0,
+                partitions: .None,
+                key_metadata: .None,
+            },
+        ]
+        let list = write_manifest_list(manifests)?
+        let back = read_manifest_list(list, "test.avro")?
+        assert back.len() == 1
+        assert back[0].path == "metadata/m0.avro"
+        assert back[0].length == manifest.len()
+        assert back[0].partition_spec_id == 0 && back[0].content == 0
+        assert back[0].sequence_number == .Some(7) && back[0].min_sequence_number == .Some(7)
+        assert back[0].added_snapshot_id == 42
+        assert back[0].added_files == 2 && back[0].added_rows == 3
+        assert back[0].partitions is .None && back[0].key_metadata is .None
+    }
+}
+
+test "bounds written for a value read back as the same bound" {
+    let cases: [(Type, Value)] = [
+        (.Boolean, .Boolean(true)),
+        (.Int, .Integer(-5)),
+        (.Long, .Integer(std.i64.MIN)),
+        (.Float, .Float(1.5f32)),
+        (.Double, .Double(-0.25)),
+        (.Date, .Date(19_724)),
+        (.Time, .Time(86_399_000_000)),
+        (.Timestamp, .Timestamp(1_704_153_600_000_000)),
+        (.String, .Text("héllo")),
+        (.Binary, .Binary([0u8, 255u8])),
+        (.Decimal { precision: 9, scale: 2 }, .Decimal(plasma.columnar.Int128.from_i64(-1250))),
+    ]
+    for (t, v) in cases {
+        let bytes = bytes_of_value(t.clone(), v.clone()) ?? fail damaged("no bytes for $v")
+        assert bound_of_bytes(t, bytes) == .Some(v.clone())
+    }
+    assert bytes_of_value(.Int, .Integer(std.i64.MAX)) is .None
+    assert bytes_of_value(.String, .Null) is .None
+}
+
+priv const REST_METADATA: str = r#"{
+    "format-version": 2,
+    "table-uuid": "9c2f0b6a-1111-4a2b-8c3d-0123456789ab",
+    "location": "t",
+    "last-updated-ms": 1700000200000,
+    "last-column-id": 3,
+    "last-sequence-number": 1,
+    "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+        {"id": 1, "name": "id", "required": true, "type": "long"},
+        {"id": 2, "name": "name", "required": false, "type": "string"},
+        {"id": 3, "name": "qty", "required": false, "type": "int"}
+    ]}],
+    "current-schema-id": 0,
+    "partition-specs": [{"spec-id": 0, "fields": []}],
+    "default-spec-id": 0,
+    "last-partition-id": 999,
+    "properties": {},
+    "current-snapshot-id": 77
+}"#
+
+test "append commits through the REST catalog" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-rest")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let t0 = Table.create("t", w_schema(), w_spec(), CreateOptions {})?
+                http.ClientStubCtrl.on_post("/v1/namespaces/db/tables/events", 200u16, "{\"metadata-location\":\"t/metadata/00001.metadata.json\",\"metadata\":${REST_METADATA},\"config\":{}}")
+                let a = Appender.new(t0, AppendOptions {})?
+                a.write(w_batch([(1, .Some("a"), .Some(10))])?)?
+                let catalog = RestCatalog.new(RestConfig { endpoint: "http://catalog.test" })?
+                let r = a.commit_rest(mut catalog, TableIdentifier { r#namespace: Namespace.single("db"), name: "events" })?
+                assert r.metadata.format_version == 2
+                assert r.metadata.current_snapshot_id == .Some(77)
+                // The files went to the store before the commit.
+                let names = w_keys("t/")?
+                assert names.any({ n => n.contains("/data/") && n.ends_with(".parquet") })
+                assert names.any({ n => n.contains("/metadata/") && n.contains("-m0.avro") })
+                assert names.any({ n => n.contains("/metadata/snap-") && n.ends_with(".avro") })
+                // The commit asks to assert the uuid and the current ref, and adds the snapshot.
+                let reqs = http.ClientStubCtrl.requests()
+                assert reqs.len() == 1u64
+                let req = reqs[0u64].clone()
+                assert req.url == "http://catalog.test/v1/namespaces/db/tables/events"
+                let body = std.json.Value.parse(w_body(req))?
+                let requirements = body.get("requirements")?
+                assert requirements.len() == 2u64
+                assert requirements.at(0u64)?.get("type")?.as_str() == .Some("assert-table-uuid")
+                assert requirements.at(1u64)?.get("type")?.as_str() == .Some("assert-ref-snapshot-id")
+                assert requirements.at(1u64)?.get("ref")?.as_str() == .Some("main")
+                assert requirements.at(1u64)?.get("snapshot-id")?.as_i64() == .Some(-1)
+                let updates = body.get("updates")?
+                assert updates.len() == 2u64
+                let add = updates.at(0u64)?
+                assert add.get("action")?.as_str() == .Some("add-snapshot")
+                let snap = add.get("snapshot")?
+                assert snap.get("sequence-number")?.as_i64() == .Some(1)
+                assert snap.get("summary")?.get("operation")?.as_str() == .Some("append")
+                assert snap.get("manifest-list")?.as_str() is .Some(m) && m.starts_with("t/metadata/snap-") && m.ends_with(".avro")
+                assert snap.get("schema-id")?.as_i64() == .Some(0)
+                let set = updates.at(1u64)?
+                assert set.get("action")?.as_str() == .Some("set-snapshot-ref")
+                assert set.get("ref-name")?.as_str() == .Some("main")
+                assert set.get("snapshot-id")?.as_i64() == snap.get("snapshot-id")?.as_i64()
+            }
+        }
+    }
+}
+
+priv fn w_body(move r: http.ClientRequest) -> str {
+    match r.body {
+        http.ClientBody.Json { data } => data,
+        http.ClientBody.Text { data } => data,
+        _ => "",
+    }
+}
+
+test "append refuses what it cannot do" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-write")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            // Creating over an existing table is an error.
+            let t0 = Table.create("t", w_schema(), w_spec(), CreateOptions {})?
+            assert w_err(try { Table.create("t", w_schema(), w_spec(), CreateOptions {})? }).contains("already has a metadata folder")
+            // A v1 table cannot be appended to.
+            provide { objstore.Local(objstore.LocalRoot.open("pkg/formats/iceberg/testdata/tables")?) } {
+                let v1 = Table.open("events_v1")?
+                assert w_err(try { Appender.new(v1, AppendOptions {})? }).contains("format-version 1")
+            }
+            // Committing without rows, and rows that do not fit, are errors.
+            let a = Appender.new(t0.clone(), AppendOptions {})?
+            assert w_err(try { a.commit_local()? }).contains("nothing to append")
+            let bad = plasma.columnar.RecordBatch.with_rows(
+                plasma.columnar.Schema {
+                    fields: [
+                        plasma.columnar.Field { name: "nope", data_type: .Int64, nullable: true },
+                        plasma.columnar.Field { name: "name", data_type: .Utf8, nullable: true },
+                        plasma.columnar.Field { name: "qty", data_type: .Int32, nullable: true },
+                    ],
+                },
+                [w_longs([.Some(1i64)])?, w_texts([.None])?, w_ints([.None])?],
+                1,
+            )?
+            let a = Appender.new(t0.clone(), AppendOptions {})?
+            assert w_err(try { a.write(bad)? }).contains("column 1 of the rows is `nope`, but the table has `id`")
+            let null_id = plasma.columnar.RecordBatch.with_rows(
+                plasma.columnar.Schema {
+                    fields: [
+                        plasma.columnar.Field { name: "id", data_type: .Int64, nullable: true },
+                        plasma.columnar.Field { name: "name", data_type: .Utf8, nullable: true },
+                        plasma.columnar.Field { name: "qty", data_type: .Int32, nullable: true },
+                    ],
+                },
+                [w_longs([.None])?, w_texts([.Some("a")])?, w_ints([.None])?],
+                1,
+            )?
+            let a = Appender.new(t0, AppendOptions {})?
+            assert w_err(try { a.write(null_id)? }).contains("`id` cannot be null")
+            // A schema with a type Plasma cannot write is refused at create.
+            let nested = Schema { id: 0, fields: [Field { id: 1, name: "m", required: false, data_type: .Map { key_id: 2, value_id: 3, key: Box.new(.String), value: Box.new(.Long) } }] }
+            assert w_err(try { Table.create("n", nested, w_spec(), CreateOptions {})? }).contains("cannot write yet")
+        }
+    }
+}

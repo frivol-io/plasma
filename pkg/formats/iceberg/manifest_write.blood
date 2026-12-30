@@ -1,0 +1,383 @@
+namespace plasma.formats.iceberg
+
+/// One data file a new manifest adds: its path as the manifest writes it, its partition values keyed
+/// by the partition field id, and its statistics keyed by the field id of the schema.
+pub struct NewDataFile {
+    pub path: str,
+    pub partition: Vec<(i32, Option<Value>)>,
+    pub rows: u64,
+    pub size: u64,
+    pub value_counts: Vec<(i32, u64)>,
+    pub null_counts: Vec<(i32, u64)>,
+    pub nan_counts: Vec<(i32, u64)>,
+    /// The bounds, already serialized as the spec's appendix on single values writes them.
+    pub lower_bounds: Vec<(i32, Vec<u8>)>,
+    pub upper_bounds: Vec<(i32, Vec<u8>)>,
+}
+
+// The Avro schema of a manifest list entry, as the Iceberg spec writes it.
+priv const MANIFEST_LIST_SCHEMA: str = r#"{"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string","field-id":500},{"name":"manifest_length","type":"long","field-id":501},{"name":"partition_spec_id","type":"int","field-id":502},{"name":"content","type":"int","default":0,"field-id":517},{"name":"sequence_number","type":"long","default":0,"field-id":515},{"name":"min_sequence_number","type":"long","default":0,"field-id":516},{"name":"added_snapshot_id","type":"long","field-id":503},{"name":"added_files_count","type":"int","field-id":504},{"name":"existing_files_count","type":"int","field-id":505},{"name":"deleted_files_count","type":"int","field-id":506},{"name":"added_rows_count","type":"long","field-id":512},{"name":"existing_rows_count","type":"long","field-id":513},{"name":"deleted_rows_count","type":"long","field-id":514},{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":518},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":522},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":520},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":521}]}}],"default":null,"field-id":507},{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":508}]}"#
+
+/// Writes a data manifest: the Avro file with one `added` entry per file of `files`. The partition
+/// record of an entry follows `spec`, with one field per spec field, named by it and carrying its
+/// field id.
+pub fn write_manifest(spec: PartitionSpec, schema: Schema, snapshot_id: i64, seq: i64, files: [NewDataFile]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let f = AvroFile.new(manifest_entry_schema_json(spec, schema)?)?
+    f.begin_block()
+    for file in files {
+        f.int(1)
+        f.some()
+        f.long(snapshot_id)
+        f.some()
+        f.long(seq)
+        f.some()
+        f.long(seq)
+        f.int(0)
+        f.str(file.path)
+        f.str("PARQUET")
+        for pf in spec.fields {
+            let result = partition_result_type(pf, schema)?
+            put_value(mut f, result, partition_value_of(file.partition, pf.field_id))
+        }
+        f.long(file.rows.to_i64())
+        f.long(file.size.to_i64())
+        f.null_union()
+        f.some()
+        put_count_map(mut f, file.value_counts)
+        f.some()
+        put_count_map(mut f, file.null_counts)
+        f.some()
+        put_count_map(mut f, file.nan_counts)
+        f.some()
+        put_bound_map(mut f, file.lower_bounds)
+        f.some()
+        put_bound_map(mut f, file.upper_bounds)
+        f.null_union()
+        f.null_union()
+        f.null_union()
+        f.null_union()
+    }
+    f.end_block(files.len().to_i64())
+    f.finish()
+}
+
+/// Writes a manifest list: the Avro file a snapshot names as its `manifest-list`.
+pub fn write_manifest_list(manifests: [ManifestFile]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let f = AvroFile.new(MANIFEST_LIST_SCHEMA)?
+    f.begin_block()
+    for m in manifests {
+        f.str(m.path)
+        f.long(m.length.to_i64())
+        f.int(m.partition_spec_id)
+        f.int(m.content)
+        f.long(m.sequence_number ?? 0)
+        f.long(m.min_sequence_number ?? 0)
+        f.long(m.added_snapshot_id)
+        f.int(m.added_files.to_i32())
+        f.int(m.existing_files.to_i32())
+        f.int(m.deleted_files.to_i32())
+        f.long(m.added_rows)
+        f.long(m.existing_rows)
+        f.long(m.deleted_rows)
+        f.null_union()
+        f.null_union()
+    }
+    f.end_block(manifests.len().to_i64())
+    f.finish()
+}
+
+priv fn partition_value_of(partition: [(i32, Option<Value>)], field_id: i32) -> Option<Value> {
+    for (id, v) in partition {
+        if id == field_id { return v.clone() }
+    }
+    .None
+}
+
+// The type a partition field's transformed values have: the source column's type for `identity`
+// and `truncate`, `int` for the rest.
+priv fn partition_result_type(pf: PartitionField, schema: Schema) -> Type fails { Error } {
+    match pf.transform {
+        .Identity | .Truncate => {
+            let found = schema.field_by_id(pf.source_id) ?? fail damaged("the partition field `${pf.name}` names source column ${pf.source_id}, which the schema does not have")
+            found.1.data_type
+        },
+        .Void | .Year | .Month | .Day | .Hour | .Bucket(_) => .Int,
+    }
+}
+
+// The Avro type a transformed partition value has.
+priv fn write_avro_type_into(mut w: std.json.Writer, t: Type) {
+    match t {
+        .Boolean => w.str("boolean"),
+        .Int => w.str("int"),
+        .Long | .Time => w.str("long"),
+        .Timestamp | .TimestampTz => {
+            w.begin_object()
+            w.key("type")
+            w.str("long")
+            w.key("logicalType")
+            w.str("timestamp-micros")
+            w.end_object()
+        },
+        .Date => {
+            w.begin_object()
+            w.key("type")
+            w.str("int")
+            w.key("logicalType")
+            w.str("date")
+            w.end_object()
+        },
+        .Float => w.str("float"),
+        .Double => w.str("double"),
+        .Decimal { precision, scale } => {
+            w.begin_object()
+            w.key("type")
+            w.str("bytes")
+            w.key("logicalType")
+            w.str("decimal")
+            w.key("precision")
+            w.u64(precision.to_u64())
+            w.key("scale")
+            w.u64(scale.to_u64())
+            w.end_object()
+        },
+        .String => w.str("string"),
+        .Uuid | .Fixed(_) | .Binary => w.str("bytes"),
+        .Struct { .. } | .List { .. } | .Map { .. } => w.str("bytes"),
+    }
+}
+
+// The Avro schema of a manifest, with the partition record of `spec`: one field per spec field,
+// nullable, of the type its transformed values have.
+priv fn manifest_entry_schema_json(spec: PartitionSpec, schema: Schema) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("type")
+    w.str("record")
+    w.key("name")
+    w.str("manifest_entry")
+    w.key("fields")
+    w.begin_array()
+    entry_field(mut w, "status", "int", 0, .None)
+    entry_union_field(mut w, "snapshot_id", "long", 1)
+    entry_union_field(mut w, "sequence_number", "long", 3)
+    entry_union_field(mut w, "file_sequence_number", "long", 4)
+    w.begin_object()
+    w.key("name")
+    w.str("data_file")
+    w.key("field-id")
+    w.i64(2)
+    w.key("type")
+    w.begin_object()
+    w.key("type")
+    w.str("record")
+    w.key("name")
+    w.str("r2")
+    w.key("fields")
+    w.begin_array()
+    entry_field(mut w, "content", "int", 134, .Some("0"))
+    entry_field(mut w, "file_path", "string", 100, .None)
+    entry_field(mut w, "file_format", "string", 101, .Some(r#""PARQUET""#))
+    // The partition record.
+    w.begin_object()
+    w.key("name")
+    w.str("partition")
+    w.key("field-id")
+    w.i64(102)
+    w.key("type")
+    w.begin_object()
+    w.key("type")
+    w.str("record")
+    w.key("name")
+    w.str("r102")
+    w.key("fields")
+    w.begin_array()
+    for pf in spec.fields {
+        let result = partition_result_type(pf, schema)?
+        w.begin_object()
+        w.key("name")
+        w.str(pf.name)
+        w.key("field-id")
+        w.i64(pf.field_id.to_i64())
+        w.key("type")
+        w.begin_array()
+        w.str("null")
+        write_avro_type_into(mut w, result)
+        w.end_array()
+        w.key("default")
+        w.null()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    entry_field(mut w, "record_count", "long", 103, .None)
+    entry_field(mut w, "file_size_in_bytes", "long", 104, .None)
+    entry_map_field(mut w, "column_sizes", "long", 108)
+    entry_map_field(mut w, "value_counts", "long", 109)
+    entry_map_field(mut w, "null_value_counts", "long", 110)
+    entry_map_field(mut w, "nan_value_counts", "long", 137)
+    entry_map_field(mut w, "lower_bounds", "bytes", 125)
+    entry_map_field(mut w, "upper_bounds", "bytes", 128)
+    entry_union_bytes_field(mut w, "key_metadata", 131)
+    entry_union_array_field(mut w, "split_offsets", "long", 132)
+    entry_union_array_field(mut w, "equality_ids", "int", 135)
+    entry_union_int_field(mut w, "sort_order_id", 140)
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn entry_field(mut w: std.json.Writer, name: str, avro: str, id: i64, default: Option<str>) {
+    w.begin_object()
+    w.key("name")
+    w.str(name)
+    w.key("type")
+    w.str(avro)
+    match default {
+        .Some(raw) => {
+            w.key("default")
+            w.raw(raw) catch { std.json.Bad { .. } => w.null() }
+        },
+        .None => {},
+    }
+    w.key("field-id")
+    w.i64(id)
+    w.end_object()
+}
+
+priv fn entry_union_field(mut w: std.json.Writer, name: str, inner: str, id: i64) {
+    w.begin_object()
+    w.key("name")
+    w.str(name)
+    w.key("type")
+    w.begin_array()
+    w.str("null")
+    w.str(inner)
+    w.end_array()
+    w.key("default")
+    w.null()
+    w.key("field-id")
+    w.i64(id)
+    w.end_object()
+}
+
+priv fn entry_map_field(mut w: std.json.Writer, name: str, values: str, id: i64) {
+    w.begin_object()
+    w.key("name")
+    w.str(name)
+    w.key("type")
+    w.begin_array()
+    w.str("null")
+    w.begin_object()
+    w.key("type")
+    w.str("map")
+    w.key("values")
+    w.str(values)
+    w.end_object()
+    w.end_array()
+    w.key("default")
+    w.null()
+    w.key("field-id")
+    w.i64(id)
+    w.end_object()
+}
+
+priv fn entry_union_bytes_field(mut w: std.json.Writer, name: str, id: i64) {
+    w.begin_object()
+    w.key("name")
+    w.str(name)
+    w.key("type")
+    w.begin_array()
+    w.str("null")
+    w.str("bytes")
+    w.end_array()
+    w.key("default")
+    w.null()
+    w.key("field-id")
+    w.i64(id)
+    w.end_object()
+}
+
+priv fn entry_union_array_field(mut w: std.json.Writer, name: str, items: str, id: i64) {
+    w.begin_object()
+    w.key("name")
+    w.str(name)
+    w.key("type")
+    w.begin_array()
+    w.str("null")
+    w.begin_object()
+    w.key("type")
+    w.str("array")
+    w.key("items")
+    w.str(items)
+    w.end_object()
+    w.end_array()
+    w.key("default")
+    w.null()
+    w.key("field-id")
+    w.i64(id)
+    w.end_object()
+}
+
+priv fn entry_union_int_field(mut w: std.json.Writer, name: str, id: i64) {
+    w.begin_object()
+    w.key("name")
+    w.str(name)
+    w.key("type")
+    w.begin_array()
+    w.str("null")
+    w.str("int")
+    w.end_array()
+    w.key("default")
+    w.null()
+    w.key("field-id")
+    w.i64(id)
+    w.end_object()
+}
+
+// A value of the partition record in Avro binary: the union's branch index, then the value.
+priv fn put_value(mut f: AvroFile, t: Type, v: Option<Value>) {
+    let value = v ?? return f.null_union()
+    match (t, value) {
+        (.Boolean, .Boolean(b)) => { f.some(); f.bool(b) },
+        (.Int, .Integer(x)) => { f.some(); f.int(x.to_i32()) },
+        (.Date, .Date(d)) => { f.some(); f.int(d) },
+        (.Long, .Integer(x)) => { f.some(); f.long(x) },
+        (.Time, .Time(x)) | (.Timestamp, .Timestamp(x)) | (.TimestampTz, .Timestamp(x)) => { f.some(); f.long(x) },
+        (.Float, .Float(x)) => { f.some(); f.float(x) },
+        (.Double, .Double(x)) => { f.some(); f.double(x) },
+        (.Decimal { .. }, .Decimal(d)) => { f.some(); f.blob(decimal_bytes_be(d)) },
+        (.String, .Text(s)) => { f.some(); f.str(s) },
+        (.Uuid, .Binary(b)) | (.Fixed(_), .Binary(b)) | (.Binary, .Binary(b)) => { f.some(); f.blob(b) },
+        _ => f.null_union(),
+    }
+}
+
+// A manifest map field: one block of `items.len()` entries, each the field id as a decimal string key
+// and the count, then the terminating zero. Avro map keys are strings; a count of zero ends the map
+// by itself, so an empty map is just that one zero.
+priv fn put_count_map(mut f: AvroFile, items: [(i32, u64)]) {
+    f.long(items.len().to_i64())
+    if !items.is_empty() {
+        for (id, n) in items {
+            f.str("$id")
+            f.long(n.to_i64())
+        }
+        f.long(0)
+    }
+}
+
+priv fn put_bound_map(mut f: AvroFile, items: [(i32, Vec<u8>)]) {
+    f.long(items.len().to_i64())
+    if !items.is_empty() {
+        for (id, bytes) in items {
+            f.str("$id")
+            f.blob(bytes)
+        }
+        f.long(0)
+    }
+}
