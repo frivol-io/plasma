@@ -25,4 +25,5 @@ formats/index
 
 internals/index
 contributing
+benchmarks
 ```

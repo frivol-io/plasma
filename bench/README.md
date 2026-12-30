@@ -199,7 +199,8 @@ answer is `WRONG`; both get a line with the reason, and `run.py` then exits with
 **Results.** `run.py` prints the machine, OS, Plasma commit and data above the results. It also writes that
 whole output to `bench/results/h2o/<date>-<time>-<size>.md`, and adds one line per run to
 `bench/results/h2o/time.csv`, with the time, rows, columns and sums of the answer and the machine and versions,
-like the `time.csv` of the benchmark. Git ignores `bench/results`.
+like the `time.csv` of the benchmark. Git ignores `bench/results`, except the renderer and the committed
+example in `bench/results/example/`.
 
 ## Other engines
 
@@ -229,7 +230,7 @@ table has one median column per engine; below it, every engine gets a table in t
 tables, so the three can be read side by side. The whole output and a JSON record with the same numbers are saved
 to `bench/results/<suite>/compare-*.md` and `compare-*.json`, which git ignores. Copy the whole output when you
 share numbers. At SF1 all 22 TPC-H queries give the right answer on both engines, and on the first ClickBench
-file all 43 queries run on both.
+file all 43 queries run on both. Those records are what the [results page](#results-page) below renders.
 
 **Smoke test.** `tests/bench/test_compare.py` runs the runner on a tiny TPC-H data set (SF 0.01, made by
 `bench/tpch/prepare.py`) and checks that it produces a table for both engines. The `bench` workflow runs it
@@ -237,6 +238,29 @@ whenever the benchmarks run:
 
 ```sh
 uv run --no-sync pytest tests/bench/test_compare.py -q
+```
+
+## Results page
+
+`bench/results/render.py` turns the saved records into one Markdown page per run, with the machine, OS, Plasma
+commit, engine versions and settings, data and runs above every table, so a result is never published without
+its provenance. It reads the `compare-*.json` records of `bench/compare/run.py` (all of them if no file is
+given), and `--plasma` merges a saved run of Plasma itself, such as `bench/tpch/run.py --scale 1 | tee
+bench/results/tpch/plasma-sf1.md`, into the same table, so Plasma's column sits next to the other engines':
+
+```sh
+bench/results/render.py --plasma bench/results/tpch/plasma-sf1.md \
+    bench/results/tpch/compare-*.json -o bench/results/example/tpch-sf1.md --level 2   # or: just bench-results
+```
+
+The page is generated from the harness output, never edited by hand. Commit it under `bench/results/example/`
+(the rest of `bench/results/` is git-ignored) and it shows up on the
+[benchmarks page](https://frivol-io.github.io/plasma/benchmarks) of the docs, which includes it. The committed
+example is TPC-H at SF1, Plasma vs DuckDB vs Polars. `tests/bench/test_render.py` covers the renderer on a
+fixture record:
+
+```sh
+uv run --no-sync pytest tests/bench/test_render.py -q
 ```
 
 ## Kernel baseline
@@ -259,4 +283,6 @@ These loops are written without branches so the compiler vectorizes them, rather
 ## Rules
 
 Report median of several runs after a warm-up, publish hardware and versions with every
-result, and never compare numbers from different machines. Results are published in the docs.
+result, and never compare numbers from different machines. Results are published in the docs,
+on the [benchmarks page](https://frivol-io.github.io/plasma/benchmarks), as a page that
+`bench/results/render.py` generates from the saved records.

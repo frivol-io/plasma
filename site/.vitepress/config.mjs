@@ -48,6 +48,7 @@ export default defineConfig({
       { ...section('File formats', 'formats', overview('formats')), collapsed: true },
       { ...section('Internals', 'internals', overview('internals')), collapsed: true },
       page('Contributing', '/contributing'),
+      page('Benchmarks', '/benchmarks'),
     ],
   },
 })
