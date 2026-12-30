@@ -93,7 +93,7 @@ one namespace, a Glue table is a table. It lists namespaces (databases) and tabl
 table by identifier. It speaks Glue's JSON 1.1 protocol over an `http.Client` (any layer stack over
 a transport; in tests `http.Client.Stub`, an in-process fake, stands in for the network): a `POST`
 to the endpoint with `Content-Type: application/x-amz-json-1.1`, `X-Amz-Target: AWSGlue.<operation>`
-and a JSON body, every request signed with [Signature Version 4](sigv4.blood) (the `glue` service)
+and a JSON body, every request signed with [Signature Version 4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html) (the `glue` service)
 using a `std.sys.Clock` for the signing time:
 
 ```text
