@@ -4,7 +4,8 @@ A logical plan, or any fragment of one, serializes to JSON and back: `Plan.to_js
 `Plan.from_json` reads it (`pkg/planner/plan/serialize.blood`), and `BoundExpr.to_json` /
 `BoundExpr.from_json` do the same for a single expression tree. This is what ships a plan between
 processes later ([distributed execution](design.md#distributed-execution-later)); the network
-transport itself is not built yet.
+transport itself is not built yet. For interchange with other engines, the supported subset of the
+plan also exports to Substrait protobuf ([Substrait](substrait.md)).
 
 Plasma is pre-alpha and the format is versioned but not yet stable across releases: `JSON_VERSION`
 goes up when the fields change.
