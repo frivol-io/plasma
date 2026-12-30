@@ -1,0 +1,361 @@
+namespace plasma.optimizer
+
+priv fn answer_from_statistics() -> Rule {
+    Rule.stats("answer_from_statistics", { move p, move statistics => try answer(move p, move statistics) })
+}
+
+// What a filter keeps: every row, no row, or something the statistics cannot say.
+@derive(Copy, Eq)
+priv enum Kept {
+    All,
+    None,
+    Unknown,
+}
+
+// Replaces every aggregate without groups over a bare scan of a table whose statistics answer all its
+// calls: min, max and count come from the file's row-group statistics, so no page is read.
+priv fn answer(move p: plasma.plan.Plan, move statistics: Statistics) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let out = plasma.plan.rewrite(p.clone(), { move n => answer_node(statistics, move n)? })?
+    if out == p { .Unchanged(move p) } else { .Changed(move out) }
+}
+
+priv fn answer_node(statistics: view Statistics, move p: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let .Aggregate { groups, aggregates } = p.op() else { return p }
+    if !groups.is_empty() { return p }
+    // The scan itself, or a filter above it that was handed to the scan as well.
+    let condition: Option<plasma.plan.BoundExpr> = .None
+    let scan = match p.inputs()[0].op() {
+        .Scan { .. } => p.inputs()[0].op(),
+        .Filter { condition: found } => {
+            let .Scan { .. } = p.inputs()[0].inputs()[0].op() else { return p }
+            condition = .Some(found.clone())
+            p.inputs()[0].inputs()[0].op()
+        },
+        _ => return p,
+    }
+    let .Scan { source, table, columns, filter } = scan else { return p }
+    let .Some(known) = statistics.known(source) else { return p }
+    if !known.exact { return p }
+    let kept: Kept = match condition {
+        .None => if filter is .None { .All } else { .Unknown },
+        .Some(c) => kept_by(c, columns, table, known),
+    }
+    if kept is .Unknown { return p }
+    let row: Vec<plasma.plan.BoundExpr> = Vec.with_capacity(aggregates.len())
+    for item in aggregates {
+        let value = answered(item.expr, columns, table, known, kept) ?? return p
+        row.push(value)
+    }
+    plasma.plan.Plan.from_parts(.Values { fields: p.schema().fields.clone(), rows: [move row] }, [])?
+}
+
+// The value one aggregate call has, from the statistics of the scan below it.
+priv fn answered(e: plasma.plan.BoundExpr, columns: [u64], table: [plasma.plan.Field], known: view plasma.types.TableStatistics, kept: Kept) -> Option<plasma.plan.BoundExpr> {
+    let .Aggregate { function, distinct, has_filter } = e.op() else { return .None }
+    if distinct || has_filter { return .None }
+    let args = e.args()
+    match function.name {
+        "count" => {
+            if args.is_empty() {
+                return match kept {
+                    .All => count_literal(known.rows),
+                    .None => count_literal(0),
+                    .Unknown => .None,
+                }
+            }
+            if args.len() != 1 { return .None }
+            let .Column(_) = args[0].op() else { return .None }
+            let (_, stats) = stat_column_of(args[0].op(), columns, table, known)?
+            match kept {
+                // count(x) counts the values that are not null.
+                .All => {
+                    let nulls = stats.nulls ?? return .None
+                    if nulls > known.rows { return .None }
+                    count_literal(known.rows - nulls)
+                },
+                .None => count_literal(0),
+                .Unknown => .None,
+            }
+        },
+        "min" | "max" => {
+            if args.len() != 1 { return .None }
+            let .Column(_) = args[0].op() else { return .None }
+            let (field, stats) = stat_column_of(args[0].op(), columns, table, known)?
+            match kept {
+                .None => .Some(plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(field.data_type))),
+                .All => {
+                    let nulls = stats.nulls ?? return .None
+                    if nulls > known.rows { return .None }
+                    if known.rows - nulls == 0 {
+                        return .Some(plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(field.data_type)))
+                    }
+                    let from_stats = if function.name == "min" { stats.min.clone() } else { stats.max.clone() }
+                    let bound = from_stats ?? return .None
+                    let as_literal = literal_of(bound, field.data_type)?
+                    .Some(plasma.plan.BoundExpr.literal(as_literal))
+                },
+                .Unknown => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn count_literal(rows: u64) -> Option<plasma.plan.BoundExpr> {
+    if rows > std.i64.MAX.to_u64() { return .None }
+    let as_literal = plasma.plan.Literal.exact(plasma.columnar.Int128 { lo: rows, hi: 0 }, .BigInt) catch { plasma.types.TypeError { .. } => return .None }
+    .Some(plasma.plan.BoundExpr.literal(as_literal))
+}
+
+// The column an aggregate reads, as its field and its statistics. The aggregate's columns are positions in
+// the scan's output, which are positions in the scan's table.
+priv fn stat_column_of(op: view plasma.plan.Op<plasma.plan.BoundColumn, plasma.plan.BoundFunction>, columns: [u64], table: [plasma.plan.Field], known: view plasma.types.TableStatistics) -> Option<(plasma.plan.Field, plasma.types.ColumnStatistics)> {
+    let .Column(c) = op else { return .None }
+    if c.index >= columns.len() { return .None }
+    let at = columns[c.index]
+    let field = table[at]
+    let stats = known.columns.find { s => s.name == field.name.name } ?? return .None
+    .Some((field.clone(), stats.clone()))
+}
+
+// A bound of a column as a literal of the column's type.
+priv fn literal_of(bound: plasma.types.Bound, t: plasma.types.SqlType) -> Option<plasma.plan.Literal> {
+    match bound {
+        .Exact { unscaled, .. } => match t {
+            .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger | .UBigInt | .Decimal { .. } => {
+                .Some(plasma.plan.Literal.exact(unscaled, t) catch { plasma.types.TypeError { .. } => return .None })
+            },
+            _ => .None,
+        },
+        .Real(v) => match t {
+            .Real => .Some(plasma.plan.Literal.real(v.to_f32())),
+            .Double => .Some(plasma.plan.Literal.double(v)),
+            _ => .None,
+        },
+        .Text(s) => if t is .Text { .Some(plasma.plan.Literal.text(s)) } else { .None },
+        .Bytea(b) => if t is .Bytea { .Some(plasma.plan.Literal.bytea(b.clone())) } else { .None },
+        .Date(d) => if t is .Date { .Some(plasma.plan.Literal.date(d)) } else { .None },
+        .Time { value, unit } => match t {
+            .Time { unit: own } if own == unit => .Some(plasma.plan.Literal.time(value, own) catch { plasma.types.TypeError { .. } => return .None }),
+            _ => .None,
+        },
+        .Timestamp { value, unit, utc } => match t {
+            .Timestamp { unit: own, timezone } if own == unit && timezone.is_some() == utc => {
+                .Some(plasma.plan.Literal.timestamp(value, own, timezone) catch { plasma.types.TypeError { .. } => return .None })
+            },
+            _ => .None,
+        },
+    }
+}
+
+// What a condition keeps, when the statistics of the table can say: `.All` if it is true for every row,
+// `.None` if it is not true for any row, `.Unknown` otherwise. A row for which it is null is not kept.
+priv fn kept_by(e: plasma.plan.BoundExpr, columns: [u64], table: [plasma.plan.Field], known: view plasma.types.TableStatistics) -> Kept {
+    match e.op() {
+        .Literal(l) => match l.value() {
+            .Boolean(true) => .All,
+            .Boolean(false) | .Null => .None,
+            _ => .Unknown,
+        },
+        .Not => match kept_by(e.args()[0], columns, table, known) {
+            .All => .None,
+            .None => .All,
+            .Unknown => .Unknown,
+        },
+        .Binary(.And) => {
+            let kept = Kept.All
+            for a in e.args() {
+                match kept_by(a, columns, table, known) {
+                    .None => return .None,
+                    .Unknown => kept = .Unknown,
+                    .All => {},
+                }
+            }
+            kept
+        },
+        .Binary(.Or) => {
+            let kept = Kept.None
+            for a in e.args() {
+                match kept_by(a, columns, table, known) {
+                    .All => return .All,
+                    .Unknown => kept = .Unknown,
+                    .None => {},
+                }
+            }
+            kept
+        },
+        .IsNull { negated } => is_null_kept(e.args()[0], negated, columns, table, known),
+        .Binary(.Comparison(cmp)) => filter_compared(e.args(), cmp, columns, table, known),
+        _ => .Unknown,
+    }
+}
+
+priv fn is_null_kept(e: plasma.plan.BoundExpr, negated: bool, columns: [u64], table: [plasma.plan.Field], known: view plasma.types.TableStatistics) -> Kept {
+    let .Column(c) = e.op() else { return .Unknown }
+    let field = table[columns[c.index]]
+    let stats = known.columns.find { s => s.name == field.name.name } ?? return .Unknown
+    let nulls = stats.nulls ?? return .Unknown
+    if negated {
+        // IS NOT NULL keeps the rows that have a value.
+        if nulls == 0 { .All } else if nulls == known.rows { .None } else { .Unknown }
+    } else {
+        if nulls == known.rows { .All } else if nulls == 0 { .None } else { .Unknown }
+    }
+}
+
+// A comparison of a column with a literal, decided from the column's bounds.
+priv fn filter_compared(args: [plasma.plan.BoundExpr], cmp: plasma.plan.Comparison, columns: [u64], table: [plasma.plan.Field], known: view plasma.types.TableStatistics) -> Kept {
+    if args.len() != 2 { return .Unknown }
+    let (column, literal, flip) = match (args[0].op(), args[1].op()) {
+        (.Column(_), .Literal(l)) => (args[0].clone(), l.clone(), false),
+        (.Literal(l), .Column(_)) => (args[1].clone(), l.clone(), true),
+        _ => return .Unknown,
+    }
+    let comparison = if flip { flip_cmp(cmp) } else { cmp }
+    let .Column(c) = column.op() else { return .Unknown }
+    let field = table[columns[c.index]]
+    let stats = known.columns.find { s => s.name == field.name.name } ?? return .Unknown
+    let value = literal_bound(literal, field.data_type) ?? return .Unknown
+    let low = stats.min.clone()
+    let high = stats.max.clone()
+    let no_nulls = stats.nulls == .Some(0)
+    let every_value = bound_same(low, value) == .Some(true) && bound_same(high, value) == .Some(true)
+    let no_value_equal = bound_apart(low, high, value) == .Some(true)
+    // Whether the comparison holds for every value, and for no value. A null row never satisfies it.
+    let all = match comparison {
+        .Eq => no_nulls && every_value,
+        .NotEq => no_value_equal,
+        .Lt => bound_below(high, value, false) == .Some(true),
+        .LtEq => bound_below(high, value, true) == .Some(true),
+        .Gt => bound_above(low, value, false) == .Some(true),
+        .GtEq => bound_above(low, value, true) == .Some(true),
+        .IsNotDistinctFrom => no_nulls && every_value,
+        .IsDistinctFrom => no_value_equal,
+    }
+    let none = match comparison {
+        .Eq => no_value_equal,
+        .NotEq => every_value && no_nulls,
+        .Lt => bound_above(low, value, true) == .Some(true),
+        .LtEq => bound_above(low, value, false) == .Some(true),
+        .Gt => bound_below(high, value, true) == .Some(true),
+        .GtEq => bound_below(high, value, false) == .Some(true),
+        .IsNotDistinctFrom => no_value_equal,
+        .IsDistinctFrom => every_value && no_nulls,
+    }
+    if all { .All } else if none { .None } else { .Unknown }
+}
+
+priv fn flip_cmp(cmp: plasma.plan.Comparison) -> plasma.plan.Comparison {
+    match cmp {
+        .Eq => .Eq,
+        .NotEq => .NotEq,
+        .Lt => .Gt,
+        .LtEq => .GtEq,
+        .Gt => .Lt,
+        .GtEq => .LtEq,
+        .IsDistinctFrom => .IsDistinctFrom,
+        .IsNotDistinctFrom => .IsNotDistinctFrom,
+    }
+}
+
+// Whether every value compares to `value` as the bound says. `.None` when a bound is unknown.
+priv fn bound_below(bound: Option<plasma.types.Bound>, value: plasma.types.Bound, inclusive: bool) -> Option<bool> {
+    let order = compare_bounds(bound?, value)?
+    .Some(match order {
+        .Less => true,
+        .Equal => inclusive,
+        .Greater => false,
+    })
+}
+
+priv fn bound_above(bound: Option<plasma.types.Bound>, value: plasma.types.Bound, inclusive: bool) -> Option<bool> {
+    let order = compare_bounds(bound?, value)?
+    .Some(match order {
+        .Greater => true,
+        .Equal => inclusive,
+        .Less => false,
+    })
+}
+
+priv fn bound_same(bound: Option<plasma.types.Bound>, value: plasma.types.Bound) -> Option<bool> {
+    .Some(compare_bounds(bound?, value)? == .Equal)
+}
+
+// Whether no value in [low, high] equals `value`.
+priv fn bound_apart(low: Option<plasma.types.Bound>, high: Option<plasma.types.Bound>, value: plasma.types.Bound) -> Option<bool> {
+    let l = compare_bounds(low?, value)?
+    let h = compare_bounds(high?, value)?
+    .Some(l == .Less && h == .Greater || l == .Greater && h == .Less)
+}
+
+// A literal as a bound of the column's type, so that the two compare.
+priv fn literal_bound(l: plasma.plan.Literal, t: plasma.types.SqlType) -> Option<plasma.types.Bound> {
+    match l.value() {
+        .Boolean(v) => if t is .Boolean { .Some(.Exact { unscaled: plasma.columnar.Int128.from_i64(if v { 1 } else { 0 }), scale: 0 }) } else { .None },
+        .Exact(v) => match t {
+            .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger | .UBigInt | .Decimal { .. } => .Some(.Exact { unscaled: v, scale: scale_of(t) }),
+            _ => .None,
+        },
+        .Real(v) => if t is .Real { .Some(.Real(v.to_f64())) } else { .None },
+        .Double(v) => if t is .Double { .Some(.Real(v)) } else { .None },
+        .Text(s) => if t is .Text { .Some(.Text(s.clone())) } else { .None },
+        .Bytea(b) => if t is .Bytea { .Some(.Bytea(b.clone())) } else { .None },
+        .Date(d) => if t is .Date { .Some(.Date(d)) } else { .None },
+        .Time(v) => match t {
+            .Time { unit } => .Some(.Time { value: v, unit }),
+            _ => .None,
+        },
+        .Timestamp(v) => match t {
+            .Timestamp { unit, timezone } => .Some(.Timestamp { value: v, unit, utc: timezone.is_some() }),
+            _ => .None,
+        },
+        .Null | .Interval(_) => .None,
+    }
+}
+
+priv fn scale_of(t: plasma.types.SqlType) -> u32 {
+    match t {
+        .Decimal { spec } => spec.scale().to_u32(),
+        _ => 0,
+    }
+}
+
+// Compares two bounds of one column. `.None` if they are of different kinds or too large to compare.
+priv fn compare_bounds(a: plasma.types.Bound, b: plasma.types.Bound) -> Option<std.Ordering> {
+    match (a, b) {
+        (.Exact { unscaled: x, scale: from }, .Exact { unscaled: y, scale: to }) => {
+            let x = x
+            let y = y
+            for _ in from..to { x = times_ten(x) ?? return .None }
+            for _ in to..from { y = times_ten(y) ?? return .None }
+            .Some(if x.hi == y.hi { bound_order(x.lo < y.lo, x.lo > y.lo) } else { bound_order(x.hi < y.hi, x.hi > y.hi) })
+        },
+        (.Real(x), .Real(y)) => if x != x || y != y { .None } else { .Some(bound_order(x < y, x > y)) },
+        (.Text(x), .Text(y)) => .Some(bound_order(comes_before(std.bytes.of_str(x), std.bytes.of_str(y)), comes_before(std.bytes.of_str(y), std.bytes.of_str(x)))),
+        (.Bytea(x), .Bytea(y)) => .Some(bound_order(comes_before(x, y.clone()), comes_before(y, x.clone()))),
+        (.Date(x), .Date(y)) => .Some(bound_order(x < y, x > y)),
+        (.Time { value: x, unit: xu }, .Time { value: y, unit: yu }) => if xu == yu { .Some(bound_order(x < y, x > y)) } else { .None },
+        (.Timestamp { value: x, unit: xu, utc: au }, .Timestamp { value: y, unit: yu, utc: bu }) => if xu == yu && au == bu { .Some(bound_order(x < y, x > y)) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn bound_order(less: bool, greater: bool) -> std.Ordering {
+    if less { .Less } else if greater { .Greater } else { .Equal }
+}
+
+priv fn comes_before(a: [u8], b: [u8]) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+priv fn times_ten(v: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> {
+    let most = std.i64.MAX / 10 - 1
+    if v.hi > most || v.hi < -most { return .None }
+    let low = (v.lo & 0xffffffff) * 10
+    let high = (v.lo >> 32) * 10 + (low >> 32)
+    .Some(plasma.columnar.Int128 { lo: (high << 32) | (low & 0xffffffff), hi: v.hi * 10 + (high >> 32).to_i64() })
+}
