@@ -1,0 +1,174 @@
+namespace plasma.formats.iceberg
+
+/// One value of a flat column, as a partition value or a bound of a manifest is.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Boolean(bool),
+    /// Of any integer width.
+    Integer(i64),
+    Float(f32),
+    Double(f64),
+    /// Without its decimal point: 12.50 in a column with scale 2 is 1250.
+    Decimal(plasma.columnar.Int128),
+    /// Days since 1970-01-01.
+    Date(i32),
+    /// Microseconds since midnight.
+    Time(i64),
+    /// Microseconds since 1970-01-01.
+    Timestamp(i64),
+    Text(str),
+    Binary(Vec<u8>),
+}
+
+// The value that the Avro reader decoded for a field of type `t`, or nothing if the two do not fit.
+pub fn value_of_avro(t: Type, v: avro.Value) -> Option<Value> {
+    if v.is_null() { return .Some(.Null) }
+    match t {
+        .Boolean => match v.as_bool() { .Some(x) => .Some(.Boolean(x)), .None => .None },
+        .Int => int32_avro(v).map({ move x => .Integer(x) }),
+        .Long => v.as_i64().map({ move x => .Integer(x) }),
+        .Float => v.as_f64().map({ move x => .Float(x.to_f32()) }),
+        .Double => v.as_f64().map({ move x => .Double(x) }),
+        .Decimal { .. } => match v.as_bytes() {
+            .Some(bytes) => decimal_of_bytes(bytes).map({ move x => .Decimal(x) }),
+            .None => .None,
+        },
+        .Date => int32_avro(v).map({ move x => .Date(x.to_i32()) }),
+        .Time => v.as_i64().map({ move x => .Time(x) }),
+        .Timestamp | .TimestampTz => v.as_i64().map({ move x => .Timestamp(x) }),
+        .String => match v.as_str() {
+            .Some(text) => .Some(.Text(text)),
+            .None => v.as_bytes().map({ move b => .Text(std.text.from_utf8_lossy(b)) }),
+        },
+        .Uuid | .Fixed(_) | .Binary => v.as_bytes().map({ move b => .Binary(b.to_vec()) }),
+        .Struct { .. } | .List { .. } | .Map { .. } => .None,
+    }
+}
+
+priv fn int32_avro(v: avro.Value) -> Option<i64> {
+    let x = v.as_i64() ?? return .None
+    if x < std.i32.MIN.to_i64() || x > std.i32.MAX.to_i64() { return .None }
+    .Some(x)
+}
+
+// A bound of a manifest, serialized as in the Iceberg spec's appendix on single values:
+// little-endian two's complement for the fixed width numbers, little-endian IEEE 754 for the
+// floats, raw bytes for strings and binaries, and a big-endian two's complement of the unscaled
+// value for decimals. Bytes that do not fit the type give nothing, which never prunes.
+pub fn bound_of_bytes(t: Type, bytes: [u8]) -> Option<Value> {
+    match t {
+        .Boolean => if bytes.len() == 1 { .Some(.Boolean(bytes[0] != 0)) } else { .None },
+        .Int | .Date => if bytes.len() == 4 { .Some(if t is .Date { .Date(std.bytes.load_i32_le(bytes, 0)) } else { .Integer(std.bytes.load_i32_le(bytes, 0).to_i64()) }) } else { .None },
+        .Long | .Time | .Timestamp | .TimestampTz => if bytes.len() == 8 {
+            let v = std.bytes.load_i64_le(bytes, 0)
+            .Some(if t is .Time { .Time(v) } else if t is .Timestamp | .TimestampTz { .Timestamp(v) } else { .Integer(v) })
+        } else { .None },
+        .Float => if bytes.len() == 4 { .Some(.Float(std.f32.from_bits(std.bytes.load_u32_le(bytes, 0)))) } else { .None },
+        .Double => if bytes.len() == 8 { .Some(.Double(std.f64.from_bits(std.bytes.load_u64_le(bytes, 0)))) } else { .None },
+        .Decimal { .. } => decimal_of_bytes(bytes).map({ move x => .Decimal(x) }),
+        .String => .Some(.Text(std.text.from_utf8_lossy(bytes))),
+        .Uuid | .Fixed(_) | .Binary => .Some(.Binary(bytes.to_vec())),
+        .Struct { .. } | .List { .. } | .Map { .. } => .None,
+    }
+}
+
+priv fn decimal_of_bytes(bytes: [u8]) -> Option<plasma.columnar.Int128> {
+    if bytes.is_empty() || bytes.len() > 16 { return .None }
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        hi = (hi << 8) | (lo >> 56)
+        lo = (lo << 8) | b
+    }
+    if bytes[0] >= 0x80 {
+        let carry: u64 = if lo == 0 { 1 } else { 0 }
+        lo = (lo ^ std.u64.MAX).wrapping_add(1)
+        hi = (hi ^ std.u64.MAX).wrapping_add(carry)
+    }
+    .Some(plasma.columnar.Int128 { lo, hi: hi.to_i64() })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+// The order of two values of comparable types. Numeric values compare across their widths; anything
+// else only with its own type. Values that cannot be ordered, such as NaN, give nothing.
+pub fn compare_values(a: Value, b: Value) -> Option<Ordering> {
+    match (a, b) {
+        (.Integer(x), .Integer(y)) => order_i64(x, y),
+        (.Float(x), .Float(y)) => order_f64(x.to_f64(), y.to_f64()),
+        (.Double(x), .Double(y)) => order_f64(x, y),
+        (.Float(x), .Double(y)) => order_f64(x.to_f64(), y),
+        (.Double(x), .Float(y)) => order_f64(x, y.to_f64()),
+        (.Integer(x), .Float(y)) => order_int_f64(x, y.to_f64()),
+        (.Integer(x), .Double(y)) => order_int_f64(x, y),
+        (.Float(x), .Integer(y)) => reverse(order_int_f64(y, x.to_f64())),
+        (.Double(x), .Integer(y)) => reverse(order_int_f64(y, x)),
+        (.Decimal(x), .Decimal(y)) => order_decimal(x, y),
+        (.Boolean(x), .Boolean(y)) => order_bool(x, y),
+        (.Date(x), .Date(y)) => order_i64(x.to_i64(), y.to_i64()),
+        (.Time(x), .Time(y)) => order_i64(x, y),
+        (.Timestamp(x), .Timestamp(y)) => order_i64(x, y),
+        (.Text(x), .Text(y)) => .Some(order_bytes(std.bytes.of_str(x), std.bytes.of_str(y))),
+        (.Binary(x), .Binary(y)) => .Some(order_bytes(x, y)),
+        _ => .None,
+    }
+}
+
+priv fn reverse(o: Option<Ordering>) -> Option<Ordering> {
+    match o {
+        .Some(.Less) => .Some(.Greater),
+        .Some(.Equal) => .Some(.Equal),
+        .Some(.Greater) => .Some(.Less),
+        .None => .None,
+    }
+}
+
+priv fn order_i64(a: i64, b: i64) -> Option<Ordering> {
+    .Some(if a < b { .Less } else if a > b { .Greater } else { .Equal })
+}
+
+priv fn order_f64(a: f64, b: f64) -> Option<Ordering> {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) { return .None }
+    .Some(if a < b { .Less } else if a > b { .Greater } else { .Equal })
+}
+
+// Compares an integer with a float without rounding either of them.
+priv fn order_int_f64(i: i64, f: f64) -> Option<Ordering> {
+    if std.f64.is_nan(f) { return .None }
+    let t = f.trunc()
+    if t >= 9_223_372_036_854_775_808.0 { return .Some(.Less) }
+    if t < -9_223_372_036_854_775_808.0 { return .Some(.Greater) }
+    let as_int = t.to_i64()
+    match order_i64(i, as_int) {
+        .Some(.Equal) => {
+            let frac = f - t
+            if frac > 0.0 { .Some(.Less) } else if frac < 0.0 { .Some(.Greater) } else { .Some(.Equal) }
+        },
+        other => other,
+    }
+}
+
+priv fn order_bool(a: bool, b: bool) -> Option<Ordering> {
+    .Some(if a == b { .Equal } else if !a { .Less } else { .Greater })
+}
+
+priv fn order_decimal(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> Option<Ordering> {
+    if a.hi != b.hi { return .Some(if a.hi < b.hi { .Less } else { .Greater }) }
+    if a.lo != b.lo { return .Some(if a.lo < b.lo { .Less } else { .Greater }) }
+    .Some(.Equal)
+}
+
+priv fn order_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } }
+    }
+    if a.len() == b.len() { .Equal } else if a.len() < b.len() { .Less } else { .Greater }
+}
