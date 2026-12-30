@@ -1,0 +1,398 @@
+namespace plasma.capi
+
+/// A Delta Lake table that a query scans: its folder in the local store, and what version of it to read.
+/// Without `version` or `at`, the newest one is read. `at` is a time in RFC 3339 form, such as
+/// `2026-01-31T12:00:00Z`; the newest version committed at that time is read.
+@derive(std.Json)
+pub struct DeltaSource {
+    pub name: str,
+    pub path: str,
+    pub version: Option<u64> = .None,
+    pub at: Option<str> = .None,
+}
+
+/// A Delta table that a query can scan, opened for reading: its source and the snapshot to read.
+pub struct DeltaScan {
+    pub source: DeltaSource,
+    pub snapshot: plasma.formats.delta.Snapshot,
+    priv table: Vec<plasma.plan.Field>,
+}
+
+/// What reading one Delta table did: which version it read, how many files it read and skipped, and how many
+/// rows it gave. EXPLAIN ANALYZE shows these counts.
+pub struct DeltaScanReport {
+    pub name: str,
+    pub path: str,
+    pub version: u64,
+    pub files: u64,
+    pub skipped_files: u64,
+    pub skipped_bytes: u64,
+    pub rows: u64,
+}
+
+impl std.Show for DeltaScanReport {
+    fn show(r: DeltaScanReport, mut out: str) {
+        out.push("${r.name} (${r.path}) at version ${r.version}: ${r.files} files, ${r.skipped_files} skipped (${r.skipped_bytes} bytes), ${r.rows} rows")
+    }
+}
+
+/// Opens the Delta table of `source`: its log gives the schema, and `version` or `at` the version to read.
+pub fn open_delta(s: DeltaSource) -> DeltaScan needs { std.sys.Fs } fails { QueryError } {
+    if s.name.is_empty() {
+        fail QueryError { message: "a Delta table needs a name in the query; give it one" }
+    }
+    if s.version.is_some() && s.at.is_some() {
+        fail QueryError { message: "table `${s.name}`: give either `version` or `at`, not both" }
+    }
+    let log = "${s.path}/_delta_log"
+    let stat = std.sys.Fs.stat(log) catch {
+        _ => fail QueryError { message: "table `${s.name}`: `$log` does not exist; `path` must be the folder of a Delta table, the one that has the `_delta_log` folder" },
+    }
+    if !(stat.kind is .Dir) {
+        fail QueryError { message: "table `${s.name}`: `$log` is not a folder; `path` must be the folder of a Delta table, the one that has the `_delta_log` folder" }
+    }
+    let root = objstore.LocalRoot.open(s.path) catch {
+        e => fail QueryError { message: "table `${s.name}`: cannot open ${s.path}: $e" },
+    }
+    provide { objstore.Local(root) } {
+        let snapshot = try {
+            if s.version is .Some(v) {
+                plasma.formats.delta.Snapshot.open_version("", v)?
+            } else if s.at is .Some(text) {
+                plasma.formats.delta.Snapshot.open_at("", std.time.parse_rfc3339(text) catch {
+                    std.Malformed => fail QueryError { message: "table `${s.name}`: `at` is `$text`, which is not a time in RFC 3339 form, such as `2026-01-31T12:00:00Z`" },
+                })?
+            } else {
+                plasma.formats.delta.Snapshot.open("")?
+            }
+        } catch {
+            plasma.formats.delta.Error { message, .. } => fail QueryError { message: "table `${s.name}`: $message" },
+            _ => ?,
+        }
+        let table = Vec.with_capacity<plasma.plan.Field>(snapshot.schema.fields.len())
+        for f in snapshot.schema.fields {
+            let data_type = plasma.types.SqlType.from_arrow(f.data_type) catch {
+                plasma.types.TypeError { message } => fail QueryError { message: "table `${s.name}`, column `${f.name}`: $message" },
+            }
+            table.push(plasma.plan.Field { name: plasma.plan.ColumnName.new(f.name), data_type, nullable: f.nullable })
+        }
+        DeltaScan { source: s.clone(), snapshot, table }
+    }
+}
+
+/// The catalog table of an opened Delta table, so a query can name it.
+pub fn delta_catalog_table(scan: DeltaScan) -> plasma.plan.Table {
+    let columns = Vec.with_capacity<plasma.plan.TableColumn>(scan.table.len())
+    for f in scan.table {
+        columns.push(plasma.plan.TableColumn { name: f.name.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable })
+    }
+    plasma.plan.Table { name: ["public", scan.source.name.clone()], source: scan.source.name.clone(), columns }
+}
+
+/// Reads the Delta tables that `plan` scans, with the filters the plan hands to their scans, and registers
+/// their rows as tables in `tables`. Returns what each read did. The files of a table are read one per
+/// morsel on all workers, after `prune` skipped the files that cannot have a matching row.
+pub fn read_deltas(move scans: Vec<DeltaScan>, plan: plasma.plan.Plan, mut tables: plasma.exec.operators.Tables, settings: plasma.exec.scheduler.Settings) -> Vec<DeltaScanReport> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let reports = Vec.with_capacity<DeltaScanReport>(scans.len())
+    let found = scan_filters(plan, [])
+    for scan in move scans {
+        let name = scan.source.name.clone()
+        let path = scan.source.path.clone()
+        let version = scan.snapshot.version
+        let parts: Vec<plasma.formats.delta.Filter> = []
+        for f in found {
+            if f.source == name {
+                match delta_filter_of(f.condition, f.table.view_of(), via_view(f.via)) {
+                    .Some(filter) => parts.push(filter),
+                    .None => {},
+                }
+            }
+        }
+        let filter = if parts.is_empty() { plasma.formats.delta.Filter.all() } else { plasma.formats.delta.Filter.and(move parts) }
+        let pruning = scan.snapshot.prune(filter) catch {
+            plasma.formats.delta.Error { message, .. } => fail QueryError { message: "table `$name`: $message" },
+        }
+        let root = objstore.LocalRoot.open(path) catch {
+            e => fail QueryError { message: "table `$name`: cannot open $path: $e" },
+        }
+        let batches = provide { objstore.Local(root) } {
+            read_delta_files(scan.snapshot, pruning.files.view_of(), settings)?
+        }
+        let rows: u64 = 0
+        for b in batches { rows += b.rows() }
+        tables.add(name, move batches)
+        reports.push(DeltaScanReport { name, path, version, files: pruning.files.len(), skipped_files: pruning.skipped.len(), skipped_bytes: pruning.skipped_bytes, rows })
+    }
+    reports
+}
+
+// One filter that the plan hands to a scan: the scan's table, the condition, and `via`, which maps the
+// positions the condition names to positions in `table`, when the condition sits above the scan.
+priv struct ScanFilter {
+    source: str,
+    table: Vec<plasma.plan.Field>,
+    via: Option<Vec<u64>>,
+    condition: plasma.plan.BoundExpr,
+}
+
+// The filters that `p` hands to its scans: the conditions of `Filter` nodes directly above a `Scan`, and the
+// scan's own filter, which an optimizer hands it. `pending` are the `Filter` conditions above `p`.
+priv fn scan_filters(p: plasma.plan.Plan, pending: [plasma.plan.BoundExpr]) -> Vec<ScanFilter> {
+    let out: Vec<ScanFilter> = []
+    match p.op() {
+        .Filter { condition } => {
+            let next = Vec.with_capacity<plasma.plan.BoundExpr>(pending.len() + 1)
+            for c in pending { next.push(c.clone()) }
+            next.push(condition.clone())
+            let inputs = p.inputs()
+            for i in 0..inputs.len() {
+                for f in move scan_filters(inputs[i].clone(), next.view_of()) { out.push(move f) }
+            }
+            return out
+        },
+        .Scan { source, table, columns, filter } => {
+            for c in pending {
+                out.push(ScanFilter { source: source.clone(), table: table.clone(), via: .Some(columns.clone()), condition: c.clone() })
+            }
+            if filter is .Some(f) {
+                out.push(ScanFilter { source: source.clone(), table: table.clone(), via: .None, condition: f.clone() })
+            }
+            return out
+        },
+        _ => {},
+    }
+    let inputs = p.inputs()
+    for i in 0..inputs.len() {
+        for f in move scan_filters(inputs[i].clone(), []) { out.push(move f) }
+    }
+    out
+}
+
+// Reads `files` of `snapshot`, one file per morsel on all workers, and gives the batches in file order.
+priv fn read_delta_files(snapshot: plasma.formats.delta.Snapshot, files: [u64], settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, objstore.ObjectStore } fails { QueryError } {
+    let count = files.len()
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(count)
+    if count == 0 { return out }
+    let workers = plasma.exec.scheduler.worker_count(settings, count) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail QueryError { message }
+    }
+    let next = std.sync.Atomic.new(0u64)
+    let stopped = std.sync.Atomic.new(false)
+    let states = scope {
+        let token = std.tasks.scope_token()
+        std.tasks.for_n_bounded(workers, workers, { _w =>
+            let pieces: Vec<(u64, Vec<plasma.columnar.RecordBatch>)> = []
+            let error: Option<str> = .None
+            loop {
+                if stopped.load(.Acquire) || token.is_cancelled() { break }
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= count { break }
+                match try snapshot.read_file(files[i]) {
+                    .Ok(batches) => pieces.push((i, batches)),
+                    .Err(e) => {
+                        error = .Some("${e.kind}: ${e.message}")
+                        stopped.store(true, .Release)
+                        break
+                    },
+                }
+            }
+            (pieces, error)
+        })
+    }
+    let slots = Vec.with_capacity<Option<Vec<plasma.columnar.RecordBatch>>>(count)
+    for _ in 0..count { slots.push(.None) }
+    for state in move states {
+        let (pieces, error) = state
+        if error is .Some(message) { fail QueryError { message: "Delta table: $message" } }
+        for (i, batches) in move pieces { slots[i] = .Some(batches) }
+    }
+    for i in 0..count {
+        match std.mem.take(mut slots[i]) {
+            .Some(batches) => {
+                for b in move batches { out.push(b) }
+            },
+            .None => fail QueryError { message: "Delta table: file $i was not read" },
+        }
+    }
+    out
+}
+
+priv fn via_view(via: Option<Vec<u64>>) -> Option<[u64]> {
+    match via {
+        .Some(v) => .Some(v.view_of()),
+        .None => .None,
+    }
+}
+
+// The Delta filter that a scan condition gives, or nothing when no part of it can prune. `table` are the
+// scan's fields; `via` maps the positions the condition names to positions in `table` when it sits above
+// the scan, and is nothing when the scan itself carries the condition.
+priv fn delta_filter_of(e: plasma.plan.BoundExpr, table: [plasma.plan.Field], via: Option<[u64]>) -> Option<plasma.formats.delta.Filter> {
+    let args = e.args()
+    match e.op() {
+        .Literal(l) => match l.value() {
+            .Boolean(v) => if v { .Some(plasma.formats.delta.Filter.all()) } else { .Some(plasma.formats.delta.Filter.none()) },
+            .Null => .Some(plasma.formats.delta.Filter.none()),
+            _ => .None,
+        },
+        .Not => match delta_filter_of(args[0], table, via) {
+            .Some(f) => .Some(plasma.formats.delta.Filter.not(f)),
+            .None => .None,
+        },
+        .Binary(.And) => and_parts(chain(e, true), table, via),
+        .Binary(.Or) => or_parts(chain(e, false), table, via),
+        .Binary(.Comparison(c)) => comparison_filter(c, args, table, via),
+        .IsNull { negated } => match delta_column(args[0], table, via) {
+            .Some(column) => .Some(plasma.formats.delta.Filter.is_null(column, negated)),
+            .None => .None,
+        },
+        .Between { negated } => between_filter(negated, args, table, via),
+        .InList { negated } => in_list_filter(negated, args, table, via),
+        _ => .None,
+    }
+}
+
+priv fn and_parts(parts: Vec<view plasma.plan.BoundExpr>, table: [plasma.plan.Field], via: Option<[u64]>) -> Option<plasma.formats.delta.Filter> {
+    let found: Vec<plasma.formats.delta.Filter> = []
+    for p in parts {
+        match delta_filter_of(p, table, via) {
+            .Some(f) => found.push(f),
+            .None => {},
+        }
+    }
+    if found.is_empty() { .None } else { .Some(plasma.formats.delta.Filter.and(move found)) }
+}
+
+priv fn or_parts(parts: Vec<view plasma.plan.BoundExpr>, table: [plasma.plan.Field], via: Option<[u64]>) -> Option<plasma.formats.delta.Filter> {
+    let found: Vec<plasma.formats.delta.Filter> = []
+    for p in parts {
+        match delta_filter_of(p, table, via) {
+            .Some(f) => found.push(f),
+            .None => return .None,
+        }
+    }
+    if found.is_empty() { .None } else { .Some(plasma.formats.delta.Filter.or(move found)) }
+}
+
+// The operands of a run of `AND`s, or of `OR`s.
+priv fn chain(e: plasma.plan.BoundExpr, is_and: bool) -> Vec<view plasma.plan.BoundExpr> {
+    let nodes: Vec<view plasma.plan.BoundExpr> = [e]
+    let out: Vec<view plasma.plan.BoundExpr> = []
+    let next: u64 = 0
+    while next < nodes.len() {
+        let n = nodes[next]
+        next += 1
+        if n.op() is .Binary(.And) && is_and || n.op() is .Binary(.Or) && !is_and {
+            let args = n.args()
+            for i in 0..args.len() {
+                let arg: view plasma.plan.BoundExpr = args[i]
+                nodes.push(arg)
+            }
+        } else {
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn comparison_filter(c: plasma.plan.Comparison, args: [plasma.plan.BoundExpr], table: [plasma.plan.Field], via: Option<[u64]>) -> Option<plasma.formats.delta.Filter> {
+    let (column, value, flipped) = match (delta_column(args[0], table, via), delta_value(args[1])) {
+        (.Some(name), .Some(v)) => (name, v, false),
+        _ => match (delta_column(args[1], table, via), delta_value(args[0])) {
+            (.Some(name), .Some(v)) => (name, v, true),
+            _ => return .None,
+        },
+    }
+    let op = if flipped { swapped(c) } else { c }
+    let delta_op = match op {
+        .Eq => plasma.formats.delta.CmpOp.Eq,
+        .NotEq => plasma.formats.delta.CmpOp.NotEq,
+        .Lt => plasma.formats.delta.CmpOp.Lt,
+        .LtEq => plasma.formats.delta.CmpOp.LtEq,
+        .Gt => plasma.formats.delta.CmpOp.Gt,
+        .GtEq => plasma.formats.delta.CmpOp.GtEq,
+        _ => return .None,
+    }
+    .Some(plasma.formats.delta.Filter.compare(column, delta_op, value))
+}
+
+priv fn between_filter(negated: bool, args: [plasma.plan.BoundExpr], table: [plasma.plan.Field], via: Option<[u64]>) -> Option<plasma.formats.delta.Filter> {
+    let column = delta_column(args[0], table, via) ?? return .None
+    let low = delta_value(args[1]) ?? return .None
+    let high = delta_value(args[2]) ?? return .None
+    if negated {
+        .Some(plasma.formats.delta.Filter.or([
+            plasma.formats.delta.Filter.compare(column.clone(), plasma.formats.delta.CmpOp.Lt, low),
+            plasma.formats.delta.Filter.compare(column, plasma.formats.delta.CmpOp.Gt, high),
+        ]))
+    } else {
+        .Some(plasma.formats.delta.Filter.and([
+            plasma.formats.delta.Filter.compare(column.clone(), plasma.formats.delta.CmpOp.GtEq, low),
+            plasma.formats.delta.Filter.compare(column, plasma.formats.delta.CmpOp.LtEq, high),
+        ]))
+    }
+}
+
+priv fn in_list_filter(negated: bool, args: [plasma.plan.BoundExpr], table: [plasma.plan.Field], via: Option<[u64]>) -> Option<plasma.formats.delta.Filter> {
+    let column = delta_column(args[0], table, via) ?? return .None
+    let parts: Vec<plasma.formats.delta.Filter> = []
+    for i in 1..args.len() {
+        let value = delta_value(args[i]) ?? return .None
+        let op = if negated { plasma.formats.delta.CmpOp.NotEq } else { plasma.formats.delta.CmpOp.Eq }
+        parts.push(plasma.formats.delta.Filter.compare(column.clone(), op, value))
+    }
+    if parts.is_empty() { return .None }
+    if negated { .Some(plasma.formats.delta.Filter.and(move parts)) } else { .Some(plasma.formats.delta.Filter.or(move parts)) }
+}
+
+priv fn swapped(c: plasma.plan.Comparison) -> plasma.plan.Comparison {
+    match c {
+        .Lt => .Gt,
+        .LtEq => .GtEq,
+        .Gt => .Lt,
+        .GtEq => .LtEq,
+        other => other,
+    }
+}
+
+// The name of the table column that `e` has the values of, if it is a column of the scan.
+priv fn delta_column(e: plasma.plan.BoundExpr, table: [plasma.plan.Field], via: Option<[u64]>) -> Option<str> {
+    if e.op() is .Column(c) {
+        let at = if via is .Some(columns) {
+            if c.index < columns.len() { columns[c.index] } else { return .None }
+        } else {
+            c.index
+        }
+        if at < table.len() { return .Some(table[at].name.name.clone()) }
+    }
+    .None
+}
+
+// The Delta value of a literal, if it has one that pruning can compare with.
+priv fn delta_value(e: plasma.plan.BoundExpr) -> Option<plasma.formats.delta.Value> {
+    let .Literal(l) = e.op() else { return .None }
+    match l.value() {
+        .Null => .Some(.Null),
+        .Boolean(v) => .Some(.Boolean(v)),
+        .Exact(v) => {
+            // An integer literal prunes an integer column only as an integer, so a value that a 64-bit
+            // integer holds exactly goes there; anything else stays a decimal, which never prunes wrongly.
+            if l.data_type().is_integer() {
+                let f = plasma.columnar.Int128.to_f64(v)
+                if f == f.trunc() && f > -9007199254740992.0 && f < 9007199254740992.0 {
+                    return .Some(.Integer(f.to_i64()))
+                }
+            }
+            .Some(.Decimal(v))
+        },
+        .Real(v) => .Some(.Float(v)),
+        .Double(v) => .Some(.Double(v)),
+        .Text(v) => .Some(.Text(v.clone())),
+        .Bytea(v) => .Some(.Binary(v.clone())),
+        .Date(v) => .Some(.Date(v)),
+        .Timestamp(v) => {
+            if l.data_type() is .Timestamp { unit: .Microsecond, .. } { .Some(.Timestamp(v)) } else { .None }
+        },
+        _ => .None,
+    }
+}
