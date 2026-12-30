@@ -53,12 +53,17 @@ priv struct Run {
     trace: Trace,
 }
 
-/// Turns subqueries into joins, then applies the rules until none of them changes the plan.
+/// Turns subqueries into joins, then applies the rules until none of them changes the plan. The rules see no
+/// statistics, so a rule that needs them changes nothing here; `optimize_with` passes them.
 pub fn optimize(move plan: plasma.plan.Plan, rules: [Rule], trace: bool) -> Optimized fails { Error } {
+    run_rules(move plan, rules, Statistics.new(), trace)?
+}
+
+priv fn run_rules(move plan: plasma.plan.Plan, rules: [Rule], statistics: view Statistics, trace: bool) -> Optimized fails { Error } {
     let names = column_names(plan)
     let run = Run { remaining: SPARE_REWRITES, exhausted: false, rule: 0, late: Vec.filled(rules.len(), false), tracing: trace, trace: Trace { steps: [], omitted: 0 } }
     let current = if plasma.plan.contains(plan, { n => n.op() is .Apply { .. } }) { without_subqueries(move plan, mut run)? } else { move plan }
-    let result = apply_rules(move current, rules, mut run) catch {
+    let result = apply_rules(move current, rules, statistics.to_owned(), mut run) catch {
         plasma.types.TypeError { message } => fail Error { message: "optimizer rule ${rules[run.rule].name} failed: $message. This is a bug in Plasma; please report it with the query" },
     }
     if column_names(result) != names {
@@ -88,10 +93,10 @@ priv fn without_subqueries(move plan: plasma.plan.Plan, mut run: Run) -> plasma.
 /// correct plan. They decide only between plans that return the same rows, which can come in another order.
 pub fn optimize_with(move plan: plasma.plan.Plan, statistics: Statistics, trace: bool) -> Optimized fails { Error } {
     let rules = default_rules()
-    if statistics.is_empty() { return optimize(move plan, rules, trace)? }
+    if statistics.is_empty() { return run_rules(move plan, rules, statistics, trace)? }
     // Semi and anti joins stay above the inner joins until `order_joins` has seen whether their left side is the
     // smaller one; those that stay semi or anti joins move down in the second pass.
-    let first = optimize(move plan, [r.clone() for r in rules if r.name != "push_semi_joins"], trace)?
+    let first = run_rules(move plan, [r.clone() for r in rules if r.name != "push_semi_joins"], statistics, trace)?
     if first.unfinished.is_some() { return first }
     let Optimized { plan: written, trace: steps, unfinished } = move first
     let before = if trace { written.outline(WHOLE_LEVELS) } else { "" }
@@ -101,14 +106,14 @@ pub fn optimize_with(move plan: plasma.plan.Plan, statistics: Statistics, trace:
     let ordered = result.into_node()
     let after = if trace { ordered.outline(WHOLE_LEVELS) } else { "" }
     // New joins return columns that nothing above them uses.
-    let last = optimize(move ordered, rules, trace)?
+    let last = run_rules(move ordered, rules, statistics, trace)?
     // A semi or anti join that moved down may now have the smaller left side; once swapped it stays where it is.
     if last.unfinished.is_none() {
         let again = order_joins(last.plan.clone(), statistics) catch {
             plasma.types.TypeError { message } => fail Error { message: "choosing the order of joins failed: $message. This is a bug in Plasma; please report it with the query" },
         }
         if again.is_changed() {
-            let settled = optimize(again.into_node(), rules, false)?
+            let settled = run_rules(again.into_node(), rules, statistics, false)?
             last.plan = move settled.plan
             last.unfinished = move settled.unfinished
         }
@@ -126,19 +131,19 @@ priv fn add_to_trace(mut t: Trace, move step: Step) {
     if t.steps.len() < MAX_STEPS { t.steps.push(move step) } else { t.omitted += 1 }
 }
 
-priv fn apply_rules(move plan: plasma.plan.Plan, rules: [Rule], mut run: Run) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+priv fn apply_rules(move plan: plasma.plan.Plan, rules: [Rule], move statistics: Statistics, mut run: Run) -> plasma.plan.Plan fails { plasma.types.TypeError } {
     let current = move plan
     if rules.is_empty() { return current }
     for round in 0..MAX_ROUNDS {
-        let settled = plasma.plan.settle(move current, round == 0) { move p, first => visit_plan(move p, first, rules, mut run)? }?
+        let settled = plasma.plan.settle(move current, round == 0) { move p, first => visit_plan(move p, first, rules, statistics, mut run)? }?
         current = settled.into_node()
         if run.exhausted { return current }
         let changed: Vec<bool> = Vec.filled(rules.len(), false)
         for i in 0..rules.len() {
-            let .Whole(apply) = rules[i].apply else { continue }
             run.rule = i
             let before = if run.tracing { current.outline(WHOLE_LEVELS) } else { "" }
             let types = current.schema().types()
+            let .Whole(apply) = rules[i].apply else { continue }
             let result = apply(move current)?
             changed[i] = result.is_changed()
             current = result.into_node()
@@ -148,6 +153,9 @@ priv fn apply_rules(move plan: plasma.plan.Plan, rules: [Rule], mut run: Run) ->
             }
             if run.tracing { add_step(mut run, rules[i].name, before, current.outline(WHOLE_LEVELS)) }
         }
+        let (after, from_statistics) = stats_rules(move current, rules, move statistics.clone(), mut run)?
+        current = after
+        for i in 0..rules.len() { if changed[i] || from_statistics[i] { changed[i] = true } }
         if !changed.contains(true) { return current }
         run.late = move changed
     }
@@ -155,7 +163,28 @@ priv fn apply_rules(move plan: plasma.plan.Plan, rules: [Rule], mut run: Run) ->
     current
 }
 
-priv fn visit_plan(move p: plasma.plan.Plan, first: bool, rules: [Rule], mut run: Run) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+// The rules that read what the caller knows about the tables, applied to the whole plan in one pass.
+priv fn stats_rules(move current: plasma.plan.Plan, rules: [Rule], move statistics: Statistics, mut run: Run) -> (plasma.plan.Plan, Vec<bool>) fails { plasma.types.TypeError } {
+    let changed: Vec<bool> = Vec.filled(rules.len(), false)
+    for i in 0..rules.len() {
+        if run.exhausted { break }
+        run.rule = i
+        let .Stats(apply) = rules[i].apply else { continue }
+        let before = if run.tracing { current.outline(WHOLE_LEVELS) } else { "" }
+        let types = current.schema().types()
+        let result = apply(move current, move statistics.clone())?
+        changed[i] = result.is_changed()
+        current = result.into_node()
+        if !changed[i] { continue }
+        if current.schema().types() != types {
+            fail plasma.types.TypeError { message: "it changed the number or types of the columns the plan returns" }
+        }
+        if run.tracing { add_step(mut run, rules[i].name, before, current.outline(WHOLE_LEVELS)) }
+    }
+    (move current, move changed)
+}
+
+priv fn visit_plan(move p: plasma.plan.Plan, first: bool, rules: [Rule], statistics: view Statistics, mut run: Run) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
     if first { allow_more(mut run) }
     let rewritten = p.rewrite_exprs { move e =>
         plasma.plan.settle(move e, first) { move n, first_visit => visit_expr(move n, first_visit, rules, mut run)? }?
@@ -164,9 +193,9 @@ priv fn visit_plan(move p: plasma.plan.Plan, first: bool, rules: [Rule], mut run
     let node = rewritten.into_node()
     let before = if run.tracing { node.outline(STEP_LEVELS) } else { "" }
     for i in 0..rules.len() {
-        let .Node(apply) = rules[i].apply else { continue }
         if run.exhausted { break }
         run.rule = i
+        let .Node(apply) = rules[i].apply else { continue }
         let result = apply(move node)?
         if result.is_changed() {
             note_change(mut run)

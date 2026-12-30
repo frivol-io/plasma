@@ -1,0 +1,176 @@
+namespace plasma.optimizer
+
+priv fn fields() -> Vec<plasma.plan.Field> {
+    let types: [(str, plasma.types.SqlType); 3] = [("id", .BigInt), ("n", .Integer), ("note", .Text)]
+    [plasma.plan.Field { name: plasma.plan.ColumnName.new(name), data_type: t.clone(), nullable: true } for (name, t) in types]
+}
+
+priv fn scan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    plasma.plan.Plan.scan("t", fields(), [0, 1, 2])?
+}
+
+priv fn col_of(p: plasma.plan.Plan, name: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    for i in 0..p.schema().len() {
+        if p.schema().fields[i].name.name == name { return p.schema().column(i)? }
+    }
+    fail plasma.types.TypeError { message: "the test has no column $name" }
+}
+
+priv fn aggregate_call(name: str, move returns: plasma.types.SqlType, move arg: Option<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let args: Vec<plasma.plan.BoundExpr> = []
+    if move arg is .Some(a) { args.push(move a) }
+    let nulls: plasma.plan.NullRule = if name == "count" { .Never } else { .AnyArgument }
+    plasma.plan.BoundExpr.aggregate(plasma.plan.BoundFunction { name: name.clone(), returns, nulls }, move args, false, .None)?
+}
+
+priv fn sum_one(p: plasma.plan.Plan) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let one = plasma.plan.BoundExpr.literal(plasma.plan.Literal.number("1")?)
+    plasma.plan.BoundExpr.binary(.Arithmetic(.Add), col_of(p, "id")?, move one)?
+}
+
+priv fn int_bound(v: i64) -> plasma.types.Bound {
+    .Exact { unscaled: plasma.columnar.Int128.from_i64(v), scale: 0 }
+}
+
+priv fn stat_column(name: str, nulls: Option<u64>, move min: Option<plasma.types.Bound>, move max: Option<plasma.types.Bound>) -> plasma.types.ColumnStatistics {
+    plasma.types.ColumnStatistics { name: name.clone(), nulls, min, max, low: .None, high: .None, distinct: .None }
+}
+
+priv fn statistics_of(rows: u64, exact: bool, move columns: Vec<plasma.types.ColumnStatistics>) -> Statistics {
+    let s = Statistics.new()
+    s.add("t", plasma.types.TableStatistics { rows, columns: move columns, exact })
+    s
+}
+
+priv fn whole_stats() -> Statistics {
+    statistics_of(10, true, [
+        stat_column("id", .Some(0), .Some(int_bound(1)), .Some(int_bound(10))),
+        stat_column("n", .Some(2), .Some(int_bound(-5)), .Some(int_bound(7))),
+        stat_column("note", .Some(3), .Some(.Text("a")), .Some(.Text("zz"))),
+    ])
+}
+
+// The one row of the `Values` a plan became, as SQL text.
+priv fn values_row(p: plasma.plan.Plan) -> Vec<str> fails { plasma.types.TypeError } {
+    let .Values { rows, .. } = p.op() else { fail plasma.types.TypeError { message: "not a Values node: ${p.outline(5)}" } }
+    if rows.len() != 1 { fail plasma.types.TypeError { message: "${rows.len()} rows, not one" } }
+    [cell.to_sql() for cell in rows[0]]
+}
+
+priv fn answered_by(move query: plasma.plan.Plan, statistics: Statistics) -> Vec<str> fails { Error } {
+    let out = optimize_with(move query, statistics, false)?
+    assert out.unfinished.is_none()
+    try { values_row(out.plan)? } catch { plasma.types.TypeError { message } => fail Error { message } }
+}
+
+test "min, max and count come from the statistics of the scan" {
+    let a = scan()?
+    let q = plasma.plan.Plan.aggregate(a.clone(), [], [
+        aggregate_call("min", .BigInt, .Some(col_of(a, "id")?))?,
+        aggregate_call("max", .BigInt, .Some(col_of(a, "id")?))?,
+        aggregate_call("count", .BigInt, .None)?,
+        aggregate_call("count", .BigInt, .Some(col_of(a, "n")?))?,
+        aggregate_call("min", .Text, .Some(col_of(a, "note")?))?,
+    ])?
+    let got = answered_by(q, whole_stats())?
+    if got != ["CAST(1 AS bigint)", "CAST(10 AS bigint)", "CAST(10 AS bigint)", "CAST(8 AS bigint)", "'a'"] {
+        return std.test.fail_msg("got ${std.text.join(got, " | ")}")
+    }
+}
+
+test "an aggregate the statistics cannot answer is left alone" {
+    let a = scan()?
+    let stats = whole_stats()
+    let cases: Vec<plasma.plan.Plan> = [
+        // sum is not answered.
+        plasma.plan.Plan.aggregate(a.clone(), [], [aggregate_call("sum", .BigInt, .Some(col_of(a, "id")?))?])?,
+        // Neither is an aggregate of an expression.
+        plasma.plan.Plan.aggregate(a.clone(), [], [aggregate_call("min", .BigInt, .Some(sum_one(a)?))?])?,
+        // Nor one of a distinct value.
+        plasma.plan.Plan.aggregate(a.clone(), [], [plasma.plan.BoundExpr.aggregate(plasma.plan.BoundFunction { name: "count", returns: .BigInt, nulls: .Never }, [col_of(a, "n")?], true, .None)?])?,
+        // Nor one with groups.
+        plasma.plan.Plan.aggregate(a.clone(), [col_of(a, "n")?], [aggregate_call("count", .BigInt, .None)?])?,
+    ]
+    for i in 0..cases.len() {
+        let q = cases[i].clone()
+        let out = optimize_with(move q, stats, false)?
+        assert out.plan.op() is .Aggregate { .. }
+    }
+    // Without statistics, or with ones that are not exact, nothing is answered.
+    let q = plasma.plan.Plan.aggregate(a.clone(), [], [aggregate_call("count", .BigInt, .None)?])?
+    assert optimize_with(move q.clone(), Statistics.new(), false)?.plan.op() is .Aggregate { .. }
+    assert optimize_with(move q.clone(), statistics_of(10, false, [stat_column("id", .Some(0), .Some(int_bound(1)), .Some(int_bound(10)))]), false)?.plan.op() is .Aggregate { .. }
+    // A column whose bounds the file does not say exactly leaves min and max alone, but count(*) still comes.
+    let partial = statistics_of(10, true, [stat_column("id", .Some(0), .None, .None)])
+    let q2 = plasma.plan.Plan.aggregate(a.clone(), [], [aggregate_call("count", .BigInt, .None)?])?
+    let got = answered_by(move q2, partial)?
+    if got != ["CAST(10 AS bigint)"] { return std.test.fail_msg("partial got ") }
+    let q3 = plasma.plan.Plan.aggregate(a.clone(), [], [aggregate_call("min", .BigInt, .Some(col_of(a, "id")?))?])?
+    assert optimize_with(move q3, partial, false)?.plan.op() is .Aggregate { .. }
+}
+
+test "a column of only nulls has no min or max, and counts no values" {
+    let a = scan()?
+    let stats = statistics_of(4, true, [stat_column("n", .Some(4), .None, .None)])
+    let q = plasma.plan.Plan.aggregate(a.clone(), [], [
+        aggregate_call("min", .Integer, .Some(col_of(a, "n")?))?,
+        aggregate_call("max", .Integer, .Some(col_of(a, "n")?))?,
+        aggregate_call("count", .BigInt, .Some(col_of(a, "n")?))?,
+        aggregate_call("count", .BigInt, .None)?,
+    ])?
+    let got = answered_by(q, stats)?
+    if got != ["CAST(NULL AS integer)", "CAST(NULL AS integer)", "CAST(0 AS bigint)", "CAST(4 AS bigint)"] { return std.test.fail_msg("nulls got ") }
+}
+
+test "a filter the statistics answer decides the rows" {
+    let stats = whole_stats()
+    // No row has an id above 10, so nothing is kept.
+    let a = scan()?
+    let above_100 = plasma.plan.BoundExpr.binary(.Comparison(.Gt), col_of(a, "id")?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.number("100")?))?
+    let none = plasma.plan.Plan.filter(a.clone(), move above_100)?
+    let q = plasma.plan.Plan.aggregate(none, [], [
+        aggregate_call("min", .BigInt, .Some(col_of(a, "id")?))?,
+        aggregate_call("count", .BigInt, .None)?,
+    ])?
+    let got = answered_by(move q, stats)?
+    if got != ["CAST(NULL AS bigint)", "CAST(0 AS bigint)"] { return std.test.fail_msg("none got ") }
+    // Every row has an id above 0, so all are kept.
+    let above_0 = plasma.plan.BoundExpr.binary(.Comparison(.Gt), col_of(a, "id")?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.number("0")?))?
+    let all = plasma.plan.Plan.filter(a.clone(), move above_0)?
+    let q = plasma.plan.Plan.aggregate(all, [], [
+        aggregate_call("max", .BigInt, .Some(col_of(a, "id")?))?,
+        aggregate_call("count", .BigInt, .None)?,
+    ])?
+    let got = answered_by(move q, stats)?
+    if got != ["CAST(10 AS bigint)", "CAST(10 AS bigint)"] { return std.test.fail_msg("all got ") }
+    // The bounds do not say how many rows have an id above 5.
+    let above_5 = plasma.plan.BoundExpr.binary(.Comparison(.Gt), col_of(a, "id")?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.number("5")?))?
+    let some = plasma.plan.Plan.filter(a.clone(), move above_5)?
+    let q = plasma.plan.Plan.aggregate(some, [], [aggregate_call("count", .BigInt, .None)?])?
+    assert optimize_with(move q, stats, false)?.plan.op() is .Aggregate { .. }
+    // IS NOT NULL on a column with nulls is unknown; one without nulls keeps every row.
+    let not_null = plasma.plan.Plan.filter(a.clone(), plasma.plan.BoundExpr.is_null(col_of(a, "n")?, true)?)?
+    let q = plasma.plan.Plan.aggregate(not_null, [], [aggregate_call("count", .BigInt, .None)?])?
+    let out = optimize_with(move q.clone(), stats, false)?
+    assert out.plan.op() is .Aggregate { .. }
+    let id_not_null = plasma.plan.Plan.filter(a.clone(), plasma.plan.BoundExpr.is_null(col_of(a, "id")?, true)?)?
+    let q = plasma.plan.Plan.aggregate(id_not_null, [], [aggregate_call("count", .BigInt, .None)?])?
+    let got = answered_by(move q, stats)?
+    if got != ["CAST(10 AS bigint)"] { return std.test.fail_msg("notnull got ") }
+    // A column without bounds cannot answer a comparison.
+    let below_b = plasma.plan.BoundExpr.binary(.Comparison(.Lt), col_of(a, "note")?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("b")))?
+    let text_filter = plasma.plan.Plan.filter(a.clone(), move below_b)?
+    let q = plasma.plan.Plan.aggregate(text_filter, [], [aggregate_call("count", .BigInt, .None)?])?
+    assert optimize_with(move q, stats, false)?.plan.op() is .Aggregate { .. }
+}
+
+test "the answer keeps the names and types of the aggregate" {
+    let a = scan()?
+    let q = plasma.plan.Plan.aggregate(a.clone(), [], [aggregate_call("min", .BigInt, .Some(col_of(a, "id")?))?])?
+    let out = optimize_with(move q.clone(), whole_stats(), false)?
+    assert [f.name.clone() for f in out.plan.schema().fields] == [f.name.clone() for f in q.schema().fields]
+    assert out.plan.schema().types() == q.schema().types()
+    // And optimizing again changes nothing.
+    let again = optimize_with(move out.plan.clone(), whole_stats(), false)?
+    assert again.plan == out.plan
+}
