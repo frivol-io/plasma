@@ -156,6 +156,16 @@ efficiency cores of a laptop, and the workers still finish together. Morsels nev
 `MIN_MORSEL_ROWS` (8,192). With one worker the size stays `morsel_rows`. Scans cut their
 tables with this size.
 
+Each `run` is one fork/join on the `std.tasks` pool. The pool's threads live as long as the process, so
+a run does not start threads; it hands them its morsel loop and waits for them at the end. Keeping a
+worker group for the whole query, with phases handed to it through an atomic counter, would need the
+workers to call a job whose type the group does not know, and Blood has neither `dyn` nor closures that
+can be stored with their captures (anomalyco/blood#12685). Measured on 10 cores, such a group saved
+about 6 µs per phase when phases follow each other directly and nothing when the query does serial
+work between them, because its waiting workers then slow the thread doing that work. The time
+workers spend parked between phases is serial work in the driver, which only shrinking that work
+removes; waking them sooner is anomalyco/blood#12295.
+
 A job implements `MorselWork<S>`. `start` builds one state per worker, and `step` processes one
 morsel into that state. `run` returns the states, and the caller merges them: partial sums, hash
 tables or result batches. Workers share the job read-only and never lock. Each `Morsel` carries its
