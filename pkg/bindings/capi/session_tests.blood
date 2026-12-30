@@ -1,0 +1,105 @@
+namespace plasma.capi
+
+priv fn items() -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    people([1, 2, 3, 4], ["a", "b", "c", "d"])?
+}
+
+priv fn session_in(tmp: std.r#test.TempDir) -> Session needs { std.sys.Fs } fails { QueryError, std.sys.IoError, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let s = Session.new(tmp.join("data")?, plasma.exec.scheduler.Settings {})?
+    s.add_table("items", [items()?])?
+}
+
+priv fn run(mut s: Session, sql: str) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    match s.run(sql) catch { QueryError { message } => return "error: $message" } {
+        .Rows(b) => "rows ${names_text(b)}|${rows_text(b)}",
+        .ViewCreated { name } => "created view ${std.text.join(name, ".")}",
+        .ViewsDropped { names } => "dropped ${std.text.join([std.text.join(n, ".") for n in names], ", ")}",
+        .TableCreated { name, path, rows } => "created table ${std.text.join(name, ".")} at $path with $rows rows",
+    }
+}
+
+test "a query runs on the tables of the session" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "SELECT count(*) AS n FROM items") == "rows n|4"
+    }
+}
+
+test "CREATE VIEW stores a view that later queries read" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "CREATE VIEW big AS SELECT id, name FROM items WHERE id > 2") == "created view big"
+        assert run(mut s, "SELECT name FROM big ORDER BY name") == "rows name|c;d"
+        assert run(mut s, "SELECT count(*) AS n FROM big v JOIN items ON v.id = items.id") == "rows n|2"
+        assert run(mut s, "WITH big AS (SELECT count(*) AS id FROM items) SELECT id FROM big") == "rows id|4"
+    }
+}
+
+test "CREATE OR REPLACE VIEW changes the view, and duplicate names are refused" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "CREATE VIEW v AS SELECT 1 AS a") == "created view v"
+        assert run(mut s, "CREATE VIEW v AS SELECT 2 AS a") == "error: view v already exists; use CREATE OR REPLACE VIEW to change it"
+        assert run(mut s, "CREATE OR REPLACE VIEW v AS SELECT id, name FROM items") == "created view v"
+        assert run(mut s, "SELECT * FROM v ORDER BY id") == "rows id,name|1,a;2,b;3,c;4,d"
+        assert run(mut s, "CREATE VIEW items AS SELECT 1 AS a") == "error: items is a table already; choose another name for the view"
+    }
+}
+
+test "DROP VIEW removes the view, with IF EXISTS and list forms" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "DROP VIEW nosuch") == "error: view nosuch does not exist"
+        assert run(mut s, "DROP VIEW IF EXISTS nosuch") == "dropped "
+        assert run(mut s, "CREATE VIEW v AS SELECT 1 AS a") == "created view v"
+        assert run(mut s, "CREATE VIEW w AS SELECT a FROM v") == "created view w"
+        assert run(mut s, "DROP VIEW v, w") == "dropped v, w"
+        assert run(mut s, "SELECT * FROM w") == "error: table w does not exist; the tables are items"
+        assert run(mut s, "DROP VIEW items") == "error: items is a table, not a view; DROP TABLE is not supported yet"
+    }
+}
+
+test "CREATE TABLE AS writes a Parquet file that later queries read" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let out = run(mut s, "CREATE TABLE report AS SELECT name, id * 10 AS ten FROM items WHERE id >= 2 ORDER BY id")
+        assert out == "created table report at ${tmp.join("data/report.parquet")?} with 3 rows"
+        assert std.sys.Fs.exists(tmp.join("data/report.parquet")?)?
+        assert run(mut s, "SELECT ten, name FROM report ORDER BY ten") == "rows ten,name|20,b;30,c;40,d"
+        assert run(mut s, "CREATE TABLE report AS SELECT 1 AS x") == "error: table report already exists; choose another name"
+        assert run(mut s, "CREATE VIEW report AS SELECT 1 AS x") == "error: report is a table already; choose another name for the view"
+    }
+}
+
+test "a CTAS table and a view over it work together" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "CREATE TABLE big AS SELECT * FROM items WHERE id > 1") == "created table big at ${tmp.join("data/big.parquet")?} with 3 rows"
+        assert run(mut s, "CREATE VIEW names AS SELECT name FROM big") == "created view names"
+        assert run(mut s, "SELECT name FROM names ORDER BY name DESC") == "rows name|d;c;b"
+    }
+}
+
+test "statements that Plasma does not support say so" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "INSERT INTO items VALUES (5, 'e')").starts_with("error: syntax error: expected SELECT")
+        assert run(mut s, "CREATE TABLE t (a INTEGER)").contains("CREATE TABLE with a column list is not supported")
+        assert run(mut s, "DROP TABLE items").contains("DROP TABLE is not supported yet")
+        assert run(mut s, "EXPLAIN SELECT 1").contains("EXPLAIN shows the plans")
+    }
+}

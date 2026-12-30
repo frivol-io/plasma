@@ -1,0 +1,171 @@
+namespace plasma.capi
+
+/// What one statement of a `Session` did.
+pub enum Outcome {
+    /// A query: its rows.
+    Rows(plasma.columnar.RecordBatch),
+    /// `CREATE VIEW` stored the view.
+    ViewCreated { name: Vec<str> },
+    /// `DROP VIEW` removed these views; with `IF EXISTS` it may be fewer than asked for.
+    ViewsDropped { names: Vec<Vec<str>> },
+    /// `CREATE TABLE AS` wrote the rows to a Parquet file and registered the table.
+    TableCreated { name: Vec<str>, path: str, rows: u64 },
+}
+
+/// A session: the tables, views and data directory that the statements of one caller share. A query sees
+/// the tables and views registered so far; `CREATE VIEW` and `DROP VIEW` change the views, and
+/// `CREATE TABLE name AS query` writes `<dir>/<name>.parquet` and registers it as a table.
+pub struct Session {
+    priv catalog: plasma.plan.MemoryCatalog,
+    priv views: plasma.plan.MemoryViews,
+    priv tables: plasma.exec.operators.Tables,
+    priv sources: Vec<str>,
+    priv dir: str,
+    priv settings: plasma.exec.scheduler.Settings,
+}
+
+/// A session whose tables are written into `dir`. The directory is made if it does not exist.
+pub fn Session.new(move dir: str, settings: plasma.exec.scheduler.Settings) -> Session needs { std.sys.Fs } fails { QueryError } {
+    std.sys.Fs.make_dir_all(dir.clone()) catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot create the data directory $dir: ${kind.message()}" } }
+    Session { catalog: plasma.plan.MemoryCatalog.new(), views: plasma.plan.MemoryViews.new(), tables: plasma.exec.operators.Tables.new(), sources: [], dir, settings }
+}
+
+/// Registers a Parquet or CSV file as a table, like `files` in a `plasma_sql` request.
+pub fn Session.add_file(move s: Session, name: str, path: str) -> Session needs { std.sys.Fs } fails { QueryError } {
+    let table = plasma.exec.operators.file_table(name.clone(), path.clone()) catch {
+        plasma.exec.operators.Error { message } => fail QueryError { message: "table `$name`: $message" },
+        plasma.types.TypeError { message } => fail QueryError { message: "table `$name`: $message" },
+        std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path for table `$name`: ${kind.message()}" },
+    }
+    s.catalog.add(move table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+    s.tables.add_file(name.clone(), path) catch {
+        plasma.exec.operators.Error { message } => fail QueryError { message: "table `$name`: $message" },
+        std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path for table `$name`: ${kind.message()}" },
+    }
+    s.sources.push(name.clone())
+    s
+}
+
+/// Registers in-memory batches as a table, like `tables` in a `plasma_sql` request.
+pub fn Session.add_table(move s: Session, name: str, move batches: Vec<plasma.columnar.RecordBatch>) -> Session fails { QueryError } {
+    if batches.is_empty() {
+        fail QueryError { message: "table `$name` has no batches; pass at least one record batch" }
+    }
+    let schema = batches[0].schema()
+    for b in batches.view_of() {
+        if !same_columns(b.schema(), schema) {
+            fail QueryError { message: "the batches of table `$name` have different columns; pass batches with one schema" }
+        }
+    }
+    let columns = Vec.with_capacity<plasma.plan.TableColumn>(schema.fields.len())
+    for f in schema.fields {
+        let t = plasma.types.SqlType.from_arrow(f.data_type) catch {
+            plasma.types.TypeError { message } => fail QueryError { message: "table `$name`, column `${f.name}`: $message" },
+        }
+        columns.push(plasma.plan.TableColumn { name: f.name.clone(), data_type: t, nullable: f.nullable })
+    }
+    s.catalog.add(plasma.plan.Table { name: [name.clone()], source: name.clone(), columns }) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+    s.tables.add(name.clone(), move batches)
+    s.sources.push(name.clone())
+    s
+}
+
+/// Runs one statement. A query returns its rows; the DDL statements change the session and return what they did.
+pub fn Session.run(mut s: Session, sql: str) -> Outcome needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let planned = plasma.sql.plan_statement(sql, s.catalog, s.views) catch {
+        plasma.sql.SyntaxError { message, .. } => fail QueryError { message: "syntax error: $message" },
+        plasma.sql.BindError { message, .. } => fail QueryError { message },
+    }
+    match move planned {
+        .Query(plan) => {
+            let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
+            let batch = plasma.exec.operators.execute_into_batch(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+            .Rows(batch)
+        },
+        .CreateView { or_replace, view } => {
+            let name = view.name.clone()
+            let shown = plasma.plan.shown_path(name.view_of())
+            if (known_table(s.catalog, name.view_of())?) is .Some(_) {
+                fail QueryError { message: "$shown is a table already; choose another name for the view" }
+            }
+            if (known_view(s.views, name.view_of())?) is .Some(_) {
+                if !or_replace {
+                    fail QueryError { message: "view $shown already exists; use CREATE OR REPLACE VIEW to change it" }
+                }
+                let _ = s.views.drop(name.view_of()) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+            }
+            s.views.add(move view) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+            .ViewCreated { name }
+        },
+        .DropView { names, if_exists } => {
+            let dropped: Vec<Vec<str>> = []
+            for name in move names {
+                let found = s.views.drop(name.view_of()) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+                if found is .None && !if_exists {
+                    let shown = plasma.plan.shown_path(name.view_of())
+                    if (known_table(s.catalog, name.view_of())?) is .Some(_) {
+                        fail QueryError { message: "$shown is a table, not a view; DROP TABLE is not supported yet" }
+                    }
+                    fail QueryError { message: "view $shown does not exist" }
+                }
+                if found is .Some(_) { dropped.push(move name) }
+            }
+            .ViewsDropped { names: move dropped }
+        },
+        .CreateTableAs { name, plan } => {
+            let shown = plasma.plan.shown_path(name.view_of())
+            if (known_table(s.catalog, name.view_of())?) is .Some(_) {
+                fail QueryError { message: "table $shown already exists; choose another name" }
+            }
+            if (known_view(s.views, name.view_of())?) is .Some(_) {
+                fail QueryError { message: "view $shown already exists; choose another name for the table" }
+            }
+            let last = name[name.len() - 1].clone()
+            let source = if name.len() == 1 { last.clone() } else { std.text.join(name.clone(), ".") }
+            let path = "${s.dir}/$last.parquet"
+            if std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot look for $path: ${kind.message()}" } } {
+                fail QueryError { message: "table $shown already exists as the file $path; remove the file or choose another name" }
+            }
+            let fields = plan.schema().fields.clone()
+            let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
+            let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+            let arrow = Vec.with_capacity<plasma.columnar.Field>(fields.len())
+            let columns = Vec.with_capacity<plasma.plan.TableColumn>(fields.len())
+            for f in fields {
+                arrow.push(plasma.columnar.Field { name: f.name.name.clone(), data_type: f.data_type.to_arrow(), nullable: f.nullable })
+                columns.push(plasma.plan.TableColumn { name: f.name.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable })
+            }
+            let rows = plasma.exec.operators.write_parquet(path.clone(), plasma.columnar.Schema { fields: move arrow }, plasma.formats.parquet.WriteOptions {}, batches.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+            let registered: Vec<str> = if name.len() == 1 { ["public".clone(), last.clone()] } else { name.clone() }
+            s.catalog.add(plasma.plan.Table { name: registered, source: source.clone(), columns }) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+            s.tables.add_file(source.clone(), path.clone()) catch {
+                plasma.exec.operators.Error { message } => fail QueryError { message: "table `$shown`: $message" },
+                std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path for table `$shown`: ${kind.message()}" },
+            }
+            s.sources.push(source)
+            .TableCreated { name, path, rows }
+        },
+    }
+}
+
+// Optimizes a logical plan with the statistics of the registered tables and plans its pipelines.
+priv fn prepare(move plan: plasma.plan.Plan, tables: plasma.exec.operators.Tables, sources: [str], settings: plasma.exec.scheduler.Settings) -> plasma.exec.operators.PhysicalPlan needs { std.sys.Fs } fails { QueryError } {
+    let statistics = plasma.optimizer.Statistics.new()
+    for s in sources {
+        if tables.statistics_of(s) is .Some(known) {
+            statistics.add(s, known)
+        }
+    }
+    let statistics = plasma.exec.operators.sampled_statistics(plan, tables, move statistics)
+    let optimized = plasma.optimizer.optimize_with(move plan, statistics, false) catch { plasma.optimizer.Error { message } => fail QueryError { message } }
+    let plasma.optimizer.Optimized { plan: better, .. } = move optimized
+    plasma.exec.operators.plan_pipelines_with(move better, statistics) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+}
+
+priv fn known_table(catalog: plasma.plan.MemoryCatalog, name: [str]) -> Option<plasma.plan.Table> fails { QueryError } {
+    plasma.plan.Catalog.find_table(catalog, name) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+}
+
+priv fn known_view(views: plasma.plan.MemoryViews, name: [str]) -> Option<plasma.plan.View> fails { QueryError } {
+    plasma.plan.Views.find_view(views, name) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+}
