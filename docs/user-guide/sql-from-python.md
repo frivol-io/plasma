@@ -32,10 +32,14 @@ A keyword argument therefore wins over a variable with the same name:
 
 A table is a `pyarrow.Table` or `RecordBatch`, a `pandas.DataFrame`, a `Result` of an earlier query, or
 any object with `__arrow_c_stream__`. A keyword argument may also be a file path: a path ending in
-`.parquet` is read as Parquet, any other path as CSV.
+`.parquet` is read as Parquet, any other path as CSV, and the folder of a Delta Lake table (the one with a
+`_delta_log` folder) is queried as a Delta table. `pm.DeltaTable(path, version=3)` reads an older commit
+of one, and `pm.DeltaTable(path, at="2026-01-31T12:00:00Z")` the newest one committed at a time.
 
 ```python
 pm.sql("SELECT count(*) FROM trips", trips="data/trips.parquet")
+pm.sql("SELECT count(*) FROM events", events="data/events")                  # a Delta table folder
+pm.sql("SELECT count(*) FROM events", events=pm.DeltaTable("data/events", version=3))
 ```
 
 Names in SQL are lower case unless they are quoted, so a variable with capitals needs double quotes:

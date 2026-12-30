@@ -2,8 +2,35 @@
 
 :::{note}
 Status: `pkg/formats/delta` reads tables, creates them, and appends, overwrites and changes rows (DELETE,
-UPDATE and MERGE). It cannot change the schema. There is no SQL or Python API.
+UPDATE and MERGE). It cannot change the schema. SQL and Python can query a table; see
+[Query a table from SQL and Python](#query-a-table-from-sql-and-python).
 :::
+
+## Query a table from SQL and Python
+
+A Delta table is a scan source for SQL and the Python API, registered by the folder of the table (the one
+with the `_delta_log` folder in it):
+
+```python
+import plasma as pm
+
+pm.sql("SELECT city, sum(qty) FROM events GROUP BY city", events="/data/events")  # a folder path
+pm.sql("SELECT * FROM events", events=pm.DeltaTable("/data/events", version=3))    # an older commit
+pm.sql("SELECT * FROM events", events=pm.DeltaTable("/data/events", at="2026-01-31T12:00:00Z"))
+pm.scan_delta("/data/events").filter(pm.col("qty") > 2).collect()
+pm.read_delta("/data/events", version=3)
+```
+
+`pm.DeltaTable(path, version=..., at=...)` names the table in a `pm.sql` call; a plain path reads the newest
+version. `version` is a commit number, `at` a time (a `datetime` or an RFC 3339 string) — the newest version
+committed at that time is read. `pm.scan_delta` gives a lazy frame and `pm.read_delta` reads the table right
+away, also with `version` or `at`.
+
+A scan reads the active files of the snapshot with the Parquet reader, one file per morsel on all workers.
+Before that, it prunes with [the log's partition values and statistics](#skipping-files), using the filters
+the plan hands the scan, so a `WHERE` on a partition column reads only the files of that partition. Deletion
+vectors and column mapping of the log are applied, and the skipped files are counted in the scan's report
+that EXPLAIN ANALYZE shows.
 
 ## Open a table
 
