@@ -1,0 +1,364 @@
+namespace plasma.formats.iceberg
+
+/// The position deletes of one position delete file, grouped by the data file they target.
+pub struct LoadedPositionDeletes {
+    pub sequence_number: i64,
+    /// Each data file path with the sorted positions it deletes, in the order the delete file lists them.
+    pub targets: Vec<(str, Vec<u64>)>,
+}
+
+/// One deletion vector of the snapshot, with the data file it applies to.
+pub struct LoadedVector {
+    pub sequence_number: i64,
+    pub data_file: str,
+    pub vector: DeletionVector,
+}
+
+/// One equality delete file of the snapshot, with its rows.
+pub struct LoadedEqualityDeletes {
+    pub sequence_number: i64,
+    pub rows: EqualityDeleteRows,
+}
+
+/// The delete files of a snapshot, read from the store: position deletes, deletion vectors and
+/// equality deletes, each with the sequence number that says which data files it applies to.
+pub struct Deletes {
+    pub positions: Vec<LoadedPositionDeletes>,
+    pub vectors: Vec<LoadedVector>,
+    pub equalities: Vec<LoadedEqualityDeletes>,
+}
+
+/// Reads every delete file of the snapshot from the store. A delete file applies to the data files
+/// whose sequence number is not above the delete file's, so a delete never reaches a file that was
+/// written after it.
+pub fn Snapshot.load_deletes(s: Snapshot) -> Deletes needs { objstore.ObjectStore } fails { Error } {
+    let positions: Vec<LoadedPositionDeletes> = []
+    let vectors: Vec<LoadedVector> = []
+    let equalities: Vec<LoadedEqualityDeletes> = []
+    for i in 0..s.deletes.len() {
+        let d = s.deletes[i]
+        let key = s.delete_key(i)?
+        let where = "delete file $i of snapshot ${s.id}"
+        let seq = d.sequence_number ?? 0
+        match d.kind {
+            .Vector => {
+                let data_file = d.referenced_data_file.clone() ?? fail damaged("$where: the deletion vector `${d.path}` names no referenced data file")
+                let offset = d.content_offset ?? fail damaged("$where: the deletion vector `${d.path}` has no offset in its Puffin file")
+                let size = d.content_size_in_bytes ?? fail damaged("$where: the deletion vector `${d.path}` has no size in its Puffin file")
+                if offset < 0 || size <= 0 { fail damaged("$where: the deletion vector `${d.path}` starts at $offset and is $size bytes") }
+                if offset.to_u64() + size.to_u64() > MAX_OBJECT { fail unsupported("$where: the deletion vector `${d.path}` ends past ${MAX_OBJECT} bytes") }
+                let magic = objstore.ObjectStore.get_range(key, 0, 4) catch { e => fail storage_error(e) }
+                if magic != std.bytes.of_str("PFA1") { fail unsupported("$key is not a Puffin file; it starts with `$magic`") }
+                let blob = objstore.ObjectStore.get_range(key, offset.to_u64(), size.to_u64()) catch { e => fail storage_error(e) }
+                let vector = read_deletion_vector_blob(blob, "the deletion vector of `$data_file` in $key")?
+                if vector.cardinality() != d.record_count {
+                    fail damaged("the deletion vector of `$data_file` in $key deletes ${vector.cardinality()} rows, but the manifest says ${d.record_count}")
+                }
+                vectors.push(LoadedVector { sequence_number: seq, data_file, vector })
+            },
+            .Position => {
+                if d.format != "PARQUET" { fail unsupported("$where: the position delete file `${d.path}` is ${d.format}; Plasma reads PARQUET") }
+                let data = objstore.ObjectStore.get(key, MAX_OBJECT) catch { e => fail storage_error(e) }
+                let rows = read_position_deletes(data, key)?
+                positions.push(LoadedPositionDeletes { sequence_number: seq, targets: group_positions(rows) })
+            },
+            .Equality => {
+                if d.format != "PARQUET" { fail unsupported("$where: the equality delete file `${d.path}` is ${d.format}; Plasma reads PARQUET") }
+                let data = objstore.ObjectStore.get(key, MAX_OBJECT) catch { e => fail storage_error(e) }
+                let eq = read_equality_deletes(data, key, s.schema, d.equality_ids)?
+                equalities.push(LoadedEqualityDeletes { sequence_number: seq, rows: eq })
+            },
+        }
+    }
+    Deletes { positions, vectors, equalities }
+}
+
+// Groups `(data file path, position)` rows by path, keeping the order of the delete file.
+priv fn group_positions(move rows: Vec<(str, u64)>) -> Vec<(str, Vec<u64>)> {
+    let out: Vec<(str, Vec<u64>)> = []
+    for (path, pos) in move rows {
+        let at: Option<u64> = .None
+        for i in 0..out.len() {
+            if out[i].0 == path { at = .Some(i) }
+        }
+        match at {
+            .Some(i) => out[i].1.push(pos),
+            .None => out.push((path, [pos].to_vec())),
+        }
+    }
+    out
+}
+
+/// The positions of `from..from + rows` of the data file `path` that the snapshot's position
+/// deletes and deletion vectors delete, in order. Only deletes whose sequence number is not below
+/// `data_seq` apply.
+pub fn Deletes.deleted_positions(d: Deletes, path: str, data_seq: i64, from: u64, rows: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for p in d.positions {
+        if data_seq > p.sequence_number { continue }
+        for (target, positions) in p.targets {
+            if target == path {
+                for pos in positions {
+                    if pos >= from && pos < from + rows { all.push(pos) }
+                }
+            }
+        }
+    }
+    for v in d.vectors {
+        if data_seq > v.sequence_number { continue }
+        if v.data_file == path {
+            for pos in v.vector.deleted_in(from, rows) { all.push(pos) }
+        }
+    }
+    sort_u64(move all)
+}
+
+/// The rows of `from..from + rows` of the data file `path` that no delete leaves out, counted from
+/// `from`. Position deletes and deletion vectors decide by position; equality deletes by the
+/// values of their columns, which `columns` gives as the field id of each and its array.
+pub fn Deletes.kept_rows(d: Deletes, path: str, data_seq: i64, columns: [(i32, plasma.columnar.Array)], from: u64, rows: u64) -> Vec<u32> {
+    let deleted = deleted_mask(d, path, data_seq, columns, from, rows)
+    let out: Vec<u32> = []
+    for k in 0..rows {
+        if !deleted[k] { out.push(k.to_u32()) }
+    }
+    out
+}
+
+/// Whether every row of the data file `path` is deleted: the distinct positions that the position
+/// deletes and deletion vectors name cover its `record_count`.
+pub fn Deletes.is_fully_deleted(d: Deletes, path: str, data_seq: i64, record_count: u64) -> bool {
+    if record_count == 0 { return true }
+    let positions: Vec<u64> = []
+    for p in d.positions {
+        if data_seq > p.sequence_number { continue }
+        for (target, ps) in p.targets {
+            if target == path { for pos in ps { positions.push(pos) } }
+        }
+    }
+    for v in d.vectors {
+        if data_seq > v.sequence_number { continue }
+        if v.data_file == path {
+            let last = v.vector.last() ?? 0
+            for pos in v.vector.deleted_in(0, last + 1) { positions.push(pos) }
+        }
+    }
+    let distinct = count_distinct(move positions)
+    distinct >= record_count
+}
+
+priv fn deleted_mask(d: Deletes, path: str, data_seq: i64, columns: [(i32, plasma.columnar.Array)], from: u64, rows: u64) -> Vec<bool> {
+    let deleted = Vec.filled<bool>(rows, false)
+    for pos in Deletes.deleted_positions(d, path, data_seq, from, rows) {
+        deleted[pos - from] = true
+    }
+    for e in d.equalities {
+        if data_seq > e.sequence_number { continue }
+        for k in 0..rows {
+            if deleted[k] { continue }
+            // The columns hold the `rows` rows of the batch that starts at `from`, so row `k` of
+            // the batch is file position `from + k`.
+            let vals: Vec<(i32, Value)> = []
+            for (id, col) in columns {
+                if e.rows.equality_ids.contains(id) { vals.push((id, value_at(col, k))) }
+            }
+            for drow in e.rows.rows {
+                if equality_row_matches(vals, drow) { deleted[k] = true; break }
+            }
+        }
+    }
+    deleted
+}
+
+priv fn sort_u64(move v: Vec<u64>) -> Vec<u64> {
+    let n = v.len()
+    for i in 1..n {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+    v
+}
+
+priv fn count_distinct(move v: Vec<u64>) -> u64 {
+    let sorted = sort_u64(move v)
+    let n: u64 = 0
+    let previous: Option<u64> = .None
+    for x in sorted {
+        if previous is .Some(p) && p == x { continue }
+        n += 1
+        previous = .Some(x)
+    }
+    n
+}
+/// The rows of a position delete file: the data file path and the position in it of every deleted
+/// row. The file is a Parquet file with the `file_path` and `pos` columns (field ids 2147483546 and
+/// 2147483545).
+pub fn read_position_deletes(data: [u8], place: str) -> Vec<(str, u64)> fails { Error } {
+    let metadata = plasma.formats.parquet.read_metadata(data, plasma.formats.parquet.DEFAULT_MAX_MEMORY) catch { e => fail parquet_error(place, e) }
+    let path_at: Option<u64> = .None
+    let pos_at: Option<u64> = .None
+    for i in 0..metadata.columns.len() {
+        let c = metadata.columns[i]
+        if c.field_id == .Some(PATH_FIELD_ID) { path_at = .Some(i) }
+        if c.field_id == .Some(POS_FIELD_ID) { pos_at = .Some(i) }
+    }
+    if path_at is .None || pos_at is .None {
+        for i in 0..metadata.columns.len() {
+            let name = metadata.columns[i].name
+            if path_at is .None && name == "file_path" { path_at = .Some(i) }
+            if pos_at is .None && name == "pos" { pos_at = .Some(i) }
+        }
+    }
+    let path_at = path_at ?? fail damaged("$place has no `file_path` column")
+    let pos_at = pos_at ?? fail damaged("$place has no `pos` column")
+    let path_name = metadata.columns[path_at].name.clone()
+    let pos_name = metadata.columns[pos_at].name.clone()
+    let names: Vec<str> = [path_name.clone(), pos_name.clone()]
+    let out: Vec<(str, u64)> = []
+    for batch in parquet_batches(data, metadata, place, .Some(names))? {
+        let rows = batch.rows()
+        let paths = batch.column_by_name(path_name) ?? fail damaged("$place: a batch has no `$path_name` column")
+        let positions = batch.column_by_name(pos_name) ?? fail damaged("$place: a batch has no `$pos_name` column")
+        for i in 0..rows {
+            let path = text_at(paths, i) ?? fail damaged("$place: row $i has a null `file_path`")
+            let pos = int_at(positions, i) ?? fail damaged("$place: row $i has a null `pos`")
+            if pos < 0 { fail damaged("$place: row $i deletes the negative position $pos") }
+            out.push((path, pos.to_u64()))
+        }
+    }
+    out
+}
+
+/// The rows of an equality delete file: for every deleted row, the values of the equality columns,
+/// keyed by their field ids. The file holds exactly those columns, under the table's field ids.
+pub struct EqualityDeleteRows {
+    pub equality_ids: Vec<i32>,
+    pub rows: Vec<Vec<(i32, Value)>>,
+}
+
+pub fn read_equality_deletes(data: [u8], place: str, schema: Schema, equality_ids: [i32]) -> EqualityDeleteRows fails { Error } {
+    let metadata = plasma.formats.parquet.read_metadata(data, plasma.formats.parquet.DEFAULT_MAX_MEMORY) catch { e => fail parquet_error(place, e) }
+    let names: Vec<str> = []
+    let ids: Vec<i32> = []
+    for want in equality_ids {
+        let found: Option<u64> = .None
+        for i in 0..metadata.columns.len() {
+            if metadata.columns[i].field_id == .Some(want) { found = .Some(i) }
+        }
+        if found is .None {
+            for i in 0..metadata.columns.len() {
+                if schema.field_by_id(want) is .Some((_, f)) && metadata.columns[i].name == f.name { found = .Some(i) }
+            }
+        }
+        let at = found ?? fail damaged("$place has no column for the equality field $want")
+        names.push(metadata.columns[at].name.clone())
+        ids.push(want)
+    }
+    let rows: Vec<Vec<(i32, Value)>> = []
+    for batch in parquet_batches(data, metadata, place, .Some(names.clone()))? {
+        let n = batch.rows()
+        for i in 0..n {
+            let row: Vec<(i32, Value)> = []
+            for k in 0..names.len() {
+                let col = batch.column_by_name(names[k].clone()) ?? fail damaged("$place: a batch has no `${names[k]}` column")
+                row.push((ids[k], value_at(col, i)))
+            }
+            rows.push(move row)
+        }
+    }
+    EqualityDeleteRows { equality_ids: ids, rows }
+}
+
+// The batches of a Parquet file, reading only `columns` (all of them when `.None`).
+priv fn parquet_batches(data: [u8], metadata: plasma.formats.parquet.FileMetadata, place: str, move columns: Option<Vec<str>>) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    let options = plasma.formats.parquet.ReadOptions { columns, wide_timestamp_unit: .Some(.Microsecond) }
+    let r = plasma.formats.parquet.Reader.new(data, metadata, options) catch { e => fail parquet_error(place, e) }
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    while (r.next_batch() catch { e => fail parquet_error(place, e) }) is .Some(batch) {
+        out.push(batch)
+    }
+    out
+}
+
+// The value of a flat column at row `i`, `.Null` when the row has no value there.
+priv fn value_at(a: plasma.columnar.Array, i: u64) -> Value {
+    if a is .Dictionary(x) {
+        let k = x.key(i) ?? return .Null
+        return value_at(x.values().to_owned(), k)
+    }
+    if !plasma.columnar.Array.is_valid(a, i) { return .Null }
+    let t = plasma.columnar.Array.data_type(a)
+    match a {
+        .Dictionary(_) => .Null,
+        .Boolean(x) => .Boolean(x.view().get(i) ?? false),
+        .I8(x) => .Integer((x.view().get(i) ?? 0).to_i64()),
+        .I16(x) => .Integer((x.view().get(i) ?? 0).to_i64()),
+        .I32(x) => {
+            let v = x.view().get(i) ?? 0
+            if t is .Date32 { .Date(v) } else { .Integer(v.to_i64()) }
+        },
+        .I64(x) => {
+            let v = x.view().get(i) ?? 0
+            match t {
+                .Timestamp { .. } => .Timestamp(v),
+                .Time64 { .. } => .Time(v),
+                _ => .Integer(v),
+            }
+        },
+        .U8(x) => .Integer((x.view().get(i) ?? 0).to_i64()),
+        .U16(x) => .Integer((x.view().get(i) ?? 0).to_i64()),
+        .U32(x) => .Integer((x.view().get(i) ?? 0).to_i64()),
+        .U64(x) => .Integer((x.view().get(i) ?? 0).to_i64()),
+        .F32(x) => .Float(x.view().get(i) ?? 0.0),
+        .F64(x) => .Double(x.view().get(i) ?? 0.0),
+        .I128(x) => .Decimal(x.view().get(i) ?? plasma.columnar.Int128 { lo: 0, hi: 0 }),
+        .Offsets32(x) => match x.get(i) {
+            .Some(bytes) => if t.is_utf8() { .Text(std.text.from_utf8_lossy(bytes)) } else { .Binary(bytes.to_vec()) },
+            .None => .Null,
+        },
+        .Offsets64(x) => match x.get(i) {
+            .Some(bytes) => if t.is_utf8() { .Text(std.text.from_utf8_lossy(bytes)) } else { .Binary(bytes.to_vec()) },
+            .None => .Null,
+        },
+        _ => .Null,
+    }
+}
+
+priv fn text_at(a: plasma.columnar.Array, i: u64) -> Option<str> {
+    if a is .Dictionary(x) {
+        let k = x.key(i) ?? return .None
+        return text_at(x.values().to_owned(), k)
+    }
+    if !plasma.columnar.Array.is_valid(a, i) { return .None }
+    match a {
+        .Dictionary(_) => .None,
+        .Offsets32(x) => x.get(i).map({ move b => std.text.from_utf8_lossy(b) }),
+        .Offsets64(x) => x.get(i).map({ move b => std.text.from_utf8_lossy(b) }),
+        _ => .None,
+    }
+}
+
+priv fn int_at(a: plasma.columnar.Array, i: u64) -> Option<i64> {
+    if a is .Dictionary(x) {
+        let k = x.key(i) ?? return .None
+        return int_at(x.values().to_owned(), k)
+    }
+    if !plasma.columnar.Array.is_valid(a, i) { return .None }
+    match a {
+        .Dictionary(_) => .None,
+        .I8(x) => x.view().get(i).map({ move v => v.to_i64() }),
+        .I16(x) => x.view().get(i).map({ move v => v.to_i64() }),
+        .I32(x) => x.view().get(i).map({ move v => v.to_i64() }),
+        .I64(x) => x.view().get(i),
+        .U8(x) => x.view().get(i).map({ move v => v.to_i64() }),
+        .U16(x) => x.view().get(i).map({ move v => v.to_i64() }),
+        .U32(x) => x.view().get(i).map({ move v => v.to_i64() }),
+        .U64(x) => x.view().get(i).map({ move v => v.to_i64() }),
+        _ => .None,
+    }
+}
