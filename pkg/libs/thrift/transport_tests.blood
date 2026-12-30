@@ -5,45 +5,82 @@ priv fn stub_failure_of<T>(move result: Result<T, TransportError>) -> TransportE
     e
 }
 
-priv fn frame_of_str(s: str) -> Vec<u8> {
-    frame_of(std.bytes.of_str(s)[..])
+// A framed reply message with the method name `s` and an empty result struct.
+priv fn reply_frame_of_str(s: str) -> Vec<u8> fails { Error } {
+    let w = Writer.new()
+    write_message_begin(mut w, .Reply, s, 0)?
+    w.begin_struct()?
+    w.end_struct()?
+    frame_of(w.finish()?[..])
+}
+
+priv fn request_frame_of_str(s: str) -> Vec<u8> fails { Error } {
+    let w = Writer.new()
+    write_message_begin(mut w, .Call, s, 0)?
+    w.begin_struct()?
+    w.end_struct()?
+    frame_of(w.finish()?[..])
 }
 
 test "transport stub: a matching route answers and the request is recorded" {
     provide { Transport.Stub(StubConfig.empty()) } {
-        TransportStubCtrl.on_call(.None, frame_of_str("reply"))
-        let got = Transport.call(frame_of_str("call"))?
-        assert std.bytes.eq(got[..], frame_of_str("reply")[..])
+        TransportStubCtrl.on_call(.None, reply_frame_of_str("m")?)
+        let got = Transport.call(request_frame_of_str("call")?)?
+        // the reply header is rewritten to the request's method name and seq id
+        let (body, _) = split_frame(got[..])?
+        let r = Reader.new(body)
+        let h = read_message_begin(mut r)?
+        assert h.kind is .Reply && h.name == "call" && h.seq_id == 0
         assert TransportStubCtrl.request_count() == 1u64
         let reqs = TransportStubCtrl.requests()
-        assert reqs.len() == 1u64 && std.bytes.eq(reqs[0u64][..], frame_of_str("call")[..])
+        assert reqs.len() == 1u64 && std.bytes.eq(reqs[0u64][..], request_frame_of_str("call")?[..])
         TransportStubCtrl.clear_requests()
         assert TransportStubCtrl.request_count() == 0u64
+    }
+}
+
+test "transport stub: the reply echoes the request's sequence id" {
+    provide { Transport.Stub(StubConfig.empty()) } {
+        TransportStubCtrl.on_call(.None, reply_frame_of_str("m")?)
+        let w = Writer.new()
+        write_message_begin(mut w, .Call, "m", 42)?
+        w.begin_struct()?
+        w.end_struct()?
+        let got = Transport.call(frame_of(w.finish()?[..]))?
+        let (body, _) = split_frame(got[..])?
+        let r = Reader.new(body)
+        let h = read_message_begin(mut r)?
+        assert h.seq_id == 42 && h.name == "m"
     }
 }
 
 test "transport stub: routes match in registration order, exact frames only when expected" {
     let config = StubConfig.empty()
     let config = StubConfig.with_route(config, StubRoute {
-        expect: .Some(frame_of_str("exact")),
-        reply: .Ok { frame: frame_of_str("first") },
+        expect: .Some(request_frame_of_str("exact")?),
+        reply: .Ok { frame: reply_frame_of_str("m")? },
     })
     let config = StubConfig.with_route(config, StubRoute {
         expect: .None,
-        reply: .Ok { frame: frame_of_str("any") },
+        reply: .Ok { frame: reply_frame_of_str("m")? },
     })
     provide { Transport.Stub(config) } {
-        let got = Transport.call(frame_of_str("exact"))?
-        assert std.bytes.eq(got[..], frame_of_str("first")[..])
-        let got = Transport.call(frame_of_str("other"))?
-        assert std.bytes.eq(got[..], frame_of_str("any")[..])
+        let got = Transport.call(request_frame_of_str("exact")?)?
+        let (b1, _) = split_frame(got[..])?
+        let r1 = Reader.new(b1)
+        assert read_message_begin(mut r1)?.name == "exact"
+        let got = Transport.call(request_frame_of_str("other")?)?
+        let (b2, _) = split_frame(got[..])?
+        let r2 = Reader.new(b2)
+        assert read_message_begin(mut r2)?.name == "other"
         assert TransportStubCtrl.request_count() == 2u64
     }
 }
 
 test "transport stub: no route and no default fails the call" {
     provide { Transport.Stub(StubConfig.empty()) } {
-        let e = stub_failure_of(try Transport.call(frame_of_str("x")))
+        let req = request_frame_of_str("x")?
+        let e = stub_failure_of(try { Transport.call(req)? })
         assert e.kind is .Io && e.message.contains("no route")
         assert TransportStubCtrl.request_count() == 1u64
     }
@@ -51,16 +88,29 @@ test "transport stub: no route and no default fails the call" {
 
 test "transport stub: the default reply and an error reply" {
     let config = StubConfig.empty()
-    let config = StubConfig.with_default_reply(config, .Ok { frame: frame_of_str("d") })
+    let config = StubConfig.with_default_reply(config, .Ok { frame: reply_frame_of_str("m")? })
     provide { Transport.Stub(config) } {
-        let got = Transport.call(frame_of_str("q"))?
-        assert std.bytes.eq(got[..], frame_of_str("d")[..])
+        let got = Transport.call(request_frame_of_str("q")?)?
+        let (body, _) = split_frame(got[..])?
+        let r = Reader.new(body)
+        assert read_message_begin(mut r)?.name == "q"
         TransportStubCtrl.on_call_error(.None, "the socket is gone")
-        let e = stub_failure_of(try Transport.call(frame_of_str("q")))
+        let req = request_frame_of_str("q")?
+        let e = stub_failure_of(try { Transport.call(req)? })
         assert e.kind is .Io && e.message == "the socket is gone"
         TransportStubCtrl.clear_routes()
         TransportStubCtrl.set_default_reply(.None)
-        let e = stub_failure_of(try Transport.call(frame_of_str("q")))
+        let req = request_frame_of_str("q")?
+        let e = stub_failure_of(try { Transport.call(req)? })
         assert e.message.contains("no route")
+    }
+}
+
+test "transport stub: a canned reply that is not a framed message fails the call" {
+    provide { Transport.Stub(StubConfig.empty()) } {
+        TransportStubCtrl.on_call(.None, std.bytes.of_str("not a frame"))
+        let req = request_frame_of_str("x")?
+        let e = stub_failure_of(try { Transport.call(req)? })
+        assert e.kind is .Protocol
     }
 }

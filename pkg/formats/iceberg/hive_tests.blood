@@ -1,0 +1,526 @@
+namespace plasma.formats.iceberg
+
+priv const HIVE_URI: str = "thrift://metastore.test:9083"
+
+priv const HIVE_TABLE_DIR: str = "pkg/formats/iceberg/testdata/tables"
+
+priv fn hive_catalog() -> HiveCatalog fails { Error } {
+    HiveCatalog.new(HiveConfig { uri: HIVE_URI, warehouse: "wh" })?
+}
+
+priv fn hive_err<T>(move r: Result<T, Error>) -> Error {
+    match r {
+        .Err(e) => e,
+        .Ok(_) => Error { kind: .Damaged, message: "expected an error, got a value" },
+    }
+}
+
+// --- canned Thrift replies and requests ---
+
+priv fn reply_list_frame(seq: i32, method: str, values: Vec<str>) -> Vec<u8> fails { thrift.Error } {
+    let w = thrift.Writer.new()
+    thrift.write_message_begin(mut w, thrift.MessageType.Reply, method, seq)?
+    w.begin_struct()?
+    w.field(0)?
+    w.begin_list(.Binary, values.len())?
+    for v in values {
+        w.write_string(v)?
+    }
+    w.end_struct()?
+    thrift.frame_of(w.finish()?[..])
+}
+
+priv fn reply_bool_frame(seq: i32, method: str, value: bool) -> Vec<u8> fails { thrift.Error } {
+    let w = thrift.Writer.new()
+    thrift.write_message_begin(mut w, thrift.MessageType.Reply, method, seq)?
+    w.begin_struct()?
+    w.field(0)?
+    w.write_bool(value)?
+    w.end_struct()?
+    thrift.frame_of(w.finish()?[..])
+}
+
+priv fn reply_void_frame(seq: i32, method: str) -> Vec<u8> fails { thrift.Error } {
+    let w = thrift.Writer.new()
+    thrift.write_message_begin(mut w, thrift.MessageType.Reply, method, seq)?
+    w.begin_struct()?
+    w.end_struct()?
+    thrift.frame_of(w.finish()?[..])
+}
+
+priv fn hms_wire_table(move name: str, move db: str, move location: str, move parameters: Vec<(str, str)>) -> HmsTable {
+    HmsTable {
+        name,
+        db,
+        owner: "hive",
+        create_time: 1700000000,
+        location,
+        columns: [("id", "bigint"), ("name", "string")],
+        input_format: "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+        output_format: "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+        serde_lib: "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+        partition_keys: [],
+        parameters,
+        table_type: "EXTERNAL_TABLE",
+    }
+}
+
+priv fn reply_table_frame(seq: i32, method: str, move t: HmsTable) -> Vec<u8> fails { thrift.Error } {
+    let w = thrift.Writer.new()
+    thrift.write_message_begin(mut w, thrift.MessageType.Reply, method, seq)?
+    w.begin_struct()?
+    w.field(0)?
+    write_hms_table(mut w, move t)?
+    w.end_struct()?
+    thrift.frame_of(w.finish()?[..])
+}
+
+priv fn reply_exception_field_frame(seq: i32, method: str, field_id: i16, message: str) -> Vec<u8> fails { thrift.Error } {
+    let w = thrift.Writer.new()
+    thrift.write_message_begin(mut w, thrift.MessageType.Reply, method, seq)?
+    w.begin_struct()?
+    w.field(field_id)?
+    w.begin_struct()?
+    w.field(1)?
+    w.write_string(message)?
+    w.end_struct()?
+    w.end_struct()?
+    thrift.frame_of(w.finish()?[..])
+}
+
+priv fn reply_application_exception_frame(seq: i32, method: str, move message: str) -> Vec<u8> fails { thrift.Error } {
+    let w = thrift.Writer.new()
+    thrift.write_message_begin(mut w, thrift.MessageType.Exception, method, seq)?
+    thrift.write_application_exception(mut w, thrift.ApplicationException { message, code: 2 })?
+    thrift.frame_of(w.finish()?[..])
+}
+
+// The exact frame of a call whose arguments are all strings.
+priv fn call_frame(method: str, seq: i32, fields: Vec<(i16, str)>) -> Vec<u8> fails { thrift.Error } {
+    let w = thrift.Writer.new()
+    thrift.write_message_begin(mut w, thrift.MessageType.Call, method, seq)?
+    w.begin_struct()?
+    for i in 0..fields.len() {
+        w.field(fields[i].0)?
+        w.write_string(fields[i].1.clone())?
+    }
+    w.end_struct()?
+    thrift.frame_of(w.finish()?[..])
+}
+
+// Splits a recorded request frame into method name, seq id and the owned argument struct (for a
+// Reader: call `begin_struct` on it directly).
+priv fn decode_call(move frame: Vec<u8>) -> (str, i32, Vec<u8>) fails { thrift.Error } {
+    let (body, rest) = thrift.split_frame(frame[..])?
+    assert rest.len() == 0u64
+    let r = thrift.Reader.new(body)
+    let h = thrift.read_message_begin(mut r)?
+    assert h.kind is thrift.MessageType.Call
+    (h.name, h.seq_id, body[r.position()..].to_vec())
+}
+
+priv fn hex(text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(text) catch { std.Malformed { .. } => { assert false; Vec.new<u8>() } }
+}
+
+priv fn hive_schema() -> Schema {
+    Schema {
+        id: 0,
+        fields: [
+            Field { id: 1, name: "id", required: true, data_type: .Long },
+            Field { id: 2, name: "name", required: false, data_type: .String },
+        ],
+    }
+}
+
+priv fn hive_spec() -> PartitionSpec {
+    PartitionSpec { id: 0, fields: [] }
+}
+
+test "hive: config validation: uri scheme and host, warehouse, from_properties" {
+    let e = hive_err(try HiveCatalog.new(HiveConfig { uri: "ftp://x" }))
+    assert e.kind == .Catalog && e.message.contains("thrift://")
+    let e = hive_err(try HiveCatalog.new(HiveConfig { uri: "not a url" }))
+    assert e.kind == .Catalog && e.message.contains("not a valid URL")
+    let e = hive_err(try HiveCatalog.new(HiveConfig { uri: "thrift://" }))
+    assert e.kind == .Catalog && e.message.contains("no host")
+    let e = hive_err(try HiveConfig.from_properties(std.Map.new<str, str>()))
+    assert e.kind == .Catalog && e.message.contains("uri")
+    let props = std.Map.new<str, str>()
+    props.insert("uri", "thrift://hms:9083")
+    props.insert("warehouse", "s3://bucket/wh/")
+    let config = HiveConfig.from_properties(props)?
+    assert config.uri == "thrift://hms:9083" && config.warehouse == "s3://bucket/wh/"
+    let c = HiveCatalog.new(config)?
+    assert c.http_config().endpoint == "http://hms:9083"
+}
+
+test "hive: http_config maps thrift:// to http:// and keeps http(s)://" {
+    let c = HiveCatalog.new(HiveConfig { uri: "thrift://metastore.test:9083/" })?
+    assert c.http_config().endpoint == "http://metastore.test:9083"
+    let c = HiveCatalog.new(HiveConfig { uri: "https://hms.example.com/hive/" })?
+    assert c.http_config().endpoint == "https://hms.example.com/hive"
+    let c = HiveCatalog.new(HiveConfig { uri: "http://localhost:9083" })?
+    assert c.http_config().endpoint == "http://localhost:9083"
+}
+
+test "hive: list namespaces calls get_all_databases, on the exact wire bytes, and parses the databases" {
+    provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+        thrift.TransportStubCtrl.on_call(.None, reply_list_frame(0, "get_all_databases", ["db1", "db2"])?)
+        let c = hive_catalog()?
+        let r = c.list_namespaces()?
+        assert r.namespaces.len() == 2u64
+        assert r.namespaces[0u64].levels == ["db1"] && r.namespaces[1u64].levels == ["db2"]
+        assert r.next_page_token is .None
+        assert thrift.TransportStubCtrl.request_count() == 1u64
+        let reqs = thrift.TransportStubCtrl.requests()
+        // the golden frame of `get_all_databases`, seq 0, no arguments
+        assert std.bytes.eq(reqs[0u64][..], hex("00000016822100116765745f616c6c5f64617461626173657300")[..])
+        let (name, seq, body) = decode_call(reqs[0u64].clone())?
+        assert name == "get_all_databases" && seq == 0
+        let r2 = thrift.Reader.new(body[..])
+        r2.begin_struct()?
+        assert r2.next_field()? is .None
+    }
+}
+
+test "hive: list tables calls get_all_tables with the database and parses the identifiers" {
+    provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+        thrift.TransportStubCtrl.on_call(.None, reply_list_frame(0, "get_all_tables", ["events", "metrics"])?)
+        let c = hive_catalog()?
+        let r = c.list_tables(Namespace.single("db"))?
+        assert r.identifiers.len() == 2u64
+        assert r.identifiers[0u64].r#namespace.levels == ["db"] && r.identifiers[0u64].name == "events"
+        assert r.identifiers[1u64].name == "metrics"
+        assert r.next_page_token is .None
+        let reqs = thrift.TransportStubCtrl.requests()
+        let (name, seq, body) = decode_call(reqs[0u64].clone())?
+        assert name == "get_all_tables" && seq == 0
+        let r2 = thrift.Reader.new(body[..])
+        r2.begin_struct()?
+        let f = r2.next_field()?
+        match f {
+            .Some(fld) => {
+                assert fld.id == 1
+                assert r2.read_string()? == "db"
+            },
+            .None => assert false,
+        }
+        assert r2.next_field()? is .None
+    }
+}
+
+test "hive: list tables refuses a multi-level namespace without a request" {
+    provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+        let c = hive_catalog()?
+        let e = hive_err(try c.list_tables(Namespace.of(["a", "b"])?))
+        assert e.kind == .Catalog && e.message.contains("one namespace level")
+        assert thrift.TransportStubCtrl.request_count() == 0u64
+    }
+}
+
+test "hive: table_exists answers with the result bool" {
+    provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+        thrift.TransportStubCtrl.on_call(.Some(call_frame("table_exists", 0, [(1, "db"), (2, "events")])?), reply_bool_frame(0, "table_exists", true)?)
+        let c = hive_catalog()?
+        assert c.table_exists(TableIdentifier { r#namespace: Namespace.single("db"), name: "events" })?
+        assert thrift.TransportStubCtrl.request_count() == 1u64
+    }
+}
+
+test "hive: sequence ids increment across calls" {
+    provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+        thrift.TransportStubCtrl.on_call(.Some(call_frame("get_all_databases", 0, Vec.new<(i16, str)>())?), reply_list_frame(0, "get_all_databases", ["db"])?)
+        thrift.TransportStubCtrl.on_call(.Some(call_frame("get_all_tables", 1, [(1, "db")])?), reply_list_frame(1, "get_all_tables", [])?)
+        let c = hive_catalog()?
+        let _ = c.list_namespaces()?
+        let _ = c.list_tables(Namespace.single("db"))?
+        let reqs = thrift.TransportStubCtrl.requests()
+        let (_, seq0, _) = decode_call(reqs[0u64].clone())?
+        let (_, seq1, _) = decode_call(reqs[1u64].clone())?
+        assert seq0 == 0 && seq1 == 1
+    }
+}
+
+test "hive: load table reads the metadata file the metastore table points at and opens the snapshot path" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(HIVE_TABLE_DIR)?) } {
+            provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+                let metadata_location = "handmade_v2/metadata/00000-handmade.metadata.json"
+                thrift.TransportStubCtrl.on_call(.None, reply_table_frame(0, "get_table", hms_wire_table("events", "db", "handmade_v2", [
+                    ("EXTERNAL", "TRUE"),
+                    ("table_type", "ICEBERG"),
+                    ("metadata_location", metadata_location.clone()),
+                ]))?)
+                let c = hive_catalog()?
+                let ht = c.load_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "events" })?
+                assert ht.identifier.name == "events"
+                assert ht.metadata_location == metadata_location
+                assert ht.table.root == "handmade_v2"
+                assert ht.table.metadata.format_version == 2
+                assert ht.table.metadata.table_uuid == "9c2f0b6a-1111-4a2b-8c3d-0123456789ab"
+                let s = ht.table.current()?
+                assert s is .Some(_)
+                let s3 = ht.table.snapshot(3)?
+                assert s3.id == 3 && s3.files.len() == 2
+                assert s3.files[0u64].path == "data/f4.parquet"
+                let reqs = thrift.TransportStubCtrl.requests()
+                // the golden frame of `get_table("db", "events")`, seq 0
+                assert std.bytes.eq(reqs[0u64][..], hex("0000001a822100096765745f7461626c651802646218066576656e747300")[..])
+            }
+        }
+    }
+}
+
+test "hive: load table without a metadata_location parameter is a catalog error" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(HIVE_TABLE_DIR)?) } {
+            provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+                thrift.TransportStubCtrl.on_call(.None, reply_table_frame(0, "get_table", hms_wire_table("events", "db", "handmade_v2", [("table_type", "ICEBERG")]))?)
+                let c = hive_catalog()?
+                let e = hive_err(try c.load_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "events" }))
+                assert e.kind == .Catalog && e.message.contains("metadata_location")
+            }
+        }
+    }
+}
+
+test "hive: a declared exception of the reply is a catalog error naming it" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(HIVE_TABLE_DIR)?) } {
+            provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+                thrift.TransportStubCtrl.on_call(.None, reply_exception_field_frame(0, "get_table", 2, "Table db.missing does not exist")?)
+                let c = hive_catalog()?
+                let e = hive_err(try c.load_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "missing" }))
+                assert e.kind == .Catalog
+                assert e.message.contains("UnknownTableException")
+                assert e.message.contains("Table db.missing does not exist")
+            }
+        }
+    }
+}
+
+test "hive: an application exception reply and a transport error fail the call" {
+    provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+        thrift.TransportStubCtrl.on_call(.None, reply_application_exception_frame(0, "get_all_databases", "unknown method")?)
+        let c = hive_catalog()?
+        let e = hive_err(try c.list_namespaces())
+        assert e.kind == .Catalog && e.message.contains("application exception") && e.message.contains("unknown method")
+    }
+    provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+        thrift.TransportStubCtrl.on_call_error(.None, "connection refused")
+        let c = hive_catalog()?
+        let e = hive_err(try c.list_namespaces())
+        assert e.kind == .Catalog && e.message.contains("connection refused")
+    }
+}
+
+test "hive: create_table writes the initial metadata into the warehouse and registers the table" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-hive")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+                thrift.TransportStubCtrl.on_call(.None, reply_void_frame(0, "create_table")?)
+                let c = HiveCatalog.new(HiveConfig { uri: HIVE_URI, warehouse: "wh" })?
+                let ident = TableIdentifier { r#namespace: Namespace.single("db"), name: "events" }
+                let ht = c.create_table(move ident, hive_schema(), hive_spec(), CreateOptions {})?
+                assert ht.table.root == "wh/db.db/events"
+                assert ht.metadata_location == "wh/db.db/events/metadata/${ht.table.metadata_file}"
+                assert ht.metadata_location.starts_with("wh/db.db/events/metadata/00000-")
+                assert ht.table.metadata.format_version == 2
+                assert ht.table.metadata.location == "wh/db.db/events"
+                // the metadata file and the version hint are in the store
+                let listed = objstore.ObjectStore.list("wh/db.db/events/metadata/", .Recursive, .None, 100)?
+                let names: Vec<str> = [o.key.clone() for o in listed.objects]
+                assert names.any({ n => n.ends_with("metadata/version-hint.text") })
+                assert names.any({ n => n.ends_with(".metadata.json") })
+                // the metastore call carried the table with the metadata_location parameter
+                let reqs = thrift.TransportStubCtrl.requests()
+                let (name, seq, body) = decode_call(reqs[0u64].clone())?
+                assert name == "create_table" && seq == 0
+                let r2 = thrift.Reader.new(body[..])
+                r2.begin_struct()?
+                let f = r2.next_field()?
+                match f {
+                    .Some(fld) => assert fld.id == 1,
+                    .None => assert false,
+                }
+                r2.begin_struct()?
+                let found_location = false
+                let table_name = ""
+                let db_name = ""
+                while r2.next_field()? is .Some(tf) {
+                    match tf.id {
+                        1 => table_name = r2.read_string()?,
+                        2 => db_name = r2.read_string()?,
+                        9 => {
+                            let h = r2.begin_map()?
+                            for _ in 0..h.len {
+                                let k = r2.read_string()?
+                                let v = r2.read_string()?
+                                if k == "metadata_location" { found_location = true; assert v == ht.metadata_location }
+                                if k == "table_type" { assert v == "ICEBERG" }
+                            }
+                        },
+                        7 => {
+                            r2.begin_struct()?
+                            while r2.next_field()? is .Some(sf) {
+                                match sf.id {
+                                    2 => { let loc = r2.read_string()?; assert loc == "wh/db.db/events" },
+                                    1 => {
+                                        let h = r2.begin_list()?
+                                        for _ in 0..h.len {
+                                            r2.begin_struct()?
+                                            let _ = r2.next_field()?
+                                            let _ = r2.read_string()?
+                                            let _ = r2.next_field()?
+                                            let ty = r2.read_string()?
+                                            assert ty == "bigint" || ty == "string"
+                                            assert r2.next_field()? is .None
+                                        }
+                                    },
+                                    _ => { r2.skip()? },
+                                }
+                            }
+                        },
+                        _ => { r2.skip()? },
+                    }
+                }
+                assert table_name == "events" && db_name == "db" && found_location
+            }
+        }
+    }
+}
+
+test "hive: create_table without a warehouse fails before any request" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-hive")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+                let c = HiveCatalog.new(HiveConfig { uri: HIVE_URI })?
+                let e = hive_err(try c.create_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "t" }, hive_schema(), hive_spec(), CreateOptions {}))
+                assert e.kind == .Catalog && e.message.contains("warehouse")
+                assert thrift.TransportStubCtrl.request_count() == 0u64
+            }
+        }
+    }
+}
+
+test "hive: commit_table alters the metadata_location and reloads the table" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-hive")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            provide { thrift.Transport.Stub(thrift.StubConfig.empty()) } {
+                // seq 0: create_table; seq 1: get_table (old location); seq 2: alter_table; seq 3: get_table (new)
+                thrift.TransportStubCtrl.on_call(.None, reply_void_frame(0, "create_table")?)
+                let c = HiveCatalog.new(HiveConfig { uri: HIVE_URI, warehouse: "wh" })?
+                let ident = TableIdentifier { r#namespace: Namespace.single("db"), name: "events" }
+                let ht = c.create_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "events" }, hive_schema(), hive_spec(), CreateOptions {})?
+                thrift.TransportStubCtrl.clear_routes()
+                let old_location = ht.metadata_location.clone()
+                let new_location = "wh/db.db/events/metadata/00001-00000000-0000-0000-0000-000000000000.metadata.json"
+                // write the "new" metadata file as a local commit would
+                let new_key = "wh/db.db/events/metadata/00001-00000000-0000-0000-0000-000000000000.metadata.json"
+                let text = write_metadata_json(ht.table.metadata, MetadataLogs {})
+                objstore.ObjectStore.put(new_key, std.bytes.of_str(text), .Create)?
+                thrift.TransportStubCtrl.on_call(.Some(call_frame("get_table", 1, [(1, "db"), (2, "events")])?), reply_table_frame(1, "get_table", hms_wire_table("events", "db", "x", [("metadata_location", old_location.clone())]))?)
+                thrift.TransportStubCtrl.on_call(.Some(call_frame("get_table", 3, [(1, "db"), (2, "events")])?), reply_table_frame(3, "get_table", hms_wire_table("events", "db", "x", [("metadata_location", new_location.clone())]))?)
+                thrift.TransportStubCtrl.on_call(.None, reply_void_frame(2, "alter_table")?)
+                let ht2 = c.commit_table(move ident, new_location.clone())?
+                assert ht2.metadata_location == new_location
+                // the alter_table call (seq 2) carried the new and the previous metadata location
+                let reqs = thrift.TransportStubCtrl.requests()
+                assert reqs.len() == 4u64
+                let (name, seq, body) = decode_call(reqs[2u64].clone())?
+                assert name == "alter_table" && seq == 2
+                let r2 = thrift.Reader.new(body[..])
+                r2.begin_struct()?
+                // walk to field 3 (the table struct) and read its parameters map
+                let params: Vec<(str, str)> = []
+                let seen3 = false
+                while r2.next_field()? is .Some(f) {
+                    match f.id {
+                        1 => { let _ = r2.read_string()? },
+                        2 => { let _ = r2.read_string()? },
+                        3 => {
+                            seen3 = true
+                            r2.begin_struct()?
+                            while r2.next_field()? is .Some(tf) {
+                                match tf.id {
+                                    9 => {
+                                        let h = r2.begin_map()?
+                                        for _ in 0..h.len {
+                                            let k = r2.read_string()?
+                                            let v = r2.read_string()?
+                                            params.push((k, v))
+                                        }
+                                    },
+                                    _ => { r2.skip()? },
+                                }
+                            }
+                        },
+                        _ => { r2.skip()? },
+                    }
+                }
+                assert seen3
+                assert param_of(params, "metadata_location") == .Some(new_location)
+                assert param_of(params, "previous_metadata_location") == .Some(old_location)
+            }
+        }
+    }
+}
+
+test "hive: hive_type maps Iceberg types to Hive type strings" {
+    assert hive_type(.Long)? == "bigint"
+    assert hive_type(.String)? == "string"
+    assert hive_type(.Boolean)? == "boolean"
+    assert hive_type(.Decimal { precision: 10u32, scale: 2u32 })? == "decimal(10,2)"
+    assert hive_type(.Date)? == "date"
+    assert hive_type(.Timestamp)? == "timestamp"
+    assert hive_type(.Binary)? == "binary"
+    assert hive_type(.Struct { fields: [Field { id: 1, name: "a", required: true, data_type: .Long }] })? == "struct<a:bigint>"
+    assert hive_type(.List { element_id: 2, element: Box.new(.String) })? == "array<string>"
+    assert hive_type(.Map { key_id: 2, value_id: 3, key: Box.new(.String), value: Box.new(.Long) })? == "map<string,bigint>"
+    let e = hive_err(try hive_type(.Time))
+    assert e.kind == .Unsupported
+}
+
+test "hive: the HTTP transport posts the framed message with application/x-thrift" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let reply = reply_list_frame(0, "get_all_databases", ["db"])?
+            http.ClientStubCtrl.on_bytes(http.Method.Post, http.StubMatch.Exact { path: "/" }, 200u16, reply.clone())
+            provide { HiveHttpTransport(HiveHttpConfig { endpoint: "http://metastore.test:9083" }) } {
+                let c = hive_catalog()?
+                let r = c.list_namespaces()?
+                assert r.namespaces.len() == 1u64 && r.namespaces[0u64].levels == ["db"]
+                let reqs = http.ClientStubCtrl.requests()
+                assert reqs.len() == 1u64
+                assert reqs[0u64].url == "http://metastore.test:9083"
+                assert reqs[0u64].method == http.Method.Post
+                assert reqs[0u64].headers.get("Content-Type") == .Some("application/x-thrift")
+                let http.ClientRequest { body, .. } = reqs[0u64].clone()
+                match body {
+                    http.ClientBody.Bytes { data } => assert std.bytes.eq(data[..], hex("00000016822100116765745f616c6c5f64617461626173657300")[..]),
+                    _ => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "hive: the HTTP transport fails on a non-200 answer" {
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_bytes(http.Method.Post, http.StubMatch.Any, 500u16, std.bytes.of_str("boom"))
+            provide { HiveHttpTransport(HiveHttpConfig { endpoint: "http://metastore.test:9083" }) } {
+                let c = hive_catalog()?
+                let e = hive_err(try c.list_namespaces())
+                assert e.kind == .Catalog && e.message.contains("HTTP 500")
+            }
+        }
+    }
+}
