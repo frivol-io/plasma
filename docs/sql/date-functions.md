@@ -104,6 +104,23 @@ returns a microsecond `timestamp`. The stride must be greater than zero. Null in
 {'v': ['2024-02-29 10:22:30']}
 ```
 
+## Current date and time
+
+`now()`, `current_timestamp` and `localtimestamp` are one value: the time when the statement started, as a
+microsecond `timestamp`, the same everywhere in that statement. `current_date` is that day as a `date`, and
+`localtime` is the time of day as a `time(6)`. There is no session time zone, so all of them are in UTC.
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         pg_typeof(now()) AS a, pg_typeof(current_date) AS b,
+...         pg_typeof(localtime) AS c,
+...         date_trunc('day', now()) = current_date AS same_day
+... """).to_arrow().to_pydict()
+{'a': ['timestamp(6)'], 'b': ['date'], 'c': ['time(6)'],
+ 'same_day': [True]}
+```
+
 ## make_date
 
 `make_date(year, month, day)` is the `date` with these integers. It is null if one of them is. A negative year is
@@ -187,6 +204,9 @@ The values are those of PostgreSQL 16. The differences are:
   `interval` casts to `text` the way PostgreSQL prints it, and text casts back to an `interval`;
   neither do the fields `timezone`, `timezone_hour` and `timezone_minute`.
 - `date_trunc` of a `date` returns a microsecond `timestamp`. PostgreSQL returns a `timestamp with time zone`.
+- `now()`, `current_timestamp` and `localtimestamp` return `timestamp(6)` without a time zone, where PostgreSQL
+  returns `timestamp with time zone` for `now()` and `current_timestamp`, and all clock values are in UTC because
+  there is no session time zone. `current_time` is not supported.
 - `to_date`/`to_timestamp` support the tokens listed above, not the full PostgreSQL set (no month names, `FX`,
   `TM`, `BC`/`AD`, ...). Fields the pattern does not mention default to 1970-01-01 and 00:00:00; PostgreSQL uses
   the current date for the missing fields.
