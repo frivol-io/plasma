@@ -174,12 +174,29 @@ priv fn step_at(job: PhaseJob, mut state: PhaseState, at: u64) -> plasma.exec.sc
         } else if job.chunks is .Some(src) {
             run_chunk(job, mut state, src, at)?
         } else if job.merge is .Some(merge) {
-            run_unit(job, mut state, copy_batch(merge_unit(merge, at)?)?, job.first_index + at)?
+            let merged = merge_unit(merge, at)?
+            run_unit(job, mut state, .View(merged.view()), job.first_index + at)?
         } else if job.spilled is .Some(src) {
-            run_unit(job, mut state, copy_batch(source_batch(src, at)?)?, job.first_index + at)?
+            let spilled = source_batch(src, at)?
+            run_unit(job, mut state, .View(spilled.view()), job.first_index + at)?
+        } else if job.scan is .Some(src) {
+            let sl = src.slices[at]
+            let b = src.batches[sl.batch]
+            // Borrow the window only when the scan takes every column in order and already has the plan's types.
+            let typed = src.columns.len() == b.column_count()
+            for c in 0..src.columns.len() {
+                if src.columns[c] != c { typed = false }
+                if b.column(src.columns[c]).data_type() != src.table[src.columns[c]].data_type.to_arrow() { typed = false }
+            }
+            if typed {
+                run_unit(job, mut state, .View(b.view_at(sl.offset, sl.len)), job.first_index + at)?
+            } else {
+                let owned = read_slice(src, at)?
+                run_unit(job, mut state, .Owned(move owned), job.first_index + at)?
+            }
         } else {
-            let input = if job.scan is .Some(src) { read_slice(src, at)? } else { copy_batch(job.units[at])? }
-            run_unit(job, mut state, move input, job.first_index + at)?
+            let unit = job.units[at]
+            run_unit(job, mut state, .View(unit.view()), job.first_index + at)?
         }
     } catch {
         Error { message } => {
@@ -318,7 +335,7 @@ priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64
         plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
     }
     while next_group_batch(src, mut r)? is .Some(batch) {
-        run_unit(job, mut state, move batch, job.first_index + g)?
+        run_unit(job, mut state, .Owned(move batch), job.first_index + g)?
         if state.unit_rows >= job.needed {
             break
         }
@@ -331,10 +348,15 @@ priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64
 // Sends a unit through the operators into the sink. A nested loop or `Copies` returns its rows in
 // batches, and each one goes all the way down before the next is made. `loops` holds those that are not done, the
 // innermost last.
-priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: plasma.columnar.RecordBatch, index: u64) fails { Error } {
+priv enum Unit {
+    View(plasma.columnar.BatchView),
+    Owned(plasma.columnar.RecordBatch),
+}
+
+priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: Unit, index: u64) fails { Error } {
     let loops: Vec<WorkAt> = []
     let from = job.first_operator
-    let next: Option<plasma.columnar.RecordBatch> = .Some(move input)
+    let next: Option<Unit> = .Some(move input)
     while move next is .Some(ready) {
         let (batch, reached) = run_operators(job.operators, from, move ready, job.joins, mut state.scratch)?
         if reached < job.operators.len() && job.operators[reached] is .NestedLoop(spec) {
@@ -362,7 +384,7 @@ priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: plasma.column
             if move made is .Some(rows) {
                 loops.push(WorkAt { operator: at, work: move rest })
                 if rows.rows() > 0 {
-                    next = .Some(move rows)
+                    next = .Some(.Owned(move rows))
                     from = at + 1
                 }
             }
@@ -1223,8 +1245,68 @@ priv fn has_error(states: [PhaseState]) -> bool {
 
 // Stops at the first nested loop or `Copies` and returns its position, or the number of operators if there is
 // none.
-priv fn run_operators(operators: [Operator], from: u64, move input: plasma.columnar.RecordBatch, joins: [Option<BuiltJoin>], mut scratch: ProbeScratch) -> (plasma.columnar.RecordBatch, u64) fails { Error } {
-    let batch = move input
+priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins: [Option<BuiltJoin>], mut scratch: ProbeScratch) -> (plasma.columnar.RecordBatch, u64) fails { Error } {
+    // An owned unit can be consumed directly; a borrowed window is read until an operator materializes rows.
+    let view = match move input {
+        .Owned(b) => return run_operators_owned(operators, from, b, joins, mut scratch)?,
+        .View(v) => v,
+    }
+    // Expression evaluation reads whole columns, so a window that starts past row 0 is made owned first.
+    let owned: Option<plasma.columnar.RecordBatch> = if !view.is_full() {
+        .Some(plasma.kernels.materialize_view(view) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        })
+    } else {
+        .None
+    }
+    let i = from
+    while i < operators.len() && owned is .None {
+        match operators[i] {
+            .Filter { condition } => {
+                let mask = evaluate_view(condition, view)?
+                if mask is .Boolean(m) {
+                    owned = .Some(plasma.kernels.filter_batch_view(view, m.view()) catch {
+                        plasma.columnar.InvalidArray { message } => fail Error { message },
+                        plasma.columnar.InvalidBatch { message } => fail Error { message },
+                    })
+                } else {
+                    fail Error { message: "WHERE needs a boolean condition" }
+                }
+            },
+            .Project { exprs } => owned = .Some(project_batch_view(exprs, view)?),
+            .Limit { .. } => {},
+            .NestedLoop(_) | .Copies { .. } => {
+                let batch = if owned is .Some(b) { b } else { plasma.kernels.materialize_view(view) catch {
+                    plasma.columnar.InvalidArray { message } => fail Error { message },
+                    plasma.columnar.InvalidBatch { message } => fail Error { message },
+                } }
+                return (batch, i)
+            },
+            .HashProbe(probe) => {
+                let batch = if owned is .Some(b) { b } else { plasma.kernels.materialize_view(view) catch {
+                    plasma.columnar.InvalidArray { message } => fail Error { message },
+                    plasma.columnar.InvalidBatch { message } => fail Error { message },
+                } }
+                if joins[probe.build] is .Some(built) {
+                    owned = .Some(probe_batch(probe, built, batch, mut scratch.matches, mut scratch.marks[i])?)
+                } else {
+                    fail Error { message: "pipeline ${probe.build + 1} has no hash table to probe" }
+                }
+            },
+        }
+        i = i + 1
+        if owned is .Some(_) { break }
+    }
+    let batch = if owned is .Some(b) { b } else { plasma.kernels.materialize_view(view) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    } }
+    run_operators_owned(operators, i, batch, joins, mut scratch)?
+}
+
+priv fn run_operators_owned(operators: [Operator], from: u64, move batch: plasma.columnar.RecordBatch, joins: [Option<BuiltJoin>], mut scratch: ProbeScratch) -> (plasma.columnar.RecordBatch, u64) fails { Error } {
+    let batch = move batch
     for i in from..operators.len() {
         batch = match operators[i] {
             .Filter { condition } => {
@@ -1251,6 +1333,26 @@ priv fn run_operators(operators: [Operator], from: u64, move input: plasma.colum
         }
     }
     (batch, operators.len())
+}
+
+// Projection over a borrowed window: plain columns are copied out of the window, the rest is evaluated on it.
+priv fn project_batch_view(exprs: [plasma.plan.NamedExpr], b: plasma.columnar.BatchView) -> plasma.columnar.RecordBatch fails { Error } {
+    let rows = b.rows()
+    let width = b.column_count()
+    let fields = Vec.with_capacity<plasma.columnar.Field>(exprs.len())
+    let columns = Vec.with_capacity<plasma.columnar.Array>(exprs.len())
+    for e in exprs {
+        let a = if e.expr.op() is .Column(c) && c.index < width {
+            plasma.kernels.slice(b.column(c.index), b.offset(), rows) catch {
+                plasma.columnar.InvalidArray { message } => fail Error { message },
+            }
+        } else {
+            evaluate_view(e.expr, b)?
+        }
+        fields.push(plasma.columnar.Field { name: e.name.name.clone(), data_type: a.data_type(), nullable: e.expr.nullable() })
+        columns.push(move a)
+    }
+    new_batch(move fields, move columns, rows)?
 }
 
 // Columns that pass through unchanged move out of the batch instead of being copied; a column used
