@@ -103,7 +103,6 @@ test "parts of a condition that one selected column cannot decide filter nothing
         let file = fixture("page_index")?
         let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
         let cases: Vec<(Vec<str>, Condition)> = [
-            (["text", "price"], is("id", .Equal, whole_number(300))),
             (FLAT.to_vec(), .Any { parts: [is("id", .Less, whole_number(10)), is("price", .Greater, .Exact { unscaled: plasma.columnar.Int128.from_i64(29), scale: 1 })] }),
             (["id", "tags"], is("id", .Equal, whole_number(301))),
         ]
@@ -112,7 +111,26 @@ test "parts of a condition that one selected column cannot decide filter nothing
             let (want, _) = filtered(file, metadata, columns, condition.clone(), 2_048, false)?
             assert got == want && rows_of(got) > 1
         }
+        // A condition on a column the read does not select filters as well: the same rows come
+        // back as when the filter column is selected.
+        let condition = is("id", .Equal, whole_number(300))
+        let (got, counts) = filtered(file, metadata, ["text", "price"], condition.clone(), 2_048, true)?
+        let (exact, _) = filtered(file, metadata, ["text", "price", "id"], condition, 2_048, true)?
+        assert got == drop_last_column(exact) && rows_of(got) == 1
+        assert counts.values_read < 250 + 249 + 4
     }
+}
+
+/// Every row of `text` without its last column.
+priv fn drop_last_column(text: str) -> str {
+    let out = ""
+    for row in text.split(";") {
+        if row.len() == 0 { continue }
+        let parts = row.split(",")
+        out.push(std.text.join([parts[i].clone() for i in 0..parts.len() - 1], ","))
+        out.push(";")
+    }
+    out
 }
 
 /// The fixture without its column indexes, so that only statistics leave out rows.
@@ -151,9 +169,9 @@ test "the column that keeps the fewest rows is decoded first" {
         assert kept == 79
         assert counts.values_read < 250 + 249 + 4 * kept
         let filters: Vec<FilterColumn> = [
-            FilterColumn { selected: 0, leaf: Leaf { physical: .Int32, width: 0, logical: .None, optional: false }, checks: [], seen: 100, kept: 90 },
-            FilterColumn { selected: 1, leaf: Leaf { physical: .Int32, width: 0, logical: .None, optional: false }, checks: [], seen: 0, kept: 0 },
-            FilterColumn { selected: 2, leaf: Leaf { physical: .Int32, width: 0, logical: .None, optional: false }, checks: [], seen: 90, kept: 9 },
+            FilterColumn { selected: .Some(0), chunk: 0, leaf: Leaf { physical: .Int32, width: 0, logical: .None, optional: false }, name: "id", checks: [], seen: 100, kept: 90 },
+            FilterColumn { selected: .Some(1), chunk: 1, leaf: Leaf { physical: .Int32, width: 0, logical: .None, optional: false }, name: "big", checks: [], seen: 0, kept: 0 },
+            FilterColumn { selected: .Some(2), chunk: 2, leaf: Leaf { physical: .Int32, width: 0, logical: .None, optional: false }, name: "unsigned", checks: [], seen: 90, kept: 9 },
         ]
         assert filter_order(filters) == [2u64, 0, 1]
     }
@@ -176,4 +194,44 @@ test "kept rows become ranges and positions" {
     assert kept == [RowRange { start: 2, end: 4 }, RowRange { start: 5, end: 6 }, RowRange { start: 10, end: 12 }]
     assert positions(ranges, kept) == [0u32, 1, 3, 4, 5]
     assert narrow(ranges, [false, false, false, false, false, false, false]).is_empty()
+}
+
+test "a condition on a column the read does not select filters the rows too" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        // `id` is not among the columns read, so the reader decodes it on its own to filter.
+        let (got, _) = filtered(file, metadata, ["text"], .All { parts: [is("id", .GreaterOrEqual, whole_number(298)), is("id", .Less, whole_number(301))] }, 2_048, true)?
+        let (want, _) = filtered(file, metadata, ["text"], .All { parts: [is("id", .GreaterOrEqual, whole_number(298)), is("id", .Less, whole_number(301))] }, 2_048, false)?
+        assert rows_of(got) == 3 && rows_of(want) > 3
+        // The same rows come back as when `id` is selected.
+        let (with_id, _) = filtered(file, metadata, ["text", "id"], .All { parts: [is("id", .GreaterOrEqual, whole_number(298)), is("id", .Less, whole_number(301))] }, 2_048, true)?
+        assert got == drop_last_column(with_id)
+    }
+}
+
+test "a filter on an unselected column reads its chunk from parts of a file" {
+    let a = numbers(.Int64, [1i64, 2, 3, 4, 5, 6], false)?
+    let b = numbers(.Int64, [10i64, 20, 30, 40, 50, 60], false)?
+    let c = numbers(.Int64, [7i64, 7, 7, 7, 7, 7], false)?
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: [field("a", .Int64, false), field("b", .Int64, false), field("c", .Int64, false)] }, [.I64(a), .I64(b), .I64(c)])?
+    let file = written(batch, WriteOptions { row_group_rows: 3 })?
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    let len = file.len()
+    let tail_at = metadata.tail_start(footer_start(file, len)?)
+    let known = FileBytes.parts(file[0..4], 0, file[tail_at..len], tail_at, len)
+    let late = ReadOptions { columns: .Some(["b"]), row_groups: .Some([1u64]), condition: .Some(is("a", .Less, whole_number(6))), filter_rows: true }
+    let plain = ReadOptions { columns: .Some(["b"]), row_groups: .Some([1u64]), condition: .Some(is("a", .Less, whole_number(6))) }
+    let late_ranges = metadata.needed_ranges(known, 1, late)?
+    let plain_ranges = metadata.needed_ranges(known, 1, plain)?
+    // The filter read also takes the chunk of `a`, which the plain one leaves out.
+    assert late_ranges.len() == 1 && plain_ranges.len() == 1
+    assert late_ranges[0].0 < plain_ranges[0].0 && late_ranges[0].1 == plain_ranges[0].1
+    let parts: Vec<Vec<u8>> = [file[r.0..r.1].to_vec() for r in late_ranges]
+    let parts_at: Vec<u64> = [r.0 for r in late_ranges]
+    let bytes = FileBytes.ranges(parts.view_of(), parts_at.view_of(), file[tail_at..len], tail_at, len)
+    let r = Reader.over(bytes, metadata, late)?
+    let out = ""
+    while r.next_batch()? is .Some(batch) { for i in 0..batch.rows() { out.push(cell(batch.column(0), i)); out.push(" ") } }
+    assert out == "40 50 " && r.counts().values_read == 3 + 2
 }
