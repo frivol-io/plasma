@@ -75,6 +75,14 @@ Signed-off-by: Your Name <your.email@example.com>
 The name and email must match the commit author. The `commit-msg` hook and CI check every commit. To fix a missing
 sign-off on your last commits: `git rebase --signoff main` and force-push your branch.
 
+## Fuzzing
+
+The parsers and readers (SQL lexer/parser, CSV, JSON/NDJSON) have deterministic seed-based fuzz tests
+that run with `blood test` in CI. Run just those with
+`blood test -k fuzz pkg/frontend/sql pkg/formats/csv pkg/formats/json`. See
+[Fuzzing](https://github.com/frivol-io/plasma/blob/main/docs/internals/fuzzing.md) in the
+internals docs for how they work and how to add a crashing input to the corpus.
+
 ## CI
 
 CI runs the hooks from `.pre-commit-config.yaml`. `prek install` sets up the `commit-msg` and

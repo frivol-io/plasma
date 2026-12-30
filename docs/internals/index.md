@@ -17,6 +17,7 @@ binder
 sql-lowering
 logical-plan
 optimizer
+fuzzing
 ```
 
 ## Query lifecycle
