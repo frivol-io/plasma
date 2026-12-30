@@ -146,6 +146,8 @@ The functions that only work with `OVER`, such as `rank` and `lag`, are on the p
 | `length(text)` | the number of characters, as `integer` | the input is null |
 | `lower(text)`, `upper(text)` | the text in lower or upper case | the input is null |
 | `nullif(a, b)` | null when `a = b`, otherwise `a` | `a` is null, or `a = b` |
+| `nvl(a, b)` | the same as `coalesce(a, b)` | both are null |
+| `nvl2(a, b, c)` | `b` when `a` is not null, otherwise `c`; the result has the common type of `b` and `c` | `a` is not null and `b` is null, or `a` is null and `c` is null |
 | `pg_typeof(x)` | the name of `x`'s type, such as `integer` or `text`; the argument is not evaluated | never |
 | `substring(text, start [, length])` | the characters from position `start`, counting from 1; also written `substring(text FROM start FOR length)` | any input is null |
 | `to_date(text, format)`, `to_timestamp(text, format)` | the [date or timestamp](date-functions.md#to_date-and-to_timestamp) that the format pattern describes | any input is null |
@@ -156,9 +158,11 @@ The functions that only work with `OVER`, such as `rank` and `lag`, are on the p
 ...     SELECT
 ...         coalesce(NULL, 'x') AS v, greatest(1, 2, 3) AS g,
 ...         least(1, 2, 3) AS l, nullif(1, 1) AS a,
-...         nullif(1, 2) AS b
+...         nullif(1, 2) AS b, nvl(NULL, 'y') AS n,
+...         nvl2(NULL, 1, 2) AS x, nvl2(5, 1, 2) AS y
 ... """).to_arrow().to_pydict()
-{'v': ['x'], 'g': [3], 'l': [1], 'a': [None], 'b': [1]}
+{'v': ['x'], 'g': [3], 'l': [1], 'a': [None], 'b': [1],
+ 'n': ['y'], 'x': [2], 'y': [1]}
 >>> pm.sql("""
 ...     SELECT
 ...         pg_typeof(1) AS a, pg_typeof(1.5) AS b,
@@ -169,7 +173,8 @@ The functions that only work with `OVER`, such as `rank` and `lag`, are on the p
 ```
 
 `coalesce`, `greatest` and `least` return the [common type](data-types.md#common-type) of their
-arguments. `start` and `length` are `integer`.
+arguments, and so does `nvl`; `nvl2` returns the common type of its second and third arguments.
+`start` and `length` are `integer`.
 
 ## Differences from PostgreSQL
 
