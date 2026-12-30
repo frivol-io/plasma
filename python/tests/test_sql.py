@@ -290,3 +290,36 @@ def test_min_max_of_an_all_null_column(tmp_path):
     pq.write_table(pa.table({"x": pa.array([None, None], type=pa.int64())}), path)
     out = pm.sql("SELECT min(x) AS lo, max(x) AS hi, count(*) AS n, count(x) AS nx FROM t", t=str(path)).to_arrow().to_pydict()
     assert out == {"lo": [None], "hi": [None], "n": [2], "nx": [0]}
+
+
+def test_dictionary_encoded_string_columns_answer_queries(tmp_path):
+    from collections import Counter
+
+    path = tmp_path / "tags.parquet"
+    rows = 5_000
+    tags = [None if i % 11 == 0 else f"tag {i % 7}" for i in range(rows)]
+    pq.write_table(pa.table({"id": list(range(rows)), "tag": tags}), path)
+
+    counts = Counter(t for t in tags if t is not None)
+    want_counts = {tag: counts[tag] for tag in sorted(counts)}
+    out = pm.sql("SELECT tag, count(*) AS n FROM t WHERE tag IS NOT NULL GROUP BY tag ORDER BY tag", t=str(path)).to_arrow().to_pydict()
+    assert out == {"tag": list(want_counts), "n": list(want_counts.values())}
+
+    hits = [i for i in range(rows) if tags[i] == "tag 3"]
+    out = pm.sql("SELECT id FROM t WHERE tag = 'tag 3' ORDER BY id", t=str(path)).to_arrow().column("id").to_pylist()
+    assert out == hits
+
+    nulls = [i for i in range(rows) if tags[i] is None]
+    out = pm.sql("SELECT id FROM t WHERE tag IS NULL ORDER BY id", t=str(path)).to_arrow().column("id").to_pylist()
+    assert out == nulls
+
+    out = pm.sql(
+        "SELECT a.tag, count(*) AS n FROM t a JOIN t b ON a.tag = b.tag WHERE b.id < 40 GROUP BY a.tag ORDER BY a.tag",
+        t=str(path),
+    ).to_arrow()
+    per_tag = Counter(tags[i] for i in range(40) if tags[i] is not None)
+    assert out.column("tag").to_pylist() == sorted(per_tag)
+    assert out.column("n").to_pylist() == [per_tag[tag] * sum(1 for t in tags if t == tag) for tag in sorted(per_tag)]
+
+    out = pm.sql("SELECT tag FROM t WHERE tag IS NOT NULL ORDER BY tag, id LIMIT 5", t=str(path)).to_arrow().column("tag").to_pylist()
+    assert out == sorted(t for t in tags if t is not None)[:5]
