@@ -1,0 +1,174 @@
+namespace plasma.formats.iceberg
+
+priv const TABLE_DIR: str = "pkg/formats/iceberg/testdata/tables"
+
+priv fn open_store() -> objstore.LocalRoot needs { std.sys.Fs } fails { objstore.Error } {
+    objstore.LocalRoot.open(TABLE_DIR)?
+}
+
+priv fn kept_paths(s: Snapshot, filter: Filter) -> Vec<str> fails { Error } {
+    let p = s.prune(filter)?
+    let out: Vec<str> = []
+    for i in p.files { out.push(s.files[i].path.clone()) }
+    out
+}
+
+priv fn table_err<T>(move r: Result<T, Error>) -> str {
+    if r.err() is .Some(e) { e.message.clone() } else { "no error" }
+}
+
+test "the handmade v2 table opens and reads its snapshots" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(open_store()?) } {
+            let t = Table.open("handmade_v2")?
+            assert t.metadata.format_version == 2
+            assert t.metadata.table_uuid == "9c2f0b6a-1111-4a2b-8c3d-0123456789ab"
+            assert t.metadata.location == "handmade_v2"
+            assert t.metadata.last_sequence_number == 3
+            assert t.metadata.current_snapshot_id == .Some(3)
+            assert t.metadata.snapshots.len() == 3
+            assert t.metadata.properties == [("owner", "plasma-tests")]
+
+            let s1 = t.snapshot(1)?
+            assert s1.id == 1 && s1.sequence_number == 1 && s1.timestamp_ms == 1_700_000_000_000
+            assert s1.summary == [("operation", "append"), ("added-data-files", "2"), ("added-records", "30")]
+            assert s1.files.len() == 2
+            assert s1.files[0].path == "data/f1.parquet" && s1.files[1].path == "data/f2.parquet"
+            assert s1.manifests.len() == 1 && s1.manifests[0].path == "metadata/m0.avro"
+            assert s1.schema.fields.len() == 8 && s1.spec.fields.len() == 2
+            assert s1.file_key(0)? == "handmade_v2/data/f1.parquet"
+
+            // The second snapshot reuses the first manifest and adds one; the tombstone is skipped.
+            let s2 = t.snapshot(2)?
+            assert s2.files.len() == 3
+            assert s2.files[2].path == "data/f3.parquet"
+            assert s2.manifests.len() == 2
+            assert s2.files[2].partition == [(1000, .Some(.Null)), (1001, .Some(.Integer(50)))]
+            assert s2.files[0].lower_bounds == [(1, .Integer(1)), (2, .Text("eu")), (3, .Integer(0)), (4, .Double(1.5)), (5, .Boolean(true)), (6, .Decimal(plasma.columnar.Int128 { lo: 1050, hi: 0 })), (7, .Date(19_724)), (10, .Text("a")), (11, .Double(0.5))]
+
+            // The third snapshot replaced everything; its second file has no rows.
+            let s3 = t.snapshot(3)?
+            assert t.current()?.is_some()
+            assert s3.id == 3 && s3.files.len() == 2
+            assert s3.files[0].path == "data/f4.parquet" && s3.files[1].path == "data/f5.parquet"
+            let p = s3.prune(Filter.all())?
+            assert p.files == [0] && p.skipped == [1] && p.skipped_bytes == 50
+
+            // Time travel by timestamp.
+            assert table_err(try { t.snapshot_at(1_699_999_999_999)? }) == "the table has no snapshot at or before 1699999999999"
+            assert t.snapshot_at(1_700_000_000_000)?.id == 1
+            assert t.snapshot_at(1_700_000_100_000)?.id == 2
+            assert t.snapshot_at(1_700_000_200_000)?.id == 3
+            assert t.snapshot_at(9_999_999_999_999)?.id == 3
+
+            // Pruning over the fixture files.
+            assert kept_paths(s2, Filter.compare("region", .Eq, .Text("eu")))? == ["data/f1.parquet"]
+            assert kept_paths(s2, Filter.compare("id", .Gt, .Integer(50)))? == ["data/f2.parquet", "data/f3.parquet"]
+            assert kept_paths(s2, Filter.is_null("region", false))? == ["data/f3.parquet"]
+            let by_price = s2.prune(Filter.compare("price", .Gt, .Double(25.0)))?
+            assert by_price.files == [2] && by_price.skipped == [0, 1] && by_price.skipped_bytes == 3000
+        }
+    }
+}
+
+test "a v1 table written by pyiceberg opens and prunes" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(open_store()?) } {
+            let t = Table.open("events_v1")?
+            assert t.metadata.format_version == 1 && t.metadata.last_sequence_number == 0
+            assert t.metadata.snapshots.len() == 2
+            let current = t.current()?
+            assert current.is_some() && (current ?? t.snapshot(0)?).id == (t.metadata.current_snapshot_id ?? 0)
+            let s = t.snapshot(t.metadata.current_snapshot_id ?? 0)?
+            // v1 snapshots have no sequence number.
+            assert s.sequence_number == 0
+            assert s.files.len() == 4
+            let by_name = s.prune(Filter.compare("name", .Eq, .Text("b")))?
+            assert by_name.files.len() == 2
+            for i in by_name.files {
+                assert s.files[i].path.contains("name=b/")
+            }
+            assert kept_paths(s, Filter.compare("name", .Eq, .Text("a")))? == ["data/name=a/00000-0-0a000000-0000-0000-0000-000000000003.parquet"]
+            assert kept_paths(s, Filter.compare("id", .Gt, .Integer(3)))?.len() == 2
+            assert kept_paths(s, Filter.compare("qty", .Gt, .Integer(25)))?.len() == 3
+            assert kept_paths(s, Filter.is_null("name", false))?.is_empty()
+            assert kept_paths(s, Filter.is_null("name", true))?.len() == 4
+            // Time travel: the older snapshot has two files.
+            let old_id = t.metadata.snapshots[0].id
+            let old = t.snapshot(old_id)?
+            assert old.files.len() == 2
+            let ts = t.metadata.snapshots[0].timestamp_ms
+            assert t.snapshot_at(ts)?.id == old_id
+            assert t.snapshot_at(ts + 1_000_000)?.id == s.id
+        }
+    }
+}
+
+test "a v2 table written by pyiceberg opens, evolves its schema and prunes by field id" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(open_store()?) } {
+            let t = Table.open("events_v2")?
+            assert t.metadata.format_version == 2 && t.metadata.last_sequence_number == 3
+            assert t.metadata.snapshots.len() == 3
+            assert t.metadata.schemas.len() == 2
+            let s = t.snapshot(t.metadata.current_snapshot_id ?? 0)?
+            assert t.current()?.is_some()
+            assert s.sequence_number == 3
+            // The current snapshot reads with the schema that has the added `note` column.
+            assert s.schema.id == 1
+            if s.schema.field_by_id(5) is .Some(found) { assert found.1.name == "note" } else { assert false }
+            assert s.files.len() == 5
+            let by_region = s.prune(Filter.compare("region", .Eq, .Text("eu")))?
+            assert by_region.files.len() == 2
+            for i in by_region.files { assert s.files[i].path.contains("region=eu/") }
+            assert kept_paths(s, Filter.compare("region", .Eq, .Text("us")))?.len() == 2
+            assert kept_paths(s, Filter.is_null("region", false))?.len() == 1
+            assert kept_paths(s, Filter.compare("id", .Gt, .Integer(3)))?.len() == 2
+            assert kept_paths(s, Filter.compare("price", .Gt, .Double(9.0)))?.len() == 2
+            // Statistics of the new column exist only in the file written with the new schema.
+            assert kept_paths(s, Filter.compare("note", .Eq, .Text("zzz")))?.len() == 4
+            assert kept_paths(s, Filter.compare("note", .Eq, .Text("new")))?.len() == 5
+            // An older snapshot reads with the old schema, which has no `note`.
+            let old = t.snapshot(t.metadata.snapshots[0].id)?
+            assert old.schema.id == 0 && old.schema.field_by_id(5).is_none()
+            assert old.files.len() == 3
+            assert table_err(try { old.prune(Filter.compare("note", .Eq, .Text("new")))? }) == "the table has no column `note`"
+            // Time travel by timestamp.
+            let ts1 = t.metadata.snapshots[0].timestamp_ms
+            let ts2 = t.metadata.snapshots[1].timestamp_ms
+            assert t.snapshot_at(ts1)?.id == t.metadata.snapshots[0].id
+            assert t.snapshot_at(ts1 + 1)?.id == t.metadata.snapshots[0].id
+            assert t.snapshot_at(ts2)?.id == t.metadata.snapshots[1].id
+            assert t.snapshot_at(ts2 + 1_000_000)?.id == s.id
+        }
+    }
+}
+
+test "opening and reading errors name what is wrong" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(open_store()?) } {
+            let missing = try { Table.open("no-such-table")? }
+            assert table_err(missing).contains("no-such-table")
+            let t = Table.open("handmade_v2")?
+            assert table_err(try { t.snapshot(99)? }) == "the table has no snapshot 99"
+            assert table_err(try { t.snapshot_at(0)? }) == "the table has no snapshot at or before 0"
+            // A manifest list outside the table location is refused.
+            let tmp = std.r#test.TempDir.with_prefix("iceberg-bad")?
+            defer tmp.close_quiet()
+            let doc = std.text.replace(
+                std.text.from_utf8(std.sys.Fs.read("$TABLE_DIR/handmade_v2/metadata/00000-handmade.metadata.json")?)?,
+                "\"metadata/snap-3.avro\"",
+                "\"file://elsewhere/metadata/snap-3.avro\"",
+            )
+            provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+                objstore.ObjectStore.put("t/metadata/00000-x.metadata.json", std.bytes.of_str(doc), .Overwrite)?
+                let t = Table.open("t")?
+                let bad = try { t.current()? }
+                match bad.err() {
+                    .Some(e) => assert e.message.contains("`file://elsewhere/metadata/snap-3.avro` is outside the table location `handmade_v2`"),
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}

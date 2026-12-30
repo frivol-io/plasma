@@ -1,0 +1,317 @@
+namespace plasma.formats.iceberg
+
+/// A comparison of a `Filter`.
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+/// A predicate on the rows of a table, used to skip the files that cannot have a row for which
+/// it is true. A column is named as in the table schema; a field of a struct is `outer.inner`.
+pub enum Filter {
+    /// True for every row.
+    All,
+    /// True for no row.
+    None,
+    Compare { column: str, op: CmpOp, value: Value },
+    /// `IS NULL` when `negated` is false, `IS NOT NULL` when it is true.
+    IsNull { column: str, negated: bool },
+    And(Vec<Filter>),
+    Or(Vec<Filter>),
+}
+
+pub fn Filter.all() -> Filter {
+    .All
+}
+
+pub fn Filter.none() -> Filter {
+    .None
+}
+
+pub fn Filter.compare(move column: str, op: CmpOp, move value: Value) -> Filter {
+    .Compare { column, op, value: move value }
+}
+
+pub fn Filter.is_null(move column: str, negated: bool) -> Filter {
+    .IsNull { column, negated }
+}
+
+pub fn Filter.and(move parts: Vec<Filter>) -> Filter {
+    .And(move parts)
+}
+
+pub fn Filter.or(move parts: Vec<Filter>) -> Filter {
+    .Or(move parts)
+}
+
+/// The predicate that is true exactly where `f` is not, with `NOT` pushed into the comparisons.
+pub fn Filter.not(move f: Filter) -> Filter {
+    match move f {
+        .All => .None,
+        .None => .All,
+        .Compare { column, op, value } => .Compare { column, op: negate_op(op), value },
+        .IsNull { column, negated } => .IsNull { column, negated: !negated },
+        .And(parts) => .Or([Filter.not(move p) for p in move parts]),
+        .Or(parts) => .And([Filter.not(move p) for p in move parts]),
+    }
+}
+
+priv fn negate_op(op: CmpOp) -> CmpOp {
+    match op {
+        .Eq => .NotEq,
+        .NotEq => .Eq,
+        .Lt => .GtEq,
+        .LtEq => .Gt,
+        .Gt => .LtEq,
+        .GtEq => .Lt,
+    }
+}
+
+/// Which files of a snapshot a filter leaves out.
+pub struct Pruning {
+    /// The indices in `Snapshot.files` of the files that may have a matching row, in order.
+    pub files: Vec<u64>,
+    /// The indices in `Snapshot.files` of the skipped files, in order.
+    pub skipped: Vec<u64>,
+    /// The sum of `size` over `skipped`.
+    pub skipped_bytes: u64,
+}
+
+/// The files of `s` that may have a row for which `filter` is true. A file is skipped when its
+/// partition values or its column statistics in the manifests show that no row of it can match;
+/// a file without statistics is never skipped because of them.
+pub fn Snapshot.prune(s: Snapshot, filter: Filter) -> Pruning fails { Error } {
+    check_filter(s, filter)?
+    let files: Vec<u64> = []
+    let skipped: Vec<u64> = []
+    let skipped_bytes: u64 = 0
+    for i in 0..s.files.len() {
+        let v = if s.files[i].record_count == 0 { Verdict.Never } else { verdict(s, s.files[i], filter)? }
+        if v is .Never {
+            skipped.push(i)
+            skipped_bytes += s.files[i].size
+        } else {
+            files.push(i)
+        }
+    }
+    Pruning { files, skipped, skipped_bytes }
+}
+
+// What a filter can be for the rows of one file: true for every row, for some rows, or for none.
+@derive(Copy, Eq)
+priv enum Verdict {
+    Every,
+    Maybe,
+    Never,
+}
+
+priv fn and_verdict(a: Verdict, b: Verdict) -> Verdict {
+    if a is .Never || b is .Never { return .Never }
+    if a is .Every && b is .Every { .Every } else { .Maybe }
+}
+
+priv fn or_verdict(a: Verdict, b: Verdict) -> Verdict {
+    if a is .Every || b is .Every { return .Every }
+    if a is .Never && b is .Never { .Never } else { .Maybe }
+}
+
+priv fn verdict(s: Snapshot, f: DataFile, filter: Filter) -> Verdict fails { Error } {
+    match filter {
+        .All => .Every,
+        .None => .Never,
+        .Compare { column, op, value } => compare_verdict(s, f, column, op, value)?,
+        .IsNull { column, negated } => null_verdict(s, f, column, negated)?,
+        .And(parts) => {
+            let v: Verdict = .Every
+            for p in parts {
+                let next = verdict(s, f, p)?
+                v = and_verdict(v, next)
+                if v is .Never { return .Never }
+            }
+            v
+        },
+        .Or(parts) => {
+            let v: Verdict = .Never
+            for p in parts {
+                v = or_verdict(v, verdict(s, f, p)?)
+                if v is .Every { return .Every }
+            }
+            v
+        },
+    }
+}
+
+priv fn check_filter(s: Snapshot, filter: Filter) fails { Error } {
+    match filter {
+        .All | .None => {},
+        .Compare { column, .. } => check_column(s, column)?,
+        .IsNull { column, .. } => check_column(s, column)?,
+        .And(parts) => for p in parts { check_filter(s, p)? },
+        .Or(parts) => for p in parts { check_filter(s, p)? },
+    }
+}
+
+priv fn check_column(s: Snapshot, column: str) fails { Error } {
+    if resolve_column(s, column) is .None { fail invalid_request("the table has no column `$column`") }
+}
+
+// The field id of `column` and its path of names, or nothing if the schema has no such column.
+priv fn resolve_column(s: Snapshot, column: str) -> Option<(i32, Vec<str>)> {
+    let found = s.schema.find(column.split(".")) ?? return .None
+    .Some((found.0, s.schema.field_by_id(found.0)?.0))
+}
+
+priv fn compare_verdict(s: Snapshot, f: DataFile, column: str, op: CmpOp, value: Value) -> Verdict fails { Error } {
+    let (id, _) = resolve_column(s, column) ?? fail invalid_request("the table has no column `$column`")
+    if partition_place(s, id) is .Some(pf) {
+        return match partition_value(f, pf.field_id) {
+            .None => .Maybe,
+            .Some(v) => exact_compare(v, op, value),
+        }
+    }
+    stats_compare(s, f, id, op, value)
+}
+
+priv fn null_verdict(s: Snapshot, f: DataFile, column: str, negated: bool) -> Verdict fails { Error } {
+    let (id, _) = resolve_column(s, column) ?? fail invalid_request("the table has no column `$column`")
+    if partition_place(s, id) is .Some(pf) {
+        return match partition_value(f, pf.field_id) {
+            .None => .Maybe,
+            .Some(v) => if v is .Null { if negated { .Never } else { .Every } } else { if negated { .Every } else { .Never } },
+        }
+    }
+    let nulls = stat_u64(f.null_counts, id)
+    let rows = stats_rows(f, id)
+    if !negated {
+        if nulls is .Some(n) {
+            if n == 0 { return .Never }
+            if rows is .Some(r) && n >= r { return .Every }
+        }
+        return .Maybe
+    }
+    if nulls is .Some(0) { return .Every }
+    if rows is .Some(r) && nulls is .Some(n) && n >= r { return .Never }
+    .Maybe
+}
+
+// The partition field that `id` of the schema is the source of, if it is partitioned by the identity.
+priv fn partition_place(s: Snapshot, id: i32) -> Option<PartitionField> {
+    let pf = s.spec.field_by_source(id) ?? return .None
+    if pf.transform is .Identity { .Some(pf) } else { .None }
+}
+
+priv fn partition_value(f: DataFile, field_id: i32) -> Option<Value> {
+    for (id, v) in f.partition {
+        if id == field_id { return v.clone() }
+    }
+    .None
+}
+
+priv fn stats_rows(f: DataFile, id: i32) -> Option<u64> {
+    let counts = stat_u64(f.value_counts, id) ?? return .Some(f.record_count)
+    .Some(counts)
+}
+
+priv fn stat_u64(pairs: [(i32, u64)], id: i32) -> Option<u64> {
+    for (k, v) in pairs {
+        if k == id { return .Some(v) }
+    }
+    .None
+}
+
+priv fn stat_bound(pairs: [(i32, Value)], id: i32) -> Option<Value> {
+    for (k, v) in pairs {
+        if k == id { return .Some(v.clone()) }
+    }
+    .None
+}
+
+// A partition column has one value for all rows of the file, so the comparison decides for the whole file.
+priv fn exact_compare(v: Value, op: CmpOp, x: Value) -> Verdict {
+    if v is .Null { return .Never }
+    match compare_values(v, x) {
+        .None => .Maybe,
+        .Some(o) => if holds(op, o) { .Every } else { .Never },
+    }
+}
+
+priv fn holds(op: CmpOp, o: Ordering) -> bool {
+    match (op, o) {
+        (.Eq, .Equal) | (.NotEq, .Less) | (.NotEq, .Greater) => true,
+        (.Lt, .Less) | (.LtEq, .Less) | (.LtEq, .Equal) => true,
+        (.Gt, .Greater) | (.GtEq, .Greater) | (.GtEq, .Equal) => true,
+        _ => false,
+    }
+}
+
+priv fn stats_compare(s: Snapshot, f: DataFile, id: i32, op: CmpOp, x: Value) -> Verdict {
+    let nulls = stat_u64(f.null_counts, id)
+    let rows = stats_rows(f, id)
+    let all_null = rows is .Some(r) && nulls is .Some(n) && n >= r
+    let col = ColumnBounds { nulls, min: stat_bound(f.lower_bounds, id), max: stat_bound(f.upper_bounds, id) }
+    match op {
+        .Eq => {
+            if all_null { return .Never }
+            if col.min is .Some(lo) && col.max is .Some(hi) {
+                let below = compare_values(x, lo)
+                let above = compare_values(x, hi)
+                if below is .Some(.Less) || above is .Some(.Greater) { return .Never }
+                if below is .None || above is .None { return .Maybe }
+                if below is .Some(.Equal) && above is .Some(.Equal) && nulls is .Some(0) { return .Every }
+            }
+            .Maybe
+        },
+        .NotEq => {
+            if col.min is .Some(lo) && col.max is .Some(hi) {
+                if compare_values(lo, x) is .Some(.Equal) && compare_values(hi, x) is .Some(.Equal) { return .Never }
+                return .Maybe
+            }
+            if all_null { return .Never }
+            .Maybe
+        },
+        .Lt => range_verdict(col, x, false),
+        .LtEq => range_verdict(col, x, true),
+        .Gt => upper_verdict(col, x, false),
+        .GtEq => upper_verdict(col, x, true),
+    }
+}
+
+priv struct ColumnBounds {
+    nulls: Option<u64>,
+    min: Option<Value>,
+    max: Option<Value>,
+}
+
+// `x` against the lower bound: the file can have a row below `x` only if its minimum is below `x`.
+priv fn range_verdict(col: ColumnBounds, x: Value, or_equal: bool) -> Verdict {
+    let lo = col.min ?? return .Maybe
+    match compare_values(lo, x) {
+        .Some(.Greater) => .Never,
+        .None => .Maybe,
+        .Some(.Equal) => if or_equal { maybe_all(col, x, true) } else { .Never },
+        .Some(.Less) => maybe_all(col, x, true),
+    }
+}
+
+// `x` against the upper bound: the file can have a row above `x` only if its maximum is above `x`.
+priv fn upper_verdict(col: ColumnBounds, x: Value, or_equal: bool) -> Verdict {
+    let hi = col.max ?? return .Maybe
+    match compare_values(hi, x) {
+        .Some(.Less) => .Never,
+        .None => .Maybe,
+        .Some(.Equal) => if or_equal { maybe_all(col, x, false) } else { .Never },
+        .Some(.Greater) => maybe_all(col, x, false),
+    }
+}
+
+// Some row can match; every row matches only if all values are on the matching side of `x` and none is null.
+priv fn maybe_all(col: ColumnBounds, x: Value, below: bool) -> Verdict {
+    let far = if below { col.max } else { col.min } ?? return .Maybe
+    let ok = if below { compare_values(far, x) is .Some(.Less) } else { compare_values(far, x) is .Some(.Greater) }
+    if ok && col.nulls is .Some(0) { .Every } else { .Maybe }
+}
