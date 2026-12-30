@@ -1,0 +1,185 @@
+namespace thrift
+
+/// Why a framed-message round trip failed.
+@derive(Copy, Eq, Show)
+pub enum TransportErrorKind {
+    /// The transport could not send or receive (a closed connection, a timeout, a refused peer).
+    Io,
+    /// The peer answered, but not with a well-formed framed Thrift message.
+    Protocol,
+}
+
+/// A transport failure: what went wrong and a message that says it.
+pub struct TransportError {
+    pub kind: TransportErrorKind,
+    pub message: str,
+}
+
+impl std.Show for TransportError {
+    fn show(e: TransportError, mut out: str) {
+        out.push("${e.message}")
+    }
+}
+
+pub fn TransportError.io(move message: str) -> TransportError {
+    TransportError { kind: .Io, message }
+}
+
+pub fn TransportError.protocol(move message: str) -> TransportError {
+    TransportError { kind: .Protocol, message }
+}
+
+/// A framed-message transport for Thrift RPC: `call` sends one message (the output of
+/// `frame_of`) and returns the framed reply. Implementations sit under the service: a real
+/// socket or HTTP endpoint in the caller's package, `Transport.Stub` in tests.
+pub shareable service Transport {
+    /// Sends one framed message and returns the framed reply message.
+    fn call(frame: [u8]) -> Vec<u8> fails { TransportError };
+}
+
+/// What the stub answers a matching request frame with.
+@derive(Eq, Show)
+pub enum StubReply {
+    /// Answers with this framed reply message.
+    Ok { frame: Vec<u8> },
+    /// Fails the call with an `.Io` error carrying `message`.
+    Err { message: str },
+}
+
+/// One stub route, evaluated in registration order: when `expect` is `Some(frame)` the request
+/// frame must equal it byte for byte, when `.None` any frame matches.
+@derive(Eq, Show)
+pub struct StubRoute {
+    pub expect: Option<Vec<u8>> = .None,
+    pub reply: StubReply,
+}
+
+/// The initial state of a `Transport.Stub`: its routes and the reply for frames no route matches.
+pub struct StubConfig {
+    pub routes: Vec<StubRoute> = [],
+    pub default_reply: Option<StubReply> = .None,
+}
+
+pub fn StubConfig.empty() -> StubConfig {
+    StubConfig {}
+}
+
+pub fn StubConfig.with_route(move config: StubConfig, move route: StubRoute) -> StubConfig {
+    config.routes.push(move route)
+    config
+}
+
+pub fn StubConfig.with_default_reply(move config: StubConfig, move reply: StubReply) -> StubConfig {
+    config.default_reply = .Some(move reply)
+    config
+}
+
+/// Control and inspection service paired with `Transport.Stub` inside
+/// `provide { Transport.Stub(move config) }`.
+pub shareable service TransportStubCtrl {
+    /// Registers a route; routes match in registration order.
+    fn add_route(route: StubRoute);
+    /// Removes all routes and the default reply.
+    fn clear_routes();
+    /// Sets the reply for frames no route matches (`.None` fails those calls).
+    fn set_default_reply(reply: Option<StubReply>);
+    /// Every request frame `call` has seen, in order.
+    fn requests() -> Vec<Vec<u8>>;
+    /// How many request frames `call` has seen.
+    fn request_count() -> u64;
+    /// Forgets the recorded request frames.
+    fn clear_requests();
+}
+
+/// Registers a route that answers any frame (`expect` `.None`) or exactly `expect` with the
+/// framed reply `frame`.
+pub fn TransportStubCtrl.on_call(move expect: Option<Vec<u8>>, move frame: Vec<u8>) needs { TransportStubCtrl } {
+    TransportStubCtrl.add_route(StubRoute { expect, reply: .Ok { frame: move frame } })
+}
+
+/// Registers a route that fails matching calls with an `.Io` error carrying `message`.
+pub fn TransportStubCtrl.on_call_error(move expect: Option<Vec<u8>>, move message: str) needs { TransportStubCtrl } {
+    TransportStubCtrl.add_route(StubRoute { expect, reply: .Err { message: move message } })
+}
+
+priv struct StubState {
+    routes: Vec<StubRoute>,
+    default_reply: Option<StubReply>,
+    recorded: Vec<Vec<u8>>,
+}
+
+priv fn stub_store_new(move config: StubConfig) -> std.sync.Shared<std.sync.Mutex<StubState>> {
+    std.sync.Shared.new_mutex(StubState {
+        routes: move config.routes,
+        default_reply: move config.default_reply,
+        recorded: Vec.new<Vec<u8>>(),
+    })
+}
+
+/// Deterministic in-memory `Transport` and `TransportStubCtrl` layer. Each
+/// `provide { Transport.Stub(move config) }` creates isolated state behind a mutex, so concurrent
+/// worker tasks share it safely; the state is released when the `provide` scope exits.
+pub layer Transport.Stub(move config: StubConfig): Transport, TransportStubCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<StubState>> = stub_store_new(move config)
+
+    fn call(frame: [u8]) -> Vec<u8> fails { TransportError } {
+        let found = std.sync.Shared.with_mutex<StubState, Option<StubReply>>(store, |mut st: StubState| -> Option<StubReply> {
+            st.recorded.push(frame.to_vec())
+            for i in 0..st.routes.len() {
+                let route = st.routes[i].clone()
+                let matches = match route.expect {
+                    .Some(e) => std.bytes.eq(e[..], frame[..]),
+                    .None => true,
+                }
+                if matches { return .Some(route.reply.clone()) }
+            }
+            st.default_reply.clone()
+        })
+        let reply = found ?? fail TransportError.io("the stub has no route for this frame")
+        match reply {
+            .Ok { frame: out } => out,
+            .Err { message } => fail TransportError.io(message),
+        }
+    }
+
+    fn add_route(route: StubRoute) {
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+            st.routes.push(route.clone())
+        })
+    }
+
+    fn clear_routes() {
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+            st.routes.clear()
+            st.default_reply = .None
+        })
+    }
+
+    fn set_default_reply(reply: Option<StubReply>) {
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+            st.default_reply = reply.clone()
+        })
+    }
+
+    fn requests() -> Vec<Vec<u8>> {
+        std.sync.Shared.with_mutex<StubState, Vec<Vec<u8>>>(store, |mut st: StubState| {
+            let out: Vec<Vec<u8>> = []
+            for i in 0..st.recorded.len() {
+                out.push(st.recorded[i].clone())
+            }
+            out
+        })
+    }
+
+    fn request_count() -> u64 {
+        std.sync.Shared.with_mutex<StubState, u64>(store, |mut st: StubState| -> u64 {
+            st.recorded.len()
+        })
+    }
+
+    fn clear_requests() {
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+            st.recorded.clear()
+        })
+    }
+}
