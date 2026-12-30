@@ -1,0 +1,276 @@
+namespace objstore
+
+priv const BASE: str = "http://store.test/bucket"
+
+priv const BODY: str = "0123456789abcdefghij"
+
+priv fn root() -> HttpRoot fails { Error } {
+    HttpRoot.open(HttpConfig { base_url: BASE })?
+}
+
+priv fn stub_head(path: str, status: u16, len: str, last_modified: str) needs { http.ClientStubCtrl } {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Length", len) ?? ()
+    if !last_modified.is_empty() { h.set("Last-Modified", last_modified) ?? () }
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Head, http.StubMatch.Exact { path: path.clone() }, status, move h, []))
+}
+
+priv fn stub_get(path: str, status: u16, content_range: str, body: str) needs { http.ClientStubCtrl } {
+    let h = http.ClientHeaders.new()
+    if !content_range.is_empty() { h.set("Content-Range", content_range) ?? () }
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: path.clone() }, status, move h, std.bytes.of_str(body)))
+}
+
+priv fn get_range_headers() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() {
+        if r.method == http.Method.Get {
+            out.push(r.headers.get("Range") ?? "")
+        }
+    }
+    out
+}
+
+priv fn assert_range_headers(expected: [str]) needs { http.ClientStubCtrl } {
+    let got = get_range_headers()
+    assert got.len() == expected.len()
+    for e in expected {
+        assert got.contains(e)
+    }
+}
+
+priv fn failed_reason<T>(move r: Result<T, Error>) -> str {
+    match r {
+        .Err(.Failed { reason, .. }) => reason,
+        .Err(e) => "expected a `.Failed`, got ${e}",
+        .Ok(_) => "expected an error, got a value",
+    }
+}
+
+test "the base URL is validated" {
+    assert (try HttpRoot.open(HttpConfig { base_url: "not a url" })).err() is .Some(_)
+    assert (try HttpRoot.open(HttpConfig { base_url: "ftp://x.test/y" })).err() is .Some(_)
+    assert (try HttpRoot.open(HttpConfig { base_url: "http://" })).err() is .Some(_)
+    assert (try HttpRoot.open(HttpConfig { base_url: "http://x.test/a?b=1" })).err() is .Some(_)
+    assert (try HttpRoot.open(HttpConfig { base_url: "http://x.test/a#f" })).err() is .Some(_)
+    let r = HttpRoot.open(HttpConfig { base_url: "http://store.test/bucket/" })?
+    assert r.base_url() == "http://store.test/bucket"
+}
+
+test "keys are validated before any request is sent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        for key in ["/abs", "a//b", "a/", "..", "../x", "a/./b", "a/\0b", ""] {
+            match (try ObjectStore.get_range(key, 0u64, 1u64)).err() {
+                .Some(.InvalidKey { .. }) => {},
+                _ => assert false,
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "get reads the whole object with a HEAD and one range GET" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_head("/bucket/f.bin", 200u16, "5", "")
+        stub_get("/bucket/f.bin", 200u16, "", "hello")
+        assert ObjectStore.get("f.bin", 100u64)? == b"hello"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == http.Method.Head
+        assert reqs[1u64].method == http.Method.Get
+        assert reqs[1u64].headers.get("Range") == .Some("bytes=0-4")
+        assert reqs[1u64].url == "http://store.test/bucket/f.bin"
+    }
+}
+
+test "get of an empty object is just the HEAD" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_head("/bucket/empty", 200u16, "0", "")
+        assert ObjectStore.get("empty", 0u64)?.is_empty()
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "get beyond the limit fails TooLarge without a GET" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_head("/bucket/f.bin", 200u16, "100", "")
+        assert (try ObjectStore.get("f.bin", 10u64)).err()
+            == .Some(.TooLarge { key: "f.bin", size: 100, limit: 10 })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "get_range sends a Range header and reads the 206 body" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/f.bin", 206u16, "bytes 2-4/20", "234")
+        assert ObjectStore.get_range("f.bin", 2u64, 3u64)? == b"234"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Range") == .Some("bytes=2-4")
+    }
+}
+
+test "a 206 without Content-Range is assumed to start at the requested offset" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/f.bin", 206u16, "", "234")
+        assert ObjectStore.get_range("f.bin", 2u64, 3u64)? == b"234"
+    }
+}
+
+test "a 200 to a range request is sliced out of the full body" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/f.bin", 200u16, "", BODY)
+        assert ObjectStore.get_range("f.bin", 16u64, 4u64)? == b"ghij"
+        assert ObjectStore.get_range("f.bin", 0u64, 4u64)? == b"0123"
+        assert_range_headers(["bytes=0-3", "bytes=16-19"])
+    }
+}
+
+test "an empty range only checks existence with a HEAD" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_head("/bucket/f.bin", 200u16, "20", "")
+        assert ObjectStore.get_range("f.bin", 5u64, 0u64)? == b""
+        assert (try ObjectStore.get_range("f.bin", 21u64, 0u64)).err()
+            == .Some(.InvalidRange { key: "f.bin", offset: 21, len: 0, size: 20 })
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == http.Method.Head
+        assert reqs[1u64].method == http.Method.Head
+    }
+}
+
+test "head maps Content-Length and Last-Modified to the object meta" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_head("/bucket/f.bin", 200u16, "20", "Wed, 21 Oct 2015 07:28:00 GMT")
+        let meta = ObjectStore.head("f.bin")?
+        assert meta.key == "f.bin"
+        assert meta.size == 20u64
+        assert meta.modified == http.parse_date("Wed, 21 Oct 2015 07:28:00 GMT")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].method == http.Method.Head
+    }
+}
+
+test "a 404 fails NotFound on get, get_range and head" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_head("/bucket/missing", 404u16, "0", "")
+        stub_get("/bucket/missing", 404u16, "", "no such object")
+        assert (try ObjectStore.head("missing")).err() == .Some(.NotFound { key: "missing" })
+        assert (try ObjectStore.get("missing", 100u64)).err() == .Some(.NotFound { key: "missing" })
+        assert (try ObjectStore.get_range("missing", 0u64, 1u64)).err() == .Some(.NotFound { key: "missing" })
+    }
+}
+
+test "a 403 fails PermissionDenied" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/f.bin", 403u16, "", "forbidden")
+        assert (try ObjectStore.get_range("f.bin", 0u64, 1u64)).err() == .Some(.PermissionDenied { key: "f.bin" })
+    }
+}
+
+test "a 416 fails InvalidRange with the size from Content-Range" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/f.bin", 416u16, "bytes */20", "")
+        assert (try ObjectStore.get_range("f.bin", 18u64, 5u64)).err()
+            == .Some(.InvalidRange { key: "f.bin", offset: 18, len: 5, size: 20 })
+    }
+}
+
+test "a short 206 body fails InvalidRange" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/f.bin", 206u16, "bytes 16-17/20", "gh")
+        assert (try ObjectStore.get_range("f.bin", 16u64, 4u64)).err()
+            == .Some(.InvalidRange { key: "f.bin", offset: 16, len: 4, size: 18 })
+    }
+}
+
+test "other statuses fail with the status and a body snippet" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/f.bin", 500u16, "", "boom")
+        let reason = failed_reason(try ObjectStore.get_range("f.bin", 0u64, 1u64))
+        assert reason.contains("HTTP 500")
+        assert reason.contains("boom")
+    }
+}
+
+test "a transport failure fails with the client error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Any, http.RequestError.Connect { detail: "refused" })
+        let reason = failed_reason(try ObjectStore.get_range("f.bin", 0u64, 1u64))
+        assert reason.contains("refused")
+    }
+}
+
+test "keys are percent-encoded into the URL path" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/dir/na%C3%AFve%20file.txt", 200u16, "", "abc")
+        assert ObjectStore.get_range("dir/naïve file.txt", 0u64, 3u64)? == b"abc"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "http://store.test/bucket/dir/na%C3%AFve%20file.txt"
+    }
+}
+
+test "configured headers and the bearer token are sent with every request" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let r = HttpRoot.open(HttpConfig {
+            base_url: BASE,
+            bearer: .Some("tok-1"),
+            headers: [("X-Custom", "yes")],
+        })?
+        provide { Http(r) } {
+            stub_head("/bucket/f.bin", 200u16, "5", "")
+            http.ClientStubCtrl.on_get("/bucket/f.bin", 200u16, "hello")
+            assert ObjectStore.get("f.bin", 100u64)? == b"hello"
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            for req in reqs {
+                assert req.headers.get("Authorization") == .Some("Bearer tok-1")
+                assert req.headers.get("X-Custom") == .Some("yes")
+            }
+        }
+    }
+}
+
+test "writes, deletes, listings and multipart uploads fail as read-only" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        let reason = failed_reason(try ObjectStore.put("f.bin", b"x", .Overwrite))
+        assert reason.contains("read-only")
+        let reason = failed_reason(try ObjectStore.delete("f.bin"))
+        assert reason.contains("read-only")
+        match (try ObjectStore.list("", .Recursive, .None, 100u64)).err() {
+            .Some(.Failed { .. }) => {},
+            _ => assert false,
+        }
+        match (try ObjectStore.create_multipart("f.bin")).err() {
+            .Some(.Failed { .. }) => {},
+            _ => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "multi-range reads coalesce into few Range requests over HTTP" {
+    provide { std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/f.bin", 206u16, "bytes 0-19/20", BODY)
+        let limiter = RangeLimiter.new(4)
+        let opts = RangeOptions { chunk: 64, gap: 4, depth: 1, concurrency: 4 }
+        let got = get_ranges("f.bin", [(0, 4), (6, 4), (16, 4)], opts, limiter)?
+        assert got == [b"0123", b"6789", b"ghij"]
+        // (0,4) and (6,4) are within the gap, so one request reads both; (16,4) is separate.
+        assert_range_headers(["bytes=0-9", "bytes=16-19"])
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "a big range is split into chunk-sized Range requests over HTTP" {
+    provide { std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Http(root()?) } {
+        stub_get("/bucket/f.bin", 206u16, "bytes 0-19/20", BODY)
+        let limiter = RangeLimiter.new(4)
+        let opts = RangeOptions { chunk: 8, gap: 0, depth: 1, concurrency: 4 }
+        let got = get_ranges("f.bin", [(0, 20)], opts, limiter)?
+        assert got == [b"0123456789abcdefghij"]
+        assert_range_headers(["bytes=0-7", "bytes=8-15", "bytes=16-19"])
+    }
+}
