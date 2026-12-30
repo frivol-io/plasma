@@ -52,6 +52,18 @@ when there are no rows. An optional `"memory_limit"` in the request caps the byt
 to 80% of the machine's memory. The call returns 0, or the length of the message it wrote into `error` for a
 syntax error, an unknown table, an unreadable file or a malformed request.
 
+## Dataframe queries and their plans
+
+`plasma_frame` runs one dataframe query — `{"source": "orders", "ops": [...], "files": [...], "tables": [...]}` —
+and returns its rows as one record batch like `plasma_sql`; `plasma_frame_sink` writes them to the file its
+request names in `sink` instead. `plasma_frame_explain` takes the same request plus
+`{"explain": {"analyze": false, "format": "text"}}` and explains the frame instead of running it. It
+returns the length of the explanation and writes min(length, `out_len`) of it into `out`, so a call with an
+empty `out` only reports the length. The text is the same output as SQL `EXPLAIN` of the same query;
+`"format": "json"` gives the same parts as a versioned JSON document, and `"analyze": true` also runs the
+query and appends what the run produced (result rows, spilled bytes, what each Parquet scan read). It
+returns 0, or the length of the message it wrote into `error`, when the query is refused.
+
 ## Results that stay in the engine
 
 `plasma_sql_open` takes the same request and inputs as `plasma_sql`, and writes a handle into `handle` instead

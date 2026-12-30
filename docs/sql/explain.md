@@ -6,7 +6,8 @@ EXPLAIN select_statement
 
 `EXPLAIN` shows how Plasma would run a [SELECT](select.md), without running it. The statement is
 checked like any other, so an unknown column is an error. A plan has no rows, so from Python
-`pm.sql` refuses it and the plans are read through the engine's own interface instead:
+`pm.sql` refuses it; call `LazyFrame.explain()` on a lazy frame instead — it prints the same plans
+(see [Inspecting queries](../user-guide/inspecting-queries.md#explaining-a-lazy-frame-from-python)):
 
 ```{doctest}
 >>> import plasma as pm
