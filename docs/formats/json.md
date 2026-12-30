@@ -57,6 +57,8 @@ w.finish(mut out)
 ```
 
 `Format.Ndjson` writes one JSON object per line. `Format.Array` writes a single JSON array.
+`w.at_row(rows)` and `plasma.exec.operators.write_json(path, schema, format, batches, settings)` encode
+batches on all workers as for [CSV](csv.md#writing), with the same bytes as one writer.
 Boolean, integer, float and string columns are supported; NaN and Infinity are rejected because
 JSON has no representation for them. Strings are escaped per RFC 8259.
 
