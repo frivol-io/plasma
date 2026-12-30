@@ -69,9 +69,10 @@ order.
 
 ## Some aggregates come from the footer
 
-`SELECT count(*), count(x), min(x), max(x) FROM t` on a Parquet file, without `WHERE` or `GROUP BY`, reads no row
-group: the footer has the answer. This works when every row group stores exact statistics for the column, and
-the column holds integers, decimals or dates. With anything else in the query, the rows are read as usual.
+`SELECT count(*), count(x), min(x), max(x) FROM t` on a Parquet file, without `GROUP BY`, reads no page: the
+footer has the answer. This works when every row group says its bounds of the column are exact, and with a `WHERE`
+that the statistics decide for every row, such as `x > 0` on a column whose lowest value is 5. Float columns that
+may hold NaN, and anything else in the query, are read as usual.
 
 ## Constants are computed once
 
