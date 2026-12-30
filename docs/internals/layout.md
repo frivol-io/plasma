@@ -61,7 +61,7 @@ path a query takes through the engine.
 | `golden/` | `golden` | compares test output with the files in tests/golden/ |
 | `protobuf/` | `protobuf` | minimal protobuf wire format (varint, tags, length-delimited) |
 | `objstore/` | `objstore` | local, S3, GCS, Azure and HTTP storage |
-=======
+| `awslc/` | `awslc` | aws-lc TLS `Transport` for `objstore` remote backends (FFI via `tls.awslc`) |
 ```text
 pkg/
 ├── core/            building blocks every layer uses
@@ -95,7 +95,8 @@ pkg/
     ├── avro/        avro                 Avro container files (Iceberg manifests)
     ├── golden/      golden               compares test output with the files in tests/golden/
     ├── protobuf/    protobuf             minimal protobuf wire format (Substrait plans)
-    └── objstore/    objstore             local, S3, GCS, Azure and HTTP storage
+    ├── objstore/    objstore             local, S3, GCS, Azure and HTTP storage
+    └── awslc/      awslc               aws-lc TLS Transport for objstore (FFI via tls.awslc)
 ```
 
 Every package has an `AGENTS.md` with its scope and tracking epic, and its unit tests sit next to
