@@ -1,0 +1,569 @@
+namespace plasma.capi
+
+// Bound parameters and session-backed statements: the `$n`/`?` parameters of a SQL text are rewritten into
+// SQL literals at the token level (so strings, quoted identifiers, comments and dollar-quoted strings are
+// left alone), a bound Arrow batch or stream is kept behind a handle, and `plasma_session_query`,
+// `plasma_session_exec` and `plasma_session_ingest` run statements on a session with them.
+
+/// The parameters bound to one statement: the record batch of `plasma_params_open`, or the batches of a
+/// stream behind `plasma_params_stream_open`, with the stream's schema for when it has no batches.
+pub struct Params {
+    priv schema: plasma.columnar.Schema,
+    priv batches: Vec<plasma.columnar.RecordBatch>,
+}
+
+@derive(std.Json)
+priv struct RunRequest {
+    session: u64,
+    sql: str,
+    bind: u64 = 0,
+    stream: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct IngestRequest {
+    session: u64,
+    table: str,
+    db_schema: Option<str> = .None,
+    mode: str = "create",
+    bind: u64 = 0,
+    stream: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ParamsSchemaRequest {
+    sql: str,
+}
+
+/// The number of parameters in a SQL text: the highest `$n`, or the number of `?` placeholders, whichever is
+/// larger. Parameters inside string literals, quoted identifiers, comments or dollar-quoted strings do not
+/// count, because the count walks the lexer's tokens.
+pub fn parameter_count(source: str) -> u64 fails { QueryError } {
+    let tokens = plasma.sql.tokenize(source) catch {
+        plasma.sql.SyntaxError { message, .. } => fail QueryError { message: "syntax error: $message" },
+    }
+    let count: u64 = 0
+    let questions: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens.get(i)
+        match t.kind {
+            .Parameter { number } => {
+                let n = number.to_u64()
+                if n > count { count = n }
+            },
+            .Operator => if tokens.text(i) == "?" { questions += 1 },
+            _ => {},
+        }
+    }
+    if questions > count { count = questions }
+    count
+}
+
+/// Rewrites every parameter of a SQL text into a SQL literal: `$n` becomes the literal of `params[n - 1]`,
+/// and each `?` (in order) the next one. The rewrite walks the lexer's tokens, so parameters inside string
+/// literals, quoted identifiers, comments or dollar-quoted strings are left alone.
+pub fn substitute_parameters(source: str, params: [plasma.plan.Literal]) -> str fails { QueryError } {
+    let tokens = plasma.sql.tokenize(source) catch {
+        plasma.sql.SyntaxError { message, .. } => fail QueryError { message: "syntax error: $message" },
+    }
+    let src: [u8] = source
+    let out = std.bytes.Bytes.with_capacity(src.len() + 32)
+    let at: u64 = 0
+    let next_question: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens.get(i)
+        out.push_bytes(src[at..t.span.start])
+        match t.kind {
+            .Parameter { number } => {
+                let n = number.to_u64()
+                if n == 0 || n > params.len() {
+                    fail QueryError { message: "the query has parameter $$$n but ${params.len()} parameters are bound; bind one column per parameter" }
+                }
+                out.push_bytes(std.bytes.of_str(plasma.plan.Literal.to_sql(params[n - 1])))
+            },
+            .Operator => {
+                if tokens.text(i) == "?" {
+                    next_question += 1
+                    if next_question > params.len() {
+                        fail QueryError { message: "the query has more `?` parameters than the ${params.len()} bound; bind one column per parameter" }
+                    }
+                    out.push_bytes(std.bytes.of_str(plasma.plan.Literal.to_sql(params[next_question - 1])))
+                } else {
+                    out.push_bytes(src[t.span.start..t.span.end])
+                }
+            },
+            _ => out.push_bytes(src[t.span.start..t.span.end]),
+        }
+        at = t.span.end
+    }
+    out.push_bytes(src[at..src.len()])
+    out.into_str() catch {
+        std.Malformed { .. } => fail QueryError { message: "the query is not valid UTF-8" },
+    }
+}
+
+/// The SQL literals of row `row` of a bound record batch: one per column, in order, so parameter `$n` is
+/// column `n - 1`. A null cell becomes a typed NULL.
+pub fn literals_of_batch(batch: plasma.columnar.RecordBatch, row: u64) -> Vec<plasma.plan.Literal> fails { QueryError } {
+    if row >= batch.rows() {
+        fail QueryError { message: "the bound batch has ${batch.rows()} rows; there is no row ${row + 1}" }
+    }
+    let out = Vec.with_capacity<plasma.plan.Literal>(batch.column_count())
+    for c in 0..batch.column_count() {
+        let t = batch.schema().fields[c].data_type
+        out.push(literal_of(batch.column(c), t, row)?)
+    }
+    out
+}
+
+priv fn literal_of(a: plasma.columnar.Array, t: plasma.columnar.DataType, row: u64) -> plasma.plan.Literal fails { QueryError } {
+    let sql = plasma.types.SqlType.from_arrow(t) catch {
+        plasma.types.TypeError { message } => fail QueryError { message: "a bound parameter of type $t: $message" },
+    }
+    if !a.is_valid(row) {
+        return plasma.plan.Literal.null(sql)
+    }
+    let lit = try {
+        match a {
+            .Boolean(x) => plasma.plan.Literal.boolean(x.view().get(row) == .Some(true)),
+            .F32(x) => plasma.plan.Literal.real(x.values()[row]),
+            .F64(x) => plasma.plan.Literal.double(x.values()[row]),
+            .I8(x) => whole(x.values()[row].to_i64(), sql)?,
+            .I16(x) => whole(x.values()[row].to_i64(), sql)?,
+            .I32(x) => whole(x.values()[row].to_i64(), sql)?,
+            .I64(x) => whole(x.values()[row], sql)?,
+            .U8(x) => whole(x.values()[row].to_i64(), sql)?,
+            .U16(x) => whole(x.values()[row].to_i64(), sql)?,
+            .U32(x) => whole(x.values()[row].to_i64(), sql)?,
+            .U64(x) => plasma.plan.Literal.exact(plasma.columnar.Int128 { lo: x.values()[row], hi: 0 }, sql)?,
+            .I128(x) => plasma.plan.Literal.exact(x.values()[row], sql)?,
+            .Offsets32(x) => string_or_bytea(x.value(row), t)?,
+            .Offsets64(x) => string_or_bytea(x.value(row), t)?,
+            .Views(x) => string_or_bytea(x.value(row), t)?,
+            _ => fail QueryError { message: "a bound parameter of type $t cannot become a SQL literal yet; bind a scalar type" },
+        }
+    } catch {
+        plasma.types.TypeError { message } => fail QueryError { message },
+        _ => ?,
+    }
+    lit
+}
+
+priv fn string_or_bytea(v: [u8], t: plasma.columnar.DataType) -> plasma.plan.Literal fails { QueryError } {
+    match t {
+        .Utf8 | .LargeUtf8 | .Utf8View => plasma.plan.Literal.text(std.text.from_utf8_slice(v) catch {
+            std.Malformed { .. } => fail QueryError { message: "a bound string parameter is not valid UTF-8" },
+        }),
+        .Binary | .LargeBinary | .BinaryView => plasma.plan.Literal.bytea(v),
+        _ => fail QueryError { message: "a bound parameter of type $t cannot become a SQL literal yet; bind a scalar type" },
+    }
+}
+
+priv fn whole(v: i64, t: plasma.types.SqlType) -> plasma.plan.Literal fails { plasma.types.TypeError } {
+    match t {
+        .Date => plasma.plan.Literal.date(v.to_i32()),
+        .Time { unit } => plasma.plan.Literal.time(v, unit)?,
+        .Timestamp { unit, timezone } => plasma.plan.Literal.timestamp(v, unit, timezone)?,
+        .Interval { unit } => plasma.plan.Literal.interval(v, unit),
+        _ => plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(v), t)?,
+    }
+}
+
+// The struct schema of an ArrowSchema with format `+s`, imported field by field.
+priv fn import_schema_struct(s: u64) -> plasma.columnar.Schema needs { std.Unsafe } fails { CDataError } {
+    if read_c_string(get(s, S_FORMAT)) != "+s" {
+        fail CDataError { message: "the schema of the bound stream is not a record batch schema; pass a struct schema" }
+    }
+    let n = get(s, S_N_CHILDREN)
+    let children = get(s, S_CHILDREN)
+    let fields = Vec.with_capacity<plasma.columnar.Field>(n)
+    for i in 0..n {
+        let f = import_field(get(children, i))?
+        fields.push(plasma.columnar.Field { name: f.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable })
+    }
+    plasma.columnar.Schema { fields }
+}
+
+/// Imports the record batch at (`schema`, `array`) and keeps it behind a handle, as the parameters of one
+/// statement: one column per parameter. A plain function for packages that wrap the C API.
+pub fn open_params(schema: u64, array: u64) -> u64 needs { std.Unsafe } fails { QueryError, CDataError } {
+    if !is_batch(schema) {
+        fail QueryError { message: "the bound parameters are not a record batch; pass a struct array without nulls" }
+    }
+    let batch = import_batch(schema, array)?
+    let batch_schema = batch.schema().to_owned()
+    let p = Params { schema: batch_schema, batches: [batch] }
+    std.hot.try_box_new_shared(p) catch {
+        _ => fail QueryError { message: "cannot keep the bound parameters; too many parameter sets are open, close some" },
+    }
+}
+
+/// Opens an empty parameter set with the struct `schema` of a stream, for `push_params` to fill, behind a
+/// handle. A plain function for packages that wrap the C API.
+pub fn open_params_stream(schema: u64) -> u64 needs { std.Unsafe } fails { QueryError, CDataError } {
+    let stream_schema = import_schema_struct(schema)?
+    let p = Params { schema: stream_schema, batches: Vec.new() }
+    std.hot.try_box_new_shared(p) catch {
+        _ => fail QueryError { message: "cannot keep the bound stream; too many parameter sets are open, close some" },
+    }
+}
+
+/// Imports one more batch at (`schema`, `array`) into the parameter set `handle`, which must have the same
+/// columns as the stream's schema. A plain function for packages that wrap the C API.
+pub fn push_params(handle: u64, schema: u64, array: u64) -> () needs { std.Unsafe } fails { QueryError, CDataError } {
+    if !is_batch(schema) {
+        fail QueryError { message: "a batch of the bound stream is not a record batch; pass a struct array without nulls" }
+    }
+    let batch = import_batch(schema, array)?
+    let p = std.hot.try_box_take<Params>(handle) ?? fail QueryError { message: "$handle is not an open parameter set; it was closed, it did not come from plasma_params_open or plasma_params_stream_open, or another thread is using it" }
+    if !same_columns(batch.schema().to_owned(), p.schema) {
+        let _ = std.hot.try_box_put(handle, move p)
+        fail QueryError { message: "a batch of the bound stream has different columns than the stream's schema" }
+    }
+    p.batches.push(batch)
+    let _ = std.hot.try_box_put(handle, move p)
+}
+
+/// Frees the parameter set `handle`. Closing a handle twice does nothing. A plain function for packages
+/// that wrap the C API.
+pub fn close_params(handle: u64) {
+    if std.hot.try_box_into_inner<Params>(handle) is .Some(_) {}
+}
+
+priv fn params_clone(handle: u64) -> Params fails { QueryError } {
+    let p = std.hot.try_with_box<Params, Params>(handle) { p => Params { schema: p.schema.clone(), batches: [b.clone() for b in p.batches.view_of()] } }
+    p ?? fail QueryError { message: "$handle is not an open parameter set; it was closed, it did not come from plasma_params_open or plasma_params_stream_open, or another thread is using it" }
+}
+
+// The parameters to bind: the `bind` or `stream` handle, at most one.
+priv fn bound_params(bind: u64, stream: u64) -> Option<Params> fails { QueryError } {
+    if bind != 0 && stream != 0 {
+        fail QueryError { message: "a batch and a stream are both bound; bind only one" }
+    }
+    if bind != 0 { return .Some(params_clone(bind)?) }
+    if stream != 0 { return .Some(params_clone(stream)?) }
+    .None
+}
+
+priv fn take_session(session: u64) -> Session fails { QueryError } {
+    std.hot.try_box_take<Session>(session) ?? fail QueryError { message: "$session is not an open session; it was closed, it did not come from plasma_session_open, or another thread is using it" }
+}
+
+priv fn put_session(session: u64, move s: Session) {
+    let _ = std.hot.try_box_put(session, move s)
+}
+
+priv fn run_one(session: u64, sql: str) -> Outcome needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    let s = take_session(session)?
+    let outcome = try {
+        s.run(sql)?
+    } catch {
+        QueryError { message } => {
+            put_session(session, move s)
+            fail QueryError { message }
+        },
+    }
+    put_session(session, move s)
+    outcome
+}
+
+// Runs `sql` on the session once per bound row (substituting that row's literals into the parameters), or
+// once when nothing is bound or the query has no parameter, and returns every outcome.
+priv fn run_all(session: u64, sql: str, move params: Option<Params>) -> Vec<Outcome> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    let count = parameter_count(sql)?
+    if count == 0 {
+        // No parameter to bind: one run, whatever is bound.
+        return [run_one(session, sql)?]
+    }
+    let .Some(p) = move params else {
+        // The query has parameters but nothing is bound: one run, which fails on the first parameter.
+        let no_params: [plasma.plan.Literal] = []
+        return [run_one(session, substitute_parameters(sql, no_params)?)?]
+    }
+    if p.batches.is_empty() {
+        // No rows bound: one run, which fails when the query has any parameter.
+        let no_params: [plasma.plan.Literal] = []
+        return [run_one(session, substitute_parameters(sql, no_params)?)?]
+    }
+    let all = plasma.kernels.concat_batches(p.batches.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail QueryError { message },
+        plasma.columnar.InvalidBatch { message } => fail QueryError { message },
+    }
+    let out = Vec.with_capacity<Outcome>(all.rows())
+    for r in 0..all.rows() {
+        let literals = literals_of_batch(all, r)?
+        let text = substitute_parameters(sql, literals.view_of())?
+        out.push(run_one(session, text)?)
+    }
+    out
+}
+
+/// Runs one SQL query on the session `session` and returns its rows as one record batch: one row per bound
+/// row of the parameters (`$n` is column `n - 1` of the bound batch, `?` takes the columns in order). A plain
+/// function for packages that wrap the C API.
+pub fn session_query_rows(session: u64, sql: str, bind: u64, stream: u64) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    let outcomes = run_all(session, sql, move bound_params(bind, stream)?)?
+    let batches: Vec<plasma.columnar.RecordBatch> = []
+    for o in move outcomes {
+        match move o {
+            .Rows(b) => batches.push(b),
+            .Explained { .. } => fail QueryError { message: "EXPLAIN answers with its text, not rows; run it with plasma_session_exec" },
+            .ViewCreated { .. } | .ViewsDropped { .. } | .TableCreated { .. } | .RowsInserted { .. } | .RowsLoaded { .. } | .RowsCopied { .. } => {
+                fail QueryError { message: "the statement returns no rows; run it with plasma_session_exec instead" }
+            },
+        }
+    }
+    plasma.kernels.concat_batches(batches.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail QueryError { message },
+        plasma.columnar.InvalidBatch { message } => fail QueryError { message },
+    }
+}
+
+/// Runs one SQL statement on the session `session` and returns the rows it affected: the rows a query
+/// returned, or the rows a DDL/DML statement wrote. A bound batch runs the statement once per bound row; a
+/// bound stream drives an `INSERT INTO ... VALUES (?, ...)` whole, appending all its rows at once. A plain
+/// function for packages that wrap the C API.
+pub fn session_exec_rows(session: u64, sql: str, bind: u64, stream: u64) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    if stream != 0 && bind == 0 && parameter_count(sql)? > 0 {
+        if insert_target(sql)? is .Some((name, columns)) {
+            let p = params_clone(stream)?
+            let s = take_session(session)?
+            let rows = try {
+                s.ingest(name, columns.view_of(), p.batches, p.schema, .Append)?
+            } catch {
+                QueryError { message } => {
+                    put_session(session, move s)
+                    fail QueryError { message }
+                },
+            }
+            put_session(session, move s)
+            return rows
+        }
+    }
+    let outcomes = run_all(session, sql, move bound_params(bind, stream)?)?
+    let rows: u64 = 0
+    for o in move outcomes {
+        match move o {
+            .Rows(b) => rows += b.rows(),
+            .Explained { .. } | .ViewCreated { .. } | .ViewsDropped { .. } => {},
+            .TableCreated { rows: r, .. } => rows += r,
+            .RowsInserted { rows: r, .. } => rows += r,
+            .RowsLoaded { rows: r, .. } => rows += r,
+            .RowsCopied { rows: r, .. } => rows += r,
+        }
+    }
+    rows
+}
+
+// The target table and column list of an INSERT, when `sql` is one.
+priv fn insert_target(sql: str) -> Option<(Vec<str>, Vec<str>)> fails { QueryError } {
+    let statement = plasma.sql.parse_statement(sql) catch {
+        plasma.sql.SyntaxError { message, .. } => fail QueryError { message: "syntax error: $message" },
+    }
+    match move statement {
+        .Insert(stmt) => .Some(([n.text.clone() for n in stmt.name], [n.text.clone() for n in stmt.columns])),
+        _ => .None,
+    }
+}
+
+/// Ingests the data bound to `bind` or `stream` into the table `table` of the session `session`: `mode` is
+/// `create` (write the table like CREATE TABLE AS), `append` (add to an existing table), `replace` (rewrite
+/// it) or `create_append` (either). Returns the rows written. A plain function for packages that wrap the
+/// C API.
+pub fn session_ingest_rows(session: u64, table: Vec<str>, mode: str, bind: u64, stream: u64) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let p = match bound_params(bind, stream)? {
+        .Some(p) => p,
+        .None => fail QueryError { message: "nothing is bound to ingest; bind a batch or a stream first" },
+    }
+    let ingest_mode = if mode == "create" {
+        IngestMode.Create
+    } else if mode == "append" {
+        IngestMode.Append
+    } else if mode == "replace" {
+        IngestMode.Replace
+    } else if mode == "create_append" {
+        IngestMode.CreateAppend
+    } else {
+        fail QueryError { message: "unknown ingest mode `$mode`; use create, append, replace or create_append" }
+    }
+    let no_columns: [str] = []
+    let s = take_session(session)?
+    let rows = try {
+        s.ingest(table, no_columns, p.batches, p.schema, ingest_mode)?
+    } catch {
+        QueryError { message } => {
+            put_session(session, move s)
+            fail QueryError { message }
+        },
+    }
+    put_session(session, move s)
+    rows
+}
+
+/// The schema of the parameters of a SQL text: one nullable text field per `$n`/`?`, named `param1`,
+/// `param2`, ... A plain function for packages that wrap the C API.
+pub fn params_schema(sql: str) -> plasma.columnar.Schema fails { QueryError } {
+    let n = parameter_count(sql)?
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "param${i + 1}", data_type: .Utf8, nullable: true } for i in 0..n]
+    plasma.columnar.Schema { fields: move fields }
+}
+
+/// Runs the query of a `plasma_session_query` request and returns its rows as one record batch. `request` is
+/// JSON: `{"session": 7, "sql": "SELECT ... WHERE x = $1", "bind": 0, "stream": 0}`, where `bind` and
+/// `stream` are handles from `plasma_params_open`/`plasma_params_stream_open` (at most one; 0 for none). A
+/// plain function for packages that wrap the C API.
+pub fn run_session_query(request: [u8]) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    let r = std.json.decode_bytes<RunRequest>(request) catch {
+        std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"session\": 7, \"sql\": \"...\", \"bind\": 0, \"stream\": 0}" },
+    }
+    session_query_rows(r.session, r.sql, r.bind, r.stream)?
+}
+
+/// Runs the statement of a `plasma_session_exec` request and returns the rows it affected; the request is JSON
+/// of the same form as `plasma_session_query`'s. A plain function for packages that wrap the C API.
+pub fn run_session_exec(request: [u8]) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    let r = std.json.decode_bytes<RunRequest>(request) catch {
+        std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"session\": 7, \"sql\": \"...\", \"bind\": 0, \"stream\": 0}" },
+    }
+    session_exec_rows(r.session, r.sql, r.bind, r.stream)?
+}
+
+/// Ingests the bound data of a `plasma_session_ingest` request into a table; the request is JSON:
+/// `{"session": 7, "table": "orders", "db_schema": null, "mode": "create", "bind": 0, "stream": 0}`. A plain
+/// function for packages that wrap the C API.
+pub fn run_session_ingest(request: [u8]) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let r = std.json.decode_bytes<IngestRequest>(request) catch {
+        std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"session\": 7, \"table\": \"orders\", \"db_schema\": null, \"mode\": \"create\", \"bind\": 0, \"stream\": 0}" },
+    }
+    let name: Vec<str> = match r.db_schema {
+        .Some(schema) => [schema, r.table],
+        .None => [r.table],
+    }
+    session_ingest_rows(r.session, name, r.mode, r.bind, r.stream)?
+}
+
+/// Imports the record batch at (`schema`, `array`) and writes its handle into `handle`. Returns 0, or the
+/// length of the message written into `error`.
+@export("plasma_params_open")
+pub fn params_open(schema: u64, array: u64, mut handle: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe } {
+        let result = try {
+            handle = open_params(schema, array)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Opens an empty parameter set with the struct `schema` of a stream and writes its handle into `handle`;
+/// `plasma_params_push` fills it. Returns 0, or the length of the message written into `error`.
+@export("plasma_params_stream_open")
+pub fn params_stream_open(schema: u64, mut handle: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe } {
+        let result = try {
+            handle = open_params_stream(schema)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Imports one more batch at (`schema`, `array`) into the parameter set `handle`. Returns 0, or the length
+/// of the message written into `error`.
+@export("plasma_params_push")
+pub fn params_push(handle: u64, schema: u64, array: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe } {
+        let result = try {
+            push_params(handle, schema, array)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Frees the parameter set `handle`. Closing a handle twice does nothing.
+@export("plasma_params_close")
+pub fn params_close(handle: u64) {
+    close_params(handle)
+}
+
+/// Runs one SQL query on a session, with parameters bound from a params handle, and writes its rows into
+/// `out_schema` and `out_array` as one record batch, like `plasma_sql`. `request` is JSON of the form of
+/// `run_session_query`'s. Returns 0, or the length of the message written into `error`.
+@export("plasma_session_query")
+pub fn session_query(request: [u8], out_schema: u64, out_array: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let cb = Callbacks { release_schema, release_array }
+        let result = try {
+            let batch = run_session_query(request)?
+            export_batch_schema(batch.schema(), out_schema, cb)?
+            export_batch(batch, out_array, cb)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Runs one SQL statement on a session, with parameters bound from a params handle, and writes the rows it
+/// affected into `rows`. `request` is JSON of the form of `run_session_query`'s. Returns 0, or the length of
+/// the message written into `error`.
+@export("plasma_session_exec")
+pub fn session_exec(request: [u8], mut rows: u64, mut error: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let result = try {
+            rows = run_session_exec(request)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Ingests the bound data into a table of a session and writes the rows written into `rows`. `request` is
+/// JSON of the form of `run_session_ingest`'s. Returns 0, or the length of the message written into `error`.
+@export("plasma_session_ingest")
+pub fn session_ingest(request: [u8], mut rows: u64, mut error: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let result = try {
+            rows = run_session_ingest(request)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Writes the schema of the parameters of a SQL text into `out_schema`: one nullable text field per `$n`/`?`.
+/// `request` is JSON: `{"sql": "SELECT $1, $2"}`. Returns 0, or the length of the message written into
+/// `error`.
+@export("plasma_params_schema")
+pub fn params_schema_export(request: [u8], out_schema: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap } {
+        let result = try {
+            let r = std.json.decode_bytes<ParamsSchemaRequest>(request) catch {
+                std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"sql\": \"SELECT $1, $2\"}" },
+            }
+            let schema = params_schema(r.sql)?
+            export_batch_schema(schema, out_schema, Callbacks { release_schema, release_array })?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}

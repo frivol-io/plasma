@@ -1,0 +1,242 @@
+namespace plasma.capi
+
+priv fn int_batch(values: [i64]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values { b.push(v) }
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "v", data_type: .Int64 }]
+    let columns: Vec<plasma.columnar.Array> = [.I64(b.finish(.Int64)?)]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+priv fn null_int_batch() -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(1)
+    b.push_null()
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "v", data_type: .Int64, nullable: true }]
+    let columns: Vec<plasma.columnar.Array> = [.I64(b.finish(.Int64)?)]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+priv fn two_col_batch(ids: [i64], names: [str]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let id = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(ids.len())
+    for v in ids { id.push(v) }
+    let name = plasma.columnar.ViewBuilder.with_capacity(names.len())
+    for n in names { name.push(std.bytes.of_str(n).view_of()) }
+    let fields: Vec<plasma.columnar.Field> = [
+        plasma.columnar.Field { name: "id", data_type: .Int64 },
+        plasma.columnar.Field { name: "name", data_type: .Utf8View },
+    ]
+    let columns: Vec<plasma.columnar.Array> = [.I64(id.finish(.Int64)?), .Views(name.finish(.Utf8View)?)]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+// A params handle for a bound batch, like plasma_params_open makes from Arrow structs.
+priv fn bind_of(move batch: plasma.columnar.RecordBatch) -> u64 fails { plasma.capi.Params } {
+    let schema = batch.schema().to_owned()
+    let p = Params { schema, batches: [move batch] }
+    std.hot.try_box_new_shared(p)?
+}
+
+priv fn stream_of(move schema: plasma.columnar.Schema, move batches: Vec<plasma.columnar.RecordBatch>) -> u64 fails { plasma.capi.Params } {
+    let p = Params { schema, batches: move batches }
+    std.hot.try_box_new_shared(p)?
+}
+
+priv fn session_handle(tmp: std.r#test.TempDir) -> u64 needs { std.sys.Fs } fails { QueryError, std.sys.IoError, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.capi.Session } {
+    let s = Session.new(tmp.join("data")?, plasma.exec.scheduler.Settings {})?
+    let s = s.add_table("items", [two_col_batch([1, 2, 3, 4], ["a", "b", "c", "d"])?])?
+    std.hot.try_box_new_shared(s)?
+}
+
+priv fn param_rows_text(b: plasma.columnar.RecordBatch) -> str {
+    let rows: Vec<str> = []
+    for r in 0..b.rows() {
+        let cells: Vec<str> = []
+        for c in 0..b.column_count() {
+            let a = b.column(c)
+            cells.push(if !a.is_valid(r) { "null" } else {
+                match a {
+                    .I64(x) => "${x.values()[r]}",
+                    .Views(x) => std.text.from_utf8_lossy(x.get(r) ?? b""),
+                    _ => "?",
+                }
+            })
+        }
+        rows.push(std.text.join(cells, ","))
+    }
+    std.text.join(rows, ";")
+}
+
+priv fn query_text(session: u64, sql: str, bind: u64) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let b = session_query_rows(session, sql, bind, 0) catch { QueryError { message } => return "error: $message" }
+    param_rows_text(b)
+}
+
+priv fn exec_text(session: u64, sql: str, bind: u64, stream: u64) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let rows = session_exec_rows(session, sql, bind, stream) catch { QueryError { message } => return "error: $message" }
+    "rows $rows"
+}
+
+test "parameter_count counts $n and ? but not strings, identifiers, comments or dollar quotes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert parameter_count("SELECT $1, $2")? == 2
+        assert parameter_count("SELECT ?, ?")? == 2
+        assert parameter_count("SELECT $3")? == 3
+        assert parameter_count("SELECT $2, $1")? == 2
+        assert parameter_count("SELECT 1")? == 0
+        assert parameter_count("SELECT '$1', \"$2\", ? -- $9\nFROM t /* $7 */")? == 1
+        assert parameter_count("SELECT $$tag$$ ? $1 $$tag$$, $2")? == 2
+        assert parameter_count("SELECT ?|?")? == 0
+    }
+}
+
+test "substitute_parameters rewrites $n and ? into literals, leaving strings and comments alone" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let one: Vec<plasma.plan.Literal> = [plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(42), .BigInt)?]
+        let two: Vec<plasma.plan.Literal> = [
+            plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(42), .BigInt)?,
+            plasma.plan.Literal.text("it's"),
+        ]
+        assert substitute_parameters("SELECT $1 + $1", one.view_of())? == "SELECT CAST(42 AS bigint) + CAST(42 AS bigint)"
+        assert substitute_parameters("SELECT $1, $2", two.view_of())? == "SELECT CAST(42 AS bigint), 'it''s'"
+        assert substitute_parameters("SELECT ?, ?", two.view_of())? == "SELECT CAST(42 AS bigint), 'it''s'"
+        assert substitute_parameters("SELECT $2, $1", two.view_of())? == "SELECT 'it''s', CAST(42 AS bigint)"
+        assert substitute_parameters("SELECT '$1', \"$2\", $$tag$$ ? $$tag$$ -- $9\nFROM t WHERE x = $1", two.view_of())? == "SELECT '$1', \"$2\", $$tag$$ ? $$tag$$ -- $9\nFROM t WHERE x = CAST(42 AS bigint)"
+        let no_params: [plasma.plan.Literal] = []
+        assert substitute_parameters("SELECT 1", no_params)? == "SELECT 1"
+        let nulls: Vec<plasma.plan.Literal> = [plasma.plan.Literal.null(.BigInt)]
+        assert substitute_parameters("SELECT $1", nulls.view_of())? == "SELECT CAST(NULL AS bigint)"
+        let err = try { substitute_parameters("SELECT $1, $2", one.view_of())?; "no error" } catch { QueryError { message } => message }
+        assert err.contains("parameter $2")
+        let err = try { substitute_parameters("SELECT ?, ?", one.view_of())?; "no error" } catch { QueryError { message } => message }
+        assert err.contains("`?`")
+    }
+}
+
+test "literals_of_batch reads a row of every column, with typed nulls" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let batch = two_col_batch([7], ["hi"])?
+        let lits = literals_of_batch(batch, 0)?
+        assert lits.len() == 2
+        assert plasma.plan.Literal.to_sql(lits[0].clone()) == "CAST(7 AS bigint)"
+        assert plasma.plan.Literal.to_sql(lits[1].clone()) == "'hi'"
+        let err = try { literals_of_batch(batch, 1)?; "no error" } catch { QueryError { message } => message }
+        assert err.contains("no row 2")
+        let nulls = literals_of_batch(null_int_batch()?, 0)?
+        assert plasma.plan.Literal.to_sql(nulls[0].clone()) == "CAST(NULL AS bigint)"
+    }
+}
+
+test "a parameterized query runs once per bound row, over the session's tables" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-params")?
+        defer tmp.close_quiet()
+        let session = session_handle(tmp)?
+        defer close_session(session)
+        // one row bound: the rows of items with that id
+        let bind = bind_of(int_batch([2])?)?
+        assert query_text(session, "SELECT name FROM items WHERE id = $1", bind) == "b"
+        // three rows bound: the query runs once per row
+        let bind = bind_of(int_batch([1, 3, 4])?)?
+        assert query_text(session, "SELECT id FROM items WHERE id = $1 ORDER BY id", bind) == "1;3;4"
+        // $n as a select item, with several bound rows
+        let bind = bind_of(two_col_batch([10, 20, 30], ["x", "y", "z"])?)?
+        assert query_text(session, "SELECT $1 AS a, $2 AS b ORDER BY a", bind) == "10,x;20,y;30,z"
+        // ? style
+        let bind = bind_of(int_batch([41])?)?
+        assert query_text(session, "SELECT ? + 1 AS v", bind) == "42"
+        // a null parameter stays a typed null
+        let bind = bind_of(null_int_batch()?)?
+        assert query_text(session, "SELECT $1 + 1 AS v", bind) == "null"
+        // a parameter count mismatch is an error
+        let bind = bind_of(int_batch([1])?)?
+        assert query_text(session, "SELECT $1, $2", bind) == "error: the query has parameter $2 but 1 parameters are bound; bind one column per parameter"
+        // a statement that returns no rows is an error for a query
+        let bind = bind_of(two_col_batch([9], ["q"])?)?
+        assert query_text(session, "INSERT INTO items VALUES ($1, $2)", bind).starts_with("error: the statement returns no rows")
+    }
+}
+
+test "session_exec_rows runs DDL and DML on the session, with parameters bound per row" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-params")?
+        defer tmp.close_quiet()
+        let session = session_handle(tmp)?
+        defer close_session(session)
+        assert exec_text(session, "CREATE TABLE report AS SELECT id * 10 AS ten FROM items WHERE id >= 3 ORDER BY id", 0, 0) == "rows 2"
+        assert exec_text(session, "INSERT INTO items VALUES ($1, $2)", bind_of(two_col_batch([9], ["i"])?)?, 0) == "rows 1"
+        assert exec_text(session, "INSERT INTO report VALUES ($1)", bind_of(int_batch([100, 200])?)?, 0) == "rows 2"
+        assert query_text(session, "SELECT count(*) AS n FROM items", 0) == "5"
+        assert query_text(session, "SELECT ten FROM report ORDER BY ten", 0) == "30;40;100;200"
+        // an INSERT with a bound stream appends all its rows at once
+        let stream = stream_of(
+            plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "v", data_type: .Int64 }] },
+            [int_batch([300])?, int_batch([400, 500])?],
+        )?
+        assert exec_text(session, "INSERT INTO report VALUES ($1)", 0, stream) == "rows 3"
+        assert query_text(session, "SELECT ten FROM report ORDER BY ten", 0) == "30;40;100;200;300;400;500"
+    }
+}
+
+test "session_ingest_rows creates, appends, replaces and create_appends a table from bound data" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-params")?
+        defer tmp.close_quiet()
+        let session = session_handle(tmp)?
+        defer close_session(session)
+        let schema = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "v", data_type: .Int64 }] }
+        // create writes <dir>/ing.parquet and registers the table
+        let bind = bind_of(int_batch([1, 2, 3])?)?
+        assert session_ingest_rows(session, ["ing"], "create", bind, 0)? == 3
+        assert query_text(session, "SELECT v FROM ing ORDER BY v", 0) == "1;2;3"
+        // create again fails: the table exists
+        let bind = bind_of(int_batch([9])?)?
+        let err = try { session_ingest_rows(session, ["ing"], "create", bind, 0)?; "no error" } catch { QueryError { message } => message }
+        assert err.contains("already exists")
+        // append adds rows
+        let bind = bind_of(int_batch([4, 5])?)?
+        assert session_ingest_rows(session, ["ing"], "append", bind, 0)? == 2
+        assert query_text(session, "SELECT v FROM ing ORDER BY v", 0) == "1;2;3;4;5"
+        // append to a missing table fails with not found
+        let bind = bind_of(int_batch([1])?)?
+        let err = try { session_ingest_rows(session, ["nope"], "append", bind, 0)?; "no error" } catch { QueryError { message } => message }
+        assert err.starts_with("not found:")
+        // replace rewrites the table
+        let bind = bind_of(int_batch([7])?)?
+        assert session_ingest_rows(session, ["ing"], "replace", bind, 0)? == 1
+        assert query_text(session, "SELECT v FROM ing ORDER BY v", 0) == "7"
+        // create_append appends to the existing table, and creates a missing one
+        let bind = bind_of(int_batch([8, 9])?)?
+        assert session_ingest_rows(session, ["ing"], "create_append", bind, 0)? == 2
+        let bind = bind_of(int_batch([6])?)?
+        assert session_ingest_rows(session, ["ing2"], "create_append", bind, 0)? == 1
+        assert query_text(session, "SELECT v FROM ing2", 0) == "6"
+        assert query_text(session, "SELECT v FROM ing ORDER BY v", 0) == "7;8;9"
+        // a stream with no batches still creates the table with its schema
+        let stream = stream_of(schema.clone(), [])?
+        assert session_ingest_rows(session, ["empty"], "create", 0, stream)? == 0
+        assert query_text(session, "SELECT count(*) AS n FROM empty", 0) == "0"
+        // a bound stream ingests all its batches at once
+        let stream = stream_of(schema, [int_batch([10])?, int_batch([11, 12])?])?
+        assert session_ingest_rows(session, ["ing"], "append", 0, stream)? == 3
+        assert query_text(session, "SELECT v FROM ing ORDER BY v", 0) == "7;8;9;10;11;12"
+        // nothing bound is an error
+        let err = try { session_ingest_rows(session, ["ing"], "append", 0, 0)?; "no error" } catch { QueryError { message } => message }
+        assert err.contains("nothing is bound")
+        // an unknown mode is an error
+        let bind = bind_of(int_batch([1])?)?
+        let err = try { session_ingest_rows(session, ["ing"], "drop", bind, 0)?; "no error" } catch { QueryError { message } => message }
+        assert err.contains("unknown ingest mode")
+    }
+}
+
+test "params_schema has one nullable text field per parameter" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let schema = params_schema("SELECT $1, $2, $3")?
+        let names: Vec<str> = [f.name.clone() for f in schema.fields]
+        assert names == ["param1", "param2", "param3"]
+        assert schema.fields[0].data_type == .Utf8
+        assert schema.fields[0].nullable
+        assert params_schema("SELECT ?, ?, ?")?.fields.len() == 3
+        assert params_schema("SELECT 1")?.fields.is_empty()
+    }
+}

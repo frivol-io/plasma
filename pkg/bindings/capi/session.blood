@@ -256,6 +256,99 @@ pub fn Session.run(mut s: Session, sql: str) -> Outcome needs { std.tasks.Tasks,
     }
 }
 
+/// How an ingest treats the target table: create it, append to it, replace it, or either.
+@derive(Copy)
+pub enum IngestMode {
+    /// Write the table like `CREATE TABLE AS`; fail when it exists.
+    Create,
+    /// Add the rows to an existing table like `INSERT`; fail when it does not exist.
+    Append,
+    /// Drop the existing table first, then write it.
+    Replace,
+    /// Write the table when it does not exist, else append to it.
+    CreateAppend,
+}
+
+/// Ingests `batches`, whose columns are the fields of `schema`, into the table `name`: `Create` and `Replace`
+/// write `<dir>/<name>.parquet` and register the table like `CREATE TABLE AS` does, `Append` adds the rows to
+/// an existing table like `INSERT` does. `columns` names the batch columns that map to the table's columns, as
+/// in `INSERT INTO name (columns)`; empty means all of the table's columns, in order. Returns the rows
+/// written.
+pub fn Session.ingest(mut s: Session, name: Vec<str>, columns: [str], move batches: Vec<plasma.columnar.RecordBatch>, schema: plasma.columnar.Schema, mode: IngestMode) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let shown = plasma.plan.shown_path(name.view_of())
+    let known = (known_table(s.catalog, name.view_of())?).is_some()
+    let viewed = (known_view(s.views, name.view_of())?).is_some()
+    let last = name[name.len() - 1].clone()
+    let path = "${s.dir}/$last.parquet"
+    let file_there = std.sys.Fs.exists(path) catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot look for $path: ${kind.message()}" } }
+    let exists = known || viewed || file_there
+    match mode {
+        .Create => if exists {
+            fail QueryError { message: "table $shown already exists; choose another name, or ingest with mode append, replace or create_append" }
+        },
+        .Append => if !known {
+            fail QueryError { message: "not found: table $shown does not exist; ingest with mode create to make it" }
+        },
+        .Replace | .CreateAppend => {},
+    }
+    let create = match mode {
+        .Create | .Replace => true,
+        .Append => false,
+        .CreateAppend => !exists,
+    }
+    if create {
+        if viewed {
+            fail QueryError { message: "view $shown already exists; choose another name for the table" }
+        }
+        if mode is .Replace && known {
+            // Drop the entry; the file is written over below.
+            let source = if name.len() == 1 { last.clone() } else { std.text.join(name, ".") }
+            let kept: Vec<Entry> = []
+            for e in s.entries.view_of() {
+                if e.table.source != source {
+                    kept.push(e.clone())
+                }
+            }
+            s.entries = move kept
+        }
+        let arrow = schema.fields.clone()
+        let table_columns = Vec.with_capacity<plasma.plan.TableColumn>(arrow.len())
+        for f in arrow.view_of() {
+            let t = plasma.types.SqlType.from_arrow(f.data_type) catch {
+                plasma.types.TypeError { message } => fail QueryError { message: "column `${f.name}` of the ingested data: $message" },
+            }
+            table_columns.push(plasma.plan.TableColumn { name: f.name.clone(), data_type: t, nullable: f.nullable })
+        }
+        check_batches(batches.view_of(), arrow.view_of(), "the ingested rows")?
+        let tmp = "$path.plasma-new"
+        let rows = plasma.exec.operators.write_parquet(tmp, plasma.columnar.Schema { fields: arrow.clone() }, plasma.formats.parquet.WriteOptions {}, batches.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+        std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot replace $path: ${kind.message()}" } }
+        let source = if name.len() == 1 { last.clone() } else { std.text.join(name, ".") }
+        let registered: Vec<str> = if name.len() == 1 { ["public", last.clone()] } else { name.clone() }
+        s.entries.push(Entry { table: plasma.plan.Table { name: registered, source, columns: move table_columns }, kind: .File(path) })
+        rebuild(mut s)?
+        return rows
+    }
+    // Append to an existing table, like the Insert branch of run: scan the batches under a fresh source and
+    // let append_plan align them with the table's columns.
+    let table = target_table(s.catalog, s.views, name.view_of())?
+    if batches.is_empty() {
+        return 0
+    }
+    check_batches(batches.view_of(), schema.fields.view_of(), "the ingested rows")?
+    let source = fresh_source(s, "ingest")
+    let fields: Vec<plasma.plan.Field> = [plasma.plan.Field { name: plasma.plan.ColumnName.new(f.name), data_type: plasma.types.SqlType.from_arrow(f.data_type) catch { plasma.types.TypeError { message } => fail QueryError { message: "column `${f.name}` of the ingested data: $message" } }, nullable: f.nullable } for f in schema.fields]
+    s.tables.add(source, move batches)
+    let positions: Vec<u64> = [i for i in 0..fields.len()]
+    let scan = plasma.plan.Plan.scan(source, move fields, move positions) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+    let plan = plasma.sql.append_plan(move scan, table, columns, plasma.sql.Span { start: 0, end: 0 }) catch { plasma.sql.BindError { message, .. } => fail QueryError { message } }
+    let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
+    let out = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    let rows = batch_rows(out.view_of())
+    append_rows(mut s, table, out)?
+    rows
+}
+
 // The statistics of the tables a plan scans, sampled like a SQL query's, so that the plans and the join
 // order are the same as for the same query run directly.
 priv fn statistics_of_sources(plan: plasma.plan.Plan, tables: plasma.exec.operators.Tables, sources: [str]) -> plasma.optimizer.Statistics needs { std.sys.Fs } {
