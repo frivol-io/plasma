@@ -86,6 +86,15 @@ and it refuses a result that has handed out batches. A closed or unknown handle 
 The Python `Result` holds a handle. `to_reader()` wraps `plasma_result_next` in a
 `pyarrow.RecordBatchReader`, which also gives `__arrow_c_stream__`.
 
+`DataFrame` and `LazyFrame` export the same way: the frame's one exported record batch is imported
+into pyarrow (`Schema._import_from_c` / `RecordBatch._import_from_c`, which shares the engine's
+buffers), wrapped in a one-batch `RecordBatchReader`, and handed out through the reader's
+`__arrow_c_stream__`. `LazyFrame.__arrow_c_stream__` collects first. The C API still has no
+`ArrowArrayStream` of its own, so the Python package builds the stream with pyarrow; a C-level
+stream export would remove that hop. `plasma_frame` also takes one batch per table name, unlike
+`plasma_sql`, which groups several batches under one name, so `from_arrow` combines a multi-batch
+table into one batch on the Python side.
+
 `plasma_sql_open` runs every pipeline of the query but the last. When the last one streams (see
 [results taken one batch at a time](execution.md#results-taken-one-batch-at-a-time)), each `plasma_result_next`
 runs one more round of it, so a result larger than `memory_limit` can be read. `plasma_result_rows`

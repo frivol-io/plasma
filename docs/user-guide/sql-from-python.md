@@ -46,6 +46,7 @@ So a keyword argument wins over a variable with the same name:
 | Kind | How to pass it |
 |---|---|
 | `pandas.DataFrame`, `pyarrow.Table`, `pyarrow.RecordBatch` | variable or keyword argument |
+| a plasma `DataFrame` or `LazyFrame` | variable or keyword argument |
 | The `Result` of an earlier query | variable or keyword argument |
 | Any object with `__arrow_c_stream__` | variable or keyword argument |
 | A Parquet file | its path, ending in `.parquet`, as a keyword argument |
