@@ -1,0 +1,280 @@
+namespace plasma.capi
+
+priv fn as_list(move a: plasma.columnar.Array) -> plasma.columnar.ListArray<i32> fails { plasma.columnar.InvalidArray } {
+    let .List { array } = move a else { fail plasma.columnar.InvalidArray { message: "not a list array" } }
+    array
+}
+
+priv fn as_struct(move a: plasma.columnar.Array) -> plasma.columnar.StructArray fails { plasma.columnar.InvalidArray } {
+    let .Struct { array } = move a else { fail plasma.columnar.InvalidArray { message: "not a struct array" } }
+    array
+}
+
+priv fn as_text(move a: plasma.columnar.Array) -> plasma.columnar.VarBinaryArray<i32> fails { plasma.columnar.InvalidArray } {
+    let .Offsets32 { array } = move a else { fail plasma.columnar.InvalidArray { message: "not a utf8 array" } }
+    array
+}
+
+priv fn as_i32(move a: plasma.columnar.Array) -> plasma.columnar.PrimitiveArray<i32> fails { plasma.columnar.InvalidArray } {
+    let .I32 { array } = move a else { fail plasma.columnar.InvalidArray { message: "not an i32 array" } }
+    array
+}
+
+priv fn text_of(move a: plasma.columnar.Array, i: u64) -> str fails { plasma.columnar.InvalidArray } {
+    let v = as_text(move a)?
+    std.text.from_utf8_lossy(v.get(i) ?? b"")
+}
+
+priv fn json(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn files_error(handle: u64) -> str {
+    session_files(handle) catch { QueryError { message } => return message }
+    "no error"
+}
+
+priv fn objects_error(request: [u8]) -> str {
+    objects_batch(request) catch { QueryError { message } => return message }
+    "no error"
+}
+
+priv fn write_items_parquet(path: str) -> () needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { plasma.exec.operators.Error, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let schema = plasma.columnar.Schema {
+        fields: [
+            plasma.columnar.Field { name: "id", data_type: .Int64, nullable: false },
+            plasma.columnar.Field { name: "name", data_type: .Utf8View },
+        ],
+    }
+    let batches: Vec<plasma.columnar.RecordBatch> = [people([1, 2, 3], ["ann", "bob", "cy"])?]
+    let _ = plasma.exec.operators.write_parquet(path, move schema, plasma.formats.parquet.WriteOptions {}, batches.view_of(), plasma.exec.scheduler.Settings {})?
+}
+
+priv fn session_with_items(tmp: std.r#test.TempDir) -> u64 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, std.sys.IoError, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.exec.operators.Error } {
+    let dir = tmp.join("data")?
+    std.sys.Fs.make_dir_all(dir)?
+    write_items_parquet("${dir}/items.parquet")?
+    open_session(json("{\"dir\": \"${dir}\"}").view_of())?
+}
+
+test "ADBC search patterns match % as any run and _ as one character" {
+    assert matches_pattern("orders", "orders")
+    assert matches_pattern("ord%", "orders")
+    assert matches_pattern("%", "")
+    assert matches_pattern("%", "anything at all")
+    assert matches_pattern("o__ers", "orders")
+    assert matches_pattern("_", "x")
+    assert matches_pattern("_", "é")
+    assert !matches_pattern("o__ers", "oders")
+    assert !matches_pattern("_", "xy")
+    assert !matches_pattern("orders", "ordersx")
+    assert !matches_pattern("orders", "orde")
+    assert matches_pattern("a%c", "abc")
+    assert matches_pattern("a%c", "ac")
+    assert !matches_pattern("a%c", "ab")
+    assert matches_pattern("100%", "100%")
+    assert matches_pattern("a%b%c", "aXbYc")
+}
+
+test "GetObjects lists the parquet tables of the session directory" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-meta")?
+        defer tmp.close_quiet()
+        let h = session_with_items(tmp)?
+        defer close_session(h)
+
+        let batch = objects_batch(json("{\"session\": ${h}, \"depth\": 0}").view_of())?
+        assert batch.rows() == 1
+        assert names_text(batch) == "catalog_name,catalog_db_schemas"
+        assert text_of(batch.column(0).to_owned(), 0)? == "plasma"
+
+        let catalogs = as_list(batch.column(1).to_owned())?
+        assert catalogs.len() == 1
+        assert catalogs.is_valid(0)
+        let schemas = as_struct(catalogs.values().to_owned())?
+        assert schemas.len() == 1
+        assert text_of(schemas.child(0).to_owned(), 0)? == "public"
+
+        let tables = as_list(schemas.child(1).to_owned())?
+        assert tables.len() == 1
+        let (t0, t1) = tables.value_range(0)
+        assert t1 - t0 == 1
+        let table = as_struct(tables.values().to_owned())?
+        assert text_of(table.child(0).to_owned(), 0)? == "items"
+        assert text_of(table.child(1).to_owned(), 0)? == "table"
+
+        let columns = as_list(table.child(2).to_owned())?
+        assert columns.is_valid(0)
+        let (c0, c1) = columns.value_range(0)
+        assert c1 - c0 == 2
+        let column = as_struct(columns.values().to_owned())?
+        assert text_of(column.child(0).to_owned(), 0)? == "id"
+        assert text_of(column.child(0).to_owned(), 1)? == "name"
+        let ordinals = as_i32(column.child(1).to_owned())?
+        assert ordinals.values()[0] == 1
+        assert ordinals.values()[1] == 2
+        assert text_of(column.child(4).to_owned(), 0)? == "bigint"
+        assert text_of(column.child(4).to_owned(), 1)? == "text"
+        assert text_of(column.child(13).to_owned(), 0)? == "NO"
+        assert text_of(column.child(13).to_owned(), 1)? == "YES"
+        // Plasma has no constraints yet: the list is null.
+        assert !table.child(3).is_valid(0)
+    }
+}
+
+test "GetObjects nulls the levels a depth does not ask for" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-meta")?
+        defer tmp.close_quiet()
+        let h = session_with_items(tmp)?
+        defer close_session(h)
+
+        let catalogs_only = objects_batch(json("{\"session\": ${h}, \"depth\": 1}").view_of())?
+        assert catalogs_only.rows() == 1
+        assert !as_list(catalogs_only.column(1).to_owned())?.is_valid(0)
+
+        let schemas_only = objects_batch(json("{\"session\": ${h}, \"depth\": 2}").view_of())?
+        let catalogs = as_list(schemas_only.column(1).to_owned())?
+        assert catalogs.is_valid(0)
+        let schemas = as_struct(catalogs.values().to_owned())?
+        assert !as_list(schemas.child(1).to_owned())?.is_valid(0)
+
+        let tables_only = objects_batch(json("{\"session\": ${h}, \"depth\": 3}").view_of())?
+        let catalogs = as_list(tables_only.column(1).to_owned())?
+        let schemas = as_struct(catalogs.values().to_owned())?
+        let tables = as_list(schemas.child(1).to_owned())?
+        assert tables.is_valid(0)
+        let table = as_struct(tables.values().to_owned())?
+        assert text_of(table.child(0).to_owned(), 0)? == "items"
+        assert !as_list(table.child(2).to_owned())?.is_valid(0)
+    }
+}
+
+test "GetObjects filters by catalog, schema, table name pattern, table type and column name" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-meta")?
+        defer tmp.close_quiet()
+        let h = session_with_items(tmp)?
+        defer close_session(h)
+
+        let no_catalog = objects_batch(json("{\"session\": ${h}, \"depth\": 3, \"catalog\": \"nope\"}").view_of())?
+        assert no_catalog.rows() == 0
+
+        let no_schema = objects_batch(json("{\"session\": ${h}, \"depth\": 3, \"db_schema\": \"nope\"}").view_of())?
+        let catalogs = as_list(no_schema.column(1).to_owned())?
+        let schemas = as_struct(catalogs.values().to_owned())?
+        assert schemas.len() == 0
+
+        let filtered = objects_batch(json("{\"session\": ${h}, \"depth\": 3, \"table_name\": \"ite%\"}").view_of())?
+        let catalogs = as_list(filtered.column(1).to_owned())?
+        let schemas = as_struct(catalogs.values().to_owned())?
+        let tables = as_list(schemas.child(1).to_owned())?
+        assert tables.len() == 1
+
+        let missed = objects_batch(json("{\"session\": ${h}, \"depth\": 3, \"table_name\": \"zzz\"}").view_of())?
+        let catalogs = as_list(missed.column(1).to_owned())?
+        let schemas = as_struct(catalogs.values().to_owned())?
+        assert as_list(schemas.child(1).to_owned())?.len() == 0
+
+        let views_only = objects_batch(json("{\"session\": ${h}, \"depth\": 3, \"table_types\": [\"view\"]}").view_of())?
+        let catalogs = as_list(views_only.column(1).to_owned())?
+        let schemas = as_struct(catalogs.values().to_owned())?
+        assert as_list(schemas.child(1).to_owned())?.len() == 0
+
+        let tables_only = objects_batch(json("{\"session\": ${h}, \"depth\": 3, \"table_types\": [\"table\"]}").view_of())?
+        let catalogs = as_list(tables_only.column(1).to_owned())?
+        let schemas = as_struct(catalogs.values().to_owned())?
+        assert as_list(schemas.child(1).to_owned())?.len() == 1
+
+        let one_column = objects_batch(json("{\"session\": ${h}, \"depth\": 0, \"column_name\": \"nam_\"}").view_of())?
+        let catalogs = as_list(one_column.column(1).to_owned())?
+        let schemas = as_struct(catalogs.values().to_owned())?
+        let tables = as_list(schemas.child(1).to_owned())?
+        let table = as_struct(tables.values().to_owned())?
+        let columns = as_list(table.child(2).to_owned())?
+        let (c0, c1) = columns.value_range(0)
+        assert c1 - c0 == 1
+        let column = as_struct(columns.values().to_owned())?
+        assert text_of(column.child(0).to_owned(), c0)? == "name"
+    }
+}
+
+test "GetObjects lists the views of the session with table type view" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-meta")?
+        defer tmp.close_quiet()
+        let s = Session.new(tmp.join("data")?, plasma.exec.scheduler.Settings {})?
+        let s = s.add_table("items", [items()?])?
+        let _ = s.run("CREATE VIEW big AS SELECT id FROM items WHERE id > 1") catch { QueryError { message } => fail QueryError { message } }
+        let h = std.hot.try_box_new_shared(move s) catch { _ => fail QueryError { message: "cannot box the session" } }
+        defer close_session(h)
+
+        let batch = objects_batch(json("{\"session\": ${h}, \"depth\": 3}").view_of())?
+        let catalogs = as_list(batch.column(1).to_owned())?
+        let schemas = as_struct(catalogs.values().to_owned())?
+        let tables = as_list(schemas.child(1).to_owned())?
+        assert tables.len() == 1
+        let (t0, t1) = tables.value_range(0)
+        assert t1 - t0 == 2
+        let table = as_struct(tables.values().to_owned())?
+        assert table.len() == 2
+        assert text_of(table.child(0).to_owned(), t0)? == "big"
+        assert text_of(table.child(1).to_owned(), t0)? == "view"
+        assert text_of(table.child(0).to_owned(), t0 + 1)? == "items"
+        assert text_of(table.child(1).to_owned(), t0 + 1)? == "table"
+    }
+}
+
+test "GetTableSchema returns the columns of a table, and None when there is none" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-meta")?
+        defer tmp.close_quiet()
+        let h = session_with_items(tmp)?
+        defer close_session(h)
+
+        let found = table_schema_of(json("{\"session\": ${h}, \"table\": \"items\"}").view_of())?
+        let .Some(schema) = move found else { assert false; return }
+        assert std.text.join([f.name.clone() for f in schema.fields], ",") == "id,name"
+        assert schema.fields[0].data_type == .Int64
+        assert schema.fields[1].data_type == .Utf8View
+
+        assert (table_schema_of(json("{\"session\": ${h}, \"table\": \"missing\"}").view_of())? is .None)
+        assert (table_schema_of(json("{\"session\": ${h}, \"catalog\": \"other\", \"table\": \"items\"}").view_of())? is .None)
+        assert (table_schema_of(json("{\"session\": ${h}, \"db_schema\": \"other\", \"table\": \"items\"}").view_of())? is .None)
+        assert (table_schema_of(json("{\"session\": ${h}, \"db_schema\": \"public\", \"table\": \"items\"}").view_of())? is .Some(_))
+    }
+}
+
+test "GetTableTypes lists table and view" {
+    let batch = table_types_batch()?
+    assert batch.rows() == 2
+    assert names_text(batch) == "table_type"
+    assert text_of(batch.column(0).to_owned(), 0)? == "table"
+    assert text_of(batch.column(0).to_owned(), 1)? == "view"
+}
+
+test "the file tables of a session are the files of a query request" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-meta")?
+        defer tmp.close_quiet()
+        let h = session_with_items(tmp)?
+        defer close_session(h)
+        let files = session_files(h)?
+        assert files.len() == 1
+        assert files[0].name == "items"
+        assert std.text.ends_with(files[0].path, "items.parquet")
+    }
+}
+
+test "a closed or unknown session handle is an error" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-meta")?
+        defer tmp.close_quiet()
+        let h = session_with_items(tmp)?
+        close_session(h)
+        let message = objects_error(json("{\"session\": ${h}, \"depth\": 0}").view_of())
+        assert std.text.contains(message, "is not an open session")
+        let message = files_error(424242)
+        assert std.text.contains(message, "is not an open session")
+    }
+}
