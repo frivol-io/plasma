@@ -14,7 +14,12 @@
 
 #include "adbc.h"
 
-extern uint64_t plasma_adbc_open(const uint8_t *query_ptr, size_t query_len, uint64_t *handle, uint8_t *error_ptr, size_t error_len);
+extern uint64_t plasma_adbc_open(const uint8_t *query_ptr, size_t query_len, uint64_t session, uint64_t *handle, uint8_t *error_ptr, size_t error_len);
+extern uint64_t plasma_adbc_session_open(const uint8_t *request_ptr, size_t request_len, uint64_t *handle, uint8_t *error_ptr, size_t error_len);
+extern void plasma_adbc_session_close(uint64_t handle);
+extern uint64_t plasma_adbc_meta_objects(const uint8_t *request_ptr, size_t request_len, uint64_t out_schema, uint64_t out_array, uint64_t release_schema, uint64_t release_array, uint8_t *error_ptr, size_t error_len);
+extern uint64_t plasma_adbc_meta_table_types(uint64_t out_schema, uint64_t out_array, uint64_t release_schema, uint64_t release_array, uint8_t *error_ptr, size_t error_len);
+extern uint64_t plasma_adbc_meta_table_schema(const uint8_t *request_ptr, size_t request_len, uint64_t out_schema, uint64_t release_schema, uint64_t release_array, uint8_t *error_ptr, size_t error_len);
 extern uint64_t plasma_adbc_result_schema(uint64_t handle, uint64_t out_schema, uint64_t release_schema, uint64_t release_array, uint8_t *error_ptr, size_t error_len);
 extern uint64_t plasma_adbc_result_next(uint64_t handle, uint64_t out_array, uint64_t release_schema, uint64_t release_array, bool *more, uint8_t *error_ptr, size_t error_len);
 extern void plasma_adbc_result_close(uint64_t handle);
@@ -59,6 +64,9 @@ struct PlasmaAdbcDatabase {
 
 struct PlasmaAdbcConnection {
   struct PlasmaAdbcDatabase *database;
+  // The session of the database's `uri` directory: its tables answer the metadata calls and its
+  // file tables are added to every query's request.
+  uint64_t session;
 };
 
 struct PlasmaAdbcStatement {
@@ -93,6 +101,75 @@ static char *plasma_adbc_dup(const char *s) {
   return copy;
 }
 
+// A growable string for the JSON requests the metadata calls send to the engine.
+struct plasma_adbc_sbuf {
+  char *data;
+  size_t len, cap;
+};
+
+static int plasma_adbc_sb_grow(struct plasma_adbc_sbuf *b, size_t extra) {
+  if (b->len + extra + 1 <= b->cap) return 0;
+  size_t cap = b->cap ? b->cap : 64;
+  while (cap < b->len + extra + 1) cap *= 2;
+  char *p = realloc(b->data, cap);
+  if (!p) return -1;
+  b->data = p;
+  b->cap = cap;
+  return 0;
+}
+
+static int plasma_adbc_sb_puts(struct plasma_adbc_sbuf *b, const char *s) {
+  size_t n = strlen(s);
+  if (plasma_adbc_sb_grow(b, n) != 0) return -1;
+  memcpy(b->data + b->len, s, n);
+  b->len += n;
+  b->data[b->len] = 0;
+  return 0;
+}
+
+static int plasma_adbc_sb_printf(struct plasma_adbc_sbuf *b, const char *fmt, ...) {
+  char tmp[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(tmp, sizeof tmp, fmt, ap);
+  va_end(ap);
+  return plasma_adbc_sb_puts(b, tmp);
+}
+
+static int plasma_adbc_sb_json_str(struct plasma_adbc_sbuf *b, const char *s) {
+  if (plasma_adbc_sb_puts(b, "\"") != 0) return -1;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    char tmp[8];
+    switch (*p) {
+      case '"': if (plasma_adbc_sb_puts(b, "\\\"")) return -1; break;
+      case '\\': if (plasma_adbc_sb_puts(b, "\\\\")) return -1; break;
+      case '\n': if (plasma_adbc_sb_puts(b, "\\n")) return -1; break;
+      case '\r': if (plasma_adbc_sb_puts(b, "\\r")) return -1; break;
+      case '\t': if (plasma_adbc_sb_puts(b, "\\t")) return -1; break;
+      default:
+        if (*p < 0x20) {
+          snprintf(tmp, sizeof tmp, "\\u%04x", *p);
+          if (plasma_adbc_sb_puts(b, tmp) != 0) return -1;
+        } else {
+          if (plasma_adbc_sb_grow(b, 1) != 0) return -1;
+          b->data[b->len++] = (char)*p;
+          b->data[b->len] = 0;
+        }
+    }
+  }
+  return plasma_adbc_sb_puts(b, "\"");
+}
+
+static int plasma_adbc_sb_opt_json_str(struct plasma_adbc_sbuf *b, const char *s) {
+  return s ? plasma_adbc_sb_json_str(b, s) : plasma_adbc_sb_puts(b, "null");
+}
+
+static void plasma_adbc_sb_free(struct plasma_adbc_sbuf *b) {
+  free(b->data);
+  b->data = NULL;
+  b->len = b->cap = 0;
+}
+
 static void plasma_adbc_error_release(struct AdbcError *error) {
   if (error->message) {
     free(error->message);
@@ -125,6 +202,406 @@ static AdbcStatusCode plasma_adbc_query_error(struct AdbcError *error, uint64_t 
     return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "plasma stopped: %s", msg ? msg : "unknown trap");
   }
   return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "plasma: %s", err[0] ? err : "query failed (rc=%llu)", (unsigned long long)rc);
+}
+
+
+#ifndef ARROW_FLAG_NULLABLE
+#define ARROW_FLAG_NULLABLE 2
+#endif
+
+// An ArrowArrayStream over one schema and one batch already exported by the engine: get_schema hands
+// out the schema, the first get_next the batch, and every later one the end-of-stream marker.
+struct PlasmaAdbcOneShot {
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  int schema_moved, array_moved;
+};
+
+static int PlasmaAdbcOneShotGetSchema(struct ArrowArrayStream *stream, struct ArrowSchema *out) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcOneShot *st = stream->private_data;
+  memset(out, 0, sizeof *out);
+  if (!st->schema_moved && st->schema.release) {
+    *out = st->schema;
+    memset(&st->schema, 0, sizeof st->schema);
+    st->schema_moved = 1;
+  }
+  return 0;
+}
+
+static int PlasmaAdbcOneShotGetNext(struct ArrowArrayStream *stream, struct ArrowArray *out) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcOneShot *st = stream->private_data;
+  memset(out, 0, sizeof *out);
+  if (!st->array_moved && st->array.release) {
+    *out = st->array;
+    memset(&st->array, 0, sizeof st->array);
+    st->array_moved = 1;
+  }
+  return 0;
+}
+
+static const char *PlasmaAdbcOneShotGetLastError(struct ArrowArrayStream *stream) {
+  (void)stream;
+  return NULL;
+}
+
+static void PlasmaAdbcOneShotRelease(struct ArrowArrayStream *stream) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcOneShot *st = stream->private_data;
+  if (!st) return;
+  if (st->schema.release) st->schema.release(&st->schema);
+  if (st->array.release) st->array.release(&st->array);
+  free(st);
+  stream->private_data = NULL;
+  stream->release = NULL;
+}
+
+static AdbcStatusCode plasma_adbc_oneshot_stream(struct ArrowArrayStream *out, struct ArrowSchema *schema, struct ArrowArray *array, struct AdbcError *error) {
+  struct PlasmaAdbcOneShot *st = calloc(1, sizeof *st);
+  if (!st) {
+    if (schema->release) schema->release(schema);
+    if (array->release) array->release(array);
+    return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+  }
+  st->schema = *schema;
+  memset(schema, 0, sizeof *schema);
+  st->array = *array;
+  memset(array, 0, sizeof *array);
+  out->get_schema = PlasmaAdbcOneShotGetSchema;
+  out->get_next = PlasmaAdbcOneShotGetNext;
+  out->get_last_error = PlasmaAdbcOneShotGetLastError;
+  out->release = PlasmaAdbcOneShotRelease;
+  out->private_data = st;
+  return ADBC_STATUS_OK;
+}
+
+// Minimal construction of Arrow C Data Interface structs for the static GetInfo result: the engine
+// has no union arrays, so the driver builds the INFO_SCHEMA dense union itself.
+static void plasma_adbc_arrow_schema_release(struct ArrowSchema *s) {
+  if (!s) return;
+  if (s->children) {
+    for (int64_t i = 0; i < s->n_children; i++) {
+      struct ArrowSchema *c = s->children[i];
+      if (c) {
+        if (c->release) c->release(c);
+        free(c);
+      }
+    }
+    free(s->children);
+    s->children = NULL;
+  }
+  free((void *)s->format);
+  free((void *)s->name);
+  s->format = NULL;
+  s->name = NULL;
+  s->release = NULL;
+}
+
+static struct ArrowSchema *plasma_adbc_new_schema(const char *format, const char *name, int64_t flags, struct ArrowSchema **children, int64_t n_children) {
+  struct ArrowSchema *s = calloc(1, sizeof *s);
+  if (!s) return NULL;
+  s->format = strdup(format);
+  s->name = name ? strdup(name) : NULL;
+  if (!s->format || (name && !s->name)) {
+    plasma_adbc_arrow_schema_release(s);
+    free(s);
+    return NULL;
+  }
+  s->flags = flags;
+  s->n_children = n_children;
+  if (n_children > 0) {
+    s->children = calloc((size_t)n_children, sizeof *s->children);
+    if (!s->children) {
+      plasma_adbc_arrow_schema_release(s);
+      free(s);
+      return NULL;
+    }
+    for (int64_t i = 0; i < n_children; i++) s->children[i] = children[i];
+  }
+  s->release = plasma_adbc_arrow_schema_release;
+  return s;
+}
+
+static void plasma_adbc_arrow_array_release(struct ArrowArray *a) {
+  if (!a) return;
+  if (a->buffers) {
+    for (int64_t i = 0; i < a->n_buffers; i++) free(a->buffers[i]);
+    free(a->buffers);
+    a->buffers = NULL;
+  }
+  if (a->children) {
+    for (int64_t i = 0; i < a->n_children; i++) {
+      struct ArrowArray *c = a->children[i];
+      if (c) {
+        if (c->release) c->release(c);
+        free(c);
+      }
+    }
+    free(a->children);
+    a->children = NULL;
+  }
+  if (a->dictionary) {
+    if (a->dictionary->release) a->dictionary->release(a->dictionary);
+    free(a->dictionary);
+    a->dictionary = NULL;
+  }
+  a->release = NULL;
+}
+
+static struct ArrowArray *plasma_adbc_new_array(int64_t length, int64_t n_buffers, int64_t n_children) {
+  struct ArrowArray *a = calloc(1, sizeof *a);
+  if (!a) return NULL;
+  a->length = length;
+  a->n_buffers = n_buffers;
+  a->buffers = calloc((size_t)(n_buffers > 0 ? n_buffers : 1), sizeof *a->buffers);
+  a->n_children = n_children;
+  if (n_children > 0) a->children = calloc((size_t)n_children, sizeof *a->children);
+  if (!a->buffers || (n_children > 0 && !a->children)) {
+    plasma_adbc_arrow_array_release(a);
+    free(a);
+    return NULL;
+  }
+  a->release = plasma_adbc_arrow_array_release;
+  return a;
+}
+
+static void *plasma_adbc_buf(const void *data, size_t len) {
+  void *p = malloc(len ? len : 1);
+  if (p && len) memcpy(p, data, len);
+  return p;
+}
+
+// A primitive array of `n` values of `width` bytes; the validity buffer stays NULL because there are no nulls.
+static struct ArrowArray *plasma_adbc_prim_array(const void *values, size_t width, int64_t n) {
+  struct ArrowArray *a = plasma_adbc_new_array(n, 2, 0);
+  if (!a) return NULL;
+  a->buffers[1] = plasma_adbc_buf(values, width * (size_t)n);
+  if (!a->buffers[1]) {
+    plasma_adbc_arrow_array_release(a);
+    free(a);
+    return NULL;
+  }
+  return a;
+}
+
+static struct ArrowArray *plasma_adbc_utf8_array(const char *const *values, int64_t n) {
+  int32_t *offs = malloc(((size_t)n + 1) * sizeof *offs);
+  if (!offs) return NULL;
+  size_t total = 0;
+  offs[0] = 0;
+  for (int64_t i = 0; i < n; i++) {
+    total += strlen(values[i]);
+    offs[i + 1] = (int32_t)total;
+  }
+  char *data = malloc(total ? total : 1);
+  if (!data) {
+    free(offs);
+    return NULL;
+  }
+  size_t at = 0;
+  for (int64_t i = 0; i < n; i++) {
+    size_t l = strlen(values[i]);
+    memcpy(data + at, values[i], l);
+    at += l;
+  }
+  struct ArrowArray *a = plasma_adbc_new_array(n, 3, 0);
+  if (!a) {
+    free(offs);
+    free(data);
+    return NULL;
+  }
+  a->buffers[1] = offs;
+  a->buffers[2] = data;
+  return a;
+}
+
+// `bits` holds one byte per value; the Arrow bitmap is packed here.
+static struct ArrowArray *plasma_adbc_bool_array(const uint8_t *bits, int64_t n) {
+  size_t bytes = ((size_t)n + 7) / 8;
+  uint8_t *packed = calloc(bytes ? bytes : 1, 1);
+  if (!packed) return NULL;
+  for (int64_t i = 0; i < n; i++)
+    if (bits[i]) packed[i / 8] |= (uint8_t)(1u << (i % 8));
+  struct ArrowArray *a = plasma_adbc_new_array(n, 2, 0);
+  if (!a) {
+    free(packed);
+    return NULL;
+  }
+  a->buffers[1] = packed;
+  return a;
+}
+
+static struct ArrowArray *plasma_adbc_empty_utf8(void) {
+  int32_t zero = 0;
+  struct ArrowArray *a = plasma_adbc_new_array(0, 3, 0);
+  if (!a) return NULL;
+  a->buffers[1] = plasma_adbc_buf(&zero, sizeof zero);
+  a->buffers[2] = plasma_adbc_buf("", 1);
+  return a;
+}
+
+static struct ArrowArray *plasma_adbc_empty_list(struct ArrowArray *values) {
+  int32_t zero = 0;
+  struct ArrowArray *a = plasma_adbc_new_array(0, 2, 1);
+  if (!a) return NULL;
+  a->buffers[1] = plasma_adbc_buf(&zero, sizeof zero);
+  a->children[0] = values;
+  return a;
+}
+
+#define PLASMA_ADBC_DRIVER_NAME "plasma"
+#define PLASMA_ADBC_VERSION_TEXT "0.0.0"
+
+enum {
+  PLASMA_ADBC_INFO_STRING = 0,
+  PLASMA_ADBC_INFO_BOOL = 1,
+  PLASMA_ADBC_INFO_INT64 = 2,
+  PLASMA_ADBC_INFO_INT32 = 3,
+};
+
+// The info codes this driver answers; ADBC_INFO_VENDOR_ARROW_VERSION and friends stay omitted.
+static const struct {
+  uint32_t code;
+  int kind;
+  const char *text;
+  int64_t number;
+} plasma_adbc_info_rows[] = {
+    {ADBC_INFO_VENDOR_NAME, PLASMA_ADBC_INFO_STRING, "Plasma", 0},
+    {ADBC_INFO_VENDOR_VERSION, PLASMA_ADBC_INFO_STRING, PLASMA_ADBC_VERSION_TEXT, 0},
+    {ADBC_INFO_VENDOR_SQL, PLASMA_ADBC_INFO_BOOL, NULL, 1},
+    {ADBC_INFO_VENDOR_SUBSTRAIT, PLASMA_ADBC_INFO_BOOL, NULL, 0},
+    {ADBC_INFO_DRIVER_NAME, PLASMA_ADBC_INFO_STRING, PLASMA_ADBC_DRIVER_NAME, 0},
+    {ADBC_INFO_DRIVER_VERSION, PLASMA_ADBC_INFO_STRING, PLASMA_ADBC_VERSION_TEXT, 0},
+    {ADBC_INFO_DRIVER_ADBC_VERSION, PLASMA_ADBC_INFO_STRING, "1.1.0", 0},
+};
+
+// Builds the GetInfo result for the requested codes (all when NULL) into `out_schema`/`out_array`.
+// Returns 0, or -1 when out of memory (the partial structs are released).
+static int plasma_adbc_build_info(const uint32_t *info_codes, size_t info_codes_length, struct ArrowSchema *out_schema, struct ArrowArray *out_array) {
+  const size_t total = sizeof plasma_adbc_info_rows / sizeof *plasma_adbc_info_rows;
+  uint32_t *codes = malloc((total ? total : 1) * sizeof *codes);
+  const char **strings = malloc((total ? total : 1) * sizeof *strings);
+  uint8_t *bools = malloc(total ? total : 1);
+  int64_t *i64s = malloc((total ? total : 1) * sizeof *i64s);
+  int32_t *i32s = malloc((total ? total : 1) * sizeof *i32s);
+  int64_t n = 0, n_strings = 0, n_bools = 0, n_i64 = 0, n_i32 = 0;
+  if (!codes || !strings || !bools || !i64s || !i32s) goto oom;
+  for (size_t i = 0; i < total; i++) {
+    if (info_codes) {
+      int wanted = 0;
+      for (size_t j = 0; j < info_codes_length; j++)
+        if (info_codes[j] == plasma_adbc_info_rows[i].code) {
+          wanted = 1;
+          break;
+        }
+      if (!wanted) continue;
+    }
+    codes[n] = plasma_adbc_info_rows[i].code;
+    switch (plasma_adbc_info_rows[i].kind) {
+      case PLASMA_ADBC_INFO_STRING: strings[n_strings++] = plasma_adbc_info_rows[i].text; break;
+      case PLASMA_ADBC_INFO_BOOL: bools[n_bools++] = plasma_adbc_info_rows[i].number ? 1 : 0; break;
+      case PLASMA_ADBC_INFO_INT64: i64s[n_i64++] = plasma_adbc_info_rows[i].number; break;
+      default: i32s[n_i32++] = (int32_t)plasma_adbc_info_rows[i].number; break;
+    }
+    n++;
+  }
+
+  struct ArrowArray *string_child = plasma_adbc_utf8_array(strings, n_strings);
+  struct ArrowArray *bool_child = plasma_adbc_bool_array(bools, n_bools);
+  struct ArrowArray *i64_child = plasma_adbc_prim_array(i64s, sizeof(int64_t), n_i64);
+  struct ArrowArray *i32_child = plasma_adbc_prim_array(i32s, sizeof(int32_t), n_i32);
+  struct ArrowArray *empty_utf8 = plasma_adbc_empty_utf8();
+  struct ArrowArray *string_list_child = plasma_adbc_empty_list(empty_utf8);
+  struct ArrowArray *empty_i32 = plasma_adbc_prim_array(NULL, sizeof(int32_t), 0);
+  struct ArrowArray *value_list_child = plasma_adbc_empty_list(empty_i32);
+  struct ArrowArray *entries_child = plasma_adbc_new_array(0, 1, 2);
+  struct ArrowArray *map_child = plasma_adbc_new_array(0, 2, 1);
+  if (map_child) {
+    int32_t zero = 0;
+    map_child->buffers[1] = plasma_adbc_buf(&zero, sizeof zero);
+    if (!map_child->buffers[1]) {
+      plasma_adbc_arrow_array_release(map_child);
+      free(map_child);
+      map_child = NULL;
+    }
+  }
+  if (!string_child || !bool_child || !i64_child || !i32_child || !string_list_child || !value_list_child || !entries_child || !map_child) goto oom;
+  entries_child->children[0] = plasma_adbc_prim_array(NULL, sizeof(int32_t), 0);
+  entries_child->children[1] = value_list_child;
+  map_child->children[0] = entries_child;
+  if (!entries_child->children[0]) goto oom;
+
+  int8_t *type_ids = malloc((size_t)(n ? n : 1));
+  int32_t *value_offsets = malloc(((size_t)n + 1) * sizeof *value_offsets);
+  if (!type_ids || !value_offsets) goto oom;
+  int64_t per_kind[4] = {0, 0, 0, 0};
+  for (int64_t i = 0; i < n; i++) {
+    int kind = -1;
+    for (size_t r = 0; r < total; r++)
+      if (plasma_adbc_info_rows[r].code == codes[i]) {
+        kind = plasma_adbc_info_rows[r].kind;
+        break;
+      }
+    type_ids[i] = (int8_t)kind;
+    value_offsets[i] = (int32_t)per_kind[kind];
+    per_kind[kind]++;
+  }
+
+  struct ArrowArray *uni = plasma_adbc_new_array(n, 2, 6);
+  if (!uni) goto oom;
+  uni->buffers[0] = type_ids;
+  uni->buffers[1] = value_offsets;
+  uni->children[0] = string_child;
+  uni->children[1] = bool_child;
+  uni->children[2] = i64_child;
+  uni->children[3] = i32_child;
+  uni->children[4] = string_list_child;
+  uni->children[5] = map_child;
+  struct ArrowArray *codes_array = plasma_adbc_prim_array(codes, sizeof(uint32_t), n);
+  struct ArrowArray *batch = plasma_adbc_new_array(n, 1, 2);
+  if (!codes_array || !batch) goto oom;
+  batch->children[0] = codes_array;
+  batch->children[1] = uni;
+
+  struct ArrowSchema *u_children[6];
+  u_children[0] = plasma_adbc_new_schema("u", "string_value", ARROW_FLAG_NULLABLE, NULL, 0);
+  u_children[1] = plasma_adbc_new_schema("b", "bool_value", ARROW_FLAG_NULLABLE, NULL, 0);
+  u_children[2] = plasma_adbc_new_schema("l", "int64_value", ARROW_FLAG_NULLABLE, NULL, 0);
+  u_children[3] = plasma_adbc_new_schema("i", "int32_bitmask", ARROW_FLAG_NULLABLE, NULL, 0);
+  struct ArrowSchema *item_utf8 = plasma_adbc_new_schema("u", "item", ARROW_FLAG_NULLABLE, NULL, 0);
+  u_children[4] = plasma_adbc_new_schema("+l", "string_list", ARROW_FLAG_NULLABLE, &item_utf8, 1);
+  struct ArrowSchema *key_schema = plasma_adbc_new_schema("i", "key", 0, NULL, 0);
+  struct ArrowSchema *item_i32 = plasma_adbc_new_schema("i", "item", ARROW_FLAG_NULLABLE, NULL, 0);
+  struct ArrowSchema *value_schema = plasma_adbc_new_schema("+l", "value", ARROW_FLAG_NULLABLE, &item_i32, 1);
+  struct ArrowSchema *entries_schemas[2] = {key_schema, value_schema};
+  struct ArrowSchema *entries_schema = plasma_adbc_new_schema("+s", "entries", 0, entries_schemas, 2);
+  u_children[5] = plasma_adbc_new_schema("+m", "int32_to_int32_list_map", ARROW_FLAG_NULLABLE, &entries_schema, 1);
+  struct ArrowSchema *info_value_schema = plasma_adbc_new_schema("+ud:0,1,2,3,4,5", "info_value", ARROW_FLAG_NULLABLE, u_children, 6);
+  struct ArrowSchema *name_schema = plasma_adbc_new_schema("I", "info_name", 0, NULL, 0);
+  if (!u_children[0] || !u_children[1] || !u_children[2] || !u_children[3] || !item_utf8 || !u_children[4] || !key_schema || !item_i32 || !value_schema || !entries_schema || !u_children[5] || !info_value_schema || !name_schema) goto oom;
+  struct ArrowSchema *top_children[2] = {name_schema, info_value_schema};
+  struct ArrowSchema *top_schema = plasma_adbc_new_schema("+s", NULL, 0, top_children, 2);
+  if (!top_schema) goto oom;
+
+  free(codes);
+  free(strings);
+  free(bools);
+  free(i64s);
+  free(i32s);
+  *out_schema = *top_schema;
+  free(top_schema);
+  *out_array = *batch;
+  free(batch);
+  return 0;
+
+oom:
+  free(codes);
+  free(strings);
+  free(bools);
+  free(i64s);
+  free(i32s);
+  return -1;
 }
 
 static AdbcStatusCode PlasmaAdbcDriverRelease(struct AdbcDriver *driver, struct AdbcError *error) {
@@ -194,6 +671,25 @@ static AdbcStatusCode PlasmaAdbcConnectionInit(struct AdbcConnection *connection
   if (!connection->private_data) return PlasmaAdbcConnectionNew(connection, error);
   struct PlasmaAdbcConnection *state = connection->private_data;
   state->database = database->private_data;
+  if (state->session) {
+    plasma_adbc_session_close(state->session);
+    state->session = 0;
+  }
+  // The database's `uri` is the session's data directory: its `.parquet` files are the tables the
+  // metadata calls list and the queries read.
+  const char *dir = state->database->uri ? state->database->uri : ".";
+  struct plasma_adbc_sbuf req = {0};
+  if (plasma_adbc_sb_puts(&req, "{\"dir\":") != 0 || plasma_adbc_sb_json_str(&req, dir) != 0 || plasma_adbc_sb_puts(&req, "}") != 0) {
+    plasma_adbc_sb_free(&req);
+    return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+  }
+  uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
+  uint64_t rc = plasma_adbc_session_open((const uint8_t *)req.data, req.len, &state->session, err, sizeof err);
+  plasma_adbc_sb_free(&req);
+  if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) {
+    state->session = 0;
+    return plasma_adbc_query_error(error, rc, (const char *)err);
+  }
   return ADBC_STATUS_OK;
 }
 
@@ -213,6 +709,10 @@ static AdbcStatusCode PlasmaAdbcConnectionRelease(struct AdbcConnection *connect
   if (!connection) return ADBC_STATUS_OK;
   struct PlasmaAdbcConnection *state = connection->private_data;
   if (state) {
+    if (state->session) {
+      plasma_adbc_session_close(state->session);
+      state->session = 0;
+    }
     free(state);
     connection->private_data = NULL;
   }
@@ -228,6 +728,105 @@ static AdbcStatusCode PlasmaAdbcConnectionCommit(struct AdbcConnection *connecti
 
 static AdbcStatusCode PlasmaAdbcConnectionRollback(struct AdbcConnection *connection, struct AdbcError *error) {
   return PlasmaAdbcConnectionCommit(connection, error);
+}
+
+
+static AdbcStatusCode PlasmaAdbcConnectionGetInfo(struct AdbcConnection *connection, const uint32_t *info_codes, size_t info_codes_length, struct ArrowArrayStream *out, struct AdbcError *error) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcConnection *state = connection ? connection->private_data : NULL;
+  if (!state) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "connection is not initialized");
+  if (!out) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "out is NULL");
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  memset(&schema, 0, sizeof schema);
+  memset(&array, 0, sizeof array);
+  if (plasma_adbc_build_info(info_codes, info_codes_length, &schema, &array) != 0)
+    return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory while building the info result");
+  return plasma_adbc_oneshot_stream(out, &schema, &array, error);
+}
+
+static AdbcStatusCode PlasmaAdbcConnectionGetObjects(struct AdbcConnection *connection, int depth, const char *catalog, const char *db_schema, const char *table_name, const char **table_type, const char *column_name, struct ArrowArrayStream *out, struct AdbcError *error) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcConnection *state = connection ? connection->private_data : NULL;
+  if (!state) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "connection is not initialized");
+  if (!out) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "out is NULL");
+  struct plasma_adbc_sbuf req = {0};
+  int bad = plasma_adbc_sb_printf(&req, "{\"session\":%llu,\"depth\":%d", (unsigned long long)state->session, depth) != 0
+            || plasma_adbc_sb_puts(&req, ",\"catalog\":") != 0 || plasma_adbc_sb_opt_json_str(&req, catalog) != 0
+            || plasma_adbc_sb_puts(&req, ",\"db_schema\":") != 0 || plasma_adbc_sb_opt_json_str(&req, db_schema) != 0
+            || plasma_adbc_sb_puts(&req, ",\"table_name\":") != 0 || plasma_adbc_sb_opt_json_str(&req, table_name) != 0
+            || plasma_adbc_sb_puts(&req, ",\"table_types\":") != 0;
+  if (!bad && table_type) {
+    bad = plasma_adbc_sb_puts(&req, "[") != 0;
+    for (const char **t = table_type; !bad && *t; t++) {
+      if (t != table_type) bad = plasma_adbc_sb_puts(&req, ",") != 0;
+      if (!bad) bad = plasma_adbc_sb_json_str(&req, *t) != 0;
+    }
+    if (!bad) bad = plasma_adbc_sb_puts(&req, "]") != 0;
+  } else if (!bad) {
+    bad = plasma_adbc_sb_puts(&req, "null") != 0;
+  }
+  if (!bad) bad = plasma_adbc_sb_puts(&req, ",\"column_name\":") != 0 || plasma_adbc_sb_opt_json_str(&req, column_name) != 0 || plasma_adbc_sb_puts(&req, "}") != 0;
+  if (bad) {
+    plasma_adbc_sb_free(&req);
+    return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+  }
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  memset(&schema, 0, sizeof schema);
+  memset(&array, 0, sizeof array);
+  uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
+  uint64_t rc = plasma_adbc_meta_objects((const uint8_t *)req.data, req.len, (uint64_t)(uintptr_t)&schema, (uint64_t)(uintptr_t)&array,
+                                          (uint64_t)(uintptr_t)&plasma_adbc_release_schema, (uint64_t)(uintptr_t)&plasma_adbc_release_array, err, sizeof err);
+  plasma_adbc_sb_free(&req);
+  if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) return plasma_adbc_query_error(error, rc, (const char *)err);
+  return plasma_adbc_oneshot_stream(out, &schema, &array, error);
+}
+
+static AdbcStatusCode PlasmaAdbcConnectionGetTableSchema(struct AdbcConnection *connection, const char *catalog, const char *db_schema, const char *table_name, struct ArrowSchema *schema, struct AdbcError *error) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcConnection *state = connection ? connection->private_data : NULL;
+  if (!state) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "connection is not initialized");
+  if (!schema) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "schema is NULL");
+  if (!table_name) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "table_name is NULL");
+  struct plasma_adbc_sbuf req = {0};
+  int bad = plasma_adbc_sb_printf(&req, "{\"session\":%llu", (unsigned long long)state->session) != 0
+            || plasma_adbc_sb_puts(&req, ",\"catalog\":") != 0 || plasma_adbc_sb_opt_json_str(&req, catalog) != 0
+            || plasma_adbc_sb_puts(&req, ",\"db_schema\":") != 0 || plasma_adbc_sb_opt_json_str(&req, db_schema) != 0
+            || plasma_adbc_sb_puts(&req, ",\"table\":") != 0 || plasma_adbc_sb_json_str(&req, table_name) != 0
+            || plasma_adbc_sb_puts(&req, "}") != 0;
+  if (bad) {
+    plasma_adbc_sb_free(&req);
+    return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+  }
+  memset(schema, 0, sizeof *schema);
+  uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
+  uint64_t rc = plasma_adbc_meta_table_schema((const uint8_t *)req.data, req.len, (uint64_t)(uintptr_t)schema,
+                                              (uint64_t)(uintptr_t)&plasma_adbc_release_schema, (uint64_t)(uintptr_t)&plasma_adbc_release_array, err, sizeof err);
+  plasma_adbc_sb_free(&req);
+  if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) {
+    // The engine words a missing table as "not found: ...", which ADBC reports as NOT_FOUND.
+    if (strncmp((const char *)err, "not found:", 10) == 0)
+      return plasma_adbc_set_error(error, ADBC_STATUS_NOT_FOUND, "plasma: %s", (const char *)err);
+    return plasma_adbc_query_error(error, rc, (const char *)err);
+  }
+  return ADBC_STATUS_OK;
+}
+
+static AdbcStatusCode PlasmaAdbcConnectionGetTableTypes(struct AdbcConnection *connection, struct ArrowArrayStream *out, struct AdbcError *error) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcConnection *state = connection ? connection->private_data : NULL;
+  if (!state) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "connection is not initialized");
+  if (!out) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "out is NULL");
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  memset(&schema, 0, sizeof schema);
+  memset(&array, 0, sizeof array);
+  uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
+  uint64_t rc = plasma_adbc_meta_table_types((uint64_t)(uintptr_t)&schema, (uint64_t)(uintptr_t)&array,
+                                             (uint64_t)(uintptr_t)&plasma_adbc_release_schema, (uint64_t)(uintptr_t)&plasma_adbc_release_array, err, sizeof err);
+  if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) return plasma_adbc_query_error(error, rc, (const char *)err);
+  return plasma_adbc_oneshot_stream(out, &schema, &array, error);
 }
 
 static AdbcStatusCode PlasmaAdbcStatementNew(struct AdbcConnection *connection, struct AdbcStatement *statement, struct AdbcError *error) {
@@ -341,7 +940,7 @@ static AdbcStatusCode PlasmaAdbcStatementExecuteQuery(struct AdbcStatement *stat
   size_t qlen = strlen(stmt->query);
   uint64_t handle = 0;
   uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
-  uint64_t rc = plasma_adbc_open((const uint8_t *)stmt->query, qlen, &handle, err, sizeof err);
+  uint64_t rc = plasma_adbc_open((const uint8_t *)stmt->query, qlen, stmt->connection ? stmt->connection->session : 0, &handle, err, sizeof err);
   if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) return plasma_adbc_query_error(error, rc, (const char *)err);
   stmt->result = handle;
   if (rows_affected) *rows_affected = -1;
@@ -398,6 +997,10 @@ AdbcStatusCode plasma_adbc_driver_init(int version, void *driver, struct AdbcErr
   d->ConnectionNew = PlasmaAdbcConnectionNew;
   d->ConnectionInit = PlasmaAdbcConnectionInit;
   d->ConnectionSetOption = PlasmaAdbcConnectionSetOption;
+  d->ConnectionGetInfo = PlasmaAdbcConnectionGetInfo;
+  d->ConnectionGetObjects = PlasmaAdbcConnectionGetObjects;
+  d->ConnectionGetTableSchema = PlasmaAdbcConnectionGetTableSchema;
+  d->ConnectionGetTableTypes = PlasmaAdbcConnectionGetTableTypes;
   d->ConnectionRelease = PlasmaAdbcConnectionRelease;
   d->ConnectionCommit = PlasmaAdbcConnectionCommit;
   d->ConnectionRollback = PlasmaAdbcConnectionRollback;
