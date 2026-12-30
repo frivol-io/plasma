@@ -1,0 +1,135 @@
+namespace plasma.formats.iceberg
+
+priv const TABLES: str = "pkg/formats/iceberg/testdata/tables"
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("$TABLES/$name")?
+}
+
+priv fn doc_of(table: str, meta_file: str) -> Metadata needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    parse_metadata(fixture("$table/metadata/$meta_file"), "$table/$meta_file")?
+}
+
+priv fn handmade() -> Metadata needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    doc_of("handmade_v2", "00000-handmade.metadata.json")?
+}
+
+test "a manifest list written by hand is read" {
+    provide { std.sys.Host } {
+        let list = read_manifest_list(fixture("handmade_v2/metadata/snap-2.avro")?, "snap-2.avro")?
+        assert list.len() == 2
+        let m0 = list[0]
+        assert m0.path == "metadata/m0.avro" && m0.length == 2649 && m0.partition_spec_id == 0
+        assert m0.content == 0 && m0.sequence_number == .Some(1) && m0.min_sequence_number == .Some(1)
+        assert m0.added_snapshot_id == 1 && m0.added_files == 0 && m0.existing_files == 2 && m0.deleted_files == 0
+        assert m0.added_rows == 0 && m0.existing_rows == 30 && m0.deleted_rows == 0
+        assert m0.key_metadata.is_none()
+        match m0.partitions {
+            .Some(parts) => {
+                assert parts.len() == 2
+                assert !parts[0].contains_null && parts[0].lower_bound == .Some(std.bytes.of_str("eu")) && parts[0].upper_bound == .Some(std.bytes.of_str("us"))
+                assert parts[1].contains_null && parts[1].lower_bound == .Some([0, 0, 0, 0]) && parts[1].upper_bound == .Some([0x64, 0, 0, 0])
+            },
+            .None => assert false,
+        }
+        let m1 = list[1]
+        assert m1.path == "metadata/m1.avro" && m1.sequence_number == .Some(2) && m1.added_snapshot_id == 2
+        assert m1.added_files == 1 && m1.added_rows == 5 && m1.deleted_files == 1 && m1.deleted_rows == 99
+        assert m1.partitions.is_none()
+    }
+}
+
+test "a manifest written by hand is read, with its tombstone" {
+    provide { std.sys.Host } {
+        let meta = handmade()?
+        let entries = read_manifest(fixture("handmade_v2/metadata/m1.avro")?, "m1.avro", meta.schema()?, meta.spec()?)?
+        assert entries.len() == 2
+        let f3 = entries[0]
+        assert f3.status == 1
+        assert f3.file.path == "data/f3.parquet" && f3.file.format == "PARQUET" && f3.file.content == 0
+        assert f3.file.snapshot_id == .Some(2) && f3.file.sequence_number == .Some(2) && f3.file.file_sequence_number == .Some(3)
+        assert f3.file.record_count == 5 && f3.file.size == 500
+        assert f3.file.partition == [(1000, .Some(.Null)), (1001, .Some(.Integer(50)))]
+        assert f3.file.value_counts == [(1, 5), (2, 5)] && f3.file.null_counts == [(1, 5), (2, 5)]
+        assert f3.file.lower_bounds.is_empty() && f3.file.upper_bounds.is_empty()
+        assert f3.file.split_offsets == [4]
+        let gone = entries[1]
+        assert gone.status == 2 && gone.file.path == "data/old.parquet" && gone.file.record_count == 99
+    }
+}
+
+test "a v2 manifest and list written by pyiceberg are read, with key/value arrays and decoded bounds" {
+    provide { std.sys.Host } {
+        let doc = doc_of("events_v2", "00004-0a000000-0000-0000-0000-000000000014.metadata.json")?
+        assert doc.format_version == 2 && doc.last_sequence_number == 3
+        let schema = doc.schema_by_id(0)?
+        let spec = doc.spec()?
+        let first = doc.snapshots[0]
+        assert first.sequence_number == 1 && first.schema_id == .Some(0)
+        let list = read_manifest_list(fixture("events_v2/metadata/${first.manifest_list[9..]}")?, first.manifest_list)?
+        assert list.len() == 1
+        assert list[0].content == 0 && list[0].sequence_number == .Some(1) && list[0].partition_spec_id == 0
+        assert list[0].added_files == 3 && list[0].added_rows == 3
+        let manifest = list[0].path
+        let entries = read_manifest(fixture("events_v2/$manifest")?, manifest, schema, spec)?
+        assert entries.len() == 3
+        let f1 = entries[0]
+        assert f1.status == 1 && f1.file.content == 0
+        assert f1.file.path == "data/region=eu/at_day=2024-01-02/00000-0-0a000000-0000-0000-0000-00000000000b.parquet"
+        assert f1.file.record_count == 1 && f1.file.size == 1655
+        // The identity partition value is decoded with the type of its source column; the day
+        // transform's value comes from the Avro value itself.
+        assert f1.file.partition == [(1000, .Some(.Text("eu"))), (1001, .Some(.Integer(19_724)))]
+        assert f1.file.value_counts == [(1, 1), (2, 1), (3, 1), (4, 1)]
+        assert f1.file.null_counts == [(1, 0), (2, 0), (3, 0), (4, 0)]
+        assert f1.file.lower_bounds == [(1, .Integer(1)), (2, .Text("eu")), (3, .Timestamp(1_704_153_600_000_000)), (4, .Double(1.5))]
+        assert f1.file.upper_bounds == [(1, .Integer(1)), (2, .Text("eu")), (3, .Timestamp(1_704_153_600_000_000)), (4, .Double(1.5))]
+        let f3 = entries[2]
+        assert f3.file.partition == [(1000, .Some(.Null)), (1001, .Some(.Null))]
+        assert f3.file.null_counts == [(1, 0), (2, 1), (3, 1), (4, 1)]
+        assert f3.file.lower_bounds == [(1, .Integer(3))] && f3.file.upper_bounds == [(1, .Integer(3))]
+    }
+}
+
+test "a v1 manifest list and manifest written by pyiceberg are read without v2 fields" {
+    provide { std.sys.Host } {
+        let doc = doc_of("events_v1", "00002-0a000000-0000-0000-0000-000000000008.metadata.json")?
+        assert doc.format_version == 1 && doc.snapshots.len() == 2
+        let schema = doc.schema()?
+        let spec = doc.spec()?
+        let current = doc.snapshots[1]
+        let list = read_manifest_list(fixture("events_v1/metadata/${current.manifest_list[9..]}")?, current.manifest_list)?
+        assert list.len() == 2
+        // v1 has no content or sequence numbers.
+        assert list[0].content == 0 && list[0].sequence_number.is_none() && list[0].min_sequence_number.is_none()
+        assert list[0].added_files == 2 && list[0].added_rows == 2
+        // The older manifest holds the files of the first snapshot.
+        let manifest = list[1].path
+        let entries = read_manifest(fixture("events_v1/$manifest")?, manifest, schema, spec)?
+        assert entries.len() == 2
+        let a = entries[0]
+        assert a.status == 1 && a.file.content == 0 && a.file.sequence_number.is_none()
+        assert a.file.path == "data/name=a/00000-0-0a000000-0000-0000-0000-000000000003.parquet"
+        assert a.file.partition == [(1000, .Some(.Text("a")))]
+        assert a.file.record_count == 2 && a.file.size == 1226
+        assert a.file.lower_bounds == [(1, .Integer(1)), (2, .Text("a")), (3, .Integer(10))]
+        assert a.file.upper_bounds == [(1, .Integer(2)), (2, .Text("a")), (3, .Integer(20))]
+    }
+}
+
+test "a damaged avro file is an error that names the file" {
+    provide { std.sys.Host } {
+        let data = fixture("handmade_v2/metadata/m0.avro")?
+        let (kind, msg): (ErrorKind, str) = try {
+            let meta = handmade()?
+            let _ = read_manifest(data[..100], "m0.avro", meta.schema()?, meta.spec()?)?
+            (.Storage, "no error")
+        } catch {
+            Error { kind, message } => (kind, message.clone()),
+            std.sys.IoError { .. } => (.Storage, "io error"),
+        }
+        assert kind == .Damaged && msg.starts_with("m0.avro: ")
+        let not_avro = try { read_manifest_list(std.bytes.of_str("not avro"), "x.avro")? }
+        if not_avro.err() is .Some(e) { assert e.message.starts_with("x.avro: ") } else { assert false }
+    }
+}
