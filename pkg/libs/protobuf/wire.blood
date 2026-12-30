@@ -1,0 +1,259 @@
+namespace protobuf
+
+/// Why `Reader` refused the bytes: they are not protobuf wire format, a value is truncated, a
+/// length reaches past the end, or a field number is zero.
+pub struct DecodeError {
+    pub message: str,
+}
+
+/// The wire types of the protobuf encoding. Groups (3 and 4) are not supported: nothing in
+/// proto3 uses them.
+@derive(Copy, Eq, Show)
+pub enum Wire {
+    Varint,
+    Fixed64,
+    LengthDelimited,
+    Fixed32,
+}
+
+pub fn Wire.code(w: Wire) -> u8 {
+    match w {
+        .Varint => 0,
+        .Fixed64 => 1,
+        .LengthDelimited => 2,
+        .Fixed32 => 5,
+    }
+}
+
+priv fn wire_of(code: u8) -> Wire fails { DecodeError } {
+    match code {
+        0 => .Varint,
+        1 => .Fixed64,
+        2 => .LengthDelimited,
+        5 => .Fixed32,
+        _ => fail DecodeError { message: "wire type $code is a group or reserved; groups are not supported" },
+    }
+}
+
+/// Encodes one protobuf message, field by field, into a byte buffer. There is no code
+/// generator: the caller writes one `*_field` call per field, in any order, and nests messages
+/// by encoding them into their own `Writer` first and passing the bytes to `bytes_field`.
+///
+/// ```blood
+/// let w = protobuf.Writer.new()
+/// w.varint_field(1, 300)
+/// w.str_field(2, "hi")
+/// assert w.into_vec() == [0x08, 0xac, 0x02, 0x12, 0x02, 0x68, 0x69]
+/// ```
+pub struct Writer {
+    priv out: std.bytes.Bytes,
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { out: std.bytes.Bytes.new() }
+}
+
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    Writer { out: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn Writer.len(w: Writer) -> u64 {
+    w.out.len()
+}
+
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+/// The base-128 varint of an unsigned value, least significant group first.
+pub fn Writer.varint(mut w: Writer, v: u64) {
+    let x = v
+    while x >= 0x80 {
+        w.out.push_byte((x & 0x7f).to_u8() | 0x80u8)
+        x = x >> 7
+    }
+    w.out.push_byte(x.to_u8())
+}
+
+priv fn Writer.tag(mut w: Writer, field: u32, wire: Wire) {
+    w.varint((field.to_u64() << 3) | wire.code().to_u64())
+}
+
+pub fn Writer.varint_field(mut w: Writer, field: u32, v: u64) {
+    w.tag(field, .Varint)
+    w.varint(v)
+}
+
+pub fn Writer.bool_field(mut w: Writer, field: u32, v: bool) {
+    w.varint_field(field, if v { 1 } else { 0 })
+}
+
+/// A signed 64-bit value, encoded as its two's-complement varint, so negatives take 10 bytes.
+pub fn Writer.int64_field(mut w: Writer, field: u32, v: i64) {
+    w.varint_field(field, v.to_u64())
+}
+
+/// A signed 32-bit value, sign-extended to 64 bits as the format requires.
+pub fn Writer.int32_field(mut w: Writer, field: u32, v: i32) {
+    w.int64_field(field, v.to_i64())
+}
+
+pub fn Writer.fixed32_field(mut w: Writer, field: u32, v: u32) {
+    w.tag(field, .Fixed32)
+    w.out.push_u32_le(v)
+}
+
+pub fn Writer.fixed64_field(mut w: Writer, field: u32, v: u64) {
+    w.tag(field, .Fixed64)
+    w.out.push_u64_le(v)
+}
+
+pub fn Writer.float_field(mut w: Writer, field: u32, v: f32) {
+    w.fixed32_field(field, v.to_bits())
+}
+
+pub fn Writer.double_field(mut w: Writer, field: u32, v: f64) {
+    w.fixed64_field(field, v.to_bits())
+}
+
+/// A length-delimited payload: bytes, a string, or an encoded submessage.
+pub fn Writer.bytes_field(mut w: Writer, field: u32, bytes: [u8]) {
+    w.tag(field, .LengthDelimited)
+    w.varint(bytes.len())
+    w.out.push_bytes(bytes)
+}
+
+pub fn Writer.str_field(mut w: Writer, field: u32, s: str) {
+    w.bytes_field(field, s)
+}
+
+/// Reads a protobuf message field by field. `next_tag` gives the next field's number and wire
+/// type, or `.None` at the end; every `read` advances past its value, and `skip` jumps over a
+/// field the caller does not know, so a newer producer's message still reads.
+///
+/// ```blood
+/// let bytes: [u8] = [0x08, 0xac, 0x02, 0x12, 0x02, 0x68, 0x69]
+/// let r = protobuf.Reader.new(bytes)
+/// let (field, wire) = r.next_tag()?.unwrap_or((0, protobuf.Wire.Varint))
+/// assert field == 1 && wire is .Varint
+/// assert r.varint()? == 300
+/// ```
+@derive(Copy)
+pub struct Reader {
+    priv src: [u8],
+    priv pos: u64,
+}
+
+pub fn Reader.new(src: [u8]) -> Reader {
+    Reader { src, pos: 0 }
+}
+
+pub fn Reader.position(r: Reader) -> u64 {
+    r.pos
+}
+
+pub fn Reader.done(r: Reader) -> bool {
+    r.pos >= r.src.len()
+}
+
+priv fn Reader.byte_at(r: Reader, at: u64) -> u8 fails { DecodeError } {
+    if at >= r.src.len() {
+        fail DecodeError { message: "the message ends at ${r.src.len()} bytes, but a value at byte $at needs more; the bytes are truncated" }
+    }
+    r.src[at]
+}
+
+/// The next field's number and wire type, or `.None` when the message ends.
+pub fn Reader.next_tag(mut r: Reader) -> Option<(u32, Wire)> fails { DecodeError } {
+    if r.done() { return .None }
+    let tag = r.varint()?
+    let field = tag >> 3
+    let wire = wire_of((tag & 7).to_u8())?
+    if field == 0 {
+        fail DecodeError { message: "field number 0 is reserved; the bytes are not a protobuf message" }
+    }
+    if field > std.u32.MAX.to_u64() {
+        fail DecodeError { message: "field number $field is larger than the format's maximum of ${std.u32.MAX}" }
+    }
+    .Some((field.to_u32(), wire))
+}
+
+pub fn Reader.varint(mut r: Reader) -> u64 fails { DecodeError } {
+    let start = r.pos
+    let value = 0u64
+    let shift = 0u64
+    loop {
+        let b = r.byte_at(r.pos)?
+        r.pos = r.pos + 1
+        value = value | ((b & 0x7f).to_u64() << shift)
+        if b < 0x80 { return value }
+        shift = shift + 7
+        if shift >= 70 {
+            fail DecodeError { message: "the varint at byte $start is longer than 10 bytes; the bytes are not a protobuf message" }
+        }
+    }
+}
+
+pub fn Reader.bool(mut r: Reader) -> bool fails { DecodeError } {
+    r.varint()? != 0
+}
+
+pub fn Reader.fixed32(mut r: Reader) -> u32 fails { DecodeError } {
+    if r.src.len() - r.pos < 4 {
+        fail DecodeError { message: "a fixed32 at byte ${r.pos} needs 4 bytes but only ${r.src.len() - r.pos} are left; the bytes are truncated" }
+    }
+    let v = std.bytes.load_u32_le(r.src, r.pos)
+    r.pos = r.pos + 4
+    v
+}
+
+pub fn Reader.fixed64(mut r: Reader) -> u64 fails { DecodeError } {
+    if r.src.len() - r.pos < 8 {
+        fail DecodeError { message: "a fixed64 at byte ${r.pos} needs 8 bytes but only ${r.src.len() - r.pos} are left; the bytes are truncated" }
+    }
+    let v = std.bytes.load_u64_le(r.src, r.pos)
+    r.pos = r.pos + 8
+    v
+}
+
+/// The payload of a length-delimited field, as a slice of the input.
+pub fn Reader.bytes(mut r: Reader) -> [u8] fails { DecodeError } {
+    let len = r.varint()?
+    if r.src.len() - r.pos < len {
+        fail DecodeError { message: "a length-delimited field at byte ${r.pos} announces $len bytes but only ${r.src.len() - r.pos} are left; the bytes are truncated" }
+    }
+    let start = r.pos
+    r.pos = r.pos + len
+    r.src[start..r.pos]
+}
+
+/// The start and length of a length-delimited field's payload, without slicing it.
+pub fn Reader.bytes_span(mut r: Reader) -> (u64, u64) fails { DecodeError } {
+    let len = r.varint()?
+    if r.src.len() - r.pos < len {
+        fail DecodeError { message: "a length-delimited field at byte ${r.pos} announces $len bytes but only ${r.src.len() - r.pos} are left; the bytes are truncated" }
+    }
+    let start = r.pos
+    r.pos = r.pos + len
+    (start, len)
+}
+
+/// A length-delimited field as its own message.
+pub fn Reader.sub(mut r: Reader) -> Reader fails { DecodeError } {
+    Reader.new(r.bytes()?)
+}
+
+pub fn Reader.str(mut r: Reader) -> str fails { DecodeError, std.Malformed } {
+    let bytes = r.bytes()?
+    std.text.from_utf8_slice(bytes)?
+}
+
+/// Jumps over a field of the given wire type, so unknown fields cost nothing.
+pub fn Reader.skip(mut r: Reader, wire: Wire) fails { DecodeError } {
+    match wire {
+        .Varint => { let _ = r.varint()? },
+        .Fixed64 => { let _ = r.fixed64()? },
+        .Fixed32 => { let _ = r.fixed32()? },
+        .LengthDelimited => { let _ = r.bytes()? },
+    }
+}
