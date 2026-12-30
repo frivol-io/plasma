@@ -81,3 +81,6 @@ the rows.
 Converting needs pyarrow; queries over files return a `Result` without it. Every query reads its
 inputs again, and in-memory tables are copied into the engine and the result is copied out (see
 [interop](../internals/interop.md#limits)).
+
+`pm.sql` runs one row-returning statement per call; statements that would change a session are
+refused with an error that says so — see [Statements](statements.md).
