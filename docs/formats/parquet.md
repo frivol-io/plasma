@@ -35,6 +35,7 @@ their size and takes them back for the next, instead of allocating new ones per 
 | `wide_timestamp_unit` | see [below](#timestamps-in-96-bits) | Unit for timestamps stored in 96 bits |
 | `condition` | none | Skip data in which no row can meet this. See [Skipping data](#skipping-data) |
 | `filter_rows` | false | Leave out rows that do not meet `condition` too. See [Filtering rows](#filtering-rows) |
+| `group_rows` | all | Only these rows of each row group. See [Rows of a row group](#rows-of-a-row-group) |
 
 Nested columns read as Arrow `List`, `Map` and `Struct` arrays: groups become structs, `LIST`-annotated
 groups become lists (the standard 3-level encoding and two-level repeated fields), `MAP`-annotated groups
@@ -82,6 +83,27 @@ reads on several workers. This needs every selected column to be flat and to hav
 own, and no `filter_rows` with a condition, which would make each column keep other rows; otherwise each
 worker takes whole row groups. A row group skipped by its statistics counts
 once, not once per column.
+
+When even that leaves workers idle, as with a large row group of one column, each column chunk of a row group with
+more than about a million rows (2^20) is split further into ranges of about that many rows, with
+[`split_rows`](#rows-of-a-row-group) and `batch_rows` as the alignment, and each range is read with `group_rows` by
+a task of its own. The ranges start at pages when the file has an offset index. The pieces are put back in order
+into the batches of one `Reader`; only the batch in which a range starts is copied, when the range does not start
+on a batch boundary. The same conditions apply as for splitting by column, and a read that sets `group_rows`
+itself is not split into ranges.
+
+### Rows of a row group
+
+`group_rows: .Some(RowRange { start, end })` reads rows `start` to `end` of each row group, counted from its first
+row, without `end`. It cuts the batches where a reader of the whole row group cuts them, so the first and the last
+batch of the range can be shorter: readers of ranges that follow each other return pieces that put together give the
+batches of one reader. With an offset index the reader does not read the pages before `start`. Without one it reads
+the headers of those pages, which is cheap, and decodes the page that `start` falls in from its first value. A page
+that starts before `start` is left out of `counts()`, as the reader of the rows before counts it, so the counts of
+such readers add up to those of one reader. `group_rows` needs flat columns.
+
+`split_rows(file, metadata, g, column, count, align)` cuts row group `g` into `count` ranges of about the same size.
+Each starts at a page of `column` if the file has an offset index for it, and otherwise at a multiple of `align`.
 
 ## Skipping data
 
