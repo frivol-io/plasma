@@ -150,9 +150,15 @@ does not check data that it skips.
 ## Table statistics
 
 `table_statistics(file, metadata)` returns what is known about a table without reading its rows, for the
-[optimizer's estimates](../internals/optimizer.md#estimating-rows): the number of rows, and for each column
-its nulls, its lowest and highest number, and how many different values it has. Dates and times count as
-numbers.
+[optimizer's estimates](../internals/optimizer.md#estimating-rows) and for [aggregates the footer
+answers](../internals/optimizer.md#answering-aggregates-from-statistics): the number of rows, and for each
+column its nulls, its lowest and highest number, and how many different values it has. Dates and times count
+as numbers. The table is marked `exact`, because these come from the file itself.
+
+Each column also gets a typed `min` and `max` when every row group says its bound is the value itself, from
+`is_min_value_exact` and `is_max_value_exact` in the statistics of its chunks. Without the flag, a bound of
+every type but bytes counts as exact, because a writer that leaves the flag out wrote the actual value;
+a string bound may be cut short, so it needs the flag. A float column that may hold NaN gives no bound.
 
 The number of different values comes from the statistics of a column chunk, or from the size of its
 dictionary if every page uses that. Few writers fill in the first, and a chunk with many different values often has
