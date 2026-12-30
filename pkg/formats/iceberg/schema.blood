@@ -1,0 +1,179 @@
+namespace plasma.formats.iceberg
+
+/// An Iceberg field type, as the metadata JSON writes it.
+@derive(Eq, Show)
+pub enum Type {
+    Boolean,
+    Int,
+    Long,
+    Float,
+    Double,
+    Decimal { precision: u32, scale: u32 },
+    /// Days since 1970-01-01.
+    Date,
+    /// Microseconds since midnight.
+    Time,
+    /// Microseconds since 1970-01-01, without a time zone.
+    Timestamp,
+    /// Microseconds since 1970-01-01, UTC.
+    TimestampTz,
+    String,
+    Uuid,
+    Fixed(u32),
+    Binary,
+    Struct { fields: Vec<Field> },
+    List { element_id: i32, element: Box<Type> },
+    Map { key_id: i32, value_id: i32, key: Box<Type>, value: Box<Type> },
+}
+
+/// A field of a schema or struct, named by its field id, which never changes over the life of a table.
+@derive(Eq, Show)
+pub struct Field {
+    pub id: i32,
+    pub name: str,
+    pub required: bool,
+    pub data_type: Type,
+}
+
+/// One schema of the table, named by its schema id. A snapshot reads with the schema of its `schema-id`.
+@derive(Eq, Show)
+pub struct Schema {
+    pub id: i32,
+    pub fields: Vec<Field>,
+}
+
+pub fn Schema.index_of(s: Schema, name: str) -> Option<u64> {
+    s.fields.find_index({ f => f.name == name })
+}
+
+/// The field of id `id` and the names on the way to it, or nothing if the schema has no such field.
+pub fn Schema.field_by_id(s: Schema, id: i32) -> Option<(Vec<str>, Field)> {
+    find_by_id(s.fields, id, [])
+}
+
+priv fn find_by_id(fields: [Field], id: i32, path: [str]) -> Option<(Vec<str>, Field)> {
+    for f in fields {
+        let here = path.to_vec()
+        here.push(f.name.clone())
+        if f.id == id { return .Some((move here, f.clone())) }
+        if f.data_type is .Struct { fields: inner } {
+            if find_by_id(inner, id, here) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+/// The field at `path` of names, or nothing if the schema has no such column.
+pub fn Schema.find(s: Schema, path: [str]) -> Option<(i32, Field)> {
+    if path.is_empty() { return .None }
+    let top = s.index_of(path[0]) ?? return .None
+    find_in(s.fields[top], path[1..])
+}
+
+priv fn find_in(f: Field, path: [str]) -> Option<(i32, Field)> {
+    if path.is_empty() { return .Some((f.id, f.clone())) }
+    if f.data_type is .Struct { fields: inner } {
+        let at = inner.find_index({ g => g.name == path[0] }) ?? return .None
+        return find_in(inner[at], path[1..])
+    }
+    .None
+}
+
+/// Whether the type is one a manifest can hold statistics for.
+pub fn Type.is_primitive(t: Type) -> bool {
+    match t {
+        .Boolean | .Int | .Long | .Float | .Double | .Decimal { .. } | .Date | .Time | .Timestamp | .TimestampTz | .String | .Uuid | .Fixed(_) | .Binary => true,
+        .Struct { .. } | .List { .. } | .Map { .. } => false,
+    }
+}
+
+pub fn parse_schema(m: Members) -> Schema fails { Error } {
+    let id = integer_member(m, "schema-id")? ?? 0
+    if text_member(m, "type")? != .Some("struct") { fail wrong_member(m, "type", "\"struct\"") }
+    let fields = parse_fields(items_member(m, "fields")? ?? fail missing_member(m, "fields"), m.data, m.place)?
+    Schema { id: id.to_i32(), fields }
+}
+
+priv fn parse_fields(items: [plasma.formats.json.Value], data: [u8], place: str) -> Vec<Field> fails { Error } {
+    let out = Vec.with_capacity<Field>(items.len())
+    for v in items {
+        if v.kind != .Object { fail damaged("$place, `fields`: every field is an object") }
+        let keys = plasma.formats.json.object_keys(data, v) catch { e => fail json_error(place, e) }
+        let f = Members { data, place: "$place, `fields`", values: keys }
+        let id = integer_member(f, "id")? ?? fail missing_member(f, "id")
+        let name = text_member(f, "name")? ?? fail missing_member(f, "name")
+        let required = bool_member(f, "required")? ?? false
+        let t = member(f, "type") ?? fail missing_member(f, "type")
+        let data_type = parse_type(data, t, "$place, field `$name`") ?
+        out.push(Field { id: id.to_i32(), name, required, data_type })
+    }
+    out
+}
+
+priv fn parse_type(data: [u8], v: plasma.formats.json.Value, place: str) -> Type fails { Error } {
+    match v.kind {
+        .Text => {
+            let text = plasma.formats.json.parse_string(data, v) catch { e => fail json_error(place, e) }
+            return primitive_type(text, place)?
+        },
+        .Object => {
+            let keys = plasma.formats.json.object_keys(data, v) catch { e => fail json_error(place, e) }
+            let m = Members { data, place: place.clone(), values: keys }
+            let kind = text_member(m, "type")? ?? fail missing_member(m, "type")
+            match kind {
+                "decimal" => {
+                    let precision = integer_member(m, "precision")? ?? fail missing_member(m, "precision")
+                    let scale = integer_member(m, "scale")? ?? fail missing_member(m, "scale")
+                    if precision < 1 || precision > 38 || scale < 0 || scale > precision { fail damaged("$place: decimal($precision, $scale) is out of range") }
+                    return .Decimal { precision: precision.to_u32(), scale: scale.to_u32() }
+                },
+                "list" => {
+                    let element_id = integer_member(m, "element-id")? ?? fail missing_member(m, "element-id")
+                    let element = member(m, "element") ?? fail missing_member(m, "element")
+                    let element_type = parse_type(data, element, "$place, `element`")?
+                    return .List { element_id: element_id.to_i32(), element: Box.new(move element_type) }
+                },
+                "map" => {
+                    let key_id = integer_member(m, "key-id")? ?? fail missing_member(m, "key-id")
+                    let value_id = integer_member(m, "value-id")? ?? fail missing_member(m, "value-id")
+                    let key = member(m, "key") ?? fail missing_member(m, "key")
+                    let value = member(m, "value") ?? fail missing_member(m, "value")
+                    let key_type = parse_type(data, key, "$place, `key`")?
+                    let value_type = parse_type(data, value, "$place, `value`")?
+                    return .Map { key_id: key_id.to_i32(), value_id: value_id.to_i32(), key: Box.new(move key_type), value: Box.new(move value_type) }
+                },
+                "struct" => {
+                    let fields = parse_fields(items_member(m, "fields")? ?? fail missing_member(m, "fields"), data, place)?
+                    return .Struct { fields }
+                },
+                _ => {},
+            }
+            return primitive_type(kind, place)?
+        },
+        _ => fail damaged("$place: a type is a string or an object"),
+    }
+}
+
+priv fn primitive_type(text: str, place: str) -> Type fails { Error } {
+    match text {
+        "boolean" => .Boolean,
+        "int" => .Int,
+        "long" => .Long,
+        "float" => .Float,
+        "double" => .Double,
+        "date" => .Date,
+        "time" => .Time,
+        "timestamp" => .Timestamp,
+        "timestamptz" => .TimestampTz,
+        "string" => .String,
+        "uuid" => .Uuid,
+        "binary" => .Binary,
+        _ => if text.starts_with("fixed[") && text.ends_with("]") {
+            let n = std.num.parse_u64(text[6..text.len() - 1]) catch { std.Malformed { .. } => fail damaged("$place: `$text` is not a fixed size"), std.Overflow { .. } => fail damaged("$place: `$text` is not a fixed size") }
+            if n == 0 || n > 1024 { fail damaged("$place: fixed[$n] is out of range") }
+            .Fixed(n.to_u32())
+        } else {
+            fail damaged("$place: unknown type `$text`")
+        },
+    }
+}
