@@ -103,3 +103,22 @@ what it read and what it skipped:
 >>> lf.explain(analyze=True).split("Execution")[1]
 '\n  Result rows: 2\n  Spilled bytes: 0\n'
 ```
+
+## EXPLAIN ANALYZE in SQL
+
+SQL `EXPLAIN ANALYZE query` prints the same plans and the same `Execution` part for a query on a
+session that runs statements; `EXPLAIN query` prints the plans without running the query. For
+example, `tests/golden/explain_analyze_sql/aggregate.sql`:
+
+```{literalinclude} ../../tests/golden/explain_analyze_sql/aggregate.sql
+:language: sql
+```
+
+ends with:
+
+```{literalinclude} ../../tests/golden/explain_analyze_sql/aggregate.txt
+:language: text
+:lines: 21-
+```
+
+See [EXPLAIN](../sql/explain.md) for the syntax and the forms that are errors.
