@@ -1,0 +1,485 @@
+namespace awslc
+
+// Loopback integration tests: a local TLS test server (aws-lc server side) with a self-signed
+// certificate generated in the test, and the `Transport` client against it. The certificate
+// verification under test runs on aws-lc (`tls.awslc.Live`); the certificates themselves are
+// generated with `pkg/tls`'s writer, which is fine for fixtures.
+
+priv const RESPONSE: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 11\r\n\r\nhello world"
+
+priv struct Fixture {
+    priv ca_der: Vec<u8>,
+    priv leaf_der: Vec<u8>,
+    priv leaf_key: [u8; 32],
+}
+
+priv fn serial(n: u8) -> [u8; 16] {
+    [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n]
+}
+
+priv fn make_fixture(host: str, seed: u8, not_before_ns: i64, not_after_ns: i64) -> Fixture fails { tls.CertWriteError } {
+    let ca_key: [u8; 32] = [seed; 32]
+    let leaf_key: [u8; 32] = [seed + 1u8; 32]
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: not_before_ns },
+        not_after: std.time.Timestamp { ns: not_after_ns },
+    }
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Plasma awslc test CA",
+        key: ca_key,
+        serial: serial(1),
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256(host, validity, ca_der.view_of(), ca_key, leaf_key, serial(2))?
+    Fixture { ca_der, leaf_der, leaf_key }
+}
+
+priv fn fixture_now(host: str, seed: u8) -> Fixture needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now = std.sys.Clock.wall().ns
+    make_fixture(host, seed, now - 3_600_000_000_000i64, now + 86_400_000_000_000i64)?
+}
+
+priv fn request_complete(buf: [u8]) -> bool {
+    let i = 0u64
+    while i + 3u64 < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            let head_end = i + 4u64
+            let head = std.text.from_utf8_lossy(buf[..head_end])
+            let cl = match try { std.text.find(head, "content-length: ")? } catch { std.NotFound { .. } => 0u64 } {
+                at => {
+                    let rest = head[at + 15u64..]
+                    let end = std.text.find_byte_from(rest, 0u64, { c => c == 13u8 || c == 10u8 }) ?? rest.len
+                    let n: Option<u64> = try { std.text.parse_u64(rest[..end].trim())? }
+                    n ?? 0u64
+                },
+            }
+            return buf.len() >= head_end + cl
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Accepts one connection on a fresh loopback listener, handshakes with aws-lc as the server,
+/// reads one full HTTP request and answers with `response`.
+priv fn serve_tls_once(
+    move port_box: std.sync.Shared<std.sync.Mutex<u64>>,
+    move leaf_der: Vec<u8>,
+    leaf_key: [u8; 32],
+    move host: str,
+    response: str,
+) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    let r: Option<bool> = try {
+        serve_tls_inner(port_box, move leaf_der, leaf_key, move host, response)?
+    }
+    std.sync.Shared.release_mutex(move port_box)
+    r ?? false
+}
+
+priv fn serve_tls_inner(
+    port_box: std.sync.Shared<std.sync.Mutex<u64>>,
+    move leaf_der: Vec<u8>,
+    leaf_key: [u8; 32],
+    move host: str,
+    response: str,
+) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { tls.Error, tls.ServerConfigError, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close(move listener) ?? ()
+    // Non-blocking listener: accept polls so the server can stop once the client is done
+    // instead of blocking forever on a connection that never comes.
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    std.sync.Shared.with_mutex(port_box, { mut v => v = port.to_u64() })
+    let server = tls.Tls.open_server(tls.ServerConfig {
+        identities: [tls.ServerIdentity {
+            chain: [leaf_der],
+            key: tls.ServerKey.p256(leaf_key)?,
+            names: [host],
+        }],
+        fallback: .Some(0),
+        alpn: ["http/1.1"],
+    })?
+    defer tls.Tls.close_server(move server)
+    // Serve a few connections (an S3 `get` is a HEAD plus a GET, each on its own
+    // connection), stopping after a quiet spell so `join` does not hang when the
+    // client has finished.
+    let all_ok = loop (n: u64 = 0u64, idle: u64 = 0u64, ok: bool = true) {
+        if n >= 8u64 || idle >= 15_000u64 || (n > 0u64 && idle >= 1_000u64) { break ok }
+        let fr: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
+        match fr {
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(n, idle + 1u64, ok)
+            },
+            .Err(e) => fail e,
+            .Ok(fd) => {
+                let conn_ok = serve_one(server, move fd, response)?
+                continue(n + 1u64, 0u64, ok && conn_ok)
+            },
+        }
+    }
+    all_ok
+}
+
+priv fn serve_one(server: tls.Server, move fd: std.os.Fd, response: str) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { tls.Error, std.sys.IoError } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => {
+            std.sys.Net.close(move fd) ?? ()
+            fail e
+        },
+    }
+    let hs = tls.io.Handshake.server_manual(server, move fd, [0u8; 32])?
+    let stream = drive_server(hs)?
+    let (stream, got) = read_request(stream)?
+    let ok_req = request_complete(got.view_of())
+    let rb: [u8] = response
+    let (stream, wflow) = stream.write(rb)
+    let _ = wflow
+    stream.close()
+    ok_req
+}
+
+priv fn drive_server(move hs: tls.io.Handshake) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { tls.Error } {
+    loop (cur: tls.io.Handshake = hs, left: u64 = 20_000) {
+        if left == 0u64 {
+            cur.close()
+            fail tls.Error.Protocol { rule: .InternalError, at: .ServerHello }
+        }
+        match cur.advance()? {
+            .Open { stream } => break stream,
+            .Waiting { hs } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(hs, left - 1)
+            },
+        }
+    }
+}
+
+priv fn read_request(move stream: tls.io.Stream) -> (tls.io.Stream, std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { tls.Error } {
+    let acc = std.bytes.Bytes.with_capacity(8192u64)
+    let stream = loop (cur: tls.io.Stream = stream, left: u64 = 20_000) {
+        let done = request_complete(acc.view_of())
+        if done || left == 0u64 { break cur }
+        let (next, flow) = cur.read(mut acc)
+        match flow {
+            .Moved { .. } => continue(next, left - 1),
+            .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1)
+            },
+            .Ended | .Failed { .. } => break next,
+        }
+    }
+    (stream, acc)
+}
+
+/// Accepts one plain (no TLS) connection, reads one request, answers with `response`.
+priv fn serve_plain_once(
+    move port_box: std.sync.Shared<std.sync.Mutex<u64>>,
+    response: str,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let r: Option<bool> = try {
+        serve_plain_inner(port_box, response)?
+    }
+    std.sync.Shared.release_mutex(move port_box)
+    r ?? false
+}
+
+priv fn serve_plain_inner(
+    port_box: std.sync.Shared<std.sync.Mutex<u64>>,
+    response: str,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener)?
+    std.sync.Shared.with_mutex(port_box, { mut v => v = port.to_u64() })
+    let fd = std.sys.Net.accept(listener)?
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => {
+            std.sys.Net.close(move fd) ?? ()
+            fail e
+        },
+    }
+    let wire = tls.io.Wire.new(move fd)
+    let sink = std.bytes.Bytes.with_capacity(8192u64)
+    let (wire, complete) = loop (cur: tls.io.Wire = wire, a: std.bytes.Bytes = sink, left: u64 = 20_000) {
+        let done = request_complete(a.view_of())
+        if done || left == 0u64 { break (cur, done) }
+        match cur.receive() {
+            .Moved { .. } => {
+                if tls.io.Wire.buffered_read(cur) > 0u64 {
+                    tls.io.Wire.take_read(mut cur, mut a)
+                }
+                continue(cur, a, left - 1)
+            },
+            .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(cur, a, left - 1)
+            },
+            .Ended | .Failed { .. } => break (cur, done),
+        }
+    }
+    let rb: [u8] = response
+    tls.io.Wire.queue_write(mut wire, rb)
+    loop (cur: tls.io.Wire = wire, left: u64 = 20_000) {
+        match cur.drain() {
+            .Ok(true) => { cur.close(); break },
+            .Ok(false) => {
+                if left == 0u64 { cur.close(); break }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(cur, left - 1)
+            },
+            .Err(_) => { cur.close(); break },
+        }
+    }
+    complete
+}
+
+priv fn wait_port(port_box: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 needs { std.sys.Clock } {
+    loop (left: u64 = 20_000) {
+        let p = std.sync.Shared.with_mutex(port_box, { v => v })
+        if p != 0u64 { break p }
+        if left == 0u64 { break 0u64 }
+        std.sys.Clock.sleep(std.time.millis(1))
+        continue(left - 1)
+    }
+}
+
+priv fn get_req(move url: str) -> objstore.TransportRequest {
+    objstore.TransportRequest { method: "GET", url, headers: [], body: Vec.new<u8>() }
+}
+
+test "self-signed certificate fails verification without the CA configured" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+        let fx = fixture_now("localhost", 0x5au8)?
+        scope {
+            let port_box = std.sync.Shared.new_mutex(0u64)
+            let server = fork { serve_tls_once(port_box.share(), fx.leaf_der.clone(), fx.leaf_key, "localhost", RESPONSE) }
+            let port = wait_port(port_box)
+        assert port != 0u64
+        // Empty trust store: the self-signed CA is not an anchor.
+        provide { Transport(Config { roots: .Ders { certs: [] } }) } {
+            let r: Result<objstore.TransportResponse, objstore.TransportError> = try {
+                objstore.Transport.request(get_req("https://localhost:${port}/hello"))?
+            }
+            match r {
+                .Err(.Tls { url, .. }) => assert url == "https://localhost:${port}/hello",
+                _ => assert false,
+            }
+        }
+        let _ = std.tasks.Task.join(move server)
+            std.sync.Shared.release_mutex(move port_box)
+        }
+    }
+}
+
+test "self-signed certificate fails verification against a different CA" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+        let fx = fixture_now("localhost", 0x5au8)?
+        let other = fixture_now("localhost", 0xa5u8)?
+        scope {
+            let port_box = std.sync.Shared.new_mutex(0u64)
+            let server = fork { serve_tls_once(port_box.share(), fx.leaf_der.clone(), fx.leaf_key, "localhost", RESPONSE) }
+            let port = wait_port(port_box)
+        assert port != 0u64
+        provide { Transport(Config { roots: .Ders { certs: [other.ca_der.clone()] } }) } {
+            let r: Result<objstore.TransportResponse, objstore.TransportError> = try {
+                objstore.Transport.request(get_req("https://localhost:${port}/hello"))?
+            }
+            assert r is .Err(.Tls { .. })
+        }
+        let _ = std.tasks.Task.join(move server)
+            std.sync.Shared.release_mutex(move port_box)
+        }
+    }
+}
+
+test "handshake and request succeed with the test CA configured" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+        let fx = fixture_now("localhost", 0x5au8)?
+        scope {
+            let port_box = std.sync.Shared.new_mutex(0u64)
+            let server = fork { serve_tls_once(port_box.share(), fx.leaf_der.clone(), fx.leaf_key, "localhost", RESPONSE) }
+            let port = wait_port(port_box)
+        assert port != 0u64
+        let r: Result<objstore.TransportResponse, objstore.TransportError> = try {
+            provide { Transport(Config { roots: .Ders { certs: [fx.ca_der.clone()] } }) } {
+                objstore.Transport.request(get_req("https://localhost:${port}/hello"))?
+            }
+        }
+        let joined = std.tasks.Task.join(move server)
+        assert joined is .Ok(true)
+            std.sync.Shared.release_mutex(move port_box)
+        let resp = r?
+        assert resp.status == 200u16
+        assert std.text.from_utf8_lossy(resp.body.view_of()) == "hello world"
+        assert resp.header("Content-Type") == .Some("application/octet-stream")
+        assert resp.header("content-length") == .Some("11")
+        }
+    }
+}
+
+test "hostname mismatch fails verification" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+        let fx = fixture_now("other.test", 0x5au8)?
+        scope {
+            let port_box = std.sync.Shared.new_mutex(0u64)
+            let server = fork { serve_tls_once(port_box.share(), fx.leaf_der.clone(), fx.leaf_key, "other.test", RESPONSE) }
+            let port = wait_port(port_box)
+        assert port != 0u64
+        provide { Transport(Config { roots: .Ders { certs: [fx.ca_der.clone()] } }) } {
+            let r: Result<objstore.TransportResponse, objstore.TransportError> = try {
+                objstore.Transport.request(get_req("https://localhost:${port}/hello"))?
+            }
+            assert r is .Err(.Tls { .. })
+        }
+        let _ = std.tasks.Task.join(move server)
+            std.sync.Shared.release_mutex(move port_box)
+        }
+    }
+}
+
+test "expired certificate fails verification" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+        let now = std.sys.Clock.wall().ns
+        let fx = make_fixture("localhost", 0x5au8, now - 7_200_000_000_000i64, now - 3_600_000_000_000i64)?
+        scope {
+            let port_box = std.sync.Shared.new_mutex(0u64)
+            let server = fork { serve_tls_once(port_box.share(), fx.leaf_der.clone(), fx.leaf_key, "localhost", RESPONSE) }
+            let port = wait_port(port_box)
+        assert port != 0u64
+        provide { Transport(Config { roots: .Ders { certs: [fx.ca_der.clone()] } }) } {
+            let r: Result<objstore.TransportResponse, objstore.TransportError> = try {
+                objstore.Transport.request(get_req("https://localhost:${port}/hello"))?
+            }
+            assert r is .Err(.Tls { .. })
+        }
+        let _ = std.tasks.Task.join(move server)
+            std.sync.Shared.release_mutex(move port_box)
+        }
+    }
+}
+
+test "plain http works without TLS" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+        scope {
+            let port_box = std.sync.Shared.new_mutex(0u64)
+            let server = fork { serve_plain_once(port_box.share(), RESPONSE) }
+            let port = wait_port(port_box)
+            assert port != 0u64
+            let r: Result<objstore.TransportResponse, objstore.TransportError> = try {
+                provide { Transport(Config { roots: .Ders { certs: [] } }) } {
+                    objstore.Transport.request(get_req("http://localhost:${port}/hello"))?
+                }
+            }
+            let joined = std.tasks.Task.join(move server)
+            assert joined is .Ok(true)
+            std.sync.Shared.release_mutex(move port_box)
+            let resp = r?
+            assert resp.status == 200u16
+            assert std.text.from_utf8_lossy(resp.body.view_of()) == "hello world"
+        }
+    }
+}
+
+test "invalid URL and unreachable host map to InvalidUrl and Connect" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty, Transport(Config { roots: .Ders { certs: [] } }) } {
+        let r: Result<objstore.TransportResponse, objstore.TransportError> = try {
+            objstore.Transport.request(get_req("ftp://example.com/x"))?
+        }
+        assert r is .Err(.InvalidUrl { .. })
+        let r: Result<objstore.TransportResponse, objstore.TransportError> = try {
+            objstore.Transport.request(get_req("https://localhost:1/x"))?
+        }
+        assert r is .Err(.Connect { .. })
+    }
+}
+
+test "S3 store over aws-lc end to end (wrapper selects on config.tls)" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+        let fx = fixture_now("localhost", 0x5au8)?
+        scope {
+            let port_box = std.sync.Shared.new_mutex(0u64)
+            let server = fork { serve_tls_once(port_box.share(), fx.leaf_der.clone(), fx.leaf_key, "localhost", RESPONSE) }
+            let port = wait_port(port_box)
+        assert port != 0u64
+        let s3cfg = objstore.S3Config {
+            endpoint: "https://localhost:${port}",
+            bucket: "bucket",
+            r#region: "eu-west-1",
+            credentials: objstore.Credentials {
+                access_key: "AKIDEXAMPLE",
+                secret_key: "secret",
+                session_token: .None,
+            },
+            address: .Path,
+            prefix: "",
+            tls: .AwsLc,
+        }
+        // The local server answers every request with RESPONSE, so `head` sees
+        // Content-Length: 11 and `get` returns the body.
+        let r: Result<Vec<u8>, objstore.Error> = try {
+            provide { S3(s3cfg, Config { roots: .Ders { certs: [fx.ca_der.clone()] } }) } {
+                let meta = objstore.ObjectStore.head("data/f.parquet")?
+                assert meta.size == 11u64
+                objstore.ObjectStore.get("data/f.parquet", 1024u64)?
+            }
+        }
+        let joined = std.tasks.Task.join(move server)
+        assert joined is .Ok(true)
+            std.sync.Shared.release_mutex(move port_box)
+        let body = r?
+        assert std.text.from_utf8_lossy(body.view_of()) == "hello world"
+        }
+    }
+}
+
+test "wrapper rejects config.tls = .Blood with instructions" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+        let s3cfg = objstore.S3Config {
+            endpoint: "https://localhost:1",
+            bucket: "bucket",
+            r#region: "eu-west-1",
+            credentials: objstore.Credentials { access_key: "a", secret_key: "b", session_token: .None },
+            address: .Path,
+            prefix: "",
+            tls: .Blood,
+        }
+        provide { S3(s3cfg, Config { roots: .Ders { certs: [] } }) } {
+            let r: Result<objstore.ObjectMeta, objstore.Error> = try {
+                objstore.ObjectStore.head("k")?
+            }
+            match r {
+                .Err(.Failed { reason, .. }) => assert reason.contains("aws-lc"),
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "HttpClient adapter serves the objstore.Http backend over aws-lc" {
+    provide { tls.awslc.Sys, tls.awslc.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+        let fx = fixture_now("localhost", 0x5au8)?
+        scope {
+            let port_box = std.sync.Shared.new_mutex(0u64)
+            let server = fork { serve_tls_once(port_box.share(), fx.leaf_der.clone(), fx.leaf_key, "localhost", RESPONSE) }
+            let port = wait_port(port_box)
+        assert port != 0u64
+        let httpcfg = objstore.HttpConfig { base_url: "https://localhost:${port}", tls: .AwsLc }
+        let r: Result<Vec<u8>, objstore.Error> = try {
+            provide { Http(httpcfg, Config { roots: .Ders { certs: [fx.ca_der.clone()] } }) } {
+                objstore.ObjectStore.get_range("hello", 0, 11u64)?
+            }
+        }
+        let joined = std.tasks.Task.join(move server)
+        assert joined is .Ok(true)
+            std.sync.Shared.release_mutex(move port_box)
+        let bytes = r?
+        assert std.text.from_utf8_lossy(bytes.view_of()) == "hello world"
+        }
+    }
+}

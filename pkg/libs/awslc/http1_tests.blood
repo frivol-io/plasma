@@ -1,0 +1,116 @@
+namespace awslc
+
+fn feed_all(move p: ResponseParser, bytes: str) -> ResponseParser fails { HttpError } {
+    let b: [u8] = bytes
+    ResponseParser.feed(move p, b)?
+}
+
+fn feed_fails(move p: ResponseParser, bytes: str) -> bool {
+    let b: [u8] = bytes
+    let r: Result<ResponseParser, HttpError> = try { ResponseParser.feed(move p, b)? }
+    r is .Err
+}
+
+fn target_fails(url: str) -> bool {
+    let r: Result<HttpTarget, HttpError> = try { parse_target(url)? }
+    r is .Err
+}
+
+fn build_fails(method: str, url: str, headers: [(str, str)], body: str) -> bool {
+    let r: Result<Vec<u8>, HttpError> = try {
+        let bb: [u8] = body
+        build_request(method, parse_target(url)?, headers, bb, "ua")?
+    }
+    r is .Err
+}
+
+test "parse_target splits scheme, host, port, path and query" {
+    let t = parse_target("https://example.com:8443/a/b?x=1&y=%2F")?
+    assert t.https && t.host == "example.com" && t.port == 8443u16 && t.path_query == "/a/b?x=1&y=%2F"
+    let t = parse_target("http://127.0.0.1:9000")?
+    assert !t.https && t.host == "127.0.0.1" && t.port == 9000u16 && t.path_query == "/"
+    let t = parse_target("https://[::1]")?
+    assert t.host == "::1" && t.port == 443u16
+    assert target_fails("ftp://example.com/x")
+    assert target_fails("https://example.com/x#frag")
+    assert target_fails("example.com/x")
+    assert target_fails("https://user:pw@example.com/x")
+}
+
+test "build_request writes the request line, Host, headers and body" {
+    let t = parse_target("https://data.example.com:8443/wh/f.parquet?part=1")?
+    let req = build_request("GET", t, [("Range", "bytes=0-99"), ("Authorization", "Bearer x")], "hi", "ua/1")?
+    let s = std.text.from_utf8_lossy(req.view_of())
+    let want = "GET /wh/f.parquet?part=1 HTTP/1.1\r\nHost: data.example.com:8443\r\nRange: bytes=0-99\r\nAuthorization: Bearer x\r\nContent-Length: 2\r\nConnection: close\r\nUser-Agent: ua/1\r\n\r\nhi"
+    assert s == want
+}
+
+test "build_request derives Host without a non-default port and drops transport-owned headers" {
+    let t = parse_target("http://example.com/a")?
+    let req = build_request("HEAD", t, [("Host", "evil.example"), ("Content-Length", "999"), ("X-A", "b")], [], "")?
+    let s = std.text.from_utf8_lossy(req.view_of())
+    let want = "HEAD /a HTTP/1.1\r\nHost: example.com\r\nX-A: b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    assert s == want
+    assert build_fails("GET", "http://h/", [("X", "a\r\nb")], "")
+    assert build_fails("GE T", "http://h/", [], "")
+}
+
+test "parser reads a Content-Length response fed byte by byte" {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nContent-Type: text/plain\r\n\r\nhello"
+    let p = ResponseParser.new("GET", 4096, 1024)
+    let p = feed_all(move p, raw)?
+    assert p.head_done() && !p.body_done()
+    let p = feed_all(move p, "")?  // no new bytes, nothing changes
+    let p = feed_all(move p, "!")?
+    assert p.status() == .Some(200u16)
+    assert p.body_done()
+    let hs = p.take_headers()
+    assert hs.len() == 2u64 && hs[0] == ("content-length", "6") && hs[1] == ("content-type", "text/plain")
+    assert std.text.from_utf8_lossy(p.take_body().view_of()) == "hello!"
+}
+
+test "parser skips interim 1xx responses" {
+    let raw = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"
+    let p = feed_all(ResponseParser.new("GET", 4096, 1024), raw)?
+    assert p.head_done() && p.status() == .Some(204u16) && p.body_done()
+    assert p.take_body().is_empty()
+}
+
+test "parser reads chunked bodies with extensions and trailers" {
+    let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-T: v\r\n\r\n"
+    let p = feed_all(ResponseParser.new("GET", 4096, 1024), raw)?
+    assert p.body_done()
+    assert std.text.from_utf8_lossy(p.take_body().view_of()) == "Wikipedia"
+}
+
+test "parser reads until close after finish_eof and rejects truncation" {
+    let p = feed_all(ResponseParser.new("GET", 4096, 1024), "HTTP/1.1 200 OK\r\n\r\nabc")?
+    assert p.head_done() && !p.body_done()
+    let p = ResponseParser.finish_eof(move p)?
+    assert p.body_done()
+    assert std.text.from_utf8_lossy(p.take_body().view_of()) == "abc"
+
+    let p = feed_all(ResponseParser.new("GET", 4096, 1024), "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")?
+    let r: Result<ResponseParser, HttpError> = try { ResponseParser.finish_eof(move p)? }
+    assert r is .Err
+}
+
+test "parser gives no body to HEAD, 204 and 304" {
+    for status in ["HTTP/1.1 204 No Content\r\n\r\n", "HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\n\r\n"] {
+        let p = feed_all(ResponseParser.new("GET", 4096, 1024), status)?
+        assert p.head_done() && p.body_done() && p.take_body().is_empty()
+    }
+    let p = feed_all(ResponseParser.new("HEAD", 4096, 1024), "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n")?
+    assert p.body_done() && p.take_body().is_empty()
+}
+
+test "parser rejects malformed heads and oversized bodies" {
+    assert feed_fails(ResponseParser.new("GET", 4096, 1024), "HTTX/1.1 200 OK\r\n\r\n")
+    assert feed_fails(ResponseParser.new("GET", 4096, 1024), "HTTP/1.1 200 OK\r\nBad Header\r\n\r\n")
+    assert feed_fails(ResponseParser.new("GET", 4096, 1024), "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello")
+    assert feed_fails(ResponseParser.new("GET", 4096, 1024), "HTTP/1.1 101 Switching Protocols\r\n\r\n")
+    assert feed_fails(ResponseParser.new("GET", 16, 1024), "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    assert feed_fails(ResponseParser.new("GET", 4096, 3), "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    assert feed_fails(ResponseParser.new("GET", 4096, 1024), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n")
+    assert feed_fails(ResponseParser.new("GET", 4096, 1024), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n")
+}

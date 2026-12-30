@@ -1,0 +1,504 @@
+namespace awslc
+
+/// Why HTTP/1.1 framing failed: something on the wire was malformed, or a head or body was
+/// larger than configured.
+@derive(Eq)
+pub enum HttpError {
+    Malformed { reason: str },
+    TooLarge { what: str, limit: u64 },
+}
+
+impl Show for HttpError {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Malformed { reason } => reason,
+            .TooLarge { what, limit } => "the response $what exceeds $limit bytes",
+        })
+    }
+}
+
+/// Where one HTTP/1.1 request goes, split out of an absolute URL by [`parse_target`].
+@derive(Eq, Show)
+pub struct HttpTarget {
+    pub https: bool,
+    /// The host as written, without brackets for IPv6 and without the port.
+    pub host: str,
+    pub port: u16,
+    /// The request target: the path plus `?query`, always starting with `/`.
+    pub path_query: str,
+}
+
+/// Splits an absolute `http://` or `https://` URL into a [`HttpTarget`]. Fails for anything
+/// else: a missing scheme or host, a non-HTTP scheme, or a URL with a fragment.
+pub fn parse_target(url: str) -> HttpTarget fails { HttpError } {
+    let view = try {
+        std.url.parse_view(url)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { reason: "not a valid absolute URL" },
+    }
+    let https = std.text.eq_ignore_ascii_case(view.scheme, "https")
+    let http = std.text.eq_ignore_ascii_case(view.scheme, "http")
+    if !https && !http {
+        fail .Malformed { reason: "the scheme must be `http` or `https`, not `${view.scheme}`" }
+    }
+    if view.host.len == 0u64 {
+        fail .Malformed { reason: "the URL has no host" }
+    }
+    if view.userinfo.len > 0u64 {
+        fail .Malformed { reason: "userinfo in the URL is not supported; put credentials in headers instead" }
+    }
+    let default_port: u16 = if https { 443u16 } else { 80u16 }
+    let port: u16 = match view.port {
+        .Some(p) => p,
+        .None => default_port,
+    }
+    let host_raw: str = view.host.to_owned()
+    let host: str = if host_raw.starts_with("[") && host_raw.ends_with("]") && host_raw.len > 2u64 {
+        host_raw[1u64 .. host_raw.len - 1u64].clone()
+    } else {
+        host_raw
+    }
+    let path_query = view.path.to_owned()
+    if path_query.is_empty() { path_query.push("/") }
+    match view.query {
+        .Some(q) => {
+            path_query.push("?")
+            path_query.push(q.to_owned())
+        },
+        .None => (),
+    }
+    if view.fragment.is_some() {
+        fail .Malformed { reason: "the URL must not have a fragment; request targets carry no fragment" }
+    }
+    HttpTarget { https, host, port, path_query }
+}
+
+/// Header names the transport owns and derives itself, so a caller's same-named header is
+/// dropped rather than sent twice: `Host`, `Content-Length`, `Connection` and
+/// `Transfer-Encoding`.
+fn is_transport_owned_header(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n == "host" || n == "content-length" || n == "connection" || n == "transfer-encoding"
+}
+
+/// Why a header may not go on the wire, if it may not.
+fn bad_header(name: str, value: str) -> Option<str> {
+    if name.is_empty() { return .Some("an empty header name") }
+    if name.contains(":") || name.contains(" ") || name.contains("\t") {
+        return .Some("the header name `${name}` has a space, tab or colon")
+    }
+    if value.contains("\r") || value.contains("\n") || value.contains("\0") {
+        return .Some("the header value for `${name}` contains CR, LF or NUL")
+    }
+    .None
+}
+
+/// Serializes one HTTP/1.1 request: request line, `Host`, the caller's headers, then the
+/// transport-owned `Content-Length`, `Connection: close` and `User-Agent`. The body follows
+/// the head verbatim. Fails when the method or a header is not wire-safe.
+pub fn build_request(
+    method: str,
+    target: HttpTarget,
+    headers: [(str, str)],
+    body: [u8],
+    user_agent: str,
+) -> Vec<u8> fails { HttpError } {
+    if method.is_empty() { fail .Malformed { reason: "the method is empty" } }
+    for i in 0..method.len() {
+        let c = method.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_'
+        if !ok { fail .Malformed { reason: "the method `${method}` is not a valid HTTP token" } }
+    }
+    let out: Vec<u8> = Vec.with_capacity(512u64 + body.len())
+    let m: [u8] = method
+    out.push_bytes(m)
+    out.push_bytes(" ")
+    let pq: [u8] = target.path_query
+    out.push_bytes(pq)
+    out.push_bytes(" HTTP/1.1\r\n")
+    let default_port: u16 = if target.https { 443u16 } else { 80u16 }
+    let host_header = if target.port == default_port {
+        target.host.clone()
+    } else {
+        "${target.host}:${target.port}"
+    }
+    out.push_bytes("Host: ")
+    let hh: [u8] = host_header
+    out.push_bytes(hh)
+    out.push_bytes("\r\n")
+    for i in 0..headers.len() {
+        let (name, value) = headers[i]
+        if is_transport_owned_header(name) { continue }
+        match bad_header(name, value) {
+            .Some(reason) => fail .Malformed { reason },
+            .None => (),
+        }
+        let n: [u8] = name
+        let v: [u8] = value
+        out.push_bytes(n)
+        out.push_bytes(": ")
+        out.push_bytes(v)
+        out.push_bytes("\r\n")
+    }
+    out.push_bytes("Content-Length: ")
+    let cl: [u8] = std.text.show(body.len())
+    out.push_bytes(cl)
+    out.push_bytes("\r\nConnection: close\r\n")
+    if !user_agent.is_empty() {
+        out.push_bytes("User-Agent: ")
+        let ua: [u8] = user_agent
+        out.push_bytes(ua)
+        out.push_bytes("\r\n")
+    }
+    out.push_bytes("\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// How the body of one response ends, decided from its head.
+@derive(Eq, Show, Copy)
+priv enum Framing {
+    None,
+    Length { n: u64 },
+    Chunked,
+    UntilClose,
+}
+
+/// Where the parser is inside one response.
+@derive(Eq, Copy)
+priv enum Phase {
+    Status,
+    Headers,
+    Body,
+}
+
+/// An incremental HTTP/1.1 response parser: feed it bytes as they arrive; once
+/// [`ResponseParser.head_done`] is true, [`ResponseParser.status`] and
+/// [`ResponseParser.take_headers`] give the head, and the body is complete when
+/// [`ResponseParser.body_done`] is true (for close-delimited bodies, after
+/// [`ResponseParser.finish_eof`]). Interim `1xx` responses are skipped. `feed` fails on
+/// anything malformed, a head over `max_head_bytes`, or a body over `max_body_bytes`.
+pub struct ResponseParser {
+    priv buf: Vec<u8>,
+    priv phase: Phase,
+    priv head_done: bool,
+    priv status: u16,
+    priv headers: Vec<(str, str)>,
+    priv framing: Framing,
+    priv body: Vec<u8>,
+    priv body_done: bool,
+    priv max_head_bytes: u64,
+    priv max_body_bytes: u64,
+    priv method: str,
+    priv chunk_left: u64,
+    priv chunk_data: bool,
+    priv chunk_trailers: bool,
+}
+
+/// A new parser for a response to `method` (a `HEAD` response has no body), bounded by
+/// `max_head_bytes` for the status line plus headers and `max_body_bytes` for the body.
+pub fn ResponseParser.new(method: str, max_head_bytes: u64, max_body_bytes: u64) -> ResponseParser {
+    ResponseParser {
+        buf: [],
+        phase: .Status,
+        head_done: false,
+        status: 0u16,
+        headers: [],
+        framing: .None,
+        body: [],
+        body_done: false,
+        max_head_bytes: max_head_bytes,
+        max_body_bytes: max_body_bytes,
+        method: method.clone(),
+        chunk_left: 0u64,
+        chunk_data: false,
+        chunk_trailers: false,
+    }
+}
+
+/// The response status once the head arrived, for example `200`.
+pub fn ResponseParser.status(p: ResponseParser) -> Option<u16> {
+    if p.head_done { .Some(p.status) } else { .None }
+}
+
+/// Whether the status line and all headers have been parsed.
+pub fn ResponseParser.head_done(p: ResponseParser) -> bool { p.head_done }
+
+/// Whether the body is complete (for close-delimited bodies: only after
+/// [`ResponseParser.finish_eof`]).
+pub fn ResponseParser.body_done(p: ResponseParser) -> bool { p.body_done }
+
+/// Consumes and returns the lowercased response headers in wire order.
+pub fn ResponseParser.take_headers(mut p: ResponseParser) -> Vec<(str, str)> {
+    std.mem.replace(mut p.headers, [])
+}
+
+/// Consumes and returns the body bytes decoded so far; complete when [`ResponseParser.body_done`].
+pub fn ResponseParser.take_body(mut p: ResponseParser) -> Vec<u8> {
+    std.mem.replace(mut p.body, [])
+}
+
+priv fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn trim_view(b: [u8]) -> [u8] {
+    let lo = 0u64
+    let hi = b.len()
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8) { lo += 1u64 }
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8) { hi -= 1u64 }
+    b[lo..hi]
+}
+
+priv fn parse_status_line(line: [u8]) -> Option<u16> {
+    if line.len() < 12u64 { return .None }
+    if !(line[0] == 72u8 && line[1] == 84u8 && line[2] == 84u8 && line[3] == 80u8 && line[4] == 47u8
+        && line[5] == 49u8 && line[6] == 46u8 && (line[7] == 48u8 || line[7] == 49u8) && line[8] == 32u8) {
+        return .None
+    }
+    let d0 = line[9] - 48u8
+    let d1 = line[10] - 48u8
+    let d2 = line[11] - 48u8
+    if d0 > 9u8 || d1 > 9u8 || d2 > 9u8 { return .None }
+    .Some((d0.to_u16() * 100u16) + (d1.to_u16() * 10u16) + d2.to_u16())
+}
+
+priv fn parse_hex_u64(s: [u8]) -> Result<u64, HttpError> {
+    if s.len() == 0u64 { return .Err(.Malformed { reason: "an empty chunk size" }) }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 97u8 + 10u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 65u8 + 10u8).to_u64()
+        } else {
+            return .Err(.Malformed { reason: "a chunk size is not hexadecimal" })
+        }
+        if v > (std.u64.MAX - d) / 16u64 { return .Err(.Malformed { reason: "a chunk size overflows u64" }) }
+        v = v * 16u64 + d
+    }
+    .Ok(v)
+}
+
+priv fn header_value(headers: [(str, str)], name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    for i in 0..headers.len() {
+        if std.text.ascii_lower_str(headers[i].0) == lower { return .Some(headers[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn decide_framing(status: u16, method: str, headers: [(str, str)]) -> Result<Framing, HttpError> {
+    if status < 200u16 || status == 204u16 || status == 304u16 { return .Ok(.None) }
+    if std.text.eq_ignore_ascii_case(method, "HEAD") { return .Ok(.None) }
+    match header_value(headers, "Transfer-Encoding") {
+        .Some(te) => {
+            let parts = std.text.split_views(te, ",")
+            let last = parts[parts.len() - 1u64].trim()
+            if std.text.eq_ignore_ascii_case(last, "chunked") {
+                return .Ok(.Chunked)
+            }
+            return .Ok(.UntilClose)
+        },
+        .None => (),
+    }
+    let found: Option<u64> = .None
+    for i in 0..headers.len() {
+        if std.text.ascii_lower_str(headers[i].0) == "content-length" {
+            let v = headers[i].1.trim()
+            let n: u64 = try {
+                std.text.parse_u64(v)?
+            } catch {
+                _ => return .Err(.Malformed { reason: "the Content-Length header is not a non-negative number" }),
+            }
+            match found {
+                .Some(prev) if prev != n => return .Err(.Malformed { reason: "conflicting Content-Length headers" }),
+                .Some(_) => (),
+                .None => found = .Some(n),
+            }
+        }
+    }
+    match found {
+        .Some(n) => .Ok(.Length { n }),
+        .None => .Ok(.UntilClose),
+    }
+}
+
+/// Parses as much of `bytes` as possible. Fails on a malformed head or an oversized head or
+/// body; the parser is then unusable.
+pub fn ResponseParser.feed(move p: ResponseParser, bytes: [u8]) -> ResponseParser fails { HttpError } {
+    p.buf.push_bytes(bytes)
+    while true {
+        let (next, progressed) = ResponseParser.step(move p)?
+        p = next
+        if !progressed { break }
+    }
+    p
+}
+
+/// One unit of parsing: consumes one line or one body piece when the bytes are there. Returns
+/// `false` when more bytes are needed.
+priv fn ResponseParser.step(move p: ResponseParser) -> (ResponseParser, bool) fails { HttpError } {
+    match p.phase {
+        .Status => {
+            if p.buf.len() > p.max_head_bytes {
+                fail .TooLarge { what: "head", limit: p.max_head_bytes }
+            }
+            let end = match find_crlf(p.buf.view_of(), 0u64) {
+                .Some(e) => e,
+                .None => return (p, false),
+            }
+            let line: Vec<u8> = p.buf[..end].to_vec()
+            p.buf.drop_front(end + 2u64)
+            let code = match parse_status_line(line.view_of()) {
+                .Some(c) => c,
+                .None => fail .Malformed { reason: "the status line is not `HTTP/1.x <code> <reason>`" },
+            }
+            if code == 101u16 {
+                fail .Malformed { reason: "the server answered 101 Switching Protocols, which this transport does not support" }
+            }
+            p.status = code
+            p.phase = .Headers
+            (p, true)
+        },
+        .Headers => {
+            if p.buf.len() > p.max_head_bytes {
+                fail .TooLarge { what: "head", limit: p.max_head_bytes }
+            }
+            let hend = match find_crlf(p.buf.view_of(), 0u64) {
+                .Some(e) => e,
+                .None => return (p, false),
+            }
+            let hline: Vec<u8> = p.buf[..hend].to_vec()
+            p.buf.drop_front(hend + 2u64)
+            if hline.is_empty() {
+                if p.status >= 100u16 && p.status < 200u16 {
+                    // An interim 1xx head is dropped whole; the real head follows.
+                    p.status = 0u16
+                    p.headers.clear()
+                    p.phase = .Status
+                    return (p, true)
+                }
+                p.framing = decide_framing(p.status, p.method.clone(), p.headers.view_of())?
+                p.head_done = true
+                if p.framing is .None { p.body_done = true }
+                p.phase = .Body
+                return (p, true)
+            }
+            if hline[0] == 32u8 || hline[0] == 9u8 {
+                fail .Malformed { reason: "obsolete header folding is not accepted" }
+            }
+            let colon = match std.bytes.find_byte_opt(hline.view_of(), 58u8) {
+                .Some(c) => c,
+                .None => fail .Malformed { reason: "a response header line has no colon" },
+            }
+            let name = std.text.from_utf8_lossy(hline[..colon])
+            let value = std.text.from_utf8_lossy(trim_view(hline[colon + 1u64..]))
+            if name.contains("\0") || value.contains("\0") {
+                fail .Malformed { reason: "a response header contains NUL" }
+            }
+            p.headers.push((std.text.ascii_lower_str(name), value))
+            (p, true)
+        },
+        .Body => match p.framing {
+            .None => { p.body_done = true; (p, false) }
+            .UntilClose => {
+                if p.body.len() + p.buf.len() > p.max_body_bytes {
+                    fail .TooLarge { what: "body", limit: p.max_body_bytes }
+                }
+                if p.buf.is_empty() { return (p, false) }
+                let rest: Vec<u8> = std.mem.replace(mut p.buf, [])
+                p.body.append_move(rest)
+                (p, true)
+            },
+            .Length { n } => {
+                let have = std.num.min(p.body.len(), n)
+                let take = std.num.min(n - have, p.buf.len())
+                if take == 0u64 {
+                    if p.body.len() >= n { p.body_done = true }
+                    return (p, false)
+                }
+                if p.body.len() + take > p.max_body_bytes {
+                    fail .TooLarge { what: "body", limit: p.max_body_bytes }
+                }
+                let chunk: Vec<u8> = p.buf[..take].to_vec()
+                p.buf.drop_front(take)
+                p.body.push_bytes(chunk.view_of())
+                if p.body.len() >= n { p.body_done = true }
+                (p, true)
+            },
+            .Chunked => {
+                if p.chunk_trailers {
+                    let tend = match find_crlf(p.buf.view_of(), 0u64) {
+                        .Some(e) => e,
+                        .None => return (p, false),
+                    }
+                    let empty = tend == 0u64
+                    p.buf.drop_front(tend + 2u64)
+                    if empty { p.body_done = true }
+                    return (p, true)
+                }
+                if !p.chunk_data {
+                    let cend = match find_crlf(p.buf.view_of(), 0u64) {
+                        .Some(e) => e,
+                        .None => return (p, false),
+                    }
+                    let cline: Vec<u8> = p.buf[..cend].to_vec()
+                    p.buf.drop_front(cend + 2u64)
+                    let semi = std.bytes.find_byte_opt(cline.view_of(), 59u8) ?? cline.len()
+                    let size_str = trim_view(cline[..semi])
+                    let size: u64 = parse_hex_u64(size_str)?
+                    if size == 0u64 {
+                        p.chunk_trailers = true
+                    } else {
+                        p.chunk_left = size
+                        p.chunk_data = true
+                    }
+                    return (p, true)
+                }
+                if p.chunk_left > 0u64 {
+                    let take = std.num.min(p.chunk_left, p.buf.len())
+                    if take == 0u64 { return (p, false) }
+                    if p.body.len() + take > p.max_body_bytes {
+                        fail .TooLarge { what: "body", limit: p.max_body_bytes }
+                    }
+                    let chunk: Vec<u8> = p.buf[..take].to_vec()
+                    p.buf.drop_front(take)
+                    p.body.push_bytes(chunk.view_of())
+                    p.chunk_left -= take
+                    return (p, true)
+                }
+                if p.buf.len() < 2u64 { return (p, false) }
+                if !(p.buf[0] == 13u8 && p.buf[1] == 10u8) {
+                    fail .Malformed { reason: "a chunk is not terminated by CRLF" }
+                }
+                p.buf.drop_front(2u64)
+                p.chunk_data = false
+                (p, true)
+            },
+        },
+    }
+}
+
+/// Marks the peer's end of stream: completes close-delimited bodies and fails when the framing
+/// expected more bytes, so a truncated `Content-Length` or chunked body is an error.
+pub fn ResponseParser.finish_eof(move p: ResponseParser) -> ResponseParser fails { HttpError } {
+    if p.framing is .UntilClose {
+        let rest: Vec<u8> = std.mem.replace(mut p.buf, [])
+        p.body.append_move(rest)
+        p.body_done = true
+        p
+    } else if p.body_done {
+        p
+    } else {
+        fail .Malformed { reason: "the connection closed before the response body was complete" }
+    }
+}

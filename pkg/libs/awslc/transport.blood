@@ -1,0 +1,482 @@
+namespace awslc
+
+/// The trust anchors HTTPS certificates are verified against.
+@derive(Eq, Show)
+pub enum CaRoots {
+    /// The host's system root store, via `std.sys.TlsRoots`.
+    System,
+    /// A PEM bundle, for example a private CA's `ca.pem`.
+    Pem { bytes: Vec<u8> },
+    /// DER-encoded CA certificates.
+    Ders { certs: Vec<Vec<u8>> },
+}
+
+/// Why the configured CA roots could not be loaded.
+@derive(Eq)
+pub enum ConfigError {
+    BadRoots { reason: str },
+}
+
+impl Show for ConfigError {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .BadRoots { reason } => "the configured CA roots are not usable: $reason",
+        })
+    }
+}
+
+/// Loads the roots into a `tls.TrustStore`.
+pub fn CaRoots.trust_store(r: CaRoots) -> tls.TrustStore needs { std.sys.TlsRoots } fails { ConfigError } {
+    match r {
+        .System => try {
+            tls.TrustStore.system()?
+        } catch {
+            e => fail .BadRoots { reason: std.text.show(e) },
+        },
+        .Pem { bytes } => try {
+            tls.TrustStore.from_pem(bytes.view_of())?
+        } catch {
+            e => fail .BadRoots { reason: std.text.show(e) },
+        },
+        .Ders { certs } => {
+            let store = tls.TrustStore.new()
+            for i in 0..certs.len() {
+                try {
+                    store.insert_der(certs[i].view_of())?
+                } catch {
+                    e => fail .BadRoots { reason: std.text.show(e) },
+                }
+            }
+            store
+        },
+    }
+}
+
+/// Configuration of the aws-lc [`Transport`]: CA roots and the timeouts and size limits of one
+/// request. Defaults verify against the system root store with 10 s connect/handshake
+/// timeouts, a 60 s exchange timeout, a 64 KiB response head and a 256 MiB response body.
+@derive(Eq, Show)
+pub struct Config {
+    pub roots: CaRoots = .System,
+    pub connect_timeout_ms: u64 = 10_000,
+    pub handshake_timeout_ms: u64 = 10_000,
+    pub exchange_timeout_ms: u64 = 60_000,
+    pub max_head_bytes: u64 = 65536,
+    pub max_response_bytes: u64 = 268435456,
+    pub user_agent: str = "plasma-awslc",
+}
+
+/// A live [`objstore.Transport`] whose HTTPS connections are terminated by AWS-LC through Blood
+/// FFI: the `tls.Tls` service in scope must be `tls.awslc.Live` (wire
+/// `provide { tls.awslc.Sys, tls.awslc.Live, ... }` at the root; the FFI opt-in lives
+/// there by design). Certificate verification is full: the peer's chain must end at one of
+/// `config.roots` and match the host name. Plain `http://` URLs skip TLS.
+///
+/// ```blood
+/// provide {
+///     tls.awslc.Sys, tls.awslc.Live,                       // aws-lc FFI (allow_ffi opt-in)
+///     awslc.Transport(awslc.Config { roots: .System }),    // the vetted-library TLS path
+///     std.sys.Clock.Live,
+///     objstore.S3(s3cfg),                                  // s3cfg.tls == .AwsLc
+/// } {
+///     let meta = objstore.ObjectStore.head("fact.parquet")?
+/// }
+/// ```
+///
+/// Each request opens one connection (`Connection: close`), sends one HTTP/1.1 request and
+/// buffers the whole response. The aws-lc library is vetted, but this path is still not audited
+/// end to end: **not for production** until the audit lands (see
+/// `docs/internals/design.md`, "Remote storage and TLS").
+pub layer Transport(move config: Config): objstore.Transport
+    needs { tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots } {
+    fn request(req: objstore.TransportRequest) -> objstore.TransportResponse fails { objstore.TransportError } {
+        let url = req.url.clone()
+        let target = try {
+            parse_target(req.url.clone())?
+        } catch {
+            e => fail .InvalidUrl { url, reason: std.text.show(e) },
+        }
+        let roots = try {
+            config.roots.trust_store()?
+        } catch {
+            e => fail .Tls { url, reason: std.text.show(e) },
+        }
+        let fd = try {
+            dial(target, config.connect_timeout_ms)?
+        } catch {
+            e => fail .Connect { url, reason: std.text.show(e) },
+        }
+        if target.https {
+            let stream = handshake(fd, target, roots, config, url)?
+            exchange_tls(move stream, req, target, config, url)?
+        } else {
+            exchange_plain(fd, req, target, config, url)?
+        }
+    }
+}
+
+priv fn deadline_in(now_ns: u64, ms: u64) -> u64 {
+    let add = std.num.min(ms, std.u64.MAX / 1_000_000u64) * 1_000_000u64
+    std.u64.saturating_add(now_ns, add)
+}
+
+priv fn timespec_of_ms(ms: u64) -> std.os.Timespec {
+    std.os.Timespec { sec: (ms / 1000u64).to_i64(), nsec: ((ms % 1000u64) * 1_000_000u64).to_i64() }
+}
+
+priv fn server_name_of(host: str) -> tls.ServerName {
+    let parsed: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(host)? }
+    match parsed {
+        .Ok(std.sys.IpAddr.V4(a)) => .Ip4 { addr: a.bits() },
+        .Ok(std.sys.IpAddr.V6(v)) => {
+            let o: [u8; 16] = v.octets()
+            let hi: u64 = ((o[0].to_u64() << 56) | (o[1].to_u64() << 48) | (o[2].to_u64() << 40) | (o[3].to_u64() << 32)
+                | (o[4].to_u64() << 24) | (o[5].to_u64() << 16) | (o[6].to_u64() << 8) | o[7].to_u64())
+            let lo: u64 = ((o[8].to_u64() << 56) | (o[9].to_u64() << 48) | (o[10].to_u64() << 40) | (o[11].to_u64() << 32)
+                | (o[12].to_u64() << 24) | (o[13].to_u64() << 16) | (o[14].to_u64() << 8) | o[15].to_u64())
+            .Ip6 { hi, lo }
+        },
+        .Err(_) => .Dns { name: std.text.ascii_lower_str(host) },
+    }
+}
+
+/// Resolves `target.host` (through `std.sys.Dns` unless it is an IP literal) and connects to
+/// the first address that answers within `timeout_ms`.
+priv fn dial(target: HttpTarget, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { HttpError } {
+    let is_ip: bool = (try { std.sys.IpAddr.parse(target.host.clone())? }) is .Ok(_)
+    if is_ip {
+        let addr = try {
+            std.sys.SocketAddr.parse_ip(target.host.clone(), target.port)?
+        } catch {
+            std.Malformed { .. } => fail .Malformed { reason: "the host `${target.host}` is not a valid IP address" },
+        }
+        return try {
+            std.sys.Net.connect(addr, .Some(timespec_of_ms(timeout_ms)))?
+        } catch {
+            e => fail .Malformed { reason: std.text.show(e) },
+        }
+    }
+    let addrs = try {
+        std.sys.Dns.resolve(target.host.clone())?
+    } catch {
+        e => fail .Malformed { reason: "resolving `${target.host}` failed: ${std.text.show(e)}" },
+    }
+    if addrs.is_empty() {
+        fail .Malformed { reason: "resolving `${target.host}` returned no addresses" }
+    }
+    let last: str = "no address could be connected"
+    for i in 0..addrs.len() {
+        let addr = try {
+            std.sys.SocketAddr.parse_ip(addrs[i].clone(), target.port)?
+        } catch {
+            std.Malformed { .. } => continue,
+        }
+        let fd = try {
+            std.sys.Net.connect(addr, .Some(timespec_of_ms(timeout_ms)))?
+        } catch {
+            e => {
+                last = std.text.show(e)
+                continue
+            }
+        }
+        return fd
+    }
+    fail .Malformed { reason: "connecting to `${target.host}` failed: $last" }
+}
+
+/// Runs the TLS handshake on `fd` (made non-blocking) and returns the established stream.
+/// Certificate verification happens inside `tls.Tls` (aws-lc when `tls.awslc.Live` is
+/// provided): an untrusted chain, an expired certificate or a name mismatch fails here.
+priv fn handshake(
+    move fd: std.os.Fd,
+    target: HttpTarget,
+    move roots: tls.TrustStore,
+    config: Config,
+    url: str,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { objstore.TransportError } {
+    let url = url.clone()
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => {
+            std.sys.Net.close(move fd) ?? ()
+            fail .Io { url, reason: std.text.show(e) }
+        },
+    }
+    let client_config = tls.ClientConfig {
+        server_name: server_name_of(target.host.clone()),
+        roots,
+        alpn: ["http/1.1"],
+    }
+    let now = std.sys.Clock.wall()
+    let hs = try {
+        tls.io.Handshake.client_manual(move client_config, move fd, [0u8; 32], now)?
+    } catch {
+        e => fail .Tls { url, reason: std.text.show(e) },
+    }
+    let deadline = deadline_in(std.sys.Clock.now(), config.handshake_timeout_ms)
+    loop (cur: tls.io.Handshake = hs) {
+        let d = try {
+            cur.advance()?
+        } catch {
+            e => fail .Tls { url, reason: std.text.show(e) },
+        }
+        match d {
+            .Open { stream } => break stream,
+            .Waiting { hs } => {
+                if std.sys.Clock.now() >= deadline {
+                    hs.close()
+                    fail .Tls { url, reason: "the TLS handshake timed out after ${config.handshake_timeout_ms} ms" }
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(hs)
+            },
+        }
+    }
+}
+
+priv fn flow_error(url: str, error: tls.Error) -> objstore.TransportError {
+    let url = url.clone()
+    match error {
+        tls.Error.Io { .. } => .Io { url: url.clone(), reason: std.text.show(error) },
+        _ => .Tls { url: url.clone(), reason: std.text.show(error) },
+    }
+}
+
+/// Sends `req` over the established TLS `stream` and reads the full response.
+priv fn exchange_tls(
+    move stream: tls.io.Stream,
+    req: objstore.TransportRequest,
+    target: HttpTarget,
+    config: Config,
+    url: str,
+) -> objstore.TransportResponse needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { objstore.TransportError } {
+    let url = url.clone()
+    let req_bytes = try {
+        build_request(req.method.clone(), target, req.headers.view_of(), req.body.view_of(), config.user_agent.clone())?
+    } catch {
+        e => {
+            stream.close()
+            fail .InvalidUrl { url, reason: std.text.show(e) }
+        },
+    }
+    let deadline = deadline_in(std.sys.Clock.now(), config.exchange_timeout_ms)
+    let stream = write_all(move stream, req_bytes.view_of(), deadline, url)?
+    let (stream, parser) = read_response_tls(move stream, req.method.clone(), config, deadline, url)?
+    stream.close()
+    finish_response(parser, url)?
+}
+
+priv fn write_all(
+    move stream: tls.io.Stream,
+    bytes: [u8],
+    deadline: u64,
+    url: str,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { objstore.TransportError } {
+    let url = url.clone()
+    loop (cur: tls.io.Stream = stream) {
+        let (next, flow) = cur.write(bytes)
+        match flow {
+            .Moved { .. } => break next,
+            .Blocked => {
+                if std.sys.Clock.now() >= deadline {
+                    next.close()
+                    fail .Io { url, reason: "sending the request timed out" }
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next)
+            },
+            .Ended => {
+                next.close()
+                fail .Io { url, reason: "the peer closed the connection before the request was sent" }
+            },
+            .Failed { error } => {
+                next.close()
+                fail flow_error(url, error)
+            },
+        }
+    }
+}
+
+priv fn read_response_tls(
+    move stream: tls.io.Stream,
+    method: str,
+    config: Config,
+    deadline: u64,
+    url: str,
+) -> (tls.io.Stream, ResponseParser) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { objstore.TransportError } {
+    let url = url.clone()
+    let parser = ResponseParser.new(method, config.max_head_bytes, config.max_response_bytes)
+    let plain = std.bytes.Bytes.with_capacity(65536u64)
+    loop (cur: tls.io.Stream = stream, p: ResponseParser = parser, sink: std.bytes.Bytes = plain, mark: u64 = 0u64) {
+        if p.head_done() && p.body_done() { break (cur, p) }
+        let (next, flow) = cur.read(mut sink)
+        match flow {
+            .Moved { .. } => {
+                if sink.len() > mark {
+                    let fed = try {
+                        ResponseParser.feed(move p, sink.view_range(mark, sink.len()))?
+                    } catch {
+                        e => {
+                            next.close()
+                            fail .MalformedResponse { url, reason: std.text.show(e) }
+                        },
+                    }
+                    p = fed
+                    sink.truncate(0u64)
+                    mark = 0u64
+                }
+                continue(next, p, sink, mark)
+            },
+            .Blocked => {
+                if std.sys.Clock.now() >= deadline {
+                    next.close()
+                    fail .Io { url, reason: "reading the response timed out" }
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, p, sink, mark)
+            },
+            .Ended => {
+                let done = try {
+                    ResponseParser.finish_eof(move p)?
+                } catch {
+                    e => {
+                        next.close()
+                        fail .Io { url, reason: std.text.show(e) }
+                    },
+                }
+                break (next, done)
+            },
+            .Failed { error } => {
+                next.close()
+                fail flow_error(url, error)
+            },
+        }
+    }
+}
+
+/// Sends `req` over a plain TCP `fd` (no TLS) and reads the full response.
+priv fn exchange_plain(
+    move fd: std.os.Fd,
+    req: objstore.TransportRequest,
+    target: HttpTarget,
+    config: Config,
+    url: str,
+) -> objstore.TransportResponse needs { std.sys.Net, std.sys.Clock } fails { objstore.TransportError } {
+    let url = url.clone()
+    let req_bytes = try {
+        build_request(req.method.clone(), target, req.headers.view_of(), req.body.view_of(), config.user_agent.clone())?
+    } catch {
+        e => {
+            std.sys.Net.close(move fd) ?? ()
+            fail .InvalidUrl { url, reason: std.text.show(e) }
+        },
+    }
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => {
+            std.sys.Net.close(move fd) ?? ()
+            fail .Io { url, reason: std.text.show(e) }
+        },
+    }
+    let wire = tls.io.Wire.new(move fd)
+    let deadline = deadline_in(std.sys.Clock.now(), config.exchange_timeout_ms)
+    let wire = write_all_wire(move wire, req_bytes.view_of(), deadline, url)?
+    let parser = read_response_wire(move wire, req.method.clone(), config, deadline, url)?
+    finish_response(parser, url)?
+}
+
+priv fn write_all_wire(
+    move wire: tls.io.Wire,
+    bytes: [u8],
+    deadline: u64,
+    url: str,
+) -> tls.io.Wire needs { std.sys.Net, std.sys.Clock } fails { objstore.TransportError } {
+    let url = url.clone()
+    wire.queue_write(bytes)
+    loop (cur: tls.io.Wire = wire) {
+        let drained = try {
+            cur.drain()?
+        } catch {
+            e => {
+                cur.close()
+                fail flow_error(url, e)
+            },
+        }
+        if drained { break cur }
+        if std.sys.Clock.now() >= deadline {
+            cur.close()
+            fail .Io { url, reason: "sending the request timed out" }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+        continue(cur)
+    }
+}
+
+priv fn read_response_wire(
+    move wire: tls.io.Wire,
+    method: str,
+    config: Config,
+    deadline: u64,
+    url: str,
+) -> ResponseParser needs { std.sys.Net, std.sys.Clock } fails { objstore.TransportError } {
+    let url = url.clone()
+    let parser = ResponseParser.new(method, config.max_head_bytes, config.max_response_bytes)
+    let sink = std.bytes.Bytes.with_capacity(65536u64)
+    loop (cur: tls.io.Wire = wire, p: ResponseParser = parser, s: std.bytes.Bytes = sink) {
+        if p.head_done() && p.body_done() { cur.close(); break p }
+        let flow = cur.receive()
+        match flow {
+            .Moved { .. } => {
+                let got = tls.io.Wire.buffered_read(cur)
+                if got > 0u64 {
+                    tls.io.Wire.take_read(mut cur, mut s)
+                    let fed = try {
+                        ResponseParser.feed(move p, s.view_of())?
+                    } catch {
+                        e => {
+                            cur.close()
+                            fail .MalformedResponse { url, reason: std.text.show(e) }
+                        },
+                    }
+                    p = fed
+                    s.clear()
+                }
+                continue(cur, p, s)
+            },
+            .Blocked => {
+                if std.sys.Clock.now() >= deadline {
+                    cur.close()
+                    fail .Io { url, reason: "reading the response timed out" }
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(cur, p, s)
+            },
+            .Ended => {
+                let done = try {
+                    ResponseParser.finish_eof(move p)?
+                } catch {
+                    e => {
+                        cur.close()
+                        fail .Io { url, reason: std.text.show(e) }
+                    },
+                }
+                cur.close()
+                break done
+            },
+            .Failed { error } => {
+                cur.close()
+                fail flow_error(url, error)
+            },
+        }
+    }
+}
+
+priv fn finish_response(move parser: ResponseParser, _url: str) -> objstore.TransportResponse fails {
+objstore.TransportError } {
+    let status = parser.status() ?? 0u16
+    let headers = parser.take_headers()
+    let body = parser.take_body()
+    objstore.TransportResponse { status, headers, body }
+}

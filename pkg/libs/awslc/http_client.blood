@@ -1,0 +1,190 @@
+namespace awslc
+
+/// One buffered response body owned by [`HttpClient`].
+priv struct BodyState {
+    priv body: Vec<u8>,
+    priv pos: u64,
+}
+
+/// An `http.Client` whose requests go through the `objstore.Transport` provided next to it —
+/// for the vetted-library path that is `awslc.Transport`, so HTTPS gets full certificate
+/// verification on AWS-LC (wire `tls.awslc.Sys, tls.awslc.Live` at the root):
+///
+/// ```blood
+/// provide {
+///     tls.awslc.Sys, tls.awslc.Live,
+///     awslc.Transport(awslc.Config { roots: .System }),   // the objstore.Transport
+///     awslc.HttpClient,                                  // the http.Client
+///     objstore.Http(objstore.HttpRoot.open(objstore.HttpConfig { base_url: "https://…", tls: .AwsLc })?),
+/// } {
+///     let bytes = objstore.ObjectStore.get_range("fact.parquet", 0, 4096)?
+/// }
+/// ```
+///
+/// Responses are buffered whole by the transport, so `read_body` slices the buffer and
+/// `execute_all` runs the requests sequentially. Like the transport, still **not for
+/// production** until the end-to-end audit lands.
+pub layer HttpClient: http.Client needs { objstore.Transport } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let bodies: std.sync.Mutex<std.SlotMap<BodyState>> = std.sync.Mutex.new(std.SlotMap.new())
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        open_one(cap, bodies, req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        read_body_one(cap, bodies, mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        close_body_one(cap, bodies, move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for i in 0..reqs.len() {
+            let req = reqs[i]
+            let method = req.method
+            let url = req.url.clone()
+            let r: Result<http.ClientResponse, http.ClientError> = try {
+                let opened = open_one(cap, bodies, req)?
+                let (status, headers, handle) = http.OpenedResponse.into_parts(move opened)
+                let body = read_all_client(cap, bodies, handle)?
+                http.ClientResponse { status, headers, body, method, url }
+            }
+            out.push(move r)
+        }
+        out
+    }
+}
+
+priv fn open_one(
+    cap: http.BodyMintCap,
+    bodies: std.sync.Mutex<std.SlotMap<BodyState>>,
+    req: http.ClientRequest,
+) -> http.OpenedResponse needs { objstore.Transport } fails { http.ClientError } {
+    let method = req.method
+    let url = req.url.clone()
+    let treq = try {
+        client_request_to_transport(req)?
+    } catch {
+        e => fail .Request { method, url, kind: e },
+    }
+    let resp = try {
+        objstore.Transport.request(treq)?
+    } catch {
+        e => fail transport_client_error(method, url, e),
+    }
+    let key = bodies.with { mut m =>
+        std.SlotMap.insert(mut m, BodyState { body: resp.body, pos: 0u64 })
+    }
+    let raw = std.SlotMap.Key.raw(key)
+    let handle = http.BodyHandle.mint(cap, (raw & 0xffff_ffffu64).to_u32(), (raw >> 32u64).to_u32())
+    let headers = http.ClientHeaders.new()
+    for i in 0..resp.headers.len() {
+        let (name, value) = resp.headers[i]
+        headers.set(name, value) ?? ()
+    }
+    http.OpenedResponse.new(resp.status, headers, move handle)
+}
+
+priv fn read_body_one(
+    cap: http.BodyMintCap,
+    bodies: std.sync.Mutex<std.SlotMap<BodyState>>,
+    mut handle: http.BodyHandle,
+    max_bytes: u64,
+) -> http.ClientBodyChunk fails { http.ClientError } {
+    let (slot, gen) = match http.BodyHandle.parts(cap, handle) {
+        .Some(parts) => parts,
+        .None => return fail http.invalid_body_handle_error(http.Method.Get, "", "the body handle is not from this client"),
+    }
+    let key = std.SlotMap.Key.from_raw<BodyState>(((gen.to_u64() << 32u64) | slot.to_u64()))
+        ?? return fail http.invalid_body_handle_error(http.Method.Get, "", "the body handle is stale")
+    let info = bodies.with { mut m =>
+        match std.SlotMap.get_view(m, key) {
+            .Some(b) => Option.Some((std.num.min(max_bytes, b.body.len() - b.pos), b.pos, b.body.len())),
+            .None => Option.None,
+        }
+    }
+    match info {
+        .None => http.ClientBodyChunk { data: [], done: true },
+        .Some((take, pos, len)) => {
+            let data = bodies.with { mut m =>
+                match std.SlotMap.get_view(m, key) {
+                    .Some(b) => b.body[pos .. pos + take].to_vec(),
+                    .None => Vec.new<u8>(),
+                }
+            }
+            bodies.with { mut m =>
+                std.SlotMap.update(mut m, key, { mut b => b.pos += take }) ?? ()
+            }
+            http.ClientBodyChunk { data, done: pos + take >= len }
+        },
+    }
+}
+
+priv fn close_body_one(
+    cap: http.BodyMintCap,
+    bodies: std.sync.Mutex<std.SlotMap<BodyState>>,
+    move handle: http.BodyHandle,
+) fails { http.ClientError } {
+    let (slot, gen) = match http.BodyHandle.unpack(cap, move handle) {
+        .Some(parts) => parts,
+        .None => return fail http.invalid_body_handle_error(http.Method.Get, "", "the body handle is not from this client"),
+    }
+    let key = std.SlotMap.Key.from_raw<BodyState>(((gen.to_u64() << 32u64) | slot.to_u64()))
+        ?? return fail http.invalid_body_handle_error(http.Method.Get, "", "the body handle is stale")
+    bodies.with { mut m =>
+        let _ = std.SlotMap.remove(mut m, key)
+    }
+}
+
+priv fn read_all_client(
+    cap: http.BodyMintCap,
+    bodies: std.sync.Mutex<std.SlotMap<BodyState>>,
+    move handle: http.BodyHandle,
+) -> Vec<u8> fails { http.ClientError } {
+    let out: Vec<u8> = []
+    while true {
+        let chunk = try {
+            read_body_one(cap, bodies, mut handle, 65536u64)?
+        } catch {
+            e => {
+                close_body_one(cap, bodies, move handle) ?? ()
+                fail e
+            },
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        if data.len() > 0u64 { out.push_bytes(data.view_of()) }
+        if done { break }
+    }
+    close_body_one(cap, bodies, move handle) ?? ()
+    out
+}
+
+priv fn client_request_to_transport(req: http.ClientRequest) -> objstore.TransportRequest fails { http.RequestError } {
+    let method = http.method_name(req.method)
+    let body: Vec<u8> = match req.body {
+        .Bytes { data } => data.clone(),
+        .Text { data } => std.bytes.of_str(data),
+        .Json { data } => std.bytes.of_str(data),
+        .Empty => Vec.new<u8>(),
+    }
+    let entries = http.ClientHeaders.entries(req.headers)
+    let headers: Vec<(str, str)> = []
+    for i in 0..entries.len() {
+        headers.push((entries[i].name.clone(), std.text.from_utf8_lossy(entries[i].value.view_of())))
+    }
+    objstore.TransportRequest { method, url: req.url.clone(), headers, body }
+}
+
+priv fn transport_client_error(method: http.Method, move url: str, e: objstore.TransportError) -> http.ClientError {
+    let detail = std.text.show(e)
+    let kind = match e {
+        .InvalidUrl { .. } => http.RequestError.InvalidUrl { detail },
+        .Connect { .. } => http.RequestError.Connect { detail },
+        .Tls { .. } => http.RequestError.Tls { kind: .Handshake, detail },
+        _ => http.RequestError.Transport { detail },
+    }
+    http.ClientError.Request { method, url, kind }
+}
