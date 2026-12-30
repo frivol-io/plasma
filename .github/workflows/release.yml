@@ -2,14 +2,208 @@ name: release
 
 on:
   push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Publish to TestPyPI instead of PyPI and skip the GitHub release upload"
+        type: boolean
+        default: true
+      version:
+        description: "Version to build; default is the tag without v, or 0.0.0.dev<timestamp> on dispatch"
+        type: string
+        required: false
+        default: ""
+      project_name:
+        description: "Distribution name; default is blood-plasma from python/pyproject.toml (set to plasma once #10 lands)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UV_PYTHON_DOWNLOADS: automatic
+
 jobs:
-  notes:
+  meta:
+    name: resolve version, name and target index
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      project_name: ${{ steps.resolve.outputs.project_name }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      pypi_url: ${{ steps.resolve.outputs.pypi_url }}
+    steps:
+      - id: resolve
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          if [ -z "$version" ]; then
+            if [ "${{ github.event_name }}" = "push" ]; then
+              version="${GITHUB_REF_NAME#v}"
+            else
+              version="0.0.0.dev$(date -u +%Y%m%d%H%M%S)"
+            fi
+          fi
+          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.+][0-9A-Za-z.-]+)?$' <<<"$version"; then
+            echo "tag/input version '$version' is not semver (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          project_name="${{ inputs.project_name }}"
+          if [ -z "$project_name" ]; then
+            project_name="blood-plasma"
+          fi
+          dry_run="${{ inputs.dry_run }}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            dry_run="false"
+          fi
+          pypi_url="https://upload.pypi.org/legacy/"
+          if [ "$dry_run" = "true" ]; then
+            pypi_url="https://test.pypi.org/legacy/"
+          fi
+          {
+            echo "version=$version"
+            echo "project_name=$project_name"
+            echo "dry_run=$dry_run"
+            echo "pypi_url=$pypi_url"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build wheel (${{ matrix.name }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04, manylinux: manylinux_2_28_x86_64 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, manylinux: manylinux_2_28_aarch64 }
+          - { name: macos-arm64, os: macos-15, manylinux: "" }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-blood
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: verify the pinned Blood toolchain installed
+        run: |
+          pin="$(sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood)"
+          blood --version
+          case "$(blood --version)" in
+            *"$pin"*) echo "blood $pin (the pin in workspace.blood) is installed" ;;
+            *) echo "blood --version does not report the pin $pin" >&2; exit 1 ;;
+          esac
+      - name: stamp version and distribution name into python/pyproject.toml
+        run: |
+          sed -i.bak 's/^version = .*/version = "${{ needs.meta.outputs.version }}"/' python/pyproject.toml
+          mv python/pyproject.toml.bak python/pyproject.toml
+          if [ "${{ needs.meta.outputs.project_name }}" != "blood-plasma" ]; then
+            sed -i.bak 's/^name = .*/name = "${{ needs.meta.outputs.project_name }}"/' python/pyproject.toml
+            mv python/pyproject.toml.bak python/pyproject.toml
+          fi
+          grep -E '^(name|version) = ' python/pyproject.toml
+      - name: build the wheel with uv (hatchling runs the Blood build hook)
+        run: uv build --project python --wheel --out-dir dist
+      - name: retag the Linux wheel to manylinux with auditwheel
+        if: matrix.manylinux != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf
+          mkdir repaired
+          uvx auditwheel repair dist/*.whl --plat "${{ matrix.manylinux }}" -w repaired
+          rm dist/*.whl
+          mv repaired/*.whl dist/
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: build sdist
+    needs: meta
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-blood
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: verify the pinned Blood toolchain installed
+        run: |
+          pin="$(sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood)"
+          blood --version
+          case "$(blood --version)" in
+            *"$pin"*) echo "blood $pin (the pin in workspace.blood) is installed" ;;
+            *) echo "blood --version does not report the pin $pin" >&2; exit 1 ;;
+          esac
+      - name: stamp version and distribution name into python/pyproject.toml
+        run: |
+          sed -i.bak 's/^version = .*/version = "${{ needs.meta.outputs.version }}"/' python/pyproject.toml
+          mv python/pyproject.toml.bak python/pyproject.toml
+          if [ "${{ needs.meta.outputs.project_name }}" != "blood-plasma" ]; then
+            sed -i.bak 's/^name = .*/name = "${{ needs.meta.outputs.project_name }}"/' python/pyproject.toml
+            mv python/pyproject.toml.bak python/pyproject.toml
+          fi
+          grep -E '^(name|version) = ' python/pyproject.toml
+      - name: build the sdist (ships the Blood sources, see python/pyproject.toml)
+        run: uv build --project python --sdist --out-dir dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  smoke:
+    name: smoke-test the wheel (${{ matrix.name }})
+    needs: [meta, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04, artifact: wheel-linux-x64 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, artifact: wheel-linux-arm64 }
+          - { name: macos-arm64, os: macos-15, artifact: wheel-macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/download-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+      - name: install the wheel into a clean venv and run a query
+        run: |
+          uv venv .venv-smoke --quiet
+          uv pip install --python .venv-smoke/bin/python dist/*.whl
+          .venv-smoke/bin/python - <<'PY'
+          import plasma as pm
+          r = pm.sql("select 1 + 1 as two")
+          assert r.num_rows() == 1, r
+          assert r.columns() == ["two"], r
+          print(f"plasma {pm.__version__} imports and answers a query on this platform")
+          PY
+
+  notes:
+    name: release notes
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     environment: release
     steps:
       - uses: actions/checkout@v7
@@ -25,3 +219,32 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --notes-file RELEASE_NOTES.md --prerelease
+
+  publish:
+    name: publish to ${{ needs.meta.outputs.dry_run == 'true' && 'TestPyPI' || 'PyPI' }}
+    needs: [meta, notes, build, sdist, smoke]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    environment:
+      name: ${{ needs.meta.outputs.dry_run == 'true' && 'testpypi' || 'pypi' }}
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v6
+        with:
+          name: sdist
+          path: dist
+      - name: publish with trusted publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: ${{ needs.meta.outputs.pypi_url }}
+      - name: attach the wheels and the sdist to the GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.ref_name }}" --clobber dist/*
