@@ -142,7 +142,11 @@ build on Plasma's Parquet and JSON readers.
 `EXPLAIN [ANALYZE]` and `df.explain(analyze=True)` show the logical, optimized and physical plans,
 and for ANALYZE the rows, time, memory and spill of every operator, as text and JSON. Operators
 report to a metrics bus and the JSON plan has a versioned schema, so visual plans, live progress
-and a profiler can be added later without changing operators.
+and a profiler can be added later without changing operators. The hash aggregate already reports
+what each of its workers holds — rows, groups, scattered chunks, bytes and reservations
+(`AggWorkerCounts` in `pkg/exec/operators/aggregate_sink.blood`, rendered by
+`plasma.exec.explain.aggregate_workers`) — which is how memory that a limit does not count per
+core stays observable; see [spilling a grouped aggregate](execution.md#spilling-a-grouped-aggregate).
 
 (design-distributed)=
 ## Distributed execution later

@@ -246,6 +246,16 @@ levels like a [spilled join](#spilling-a-hash-join).
 `run_phase` removes any spill file still left when the phase fails. `Executed.spilled` counts the bytes
 written.
 
+To see what each worker holds on many cores, `worker_counts` counts per worker what its scan phase left in
+it, with or without a memory limit: the rows it aggregated, the groups in its table and in its flushed
+partial states, the rows and bytes of the chunks it scattered, the bytes of its table's keys, of its
+accumulators and of its row ids, and what it reserved from the memory manager (`AggWorkerCounts`). What a
+limit does not count on every core is the difference between what a worker holds and what it reserved —
+the table's batch buffers, the row ids of its last morsel and growth the reservation did not foresee.
+`plasma.exec.explain.aggregate_workers` renders the counts as the EXPLAIN ANALYZE metrics of the aggregate,
+one line per worker plus a total, with the uncounted bytes last; the golden files in
+`tests/golden/explain_analyze` are the reviewed output.
+
 A **Sort** sink sorts each unit into a `SortedRun` on the worker that ran it; with `first` (top-N)
 each unit keeps only its top rows with `top_n_run`. After the run, the units' rows are concatenated
 with one worker per column. With more than one worker and no `first`, `split_runs` cuts every run into
