@@ -246,9 +246,11 @@ inputs) and appends them to one `SpillFile` per partition, and frees their reser
 round start with empty tables.
 
 Before the merge, a spilled aggregate writes the workers' tables to disk too, unless it has a
-`COUNT(DISTINCT)`, whose state is a set of values. `spill_tables` writes, for every worker and partition, one
+`COUNT(DISTINCT)` or a `MEDIAN`, whose states are a set of values and a list of values per group, so
+those plans scatter their rows instead. `spill_tables` writes, for every worker and partition, one
 batch of the groups' encoded keys and their partial states from `Accumulator.state`: counts, sums, minimums
-and maximums, or the 128-bit parts of a decimal sum. The states the worker flushed go to the same runs. It keeps each batch as a run and frees the tables, so the
+and maximums, the 128-bit parts of a decimal sum, or the sum and sum of squares of a variance (128-bit
+for integers and decimals, float for floats) and the five sums of a `CORR`. The states the worker flushed go to the same runs. It keeps each batch as a run and frees the tables, so the
 merge has the memory they held. A round reads the runs of its partitions back and merges them with
 `Accumulator.merge_state`; split partitions split those runs by key hash like their spilled rows.
 

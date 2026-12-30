@@ -354,3 +354,120 @@ priv fn extreme_floats<T: CastNative + Copy>(mut best: Vec<f64>, groups: [u64], 
         best[g] = if wins && valid { x } else { cur }
     }
 }
+
+// MEDIAN and the variances keep per-group state that the lane spread does not help with: MEDIAN keeps
+// every value, a variance its sum and sum of squares, so they walk the rows one by one like MIN and MAX.
+priv fn update_stats(mut acc: Accumulator, groups: [u64], values: view plasma.columnar.Array, spread: Spread) fails { AggregateError } {
+    match values {
+        .I8(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .I16(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .I32(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .I64(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .U8(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .U16(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .U32(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .U64(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .F32(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .F64(x) => update_stat_num(mut acc, groups, x.view(), spread),
+        .I128(x) => update_stat_dec(mut acc, groups, x.view(), spread),
+        _ => fail AggregateError { message: "${acc.func.name()} does not accept ${type_label(values.data_type())} yet" },
+    }
+}
+
+priv fn update_stat_num<T: CastNative + plasma.columnar.Native + Copy>(mut acc: Accumulator, groups: [u64], v: plasma.columnar.PrimitiveView<T>, spread: Spread) {
+    add_counts(mut acc.counts, mut acc.lane_counts, groups, present(v.validity()), spread)
+    let xs = v.values()
+    let validity = present(v.validity())
+    if acc.func == .Median {
+        for r in 0..groups.len() {
+            if validity is .Some(bits) && !bits.get(r) { continue }
+            acc.medians[groups[r]].push(float_of(xs[r]))
+        }
+        return
+    }
+    if acc.kind == .Float {
+        for r in 0..groups.len() {
+            if validity is .Some(bits) && !bits.get(r) { continue }
+            let g = groups[r]
+            let f = float_of(xs[r])
+            acc.floats[g] = acc.floats[g] + f
+            acc.sumsqs[g] = acc.sumsqs[g] + f * f
+        }
+        return
+    }
+    // Integers keep their sum and sum of squares as i128, so that the variance of large integers stays exact.
+    for r in 0..groups.len() {
+        if validity is .Some(bits) && !bits.get(r) { continue }
+        let g = groups[r]
+        let w = widen128(xs[r])
+        acc.dsums[g] = sum_add(acc.dsums[g], w)
+        acc.decimals[g] = sum_add(acc.decimals[g], square128(w))
+    }
+}
+
+priv fn update_stat_dec(mut acc: Accumulator, groups: [u64], v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, spread: Spread) {
+    add_counts(mut acc.counts, mut acc.lane_counts, groups, present(v.validity()), spread)
+    let xs = v.values()
+    let validity = present(v.validity())
+    if acc.func == .Median {
+        // A decimal value is its i128 times 10^-scale; the median is of the value, not of the raw i128.
+        let scale = if acc.input is .Decimal128 { scale, .. } { scale } else { 0 }
+        let unit = std.f64.pow(10.0, scale.to_f64())
+        for r in 0..groups.len() {
+            if validity is .Some(bits) && !bits.get(r) { continue }
+            acc.medians[groups[r]].push(xs[r].to_f64() / unit)
+        }
+        return
+    }
+    for r in 0..groups.len() {
+        if validity is .Some(bits) && !bits.get(r) { continue }
+        let g = groups[r]
+        let w = xs[r]
+        acc.dsums[g] = sum_add(acc.dsums[g], w)
+        acc.decimals[g] = sum_add(acc.decimals[g], square128(w))
+    }
+}
+
+@inline(always)
+priv fn widen128<T: CastNative>(x: T) -> plasma.columnar.Int128 {
+    match CastNative.widen(x) {
+        .Signed(i) => plasma.columnar.Int128.from_i64(i),
+        .Unsigned(u) => plasma.columnar.Int128 { lo: u, hi: 0 },
+        .Float(f) => plasma.columnar.Int128.from_i64(f.to_i64()),
+    }
+}
+
+// (1.3e19)^2 still fits in an i128, so the square of a value beyond that bound is the overflow marker.
+priv const SQUARE_LIMIT: f64 = 13000000000000000000.0
+
+priv fn square128(x: plasma.columnar.Int128) -> plasma.columnar.Int128 {
+    let f = x.to_f64()
+    if f > SQUARE_LIMIT || f < -SQUARE_LIMIT { return sum_overflowed() }
+    let m = if x.hi < 0 { wrap_neg_u64(x.lo) } else { x.lo }
+    let (lo, hi) = mul_u64(m, m)
+    plasma.columnar.Int128 { lo, hi: hi.to_i64() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_neg_u64(x: u64) -> u64 {
+    0 - x
+}
+
+// The 128-bit product of two 64-bit words.
+@inline(always)
+@overflow(wrap)
+priv fn mul_u64(x: u64, y: u64) -> (u64, u64) {
+    let xl = x & 0xffffffff
+    let xh = x >> 32
+    let yl = y & 0xffffffff
+    let yh = y >> 32
+    let ll = xl * yl
+    let lh = xl * yh
+    let hl = xh * yl
+    let hh = xh * yh
+    let mid = lh + hl
+    let lo = ll + (mid << 32)
+    let hi = hh + (mid >> 32) + (if mid < lh { 0x100000000 } else { 0 }) + (if lo < ll { 1 } else { 0 })
+    (lo, hi)
+}

@@ -31,6 +31,12 @@ doctest.
 | `avg(x)` | integers, `real`, `double precision` | `double precision` | every input is null |
 | | `decimal(p, s)` | the type of `sum(x) / count(x)`: `decimal(38, max(s, 6))` | |
 | `min(x)`, `max(x)` | any type but `boolean` | the type of `x` | every input is null |
+| `median(x)` | any number | `double precision` | every input is null |
+| `var(x)`, `variance(x)`, `var_samp(x)` | any number | `double precision` | fewer than two inputs |
+| `var_pop(x)` | any number | `double precision` | every input is null |
+| `stddev(x)`, `stddev_samp(x)` | any number | `double precision` | fewer than two inputs |
+| `stddev_pop(x)` | any number | `double precision` | every input is null |
+| `corr(x, y)` | two numbers | `double precision` | fewer than two paired rows, or zero variance in either input |
 
 ```{doctest}
 >>> import pyarrow as pa
@@ -53,6 +59,38 @@ doctest.
 ...     FROM items
 ... """).to_arrow().to_pydict()
 {'kinds': [2]}
+```
+
+The statistical aggregates take any number and return `double precision`. `var` and `stddev`
+are the sample versions; `var_samp`, `var_pop`, `stddev_samp` and `stddev_pop` spell it out.
+`median` of an even number of rows is the mean of the middle two, and `corr` pairs rows where
+neither side is null:
+
+```{doctest}
+>>> nums = pa.table({"v": [1, 2, 3, 4]})
+>>> pm.sql("""
+...     SELECT median(v) AS med, var(v) AS var, var_pop(v) AS vp,
+...            stddev(v) AS sd, stddev_pop(v) AS sdp
+...     FROM nums
+... """).to_arrow().to_pydict()
+{'med': [2.5], 'var': [1.6666666666666667], 'vp': [1.25],
+ 'sd': [1.2909944487358056], 'sdp': [1.118033988749895]}
+>>> pm.sql("""
+...     SELECT corr(a, b) AS c
+...     FROM (VALUES (1, 1), (2, 2), (3, 3)) AS t(a, b)
+... """).to_arrow().to_pydict()
+{'c': [1.0]}
+```
+
+As in PostgreSQL, `var_samp` and `stddev_samp` of a single row are null, `var_pop` and
+`stddev_pop` of a single row are 0, and `corr` is null when either input has zero variance:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT var_samp(v) AS vs, var_pop(v) AS vp, corr(v, v) AS c
+...     FROM (VALUES (7)) AS t(v)
+... """).to_arrow().to_pydict()
+{'vs': [None], 'vp': [0.0], 'c': [None]}
 ```
 
 They skip nulls. Over no rows, `count` is 0 and the others are null:
@@ -137,6 +175,7 @@ arguments. `start` and `length` are `integer`.
 
 - `sum(bigint)` is `bigint`, and a sum that does not fit is an error. PostgreSQL returns `numeric`.
 - `avg` of integers is `double precision`. PostgreSQL returns `numeric`.
+- `median`, `var`, `stddev` and `corr` return `double precision` for every input; PostgreSQL returns `numeric` for exact numeric inputs.
 - `sum(real)` is `double precision`. PostgreSQL returns `real`.
 - `sum` and `avg` do not take intervals or times yet.
 - `min` and `max` also take `bytea`, which PostgreSQL 16 refuses.

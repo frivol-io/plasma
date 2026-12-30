@@ -4,6 +4,8 @@ priv struct AggSpec {
     func: plasma.kernels.AggFunc,
     input: plasma.columnar.DataType,
     arg: Option<plasma.plan.BoundExpr>,
+    // The second argument of a two-argument aggregate, which only corr has.
+    arg2: Option<plasma.plan.BoundExpr>,
     output: plasma.columnar.DataType,
     name: str,
 }
@@ -41,11 +43,14 @@ priv struct WorkerAgg {
     // The group key and aggregate argument expressions, compiled once instead of once per batch.
     key_progs: Vec<Compiled>,
     arg_progs: Vec<Option<Compiled>>,
+    arg2_progs: Vec<Option<Compiled>>,
 }
 
 priv struct Scattered {
     keys: plasma.kernels.KeyRows,
     values: Vec<Option<plasma.columnar.Array>>,
+    // The second argument of each two-argument aggregate, next to its first in `values`.
+    values2: Vec<Option<plasma.columnar.Array>>,
 }
 
 priv struct Partial {
@@ -110,7 +115,7 @@ priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
         }
         let args = e.args()
         if function.name == "count" && args.len() == 0 {
-            return AggSpec { func: .CountStar, input: .Int64, arg: .None, output, name }
+            return AggSpec { func: .CountStar, input: .Int64, arg: .None, arg2: .None, output, name }
         }
         let func: plasma.kernels.AggFunc = match function.name {
             "count" => if distinct { .CountDistinct } else { .Count },
@@ -118,12 +123,24 @@ priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
             "avg" => .Avg,
             "min" => .Min,
             "max" => .Max,
+            "median" => .Median,
+            "var" | "variance" | "var_samp" => .VarSamp,
+            "var_pop" => .VarPop,
+            "stddev" | "stddev_samp" => .StddevSamp,
+            "stddev_pop" => .StddevPop,
+            "corr" => .Corr,
             _ => fail Error { message: "aggregate ${function.name}() can't run yet" },
         }
         if distinct && func != .CountDistinct {
             fail Error { message: "DISTINCT inside ${function.name}() can't run yet; only count(DISTINCT ...) can" }
         }
-        return AggSpec { func, input: args[0].data_type().to_arrow(), arg: .Some(args[0].clone()), output, name }
+        let arg2: Option<plasma.plan.BoundExpr> = if func == .Corr {
+            if args.len() != 2 { fail Error { message: "corr takes two arguments, not ${args.len()}" } }
+            .Some(args[1].clone())
+        } else {
+            .None
+        }
+        return AggSpec { func, input: args[0].data_type().to_arrow(), arg: .Some(args[0].clone()), arg2, output, name }
     }
     fail Error { message: "expected an aggregate call, got another expression" }
 }
@@ -134,8 +151,10 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
         key_progs.push(compile_expr(g.expr)?)
     }
     let arg_progs = Vec.with_capacity<Option<Compiled>>(plan.specs.len())
+    let arg2_progs = Vec.with_capacity<Option<Compiled>>(plan.specs.len())
     for s in plan.specs.view_of() {
         arg_progs.push(if s.arg is .Some(arg) { .Some(compile_expr(arg)?) } else { .None })
+        arg2_progs.push(if s.arg2 is .Some(arg2) { .Some(compile_expr(arg2)?) } else { .None })
     }
     let accs = Vec.with_capacity<plasma.kernels.Accumulator>(plan.specs.len())
     for s in plan.specs {
@@ -150,7 +169,7 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
         }
         .Some(plasma.kernels.GroupTable.with_ranges(move types, plan.ranges) catch { plasma.kernels.GroupError { message } => fail Error { message } })
     }
-    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs, arg_progs }
+    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs, arg_progs, arg2_progs }
 }
 
 priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.RecordBatch) fails { Error } {
@@ -158,15 +177,17 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
     let group_count: u64 = 1
     let key_progs = std.mem.take(mut w.key_progs)
     let arg_progs = std.mem.take(mut w.arg_progs)
+    let arg2_progs = std.mem.take(mut w.arg2_progs)
     if std.mem.take(mut w.table) is .Some(t) {
         let slots = Vec.filled<Option<plasma.columnar.Array>>(plan.groups.len(), .None)
         let keys = group_key_views(key_progs.view_of(), plan.key_types.view_of(), batch.view(), mut slots)?
         if w.scattered.len() > 0 {
             w.seen = w.seen + n
-            scatter_batch(mut w, mut t, keys.view_of(), plan, batch, arg_progs.view_of())?
+            scatter_batch(mut w, mut t, keys.view_of(), plan, batch, arg_progs.view_of(), arg2_progs.view_of())?
             w.table = .Some(t)
             w.key_progs = key_progs
             w.arg_progs = arg_progs
+            w.arg2_progs = arg2_progs
             return
         }
         t.insert(keys.view_of(), mut w.ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
@@ -189,6 +210,18 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
     for prog in arg_progs.view_of() {
         match prog {
             .Some(p) => {
+                if plan.specs[k].arg2 is .Some(_) {
+                    // A two-argument aggregate, corr: both arguments are evaluated to their own arrays.
+                    let prog2 = arg2_progs.get_view(k) ?? fail Error { message: "corr() needs a second argument. This is a bug in Plasma; please report it with the query" }
+                    let .Some(p2) = prog2 else { fail Error { message: "corr() needs a second argument. This is a bug in Plasma; please report it with the query" } }
+                    let x = eval_pair_arg(p, batch, n)?
+                    let y = eval_pair_arg(p2, batch, n)?
+                    w.accs[k].update_pair(w.ids.view_of(), group_count, move x, move y) catch {
+                        plasma.kernels.AggregateError { message } => fail Error { message },
+                    }
+                    k += 1
+                    continue
+                }
                 let arg = (plan.specs[k].arg ?? continue).clone()
                 let values: Option<plasma.columnar.Array> = .None
                 for s in 0..shared.len() {
@@ -233,6 +266,23 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
     }
     w.key_progs = key_progs
     w.arg_progs = arg_progs
+    w.arg2_progs = arg2_progs
+}
+
+// One argument of a two-argument aggregate as an owned array, so that corr can read both of its inputs.
+priv fn eval_pair_arg(c: view Compiled, batch: plasma.columnar.RecordBatch, n: u64) -> plasma.columnar.Array fails { Error } {
+    match eval_value(c, batch)? {
+        .Column(i) => {
+            let a = batch.column(i)
+            plasma.kernels.slice(a, 0, a.len()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+        },
+        .Rows(a) => plasma.kernels.slice(a, 0, a.len()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } },
+        .Same(a) => {
+            let v = spread(a, n)?
+            plasma.kernels.slice(v, 0, v.len()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+        },
+        .Nothing => fail Error { message: "an expression has no value. This is a bug in Plasma; please report it with the query" },
+    }
 }
 
 priv const HOT_GROUPS: u64 = 65536
@@ -369,7 +419,7 @@ priv fn key_cast(move a: plasma.columnar.Array, want: plasma.columnar.DataType) 
     plasma.kernels.cast(plain, want) catch { plasma.kernels.CastError { message } => fail Error { message } }
 }
 
-priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: [view plasma.columnar.Array], plan: AggPlan, batch: plasma.columnar.RecordBatch, arg_progs: [Option<Compiled>]) fails { Error } {
+priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: [view plasma.columnar.Array], plan: AggPlan, batch: plasma.columnar.RecordBatch, arg_progs: [Option<Compiled>], arg2_progs: [Option<Compiled>]) fails { Error } {
     let parts = Vec.with_capacity<plasma.kernels.KeyRows>(w.partitions)
     let rows = Vec.with_capacity<Vec<u32>>(w.partitions)
     for _ in 0..w.partitions {
@@ -378,6 +428,7 @@ priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: 
     }
     t.scatter(keys, mut parts, mut rows) catch { plasma.kernels.GroupError { message } => fail Error { message } }
     let values = Vec.with_capacity<Option<plasma.columnar.Array>>(plan.specs.len())
+    let values2 = Vec.with_capacity<Option<plasma.columnar.Array>>(plan.specs.len())
     let shared: Vec<(plasma.plan.BoundExpr, plasma.columnar.Array)> = []
     let k: u64 = 0
     for prog in arg_progs {
@@ -400,8 +451,15 @@ priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: 
                     },
                 }
                 values.push(.Some(v))
+                values2.push(match arg2_progs[k] {
+                    .Some(p2) => .Some(run_compiled(p2, batch)?),
+                    .None => .None,
+                })
             },
-            .None => values.push(.None),
+            .None => {
+                values.push(.None)
+                values2.push(.None)
+            },
         }
         k += 1
     }
@@ -412,6 +470,7 @@ priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: 
             continue
         }
         let taken = Vec.with_capacity<Option<plasma.columnar.Array>>(values.len())
+        let taken2 = Vec.with_capacity<Option<plasma.columnar.Array>>(values2.len())
         for v in values {
             taken.push(if v is .Some(a) {
                 .Some(plasma.kernels.take(a, rows[p].view_of()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
@@ -419,10 +478,18 @@ priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: 
                 .None
             })
         }
+        for v in values2 {
+            taken2.push(if v is .Some(a) {
+                .Some(plasma.kernels.take(a, rows[p].view_of()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+            } else {
+                .None
+            })
+        }
         w.chunk_bytes += k.byte_size()
         for v in taken { if v is .Some(a) { w.chunk_bytes += a.byte_size() } }
+        for v in taken2 { if v is .Some(a) { w.chunk_bytes += a.byte_size() } }
         w.chunk_rows += rows[p].len()
-        w.scattered[p].push(Scattered { keys: k, values: taken })
+        w.scattered[p].push(Scattered { keys: k, values: taken, values2: taken2 })
     }
 }
 
@@ -493,7 +560,7 @@ priv fn spill_chunks(mut w: WorkerAgg, mut files: Vec<plasma.memory.SpillFile>, 
 }
 
 priv fn chunk_batch(move c: Scattered) -> plasma.columnar.RecordBatch fails { Error } {
-    let Scattered { keys, values } = move c
+    let Scattered { keys, values, values2 } = move c
     let rows = keys.len()
     let (encoded, hashes) = keys.into_arrays() catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
     let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "keys", data_type: .LargeBinary, nullable: false }, plasma.columnar.Field { name: "hashes", data_type: .UInt64, nullable: false }]
@@ -505,6 +572,14 @@ priv fn chunk_batch(move c: Scattered) -> plasma.columnar.RecordBatch fails { Er
             columns.push(move a)
         }
         i += 1
+    }
+    let j: u64 = 0
+    for v in move values2 {
+        if move v is .Some(a) {
+            fields.push(plasma.columnar.Field { name: "w$j", data_type: a.data_type() })
+            columns.push(move a)
+        }
+        j += 1
     }
     new_batch(move fields, move columns, rows)?
 }
@@ -519,6 +594,7 @@ priv fn batch_chunk(move b: plasma.columnar.RecordBatch, plan: AggPlan) -> Scatt
     let hashes = std.mem.take(mut columns[1]) ?? fail Error { message: "a spilled aggregate chunk has no key hashes" }
     let keys = plasma.kernels.KeyRows.from_arrays(encoded, hashes) catch { plasma.kernels.GroupError { message } => fail Error { message } }
     let values = Vec.with_capacity<Option<plasma.columnar.Array>>(plan.specs.len())
+    let values2 = Vec.with_capacity<Option<plasma.columnar.Array>>(plan.specs.len())
     let next: u64 = 2
     for spec in plan.specs {
         if spec.arg is .Some(_) {
@@ -530,8 +606,17 @@ priv fn batch_chunk(move b: plasma.columnar.RecordBatch, plan: AggPlan) -> Scatt
         } else {
             values.push(.None)
         }
+        if spec.arg2 is .Some(_) {
+            if next >= columns.len() {
+                fail Error { message: "a spilled aggregate chunk has ${columns.len() - 2} value columns but the aggregate needs more" }
+            }
+            values2.push(std.mem.take(mut columns[next]))
+            next += 1
+        } else {
+            values2.push(.None)
+        }
     }
-    Scattered { keys, values }
+    Scattered { keys, values, values2 }
 }
 
 priv fn merge_partition(workers: [WorkerAgg], parts: [Vec<Vec<u64>>], plan: AggPlan, p: u64, spilled: [Scattered], partials: [Partial]) -> plasma.columnar.RecordBatch fails { Error } {
@@ -595,7 +680,13 @@ priv fn merge_worker_groups(mut t: plasma.kernels.GroupTable, mut accs: Vec<plas
 priv fn merge_chunk(mut t: plasma.kernels.GroupTable, mut accs: Vec<plasma.kernels.Accumulator>, mut ids: Vec<u64>, chunk: Scattered) fails { Error } {
     t.insert_rows(chunk.keys, mut ids)
     for k in 0..accs.len() {
-        if chunk.values[k] is .Some(v) {
+        if chunk.values2[k] is .Some(v2) {
+            if chunk.values[k] is .Some(v) {
+                accs[k].update_pair(ids.view_of(), t.len(), v.clone(), v2.clone()) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
+            } else {
+                accs[k].update_rows(ids.view_of(), t.len())
+            }
+        } else if chunk.values[k] is .Some(v) {
             accs[k].update(ids.view_of(), t.len(), v) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
         } else {
             accs[k].update_rows(ids.view_of(), t.len())
@@ -922,7 +1013,9 @@ priv fn file_by_hash(mut files: Vec<plasma.memory.SpillFile>, batches: [plasma.c
 }
 
 priv fn has_partial_states(plan: AggPlan) -> bool {
-    for spec in plan.specs { if spec.func == .CountDistinct { return false } }
+    // MEDIAN keeps every value of a group, which a fixed-column partial state cannot hold, so a plan
+    // with one scatters its rows instead of flushing partial states.
+    for spec in plan.specs { if spec.func == .CountDistinct || spec.func == .Median { return false } }
     true
 }
 
@@ -1129,7 +1222,7 @@ priv fn clone_plan(plan: AggPlan) -> AggPlan {
     }
     let specs = Vec.with_capacity<AggSpec>(plan.specs.len())
     for s in plan.specs {
-        specs.push(AggSpec { func: s.func, input: s.input.clone(), arg: s.arg.clone(), output: s.output.clone(), name: s.name.clone() })
+        specs.push(AggSpec { func: s.func, input: s.input.clone(), arg: s.arg.clone(), arg2: s.arg2.clone(), output: s.output.clone(), name: s.name.clone() })
     }
     AggPlan { groups, key_types, ranges: plan.ranges.clone(), specs }
 }
