@@ -1,5 +1,7 @@
 import json
+from pathlib import Path
 
+import jsonschema
 import pytest
 
 import plasma as pm
@@ -101,3 +103,36 @@ def test_explain_rejects_a_non_bool_analyze():
 def test_explain_of_an_unknown_column_is_a_sql_error():
     with pytest.raises(pm.SqlError, match="nope"):
         pm.DataFrame(orders).lazy().filter(pm.col("nope") > 1).explain()
+
+
+ROOT = Path(__file__).parents[2]
+
+
+@pytest.fixture(scope="module")
+def schema():
+    schema = json.loads((ROOT / "docs/sql/explain-v1.schema.json").read_text())
+    jsonschema.Draft202012Validator.check_schema(schema)
+    return jsonschema.Draft202012Validator(schema)
+
+
+def test_the_json_of_a_frame_matches_the_schema(schema, tmp_path):
+    path = tmp_path / "orders.parquet"
+    pm.write_parquet(pm.DataFrame(orders), path)
+    for lf in (lazy_orders(), pm.scan_parquet(path).filter(pm.col("qty") > 2)):
+        schema.validate(json.loads(lf.explain(format="json")))
+        doc = json.loads(lf.explain(analyze=True, format="json"))
+        schema.validate(doc)
+    assert len(doc["execution"]["scans"]) == 1
+
+
+def test_the_json_of_sql_explain_matches_the_schema(schema):
+    golden = (ROOT / "tests/golden/explain_analyze_sql/format_json.txt").read_text()
+    schema.validate(json.loads(golden))
+
+
+def test_the_schema_refuses_other_fields(schema):
+    doc = json.loads(lazy_orders().explain(analyze=True, format="json"))
+    assert not schema.is_valid({**doc, "version": 2})
+    assert not schema.is_valid({**doc, "extra": 1})
+    del doc["execution"]["rows"]
+    assert not schema.is_valid(doc)

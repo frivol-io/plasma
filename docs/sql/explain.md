@@ -3,7 +3,14 @@
 ```text
 EXPLAIN select_statement
 EXPLAIN ANALYZE select_statement
+EXPLAIN (option, ...) select_statement
 ```
+
+| Option | Meaning |
+|---|---|
+| `ANALYZE` | Also run the query, like `EXPLAIN ANALYZE`. `ANALYZE FALSE` turns it off |
+| `FORMAT TEXT` | Plans as text, the default |
+| `FORMAT JSON` | Plans as [JSON](explain-json.md), for tools |
 
 `EXPLAIN` shows how Plasma would run a [SELECT](select.md), without running it. The statement is
 checked like any other, so an unknown column is an error. A plan has no rows, so from Python
@@ -56,5 +63,5 @@ The output is Plasma's own. These forms are errors:
 | Form | Reason |
 |---|---|
 | `EXPLAIN VERBOSE` | Not needed: every column is always shown |
-| `EXPLAIN (option, ...)`, such as `FORMAT JSON`, `COSTS` or `BUFFERS` | Not supported yet; write `ANALYZE` between `EXPLAIN` and the query, as in `EXPLAIN ANALYZE SELECT 1` |
+| Other options, such as `COSTS` or `BUFFERS` | Not supported yet |
 | `EXPLAIN` before anything but a query | Plasma explains queries only; the DDL statements run on a session, see [statements](statements.md) |

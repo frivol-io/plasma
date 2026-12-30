@@ -29,4 +29,5 @@ data-types
 cast
 lexical-structure
 explain
+explain-json
 ```
