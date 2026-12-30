@@ -29,7 +29,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `strpos(s, part)` | where `part` first starts in `s`, counted from 1; 0 if it does not occur; 1 if it is empty |
 | `repeat(s, n)` | `s` `n` times; a negative `n` gives an empty string |
 | `reverse(s)` | `s` backwards, character by character |
-| `btrim(s [, chars])`, `ltrim(s [, chars])`, `rtrim(s [, chars])` | `s` without the characters in `chars` at both ends, the start or the end; without `chars`, spaces |
+| `btrim(s, chars)`, `ltrim(s, chars)`, `rtrim(s, chars)` | `s` without the characters in `chars` at both ends, the start or the end |
 | `left(s, n)`, `right(s, n)` | the first or last `n` characters of `s`; a negative `n` drops that many from the other end |
 | `lpad(s, n [, fill])`, `rpad(s, n [, fill])` | `s` padded on the left or right to `n` characters with `fill` (a space by default), truncated to `n` if it is longer |
 | `replace(s, from, to)` | every occurrence of `from` in `s` replaced by `to`; an empty `from` changes nothing |
@@ -82,10 +82,9 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 ...     SELECT
 ...         trim('  x  ') AS a, trim(BOTH 'xy' FROM 'xyxabyx') AS b,
 ...         btrim('xxhixx', 'x') AS c, ltrim('xxabc', 'x') AS d,
-...         rtrim('abcxx', 'x') AS e, btrim('  hi  ') AS f
+...         rtrim('abcxx', 'x') AS e
 ... """).to_arrow().to_pydict()
-{'a': ['x'], 'b': ['ab'], 'c': ['hi'], 'd': ['abc'], 'e': ['abc'],
- 'f': ['hi']}
+{'a': ['x'], 'b': ['ab'], 'c': ['hi'], 'd': ['abc'], 'e': ['abc']}
 >>> pm.sql("""
 ...     SELECT
 ...         concat('a', 1, true, NULL) AS a,
@@ -150,7 +149,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
   `substring('hello' FROM 0 FOR 3)` is `'he'`. A negative count is an error.
 - `trim` treats `chars` as a set, in any order: `trim(BOTH 'xy' FROM 'xyxabyx')` is `'ab'`. Without
   `chars` it removes spaces only, not tabs or line ends. `btrim`, `ltrim` and `rtrim` are the same
-  cut as a function: `btrim('xyxabyx', 'xy')` is `'ab'`, and `btrim('  hi  ')` is `'hi'`.
+  cut as a function: `btrim('xyxabyx', 'xy')` is `'ab'`.
 - `left('hello', 2)` is `'he'` and `left('hello', -3)` is `'he'`; `right('hello', -3)` is `'lo'`.
 - `lpad('hi', 5, 'xy')` is `'xyxhi'` and `lpad('hello', 3)` is `'hel'`. A `fill` of zero characters
   cannot pad, so `lpad('hi', 5, '')` is `'hi'`.
@@ -331,6 +330,8 @@ given a counterpart later.
 
 ## Differences from PostgreSQL
 
+- `btrim`, `ltrim` and `rtrim` need the characters to remove as a second argument; the one-argument
+  forms are errors. PostgreSQL also allows them to be left out. `trim(s)` removes spaces only.
 - `char`/`varchar` with a length do not exist; there is no `N'abc'` string constant.
 - Case mapping is Unicode's simple mapping, as with PostgreSQL's C locale; see
   [letter case](#letter-case) for the differences from ICU locales.
