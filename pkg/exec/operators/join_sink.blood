@@ -59,7 +59,7 @@ impl plasma.exec.scheduler.MorselWork<KeyState> for KeyJob {
             },
         }
         if std.mem.take(mut state.builder) is .Some(b) {
-            b.insert(keys.view_of(), job.starts[m.index]) catch {
+            b.insert(plasma.columnar.Array.views_of(keys.view_of()), job.starts[m.index]) catch {
                 plasma.kernels.JoinError { message } => {
                     state.error = .Some(message)
                     return .Stop
@@ -171,7 +171,7 @@ priv fn one_batch(move batches: Vec<plasma.columnar.RecordBatch>, schema: plasma
 priv fn probe_batch(probe: Probe, built: BuiltJoin, batch: plasma.columnar.RecordBatch, mut matches: plasma.kernels.JoinMatches, mut marks: Vec<bool>) -> plasma.columnar.RecordBatch fails { Error } {
     if probe.kind == .Anti && built.batch.rows() == 0 { return batch.clone() }
     let keys = key_arrays(probe.keys, built.key_types, batch)?
-    plasma.kernels.probe(built.parts.view_of(), keys.view_of(), mut matches) catch {
+    plasma.kernels.probe(built.parts.view_of(), plasma.columnar.Array.views_of(keys.view_of()), mut matches) catch {
         plasma.kernels.JoinError { message } => fail Error { message },
     }
     let n = matches.probe_rows.len()
@@ -275,6 +275,148 @@ priv fn more_than_one_row() -> Error {
     Error { message: "a subquery used as a value returned more than one row; use an aggregate such as max, or add a condition that leaves one row" }
 }
 
+/// `probe_batch` over a borrowed window: keys borrow the batch, only matched rows are materialized.
+priv fn probe_batch_view(probe: Probe, built: BuiltJoin, batch: plasma.columnar.BatchView, mut matches: plasma.kernels.JoinMatches, mut marks: Vec<bool>) -> plasma.columnar.RecordBatch fails { Error } {
+    if probe.kind == .Anti && built.batch.rows() == 0 {
+        return plasma.kernels.materialize_view(batch) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+    }
+    let slots = Vec.filled<Option<plasma.columnar.Array>>(probe.keys.len(), .None)
+    let keys = key_views(probe.keys, built.key_types, batch, mut slots)?
+    plasma.kernels.probe(built.parts.view_of(), keys.view_of(), mut matches) catch {
+        plasma.kernels.JoinError { message } => fail Error { message },
+    }
+    let n = matches.probe_rows.len()
+    let build_rows = Vec.with_capacity<u32>(n)
+    for r in matches.build_rows {
+        build_rows.push(r.to_u32())
+    }
+    let pass = Vec.filled<bool>(n, true)
+    if probe.leftover is .Some(condition) {
+        let pairs = pair_rows_view(probe.kind, batch, matches.probe_rows.view_of(), built.batch, build_rows.view_of(), .None)?
+        let mask = evaluate(condition, pairs)?
+        if mask is .Boolean(m) {
+            let v = m.view()
+            for i in 0..n {
+                pass[i] = v.get(i) ?? false
+            }
+            if probe.kind == .Inner {
+                return plasma.kernels.filter_batch(pairs, v) catch {
+                    plasma.columnar.InvalidArray { message } => fail Error { message },
+                    plasma.columnar.InvalidBatch { message } => fail Error { message },
+                }
+            }
+        } else {
+            fail Error { message: "a join condition must be boolean" }
+        }
+    }
+    let probe_rows = matches.probe_rows.view_of()
+    match probe.kind {
+        .Inner => pair_rows_view(.Inner, batch, probe_rows, built.batch, build_rows.view_of(), .None)?,
+        .Semi | .Anti => {
+            let hit = Vec.filled<bool>(batch.rows(), false)
+            for i in 0..n {
+                if pass[i] {
+                    hit[probe_rows[i].to_u64()] = true
+                }
+            }
+            let want = probe.kind == .Semi
+            let rows = Vec.new<u32>()
+            for r in 0..batch.rows() {
+                if hit[r] == want {
+                    rows.push(r.to_u32())
+                }
+            }
+            plasma.kernels.take_batch_view(batch, rows.view_of()) catch {
+                plasma.columnar.InvalidArray { message } => fail Error { message },
+                plasma.columnar.InvalidBatch { message } => fail Error { message },
+            }
+        },
+        .RightSemi | .RightAnti => {
+            if marks.len() == 0 {
+                marks = Vec.filled<bool>(built.batch.rows(), false)
+            }
+            for i in 0..n {
+                if pass[i] {
+                    marks[build_rows[i].to_u64()] = true
+                }
+            }
+            plasma.kernels.take_batch(built.batch, []) catch {
+                plasma.columnar.InvalidArray { message } => fail Error { message },
+                plasma.columnar.InvalidBatch { message } => fail Error { message },
+            }
+        },
+        .Left | .Right | .Full | .Single => {
+            let full = probe.kind == .Full
+            if full && marks.len() == 0 {
+                marks = Vec.filled<bool>(built.batch.rows(), false)
+            }
+            let out_probe = Vec.with_capacity<u32>(n)
+            let out_build = Vec.with_capacity<u32>(n)
+            let valid = plasma.columnar.BitmapBuilder.with_capacity(n)
+            let i: u64 = 0
+            for r in 0..batch.rows() {
+                let row = r.to_u32()
+                let any = false
+                while i < n && probe_rows[i] == row {
+                    if pass[i] {
+                        if any && probe.kind == .Single { fail more_than_one_row() }
+                        out_probe.push(row)
+                        out_build.push(build_rows[i])
+                        valid.push(true)
+                        any = true
+                        if full {
+                            marks[build_rows[i].to_u64()] = true
+                        }
+                    }
+                    i = i + 1
+                }
+                if !any {
+                    out_probe.push(row)
+                    out_build.push(0)
+                    valid.push(false)
+                }
+            }
+            let bits = valid.finish()
+            pair_rows_view(probe.kind, batch, out_probe.view_of(), built.batch, out_build.view_of(), .Some(bits.view()))?
+        },
+    }
+}
+
+priv fn pair_rows_view(kind: plasma.plan.JoinKind, probe_side: plasma.columnar.BatchView, probe_rows: [u32], build_side: plasma.columnar.RecordBatch, build_rows: [u32], valid: Option<plasma.columnar.BitmapView>) -> plasma.columnar.RecordBatch fails { Error } {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(probe_side.column_count() + build_side.column_count())
+    let columns = Vec.with_capacity<plasma.columnar.Array>(probe_side.column_count() + build_side.column_count())
+    if kind == .Right {
+        gather(build_side, build_rows, valid, mut fields, mut columns)?
+        gather_view(probe_side, probe_rows, .None, mut fields, mut columns)?
+    } else {
+        gather_view(probe_side, probe_rows, .None, mut fields, mut columns)?
+        gather(build_side, build_rows, valid, mut fields, mut columns)?
+    }
+    new_batch(move fields, move columns, probe_rows.len())?
+}
+
+priv fn gather_view(b: plasma.columnar.BatchView, rows: [u32], valid: Option<plasma.columnar.BitmapView>, mut fields: Vec<plasma.columnar.Field>, mut columns: Vec<plasma.columnar.Array>) fails { Error } {
+    let base = b.offset()
+    let absolute = Vec.with_capacity<u32>(rows.len())
+    for r in rows {
+        absolute.push((base + r.to_u64()).to_u32())
+    }
+    for c in 0..b.column_count() {
+        let a = b.column(c)
+        let taken = try {
+            if valid is .Some(v) { plasma.kernels.take_nullable(a, absolute.view_of(), v)? } else { plasma.kernels.take(a, absolute.view_of())? }
+        } catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+        }
+        let f = b.schema().fields[c]
+        fields.push(plasma.columnar.Field { name: f.name.clone(), data_type: taken.data_type(), nullable: f.nullable || valid is .Some(_) })
+        columns.push(move taken)
+    }
+}
+
 priv fn pair_rows(kind: plasma.plan.JoinKind, probe_side: plasma.columnar.RecordBatch, probe_rows: [u32], build_side: plasma.columnar.RecordBatch, build_rows: [u32], valid: Option<plasma.columnar.BitmapView>) -> plasma.columnar.RecordBatch fails { Error } {
     let fields = Vec.with_capacity<plasma.columnar.Field>(probe_side.column_count() + build_side.column_count())
     let columns = Vec.with_capacity<plasma.columnar.Array>(probe_side.column_count() + build_side.column_count())
@@ -344,6 +486,46 @@ priv fn merge_marks(mut built: BuiltJoin, marks: [bool]) {
             built.matched[r] = true
         }
     }
+}
+
+// The join keys of a borrowed batch as views: a plain column borrows the batch, a computed key is
+// materialized into `slots`, which the caller keeps alive while the keys are used.
+priv fn key_views(keys: [JoinKey], types: [plasma.columnar.DataType], batch: plasma.columnar.BatchView, mut slots: Vec<Option<plasma.columnar.Array>>) -> Vec<view plasma.columnar.Array> fails { Error } {
+    let cols = Vec.filled<Option<u64>>(keys.len(), .None)
+    for i in 0..keys.len() {
+        let c = compile_expr(keys[i].expr)?
+        match eval_value_view(c, batch)? {
+            .Column(ci) => {
+                let a = batch.column(ci)
+                if a.data_type() == types[i] {
+                    cols[i] = .Some(ci)
+                } else {
+                    slots[i] = .Some(plasma.kernels.cast(a, types[i].clone()) catch { plasma.kernels.CastError { message } => fail Error { message: "join key ${i + 1}: $message" } })
+                }
+            },
+            .Rows(a) => {
+                if a.data_type() == types[i] {
+                    slots[i] = .Some(a)
+                } else {
+                    slots[i] = .Some(plasma.kernels.cast(a, types[i].clone()) catch { plasma.kernels.CastError { message } => fail Error { message: "join key ${i + 1}: $message" } })
+                }
+            },
+            .Same(a) => slots[i] = .Some(spread(a, batch.rows())?),
+            .Nothing => fail Error { message: "a join key has no value. This is a bug in Plasma; please report it with the query" },
+        }
+    }
+    let views: Vec<view plasma.columnar.Array> = []
+    for i in 0..keys.len() {
+        if cols[i] is .Some(ci) {
+            views.push(batch.column(ci))
+        } else if slots[i] is .Some(a) {
+            let v: view plasma.columnar.Array = a
+            views.push(move v)
+        } else {
+            fail Error { message: "a join key has no value. This is a bug in Plasma; please report it with the query" }
+        }
+    }
+    views
 }
 
 priv fn key_arrays(keys: [JoinKey], types: [plasma.columnar.DataType], batch: plasma.columnar.RecordBatch) -> Vec<plasma.columnar.Array> fails { Error } {

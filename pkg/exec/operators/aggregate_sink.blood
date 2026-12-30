@@ -153,22 +153,14 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
     WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs, arg_progs }
 }
 
-priv fn key_array(c: view Compiled, want: plasma.columnar.DataType, batch: plasma.columnar.RecordBatch) -> plasma.columnar.Array fails { Error } {
-    let a = run_compiled(c, batch)?
-    if a.data_type() == want { return move a }
-    plasma.kernels.cast(a, want) catch { plasma.kernels.CastError { message } => fail Error { message } }
-}
-
 priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.RecordBatch) fails { Error } {
     let n = batch.rows()
     let group_count: u64 = 1
     let key_progs = std.mem.take(mut w.key_progs)
     let arg_progs = std.mem.take(mut w.arg_progs)
     if std.mem.take(mut w.table) is .Some(t) {
-        let keys = Vec.with_capacity<plasma.columnar.Array>(plan.groups.len())
-        for i in 0..plan.groups.len() {
-            keys.push(key_array(key_progs[i], plan.key_types[i], batch)?)
-        }
+        let slots = Vec.filled<Option<plasma.columnar.Array>>(plan.groups.len(), .None)
+        let keys = group_key_views(key_progs.view_of(), plan.key_types.view_of(), batch.view(), mut slots)?
         if w.scattered.len() > 0 {
             w.seen = w.seen + n
             scatter_batch(mut w, mut t, keys.view_of(), plan, batch, arg_progs.view_of())?
@@ -334,7 +326,45 @@ impl plasma.exec.scheduler.MorselWork<SplitState> for SplitJob {
     }
 }
 
-priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: [plasma.columnar.Array], plan: AggPlan, batch: plasma.columnar.RecordBatch, arg_progs: [Option<Compiled>]) fails { Error } {
+// Group keys of a batch as views: a plain column of the planned key type borrows the batch, any other
+// key lands owned in `slots`, decoded and cast to the planned key type.
+priv fn group_key_views(progs: [Compiled], key_types: [plasma.columnar.DataType], batch: plasma.columnar.BatchView, mut slots: Vec<Option<plasma.columnar.Array>>) -> Vec<view plasma.columnar.Array> fails { Error } {
+    let cols = Vec.filled<Option<u64>>(progs.len(), .None)
+    for g in 0..progs.len() {
+        match eval_value_view(progs[g], batch)? {
+            .Column(i) => {
+                if batch.column(i).data_type() == key_types[g] {
+                    cols[g] = .Some(i)
+                } else {
+                    slots[g] = .Some(run_compiled_view(progs[g], batch)?)
+                }
+            },
+            .Rows(a) => slots[g] = .Some(key_cast(a, key_types[g])?),
+            .Same(a) => slots[g] = .Some(key_cast(spread(a, batch.rows())?, key_types[g])?),
+            .Nothing => fail Error { message: "a group key has no value. This is a bug in Plasma; please report it with the query" },
+        }
+    }
+    let views: Vec<view plasma.columnar.Array> = []
+    for g in 0..progs.len() {
+        if cols[g] is .Some(i) {
+            views.push(batch.column(i))
+        } else if slots[g] is .Some(a) {
+            let v: view plasma.columnar.Array = a
+            views.push(move v)
+        } else {
+            fail Error { message: "a group key has no value. This is a bug in Plasma; please report it with the query" }
+        }
+    }
+    views
+}
+
+priv fn key_cast(move a: plasma.columnar.Array, want: plasma.columnar.DataType) -> plasma.columnar.Array fails { Error } {
+    let plain = if a is .Dictionary(d) { plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail Error { message } } } else { move a }
+    if plain.data_type() == want { return plain }
+    plasma.kernels.cast(plain, want) catch { plasma.kernels.CastError { message } => fail Error { message } }
+}
+
+priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: [view plasma.columnar.Array], plan: AggPlan, batch: plasma.columnar.RecordBatch, arg_progs: [Option<Compiled>]) fails { Error } {
     let parts = Vec.with_capacity<plasma.kernels.KeyRows>(w.partitions)
     let rows = Vec.with_capacity<Vec<u32>>(w.partitions)
     for _ in 0..w.partitions {
