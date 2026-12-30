@@ -1,0 +1,281 @@
+namespace plasma.formats.delta
+
+priv fn dml_delete(move s: Snapshot, filter: Filter) -> u64 needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w = DmlWriter.new(move s, WriteOptions {})?
+    w.delete_where(filter)?
+    let c = w.commit()?
+    if c.checkpoint_error is .Some(e) { fail Error { kind: e.kind, message: e.message.clone() } }
+    c.version
+}
+
+priv fn dml_update(move s: Snapshot, filter: Filter, values: [(i64, str)]) -> u64 needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w = DmlWriter.new(move s, WriteOptions {})?
+    w.update_where(filter, [letters(values)?])?
+    let c = w.commit()?
+    if c.checkpoint_error is .Some(e) { fail Error { kind: e.kind, message: e.message.clone() } }
+    c.version
+}
+
+priv fn dml_failure(r: Result<u64, Error>) -> str {
+    match r {
+        .Ok(v) => "version $v",
+        .Err(e) => "${e.kind}: ${e.message}",
+    }
+}
+
+priv fn want_invalid(r: Result<(), Error>, want: str) needs { std.test.Asserts } {
+    match r {
+        .Err(e) => std.test.assert_msg(e.kind == .InvalidRequest && e.message.contains(want), "${e.kind}: ${e.message}"),
+        .Ok(_) => std.test.assert_msg(false, "it should have failed"),
+    }
+}
+
+priv fn want_error(r: Result<Commit, Error>, kind: ErrorKind, want: str) needs { std.test.Asserts } {
+    match r {
+        .Err(e) => std.test.assert_msg(e.kind == kind && e.message.contains(want), "${e.kind}: ${e.message}"),
+        .Ok(c) => std.test.assert_msg(false, "it should have failed, but made version ${c.version}"),
+    }
+}
+
+priv fn id_gt(n: i64) -> Filter {
+    Filter.compare("id", .Gt, .Integer(n))
+}
+
+test "delete rows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t/", TableOptions {})?
+            assert dml_delete(move first, id_gt(0))? == 1  // no files yet: a commit without actions
+            assert written(Snapshot.open("t")?, .Append, [(1, "a"), (2, "b"), (3, "c")])? == 2
+            assert dml_delete(Snapshot.open("t")?, id_gt(1))? == 3
+            let s = Snapshot.open("t")?
+            assert sorted_rows(s)? == "1 a"
+            assert s.files.len() == 1 && s.files[0].deleted_rows == 0
+            // The old version still has every row.
+            assert sorted_rows(Snapshot.open_version("t", 2)?)? == "1 a, 2 b, 3 c"
+            let log = log_text("t", 3)?
+            assert log.contains("\"operation\":\"DELETE\"") && log.contains("\"predicate\":\"id > 1\"")
+            assert log.contains("\"numRemovedFiles\":\"1\"") && log.contains("\"numDeletedRows\":\"2\"")
+            assert log.split("{\"remove\":").len() == 2 && log.split("{\"add\":").len() == 2
+            assert log.contains("\"readVersion\":2")
+
+            // A delete that matches nothing commits without actions and changes no file.
+            assert dml_delete(Snapshot.open("t")?, id_gt(100))? == 4
+            let s = Snapshot.open("t")?
+            assert sorted_rows(s)? == "1 a" && s.files.len() == 1
+            let log = log_text("t", 4)?
+            assert !log.contains("{\"remove\":") && !log.contains("{\"add\":")
+
+            // Deleting every row leaves a table without files.
+            assert dml_delete(Snapshot.open("t")?, id_gt(0))? == 5
+            let s = Snapshot.open("t")?
+            assert s.files.is_empty() && sorted_rows(s)? == ""
+            assert log_text("t", 5)?.split("{\"remove\":").len() == 2
+        }
+    }
+}
+
+test "delete with null, and and or filters" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t", TableOptions {})?
+            let rows = typed_rows(WRITTEN, [[.Integer(1), .Integer(2), .Integer(3), .Integer(4)], [.Text("a"), .Null, .Text("c"), .Null]])?
+            let w = TableWriter.new(move first, WriteOptions {})?
+            w.add(rows)?
+            assert w.commit()?.version == 1
+
+            // IS NULL
+            assert dml_delete(Snapshot.open("t")?, Filter.is_null("letter", false))? == 2
+            assert sorted_rows(Snapshot.open("t")?)? == "1 a, 3 c"
+            // AND
+            assert dml_delete(Snapshot.open("t")?, Filter.and([id_gt(0), Filter.compare("letter", .Eq, .Text("c"))]))? == 3
+            assert sorted_rows(Snapshot.open("t")?)? == "1 a"
+            // OR
+            assert dml_delete(Snapshot.open("t")?, Filter.or([Filter.compare("id", .Eq, .Integer(1)), id_gt(50)]))? == 4
+            assert sorted_rows(Snapshot.open("t")?)? == ""
+        }
+    }
+}
+
+test "update rows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t", TableOptions {})?
+            assert written(move first, .Append, [(1, "a"), (2, "b")])? == 1
+            assert written(Snapshot.open("t")?, .Append, [(3, "c"), (4, "d")])? == 2
+            assert Snapshot.open("t")?.files.len() == 2
+
+            // The replacement rows come in file and row order: file 0 has rows 1 and 2, file 1 has 3 and 4.
+            assert dml_update(Snapshot.open("t")?, id_gt(1), [(2, "B"), (3, "C"), (4, "D")])? == 3
+            let s = Snapshot.open("t")?
+            assert sorted_rows(s)? == "1 a, 2 B, 3 C, 4 D"
+            // Both rewritten files land in one new file of the one partition.
+            assert s.files.len() == 1
+            let log = log_text("t", 3)?
+            assert log.contains("\"operation\":\"UPDATE\"") && log.contains("\"numRemovedFiles\":\"2\"") && log.contains("\"numUpdatedRows\":\"3\"")
+            assert log.split("{\"remove\":").len() == 3 && log.split("{\"add\":").len() == 2
+
+            // Too few or too many replacement rows are an error, and the writer cannot commit after it.
+            let w = DmlWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            want_invalid(try w.update_where(id_gt(0), [letters([(1, "x")])?]), "replacement rows")
+            let w = DmlWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            want_invalid(try w.update_where(id_gt(0), [letters([(1, "x"), (2, "y"), (3, "z"), (4, "w"), (5, "v")])?]), "the filter selects 4 rows, but 5 replacement rows")
+            assert sorted_rows(Snapshot.open("t")?)? == "1 a, 2 B, 3 C, 4 D"
+        }
+    }
+}
+
+test "merge" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t", TableOptions {})?
+            assert written(move first, .Append, [(1, "a"), (2, "b"), (3, "c"), (4, "d")])? == 1
+
+            // Source rows: 2 matches row 1 and is updated, 3 matches row 2 and is deleted,
+            // 5 matches nothing and is inserted, 1 matches row 0 and stays.
+            let source = letters([(2, "x"), (3, "y"), (5, "e"), (1, "z")])?
+            let matches: [Option<MergeTarget>] = [
+                .Some(MergeTarget { file: 0, row: 1 }),
+                .Some(MergeTarget { file: 0, row: 2 }),
+                .None,
+                .Some(MergeTarget { file: 0, row: 0 }),
+            ]
+            let actions: [MergeAction] = [.Update, .Delete, .Keep, .Keep]
+            let w = DmlWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            w.merge([source], matches, actions, MergeClauses { insert_unmatched: true, update_values: [letters([(2, "B")])?] })?
+            assert w.commit()?.version == 2
+            let s = Snapshot.open("t")?
+            assert sorted_rows(s)? == "1 a, 2 B, 4 d, 5 e"
+            assert s.files.len() == 1
+            let log = log_text("t", 2)?
+            assert log.contains("\"operation\":\"MERGE\"") && log.contains("\"numRemovedFiles\":\"1\"")
+            assert log.contains("\"numDeletedRows\":\"1\"") && log.contains("\"numUpdatedRows\":\"1\"") && log.contains("\"numInsertedRows\":\"1\"")
+            assert log.split("{\"remove\":").len() == 2 && log.split("{\"add\":").len() == 2
+
+            // Without insert_unmatched, the unmatched source row is dropped.
+            let w = DmlWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            w.merge([letters([(9, "i")])?], [.None], [.Keep], MergeClauses { insert_unmatched: false, update_values: [] })?
+            assert w.commit()?.version == 3
+            assert sorted_rows(Snapshot.open("t")?)? == "1 a, 2 B, 4 d, 5 e"
+        }
+    }
+}
+
+test "merge errors" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t", TableOptions {})?
+            assert written(move first, .Append, [(1, "a"), (2, "b")])? == 1
+
+            // Two source rows match the same target row.
+            let w = DmlWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            want_invalid(try w.merge([letters([(5, "x"), (6, "y")])?], [.Some(MergeTarget { file: 0, row: 0 }), .Some(MergeTarget { file: 0, row: 0 })], [.Delete, .Delete], MergeClauses { insert_unmatched: false, update_values: [] }), "more than one source row to the same target row")
+
+            // Not one match and action per source row.
+            let w = DmlWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            want_invalid(try w.merge([letters([(5, "x"), (6, "y")])?], [.None], [.Keep], MergeClauses { insert_unmatched: false, update_values: [] }), "2 source rows, but 1 matches and 1 actions")
+
+            // The update count does not match the replacement rows.
+            let w = DmlWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            want_invalid(try w.merge([letters([(5, "x")])?], [.Some(MergeTarget { file: 0, row: 0 })], [.Update], MergeClauses { insert_unmatched: false, update_values: [] }), "updates 1 rows, but 0 replacement rows")
+
+            // A match outside the files or rows of the table.
+            let w = DmlWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            want_invalid(try w.merge([letters([(5, "x")])?], [.Some(MergeTarget { file: 7, row: 0 })], [.Delete], MergeClauses { insert_unmatched: false, update_values: [] }), "the table has 1 files")
+            let w = DmlWriter.new(Snapshot.open("t")?, WriteOptions {})?
+            want_invalid(try w.merge([letters([(5, "x")])?], [.Some(MergeTarget { file: 0, row: 9 })], [.Delete], MergeClauses { insert_unmatched: false, update_values: [] }), "the file has 2 rows")
+
+            // Nothing was written.
+            assert Snapshot.open("t")?.version == 1
+            assert sorted_rows(Snapshot.open("t")?)? == "1 a, 2 b"
+        }
+    }
+}
+
+test "dml on a partitioned table" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t", TableOptions { partition_columns: ["letter"] })?
+            assert written(move first, .Append, [(1, "a"), (2, "b"), (3, "a")])? == 1
+            let s = Snapshot.open("t")?
+            assert s.files.len() == 2
+
+            // The file of partition b is skipped by its partition value, so only the file of a is rewritten.
+            assert dml_delete(Snapshot.open("t")?, Filter.compare("letter", .Eq, .Text("a")))? == 2
+            let s = Snapshot.open("t")?
+            assert sorted_rows(s)? == "2 b" && s.files.len() == 1
+            assert s.files[0].partition_values == [.Text("b")]
+            let log = log_text("t", 2)?
+            assert log.contains("\"remove\":{\"path\":\"part-") && log.contains("\"partitionValues\":{\"letter\":\"a\"")
+
+            // An update that spans partitions writes one new file per partition.
+            assert dml_update(Snapshot.open("t")?, id_gt(0), [(2, "B")])? == 3
+            let s = Snapshot.open("t")?
+            assert sorted_rows(s)? == "2 B" && s.files.len() == 1
+            assert s.files[0].partition_values == [.Text("B")]
+        }
+    }
+}
+
+test "a dml write that lost a race" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t", TableOptions {})?
+            assert written(move first, .Append, [(1, "a")])? == 1
+            // This writer is based on version 1 and will remove the file of that version.
+            let w = DmlWriter.new(Snapshot.open_version("t", 1)?, WriteOptions {})?
+            w.delete_where(id_gt(0))?
+            // Another writer overwrites the table, which removes that file first.
+            assert written(Snapshot.open("t")?, .Overwrite, [(2, "b")])? == 2
+            want_error(try w.commit(), .Conflict, "which this write changes; open the table again and repeat the write")
+            assert sorted_rows(Snapshot.open("t")?)? == "2 b"
+
+            // An append by another writer does not conflict with a delete.
+            let w = DmlWriter.new(Snapshot.open_version("t", 2)?, WriteOptions {})?
+            w.delete_where(Filter.compare("id", .Eq, .Integer(2)))?
+            assert written(Snapshot.open("t")?, .Append, [(3, "c")])? == 3
+            assert w.commit()?.version == 4
+            assert sorted_rows(Snapshot.open("t")?)? == "3 c"
+        }
+    }
+}
+
+test "tables that cannot be changed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t", TableOptions { properties: [("delta.appendOnly", "true")] })?
+            assert written(move first, .Append, [(1, "a")])? == 1
+            match try DmlWriter.new(Snapshot.open("t")?, WriteOptions {}) {
+                .Err(e) => std.test.assert_msg(e.kind == .InvalidRequest && e.message.contains("only allows appends"), "${e.kind}: ${e.message}"),
+                .Ok(_) => std.test.assert_msg(false, "it should have failed"),
+            }
+
+            // A writer without a change cannot commit.
+            let first = new_letters("u", TableOptions {})?
+            assert written(move first, .Append, [(1, "a")])? == 1
+            let w = DmlWriter.new(Snapshot.open("u")?, WriteOptions {})?
+            want_error(try w.commit(), .InvalidRequest, "no row was deleted, updated or merged")
+
+            // One commit does one kind of change.
+            let w = DmlWriter.new(Snapshot.open("u")?, WriteOptions {})?
+            w.delete_where(id_gt(0))?
+            want_invalid(try w.update_where(id_gt(0), [letters([(1, "x")])?]), "already does a DELETE")
+        }
+    }
+}
