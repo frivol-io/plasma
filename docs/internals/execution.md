@@ -493,6 +493,12 @@ Without a memory limit, a file with fewer row groups, or a scan below a nested l
 [`read_row_groups`](../formats/parquet.md#on-all-cores) before its pipeline starts, so that every worker still gets
 morsels. Its bytes are dropped after decoding.
 
+The Parquet reader itself reuses its read buffers across row groups: when a row group ends, the reader returns the
+decompression buffers of its column cursors (the decompressed page, the decoded values and the unpacked definition
+levels) to a pool keyed by buffer size, and the next row group takes the smallest buffer that fits from that pool instead
+of allocating a new one. A warm reader therefore allocates no new read buffers per row group, which keeps `madvise`
+and page faults out of the read loop.
+
 `execute_with_counts` also returns a `ScanCounts` for each scan of a Parquet file: the position of its pipeline in
 the plan, and how many row groups and pages were read and skipped.
 

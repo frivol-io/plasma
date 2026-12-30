@@ -1,10 +1,12 @@
 namespace plasma.formats.parquet
 
-/// Counts the bytes a reader holds in decompressed pages, dictionaries and the batch it builds.
-@derive(Copy)
+/// Counts the bytes a reader holds in decompressed pages, dictionaries and the batch it builds,
+/// and keeps the read buffers that a row group returns, so that the next row group takes them from
+/// the pool instead of allocating new ones.
 priv struct Memory {
     limit: u64,
     used: u64 = 0,
+    pool: Pool,
 }
 
 @inline
@@ -18,4 +20,105 @@ priv fn grow(mut m: Memory, bytes: u64) fails { Error } {
 @inline
 priv fn release(mut m: Memory, bytes: u64) {
     m.used -= bytes
+}
+
+/// Read buffers that a reader takes back after use, keyed by their capacity in bytes, so that
+/// reading row group after row group reuses the same buffers instead of allocating and freeing a
+/// new set per row group.
+priv struct Pool {
+    by_cap: Map<u64, Vec<Vec<u8>>>,
+    count: u64 = 0,
+    /// How often a read needed a buffer that the pool had none for.
+    misses: u64 = 0,
+}
+
+/// The most buffers a pool keeps; past that, giving one back frees it.
+priv const MAX_POOLED: u64 = 256
+
+priv fn new_pool() -> Pool {
+    Pool { by_cap: Map.new(), count: 0, misses: 0 }
+}
+
+/// How many buffers the pool holds.
+priv fn pool_len(p: Pool) -> u64 {
+    p.count
+}
+
+/// Gives a buffer back for a later read. An empty one is freed: keeping it costs more than it saves.
+priv fn give(mut p: Pool, move v: Vec<u8>) {
+    if v.cap() == 0 || p.count >= MAX_POOLED { return }
+    let at = v.cap()
+    let bucket = p.by_cap.remove(at) ?? Vec.new<Vec<u8>>()
+    bucket.push(move v)
+    p.by_cap.insert(at, move bucket)
+    p.count += 1
+}
+
+/// Takes the smallest pooled buffer with room for `want` bytes, cleared, or a new one if the pool
+/// has none that fits.
+priv fn take(mut p: Pool, want: u64) -> Vec<u8> {
+    let best: Option<u64> = .None
+    for k in p.by_cap.keys_view() {
+        if k < want { continue }
+        match best {
+            .None => best = .Some(k),
+            .Some(b) => if k < b { best = .Some(k) },
+        }
+    }
+    let .Some(at) = best else {
+        p.misses += 1
+        return Vec.with_capacity_u8(want)
+    }
+    let bucket = p.by_cap.remove(at) ?? Vec.new<Vec<u8>>()
+    let v = bucket.try_pop() ?? Vec.new<u8>()
+    if bucket.len() > 0 { p.by_cap.insert(at, move bucket) }
+    p.count -= 1
+    v.clear()
+    v.reserve_u8(want)
+    v
+}
+
+test "the pool hands out the smallest buffer that fits" {
+    let p = new_pool()
+    give(mut p, move Vec.with_capacity_u8(1 << 20))
+    give(mut p, move Vec.with_capacity_u8(100))
+    give(mut p, move Vec.with_capacity_u8(40))
+    assert pool_len(p) == 3
+    let v = take(mut p, 50)
+    assert v.cap() >= 50 && v.cap() < 1 << 20
+    assert v.len() == 0
+    assert pool_len(p) == 2
+    let big = take(mut p, 1 << 21)
+    assert big.cap() >= 1 << 21
+    assert p.misses == 1
+    assert pool_len(p) == 2
+    give(mut p, move v)
+    assert pool_len(p) == 3
+    let again = take(mut p, 50)
+    assert again.cap() >= 50
+    assert pool_len(p) == 2
+}
+
+test "the pool frees empty buffers and caps how many it keeps" {
+    let p = new_pool()
+    give(mut p, Vec.new<u8>())
+    assert pool_len(p) == 0 && p.misses == 0
+    for i in 0..300u64 {
+        give(mut p, move Vec.with_capacity_u8(i + 1))
+    }
+    assert pool_len(p) == MAX_POOLED
+    let v = take(mut p, 1)
+    assert v.cap() >= 1
+    assert pool_len(p) == MAX_POOLED - 1
+}
+
+test "reuse keeps a buffer that fits and pools one that does not" {
+    let p = new_pool()
+    let small = reuse(mut p, move Vec.with_capacity_u8(64), 4096)
+    assert small.cap() >= 4096
+    assert p.misses == 1
+    let kept = reuse(mut p, move small, 4096)
+    assert kept.cap() >= 4096 && p.misses == 1
+    let huge = reuse(mut p, move kept, 8)
+    assert huge.cap() >= 8 && pool_len(p) >= 1
 }
