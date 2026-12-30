@@ -51,6 +51,17 @@ just adbc-smoke          # builds, then drives AdbcDriverInit through ctypes and
 uv run --no-sync --with adbc-driver-manager python scripts/adbc_smoke.py
 ```
 
+## Validation-suite gaps
+
+```sh
+just adbc-validation     # probes every feature area of the ADBC validation suite and prints a
+                         # supported/gap table (needs adbc-driver-manager + pyarrow via uv --with)
+```
+
+The full [adbc-drivers/validation](https://github.com/adbc-drivers/validation) suite is not vendored
+yet; `scripts/adbc_validation.py` is the interim gap list (issue #131). The user-facing page is
+[docs/user-guide/adbc.md](../../../docs/user-guide/adbc.md).
+
 ## Layout
 
 - `package.blood` — package manifest; the `Ffi` block compiles `driver.c` and exports `AdbcDriverInit`.
