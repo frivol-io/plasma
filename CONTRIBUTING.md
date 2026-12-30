@@ -151,6 +151,17 @@ model and an OpenAI-compatible endpoint are configurable through the `AI_REVIEW_
 Maintainers are listed in [`.github/MAINTAINERS`](https://github.com/frivol-io/plasma/blob/main/.github/MAINTAINERS),
 which mirrors `GOVERNANCE.md`.
 
+## Releasing
+
+Releases are automated: pushing a `vX.Y.Z` tag runs the `release` workflow, which builds one wheel per
+tier-1 platform (Linux x86_64 and arm64, macOS arm64) plus an sdist, smoke-tests each wheel on its own
+runner, publishes to PyPI with trusted publishing and attaches the artifacts to the GitHub release. To
+cut a release, make sure `main` is green, then `git tag vX.Y.Z main && git push origin vX.Y.Z` and check
+the run. To try it without publishing to PyPI, run the `release` workflow manually with `dry_run` on — it
+publishes to TestPyPI instead. The full checklist and the one-time PyPI setup (blocked on
+[#10](https://github.com/frivol-io/plasma/issues/10)) are in
+[the release process](https://frivol-io.github.io/plasma/internals/release.html).
+
 ## Reporting bugs and security issues
 
 Open a bug report using the issue template, with the smallest reproduction you can make.

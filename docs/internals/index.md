@@ -23,6 +23,7 @@ one piece of the executor.
 5. Around the engine: [Pipelines as a graph](pipeline-graph.md) (the planned next step),
    [Interop](interop.md) (the C API other languages call), [Fuzzing](fuzzing.md) and
    [Differential testing](differential-testing.md) (running the same queries on other engines).
+6. Shipping it: [Release process](release.md) (wheels, tags and PyPI).
 
 ```{toctree}
 :maxdepth: 1
@@ -47,6 +48,7 @@ pipeline-graph
 interop
 fuzzing
 differential-testing
+release
 ```
 
 ## The path of a query
