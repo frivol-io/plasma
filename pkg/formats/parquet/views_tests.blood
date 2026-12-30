@@ -1,0 +1,88 @@
+namespace plasma.formats.parquet
+
+priv fn views_of(batch_rows: u64) -> ReadOptions {
+    ReadOptions { batch_rows, string_views: true }
+}
+
+/// Whether every string column of `file` reads as views, plain or in a dictionary.
+priv fn all_views(file: [u8], options: ReadOptions) -> bool fails { Error } {
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    let r = Reader.new(file, metadata, options)?
+    while r.next_batch()? is .Some(batch) {
+        for c in 0..batch.column_count() {
+            let t = batch.column(c).data_type()
+            if t == .Utf8 || plasma.columnar.DataType.dictionary_value(t) == .Some(.Utf8) { return false }
+        }
+    }
+    true
+}
+
+test "strings read as views have the values of strings read with offsets" {
+    provide { std.sys.Host } {
+        for name in ["encodings_v1", "encodings_v2", "dictionary_snappy", "dictionary_gzip", "dictionary_lz4", "dictionary_brotli", "alltypes_plain.snappy", "datapage_v2.snappy"] {
+            let file = fixture(name)?
+            for batch_rows in [1u64, 7, 64, 100_000] {
+                assert render(file, views_of(batch_rows))? == render(file, ReadOptions { batch_rows })?
+                assert all_views(file, views_of(batch_rows))?
+            }
+        }
+    }
+}
+
+test "a dictionary-encoded column read as views stays a dictionary of views" {
+    provide { std.sys.Host } {
+        let file = fixture("dictionary_snappy")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let r = Reader.new(file, metadata, ReadOptions { columns: .Some(["text"]), batch_rows: 100_000, string_views: true })?
+        assert r.schema().fields[0].data_type == .Utf8View
+        let batch = r.next_batch()? ?? fail malformed("no rows")
+        let .Dictionary(d) = batch.column(0) else { return assert false }
+        assert d.values().data_type() == .Utf8View
+        for i in 0..batch.rows() {
+            assert cell(batch.column(0), i) == expected("text", i.to_i64())
+        }
+    }
+}
+
+priv fn strings_page(values: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values {
+        out.push_u32_le(v.len().to_u32())
+        out.push_bytes(std.bytes.of_str(v))
+    }
+    out
+}
+
+/// A dictionary of a short string, a long one and bytes that are not UTF-8, with one page of `codes` 0 to 3,
+/// two bits each.
+priv fn bad_entry_file(codes: str) -> Vec<u8> fails { thrift.Error } {
+    let dictionary = strings_page(["short", "a string longer than twelve bytes"])
+    dictionary.push_u32_le(2)
+    dictionary.push_bytes(hex("c328"))
+    build_file(Sample { physical: 6, converted: .Some(0), rows: 4, pages: [
+        SamplePage { kind: DICTIONARY_PAGE, values: 3, body: move dictionary },
+        SamplePage { values: 4, encoding: RLE_DICTIONARY, body: hex("02 03 $codes") },
+    ] })?
+}
+
+test "a dictionary value that is not UTF-8 is an error only for the rows that use it" {
+    let good = bad_entry_file("11")?
+    for views in [false, true] {
+        assert render(good, ReadOptions { string_views: views })? == "a string longer than twelve bytes short a string longer than twelve bytes short"
+    }
+    let bad = bad_entry_file("21")?
+    for views in [false, true] {
+        assert outcome(bad, ReadOptions { string_views: views }).contains("not valid UTF-8")
+    }
+}
+
+test "a dictionary code past the end is an error when strings are read as views" {
+    let dictionary = strings_page(["one", "two"])
+    let file = build_file(Sample { physical: 6, converted: .Some(0), rows: 2, pages: [
+        SamplePage { kind: DICTIONARY_PAGE, values: 2, body: move dictionary },
+        SamplePage { values: 2, encoding: PLAIN_DICTIONARY, body: hex("02 04 02") },
+    ] })?
+    for batch_rows in [1u64, 2] {
+        assert outcome(file, ReadOptions { batch_rows, string_views: true }).ends_with("dictionary index 2 is out of range; the dictionary has 2 values")
+    }
+}

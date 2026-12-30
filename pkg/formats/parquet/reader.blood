@@ -27,6 +27,10 @@ pub struct ReadOptions {
     /// does not read the pages before the rows; without one it reads their headers and decodes the page the
     /// rows start in from its first value. It needs flat columns.
     pub group_rows: Option<RowRange> = .None,
+    /// Read the UTF-8 string columns of flat fields as `Utf8View` instead of `Utf8`. The strings of a
+    /// dictionary then turn into views once per column chunk, and each row takes the view of its code
+    /// instead of a copy of its bytes.
+    pub string_views: bool = false,
 }
 
 priv struct Selected {
@@ -96,7 +100,7 @@ pub fn Reader.over(file: FileBytes, metadata: FileMetadata, options: ReadOptions
             .Flat { leaf } => {
                 fields.push(plasma.columnar.Field {
                     name: column.name.clone(),
-                    data_type: arrow_type(column.name, leaf, options.wide_timestamp_unit)?,
+                    data_type: flat_type(column.name, leaf, options)?,
                     nullable: leaf.optional,
                     metadata: field_metadata(column),
                 })
@@ -186,6 +190,12 @@ pub fn FileMetadata.flat_columns(m: FileMetadata, options: ReadOptions) -> bool 
 }
 
 priv const NAMES_IN_ERROR: u64 = 20
+
+/// The Arrow type of a flat column, with UTF-8 strings as views when `string_views` asks for them.
+priv fn flat_type(name: str, leaf: Leaf, options: ReadOptions) -> plasma.columnar.DataType fails { Error } {
+    let t = arrow_type(name, leaf, options.wide_timestamp_unit)?
+    if options.string_views && t == .Utf8 && leaf.physical is .ByteArray { .Utf8View } else { t }
+}
 
 priv fn column_names(metadata: FileMetadata) -> str {
     let out = ""
@@ -503,26 +513,57 @@ priv const DECODE_BYTES_PER_ROW: u64 = 8
 priv const MIN_ROWS_PER_CODE: u64 = 4
 
 priv fn read_array(file: FileBytes, data_type: plasma.columnar.DataType, ranges: Vec<RowRange>, rows: u64, mut c: Cursor, mut indices: Vec<u32>, mut memory: Memory) -> plasma.columnar.Array fails { Error } {
-    let width = data_type.byte_width() ?? 4
+    let read = decode_rows(file, data_type, ranges, rows, false, mut c, mut indices, mut memory)?
+    finish_array(data_type, rows, mut c, move read, mut memory)?
+}
+
+/// The rows of one flat column for a batch, before they become an array.
+priv struct ColumnRead {
+    valid: Bits,
+    values: Values,
+    /// The dictionary code of each present row, when every one of them comes from a dictionary page and the
+    /// codes were kept. `values` is empty then.
+    codes: Vec<u32>,
+}
+
+/// Decodes the rows of `ranges`. String columns keep their dictionary codes when every page of the batch is
+/// dictionary-encoded, and so does any column when `codes` is set.
+priv fn decode_rows(file: FileBytes, data_type: plasma.columnar.DataType, ranges: Vec<RowRange>, rows: u64, codes: bool, mut c: Cursor, mut indices: Vec<u32>, mut memory: Memory) -> ColumnRead fails { Error } {
+    let width = data_type.byte_width() ?? if data_type == .Utf8View { 16 } else { 4 }
     let row = DECODE_BYTES_PER_ROW + std.num.max(width, 4)
     grow(mut memory, std.u64.checked_mul(rows, row) catch { std.Overflow { .. } => std.u64.MAX })?
-    // String columns keep their dictionary codes when every page of the batch is dictionary-encoded.
-    let collect = c.leaf.physical is .ByteArray && data_type == .Utf8
+    let collect = codes || c.leaf.physical is .ByteArray && data_type.is_utf8()
     c.keys.clear()
     let valid = Bits {}
-    let values = Values {}
+    let values = Values { as_views: c.leaf.physical is .ByteArray && data_type == .Utf8View }
     for range in ranges {
         skip_to(file, mut c, range.start, mut memory)?
         c.collect = collect
         read_rows(file, mut c, range.end - range.start, mut indices, mut memory, mut valid, mut values)?
     }
-    if c.collect && c.keys.len() > 0 {
+    let present = if c.leaf.optional { count_set_from(valid, 0) } else { rows }
+    let keys = std.mem.take(mut c.keys)
+    if c.collect && present > 0 && keys.len() == present {
+        return ColumnRead { valid, values, codes: move keys }
+    }
+    if keys.len() > 0 { look_up_rows(mut c, keys, mut memory, mut values)? }
+    ColumnRead { valid, values, codes: [] }
+}
+
+priv fn finish_array(data_type: plasma.columnar.DataType, rows: u64, mut c: Cursor, move read: ColumnRead, mut memory: Memory) -> plasma.columnar.Array fails { Error } {
+    let ColumnRead { valid, values, codes } = move read
+    if codes.len() > 0 {
         let len = c.dictionary_len ?? fail malformed("the page uses a dictionary but the column chunk has none")
-        if len > 0 && rows >= MIN_ROWS_PER_CODE * len {
-            return dictionary_array(data_type, rows, c.leaf.optional, valid, std.mem.take(mut c.keys), c.dictionary.bytes.view_of(), c.dictionary.ends.view_of(), mut memory)?
+        if c.leaf.physical is .ByteArray && data_type.is_utf8() && len > 0 && rows >= MIN_ROWS_PER_CODE * len {
+            let entries = if data_type == .Utf8View {
+                ensure_views(mut c, mut memory)?
+                dictionary_views(data_type, c.views, mut memory)?
+            } else {
+                dictionary_strings(data_type, c.dictionary.bytes.view_of(), c.dictionary.ends.view_of(), mut memory)?
+            }
+            return keyed(rows, c.leaf.optional, valid, move codes, move entries)?
         }
-        let keys = std.mem.take(mut c.keys)
-        append_looked_up(c.leaf, c.dictionary, len, keys, mut memory, mut values)?
+        look_up_rows(mut c, codes, mut memory, mut values)?
     }
     to_array(c.leaf, data_type, rows, valid, mut memory, mut values)?
 }
