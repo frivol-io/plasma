@@ -12,17 +12,23 @@ LIBRARY = "libplasma.dylib" if sys.platform == "darwin" else "libplasma.so"
 class BloodBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
         package = pathlib.Path(self.root)
-        workspace = package.parent
-        if not (workspace / "workspace.blood").exists():
-            raise RuntimeError(
-                f"{workspace} is not the Plasma repository; build blood-plasma from a checkout of "
-                "https://github.com/frivol-io/plasma"
-            )
         blood = shutil.which("blood")
         if blood is None:
             raise RuntimeError(
                 "blood is not on PATH; install the toolchain pinned in workspace.blood "
                 "(see CONTRIBUTING.md) and build again"
+            )
+        # In a repository checkout the workspace is the parent directory; an sdist ships the
+        # Blood sources next to pyproject.toml (see the sdist force-include in pyproject.toml).
+        if (package / "workspace.blood").exists():
+            workspace = package
+            subprocess.run([blood, "pkg", "fetch"], cwd=workspace, check=True)
+        else:
+            workspace = package.parent
+        if not (workspace / "workspace.blood").exists():
+            raise RuntimeError(
+                f"{workspace} is not the Plasma repository; build blood-plasma from a checkout of "
+                "https://github.com/frivol-io/plasma or from its sdist"
             )
         out = package / "plasma" / "_lib" / LIBRARY
         out.parent.mkdir(parents=True, exist_ok=True)
