@@ -46,7 +46,7 @@ Every task also has a [`just`](https://github.com/casey/just) recipe: run `just`
 | Benchmarks | `blood bench` (compare: `blood bench --save base` then `--compare base`) |
 | Build the C library | `blood build plasma.capi --emit cdylib --emit-header build/plasma.h -o build/libplasma.dylib` (`.so` on Linux) |
 | Python tests | `uv run pytest` |
-| Docs | `prek run docs doctest --all-files --stage pre-push` |
+| Docs and website | `prek run docs doctest site --all-files --stage pre-push` |
 | Blood language help | `blood guide`, `blood guide std`, `blood guide list` |
 
 ## Repository map
@@ -63,7 +63,8 @@ Every task also has a [`just`](https://github.com/casey/just) recipe: run `just`
 | `python/` | The `blood-plasma` Python package, its `ctypes` binding to `libplasma` and tests |
 | `tests/sqllogictest`, `tests/golden`, `tests/delta`, `tests/data` | Integration tests and fixtures |
 | `bench/` | Benchmarks against other engines |
-| `docs/` | Sphinx documentation; `docs/internals/design.md` explains the design choices |
+| `docs/` | Documentation; `docs/internals/design.md` explains the design choices. List a new page in the `toctree` of its folder's `index.md`, and it appears on the website |
+| `site/` | Homepage and theme of the website, which shows `docs/`; see `site/README.md` |
 | `skills/plasma/` | Agent Skill for *users* of Plasma |
 
 Package layout and dependency rules are in `docs/internals/layout.md`; design choices and their
