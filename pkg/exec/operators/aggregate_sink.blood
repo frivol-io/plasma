@@ -35,6 +35,7 @@ priv struct WorkerAgg {
     limited: bool,
     table_bytes: u64,
     chunk_bytes: u64,
+    chunk_rows: u64,
     chunk_reserved: u64,
     paused: bool,
 }
@@ -138,7 +139,7 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
         }
         .Some(plasma.kernels.GroupTable.with_ranges(move types, plan.ranges) catch { plasma.kernels.GroupError { message } => fail Error { message } })
     }
-    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_reserved: 0, paused: false }
+    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false }
 }
 
 priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.RecordBatch) fails { Error } {
@@ -150,6 +151,7 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
             keys.push(evaluate(g.expr, batch)?)
         }
         if w.scattered.len() > 0 {
+            w.seen = w.seen + n
             scatter_batch(mut w, mut t, keys.view_of(), plan, batch)?
             w.table = .Some(t)
             return
@@ -296,10 +298,9 @@ priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: 
                 .None
             })
         }
-        if w.limited {
-            w.chunk_bytes += k.byte_size()
-            for v in taken { if v is .Some(a) { w.chunk_bytes += a.byte_size() } }
-        }
+        w.chunk_bytes += k.byte_size()
+        for v in taken { if v is .Some(a) { w.chunk_bytes += a.byte_size() } }
+        w.chunk_rows += rows[p].len()
         w.scattered[p].push(Scattered { keys: k, values: taken })
     }
 }
@@ -365,6 +366,7 @@ priv fn spill_chunks(mut w: WorkerAgg, mut files: Vec<plasma.memory.SpillFile>, 
     }
     memory.free(w.chunk_reserved)
     w.chunk_bytes = 0
+    w.chunk_rows = 0
     w.chunk_reserved = 0
     w.paused = false
 }
@@ -898,6 +900,53 @@ priv fn keep_merged(move batch: plasma.columnar.RecordBatch, mut slot: Vec<plasm
         spilling = memory.available() < bytes + memory.budget() / 2 || try { let _ = memory.reserve(bytes)?; false } catch { plasma.memory.OutOfMemory { .. } => true }
     }
     if spilling { over.push(move batch) } else { slot.push(move batch) }
+}
+
+/// What one aggregate worker holds when the scan phase ends, as EXPLAIN ANALYZE reports it: the rows it
+/// aggregated (`rows`), the groups in its table (`groups`) and in its flushed partial states
+/// (`flushed_groups`), the rows and bytes in the chunks it scattered (`chunk_rows`, `chunk_bytes`), the
+/// bytes of its table's keys (`keys_bytes`), of its accumulators (`acc_bytes`) and of its row ids
+/// (`ids_bytes`), and what it reserved from the memory manager (`reserved`). Everything the worker holds
+/// but did not reserve is `keys_bytes + acc_bytes + chunk_bytes + flushed_bytes + ids_bytes - reserved`,
+/// which is what a memory limit does not count on every core.
+@derive(Eq, Show)
+pub struct AggWorkerCounts {
+    pub rows: u64,
+    pub groups: u64,
+    pub flushed_groups: u64,
+    pub chunks: u64,
+    pub chunk_rows: u64,
+    pub keys_bytes: u64,
+    pub acc_bytes: u64,
+    pub chunk_bytes: u64,
+    pub flushed_bytes: u64,
+    pub ids_bytes: u64,
+    pub reserved: u64,
+}
+
+/// Counts what each worker holds, so that EXPLAIN ANALYZE can show the memory of the aggregate's scan
+/// phase per worker, with or without a memory limit.
+priv fn worker_counts(workers: [WorkerAgg]) -> Vec<AggWorkerCounts> {
+    let out = Vec.with_capacity<AggWorkerCounts>(workers.len())
+    for w in workers {
+        let (groups, keys_bytes): (u64, u64) = if w.table is .Some(t) { (t.len(), t.byte_size()) } else { (0, 0) }
+        let chunks: u64 = 0
+        for part in w.scattered { chunks += part.len() }
+        out.push(AggWorkerCounts {
+            rows: w.seen,
+            groups,
+            flushed_groups: w.grouped,
+            chunks,
+            chunk_rows: w.chunk_rows,
+            keys_bytes,
+            acc_bytes: accumulator_bytes(w.accs),
+            chunk_bytes: w.chunk_bytes,
+            flushed_bytes: w.flushed_bytes,
+            ids_bytes: 8 * w.ids.cap(),
+            reserved: w.table_bytes + w.chunk_reserved + w.flushed_bytes,
+        })
+    }
+    out
 }
 
 priv fn worker_reservations(workers: [WorkerAgg]) -> u64 {
