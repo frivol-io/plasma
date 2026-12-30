@@ -8,29 +8,32 @@ UPDATE and MERGE). It cannot change the schema. SQL and Python can query a table
 
 ## Query a table from SQL and Python
 
-A Delta table is a scan source for SQL and the Python API, registered by the folder of the table (the one
-with the `_delta_log` folder in it):
+Pass the folder of the table, the one with `_delta_log` in it:
 
 ```python
 import plasma as pm
 
-pm.sql("SELECT city, sum(qty) FROM events GROUP BY city", events="/data/events")  # a folder path
-pm.sql("SELECT * FROM events", events=pm.DeltaTable("/data/events", version=3))    # an older commit
-pm.sql("SELECT * FROM events", events=pm.DeltaTable("/data/events", at="2026-01-31T12:00:00Z"))
-pm.scan_delta("/data/events").filter(pm.col("qty") > 2).collect()
-pm.read_delta("/data/events", version=3)
+# The newest version
+pm.sql("SELECT city FROM events", events="data/events")
+pm.scan_delta("data/events").filter(pm.col("qty") > 2).collect()
+
+# An older version, by number or by time
+old = pm.DeltaTable("data/events", version=3)
+pm.sql("SELECT city FROM events", events=old)
+pm.read_delta("data/events", at="2026-01-31T12:00:00Z")
 ```
 
-`pm.DeltaTable(path, version=..., at=...)` names the table in a `pm.sql` call; a plain path reads the newest
-version. `version` is a commit number, `at` a time (a `datetime` or an RFC 3339 string) — the newest version
-committed at that time is read. `pm.scan_delta` gives a lazy frame and `pm.read_delta` reads the table right
-away, also with `version` or `at`.
+`version` is a commit number. `at` is a `datetime` or an RFC 3339 string; Plasma reads the newest version
+committed at that time. `pm.scan_delta` returns a lazy frame, and `pm.read_delta` reads the table right away.
 
-A scan reads the active files of the snapshot with the Parquet reader, one file per morsel on all workers.
-Before that, it prunes with [the log's partition values and statistics](#skipping-files), using the filters
-the plan hands the scan, so a `WHERE` on a partition column reads only the files of that partition. Deletion
-vectors and column mapping of the log are applied, and the skipped files are counted in the scan's report
-that EXPLAIN ANALYZE shows.
+A scan:
+
+- skips files with [the log's partition values and statistics](#skipping-files), so a `WHERE` on a partition
+  column reads only the files of that partition
+- reads the other files with the Parquet reader, one file at a time per worker
+- applies deletion vectors and column mapping
+
+EXPLAIN ANALYZE shows how many files it skipped.
 
 ## Open a table
 
@@ -171,10 +174,14 @@ deletes a row that the data file does not have.
 ## Write to a table
 
 ```text
-let table = plasma.formats.delta.create_table("sales", schema, plasma.formats.delta.TableOptions {
+let options = plasma.formats.delta.TableOptions {
     partition_columns: ["day"],
-})?
-let writer = plasma.formats.delta.TableWriter.new(table, plasma.formats.delta.WriteOptions { mode: .Append })?
+}
+let table = plasma.formats.delta.create_table("sales", schema, options)?
+let writer = plasma.formats.delta.TableWriter.new(
+    table,
+    plasma.formats.delta.WriteOptions { mode: .Append },
+)?
 for batch in batches { writer.add(batch)? }
 let version = writer.commit()?.version
 ```
@@ -203,8 +210,13 @@ action for every rewritten file and an add action for every new one.
 
 ```text
 let table = plasma.formats.delta.Snapshot.open("sales")?
-let writer = plasma.formats.delta.DmlWriter.new(table, plasma.formats.delta.WriteOptions {})?
-writer.delete_where(plasma.formats.delta.Filter.compare("day", .Lt, .Date(20_000)))?
+let writer = plasma.formats.delta.DmlWriter.new(
+    table,
+    plasma.formats.delta.WriteOptions {},
+)?
+writer.delete_where(
+    plasma.formats.delta.Filter.compare("day", .Lt, .Date(20_000)),
+)?
 let version = writer.commit()?.version
 ```
 

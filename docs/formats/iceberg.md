@@ -27,7 +27,9 @@ provide { http.Client.Stub(...) /* or a live transport */ } {
     let ns = plasma.formats.iceberg.Namespace.single("db")
     catalog.create_namespace(ns, properties)?
     let tables = catalog.list_tables(ns, .None, .None)?
-    let loaded = catalog.load_table(.{ r#namespace: ns, name: "events" })?
+    let loaded = catalog.load_table(
+        .{ r#namespace: ns, name: "events" },
+    )?
     // loaded.metadata is the parsed Metadata of the table
 }
 ```
@@ -85,9 +87,13 @@ is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)).
 ## Open a table
 
 ```text
-provide { objstore.Local(objstore.LocalRoot.open("/data/warehouse")?) } {
+provide {
+    objstore.Local(objstore.LocalRoot.open("/data/warehouse")?),
+} {
     let table = plasma.formats.iceberg.Table.open("db/events")?
-    let snapshot = table.current()? ?? table.snapshot(3051729675574597004)?
+    let snapshot = table.current()? ?? table.snapshot(
+        3051729675574597004,
+    )?
 }
 ```
 
@@ -107,9 +113,12 @@ location is an error. A path that is already a store key is kept.
 ## Snapshots and time travel
 
 ```text
-let s = table.snapshot(3051729675574597004)?              // by snapshot id
-let s = table.snapshot_at(1700000200000)?              // newest snapshot committed at or before a time, in milliseconds
-let s = table.current()?                                 // the current snapshot, or .None if the table has none
+// by snapshot id
+let s = table.snapshot(3051729675574597004)?
+// newest snapshot committed at or before a time, in milliseconds
+let s = table.snapshot_at(1700000200000)?
+// the current snapshot, or .None if the table has none
+let s = table.current()?
 ```
 
 A `Snapshot` has its id, sequence number and timestamp, the schema of its `schema-id` (the current one
@@ -145,10 +154,29 @@ the manifest says so (a vector by its `referenced_data_file`, a position delete 
 `file_path` bounds).
 
 ```text
-let deletes = snapshot.load_deletes()?                       // reads every delete file of the snapshot
-let gone = plasma.formats.iceberg.Deletes.deleted_positions(deletes, "data/events-0.parquet", 1, 0, 1000)?
-let kept = plasma.formats.iceberg.Deletes.kept_rows(deletes, "data/events-0.parquet", 1, columns, 0, 1000)?
-plasma.formats.iceberg.Deletes.is_fully_deleted(deletes, "data/events-0.parquet", 1, 1000)
+// reads every delete file of the snapshot
+let deletes = snapshot.load_deletes()?
+let gone = plasma.formats.iceberg.Deletes.deleted_positions(
+    deletes,
+    "data/events-0.parquet",
+    1,
+    0,
+    1000,
+)?
+let kept = plasma.formats.iceberg.Deletes.kept_rows(
+    deletes,
+    "data/events-0.parquet",
+    1,
+    columns,
+    0,
+    1000,
+)?
+plasma.formats.iceberg.Deletes.is_fully_deleted(
+    deletes,
+    "data/events-0.parquet",
+    1,
+    1000,
+)
 ```
 
 `load_deletes()` reads every delete file from the store: position delete files into their `(data file,
@@ -162,7 +190,8 @@ with its array; `is_fully_deleted` says whether the distinct deleted positions c
 batches it gives back hold only the live rows:
 
 ```text
-let batches = snapshot.read_file(0)?      // a Vec<RecordBatch> of the snapshot's schema, without the deleted rows
+// a Vec<RecordBatch> of the snapshot's schema, without the deleted rows
+let batches = snapshot.read_file(0)?
 ```
 
 A column the file does not have comes back as null when the schema allows it; a file whose format is not

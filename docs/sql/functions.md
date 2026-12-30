@@ -8,7 +8,8 @@ listed here gives an error that suggests one:
 >>> pm.sql("SELECT nosuchfn(1)")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: function nosuchfn does not exist; it may not be supported yet
+plasma._sql.SqlError: function nosuchfn does not exist; it may
+    not be supported yet
 ```
 
 The families: [aggregates](#aggregate-functions) below, then
@@ -35,21 +36,39 @@ doctest.
 >>> import pyarrow as pa
 >>> items = pa.table({"kind": ["a", "b", "a"], "price": [10, 5, 7]})
 >>> pm.sql("""
-... SELECT count(*) AS n, count(price) AS prices, sum(price) AS total, avg(price) AS mean,
-...        min(price) AS lo, max(price) AS hi
-... FROM items
+...     SELECT
+...         count(*) AS n, count(price) AS prices,
+...         sum(price) AS total, avg(price) AS mean,
+...         min(price) AS lo, max(price) AS hi
+...     FROM items
 ... """).to_arrow().to_pydict()
-{'n': [3], 'prices': [3], 'total': [22], 'mean': [7.333333333333333], 'lo': [5], 'hi': [10]}
->>> pm.sql("SELECT count(DISTINCT kind) AS kinds FROM items").to_arrow().to_pydict()
+{'n': [3],
+ 'prices': [3],
+ 'total': [22],
+ 'mean': [7.333333333333333],
+ 'lo': [5],
+ 'hi': [10]}
+>>> pm.sql("""
+...     SELECT count(DISTINCT kind) AS kinds
+...     FROM items
+... """).to_arrow().to_pydict()
 {'kinds': [2]}
 ```
 
 They skip nulls. Over no rows, `count` is 0 and the others are null:
 
 ```{doctest}
->>> pm.sql("SELECT count(*) AS n, sum(price) AS total FROM items WHERE price > 100").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT count(*) AS n, sum(price) AS total
+...     FROM items
+...     WHERE price > 100
+... """).to_arrow().to_pydict()
 {'n': [0], 'total': [None]}
->>> pm.sql("SELECT min(price) AS lo FROM items WHERE price > 100").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT min(price) AS lo
+...     FROM items
+...     WHERE price > 100
+... """).to_arrow().to_pydict()
 {'lo': [None]}
 ```
 
@@ -71,7 +90,9 @@ Aggregates cannot be nested, and can only be used in `SELECT`, `HAVING` and `ORD
 >>> pm.sql("SELECT min(x) FROM (VALUES (true), (false)) AS t(x)")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: min takes one number, text, bytea, date or time, not boolean; change the arguments, or convert them with CAST(... AS type)
+plasma._sql.SqlError: min takes one number, text, bytea, date or
+    time, not boolean; change the arguments, or convert them with
+    CAST(... AS type)
 ```
 
 The functions that only work with `OVER`, such as `rank` and `lag`, are on the page about
@@ -93,10 +114,20 @@ The functions that only work with `OVER`, such as `rank` and `lag`, are on the p
 | `trim(text)` | the text without spaces at both ends | the input is null |
 
 ```{doctest}
->>> pm.sql("SELECT coalesce(NULL, 'x') AS v, greatest(1, 2, 3) AS g, least(1, 2, 3) AS l, nullif(1, 1) AS a, nullif(1, 2) AS b").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT
+...         coalesce(NULL, 'x') AS v, greatest(1, 2, 3) AS g,
+...         least(1, 2, 3) AS l, nullif(1, 1) AS a,
+...         nullif(1, 2) AS b
+... """).to_arrow().to_pydict()
 {'v': ['x'], 'g': [3], 'l': [1], 'a': [None], 'b': [1]}
->>> pm.sql("SELECT pg_typeof(1) AS a, pg_typeof(1.5) AS b, pg_typeof('x') AS c, pg_typeof(10000000000) AS d").to_arrow().to_pydict()
-{'a': ['integer'], 'b': ['decimal(2, 1)'], 'c': ['unknown'], 'd': ['bigint']}
+>>> pm.sql("""
+...     SELECT
+...         pg_typeof(1) AS a, pg_typeof(1.5) AS b,
+...         pg_typeof('x') AS c, pg_typeof(10000000000) AS d
+... """).to_arrow().to_pydict()
+{'a': ['integer'], 'b': ['decimal(2, 1)'], 'c': ['unknown'],
+ 'd': ['bigint']}
 ```
 
 `coalesce`, `greatest` and `least` return the [common type](data-types.md#common-type) of their

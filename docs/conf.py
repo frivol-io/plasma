@@ -1,3 +1,4 @@
+import doctest
 import os
 import sys
 
@@ -35,3 +36,11 @@ html_theme_options = {
     "show_toc_level": 2,
     "announcement": "Plasma is pre-alpha. Pages describe the target design; see each page's status note.",
 }
+
+# NORMALIZE_WHITESPACE lets an example break a long result over several lines.
+doctest_default_flags = (
+    doctest.ELLIPSIS
+    | doctest.IGNORE_EXCEPTION_DETAIL
+    | doctest.DONT_ACCEPT_TRUE_FOR_1
+    | doctest.NORMALIZE_WHITESPACE
+)

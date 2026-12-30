@@ -1,17 +1,24 @@
 # Data types
 
-:::{note}
-Status: the type rules on this page run in SQL queries; the examples below execute against the
-engine. The [CAST page](cast.md) lists which casts exist.
-:::
-
 The rules follow the SQL standard, and PostgreSQL where the standard leaves the choice open.
-[Differences from PostgreSQL](#differences-from-postgresql) lists the exceptions.
+[Differences from PostgreSQL](#differences-from-postgresql) lists the exceptions. [CAST](cast.md) lists which casts exist.
 
 ```{doctest}
 >>> import plasma as pm
->>> pm.sql("SELECT pg_typeof(1) AS int, pg_typeof(10000000000) AS big, pg_typeof(1.5) AS dec, pg_typeof(1e20) AS exp, pg_typeof('x') AS str, pg_typeof(TRUE) AS bool, pg_typeof(NULL) AS nil").to_arrow().to_pydict()
-{'int': ['integer'], 'big': ['bigint'], 'dec': ['decimal(2, 1)'], 'exp': ['decimal(21, 0)'], 'str': ['unknown'], 'bool': ['boolean'], 'nil': ['unknown']}
+>>> pm.sql("""
+...     SELECT
+...         pg_typeof(1) AS int, pg_typeof(10000000000) AS big,
+...         pg_typeof(1.5) AS dec, pg_typeof(1e20) AS exp,
+...         pg_typeof('x') AS str, pg_typeof(TRUE) AS bool,
+...         pg_typeof(NULL) AS nil
+... """).to_arrow().to_pydict()
+{'int': ['integer'],
+ 'big': ['bigint'],
+ 'dec': ['decimal(2, 1)'],
+ 'exp': ['decimal(21, 0)'],
+ 'str': ['unknown'],
+ 'bool': ['boolean'],
+ 'nil': ['unknown']}
 ```
 
 ## Types
@@ -33,10 +40,14 @@ The rules follow the SQL standard, and PostgreSQL where the standard leaves the 
 
 `n` is the number of digits after the second: 0, 3, 6 or 9, the units Arrow has.
 
-Arrow types that differ only in layout share a SQL type: `Utf8`, `LargeUtf8` and `Utf8View` are all
-`text`; `Binary`, `LargeBinary` and `BinaryView` are `bytea`; `Date32` and `Date64` are `date`. An
-Arrow timestamp whose timezone is the empty string has no time zone. Arrow decimals with a negative
-scale, or a scale larger than the precision, are refused because the SQL standard does not allow them.
+Some Arrow types differ only in how they store values. They share one SQL type:
+
+- `Utf8`, `LargeUtf8` and `Utf8View` are `text`
+- `Binary`, `LargeBinary` and `BinaryView` are `bytea`
+- `Date32` and `Date64` are `date`
+
+An Arrow timestamp with an empty string as its timezone has no time zone. Arrow decimals with a negative scale,
+or a scale larger than the precision, give an error, because the SQL standard does not allow them.
 
 `NULL` and quoted literals start with the type `unknown` and take their type from the context.
 
@@ -139,12 +150,20 @@ The precision is the sum of the two columns. When it exceeds 38:
 
 ```{doctest}
 >>> pm.sql("""
-... SELECT pg_typeof(CAST(1.5 AS decimal(10, 2)) + CAST(1.0001 AS decimal(5, 4))) AS plus,
-...        pg_typeof(CAST(1.5 AS decimal(10, 2)) * CAST(1.001 AS decimal(5, 3))) AS times,
-...        pg_typeof(CAST(1.5 AS decimal(10, 2)) / CAST(1.001 AS decimal(5, 3))) AS divided,
-...        pg_typeof(CAST(1.5 AS decimal(10, 2)) % CAST(1.001 AS decimal(5, 3))) AS rem
+...     SELECT
+...         pg_typeof(CAST(1.5 AS decimal(10, 2))
+...             + CAST(1.0001 AS decimal(5, 4))) AS plus,
+...         pg_typeof(CAST(1.5 AS decimal(10, 2))
+...             * CAST(1.001 AS decimal(5, 3))) AS times,
+...         pg_typeof(CAST(1.5 AS decimal(10, 2))
+...             / CAST(1.001 AS decimal(5, 3))) AS divided,
+...         pg_typeof(CAST(1.5 AS decimal(10, 2))
+...             % CAST(1.001 AS decimal(5, 3))) AS rem
 ... """).to_arrow().to_pydict()
-{'plus': ['decimal(13, 4)'], 'times': ['decimal(15, 5)'], 'divided': ['decimal(27, 16)'], 'rem': ['decimal(5, 3)']}
+{'plus': ['decimal(13, 4)'],
+ 'times': ['decimal(15, 5)'],
+ 'divided': ['decimal(27, 16)'],
+ 'rem': ['decimal(5, 3)']}
 ```
 
 ### Dates and times
@@ -166,14 +185,25 @@ The precision is the sum of the two columns. When it exceeds 38:
 
 ```{doctest}
 >>> pm.sql("""
-... SELECT CAST(DATE '2024-01-31' + INTERVAL '1' DAY AS text) AS date_plus,
-...        CAST(DATE '2024-01-31' - DATE '2024-01-01' AS integer) AS date_minus_date,
-...        CAST(TIMESTAMP '2024-01-02 00:00:00' - TIMESTAMP '2024-01-01 00:00:00' = INTERVAL '1' DAY AS text) AS ts_diff,
-...        CAST(INTERVAL '1 day 02:03:04.5' AS text) AS printed,
-...        CAST(TIMESTAMP '2024-02-29 13:45:59.123456' + INTERVAL '1 day' AS text) AS moved,
-...        CAST(INTERVAL '3 hours' * 2 AS text) AS scaled
+...     SELECT
+...         CAST(DATE '2024-01-31' + INTERVAL '1' DAY AS text)
+...             AS date_plus,
+...         CAST(DATE '2024-01-31' - DATE '2024-01-01' AS integer)
+...             AS date_minus_date,
+...         CAST(TIMESTAMP '2024-01-02 00:00:00'
+...             - TIMESTAMP '2024-01-01 00:00:00'
+...             = INTERVAL '1' DAY AS text) AS ts_diff,
+...         CAST(INTERVAL '1 day 02:03:04.5' AS text) AS printed,
+...         CAST(TIMESTAMP '2024-02-29 13:45:59.123456'
+...             + INTERVAL '1 day' AS text) AS moved,
+...         CAST(INTERVAL '3 hours' * 2 AS text) AS scaled
 ... """).to_arrow().to_pydict()
-{'date_plus': ['2024-02-01 00:00:00'], 'date_minus_date': [30], 'ts_diff': ['true'], 'printed': ['1 day 02:03:04.5'], 'moved': ['2024-03-01 13:45:59.123456'], 'scaled': ['06:00:00']}
+{'date_plus': ['2024-02-01 00:00:00'],
+ 'date_minus_date': [30],
+ 'ts_diff': ['true'],
+ 'printed': ['1 day 02:03:04.5'],
+ 'moved': ['2024-03-01 13:45:59.123456'],
+ 'scaled': ['06:00:00']}
 ```
 
 An `unknown` operand takes the type of the other one, except where PostgreSQL reads it differently:

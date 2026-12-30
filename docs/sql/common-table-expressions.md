@@ -1,19 +1,23 @@
 # Common table expressions
 
 `WITH name [(column, ...)] AS (query), ...` before a query defines a named subquery that the query
-can use like a table. Each reference inlines the query, so use a common table expression for
-clarity, not to avoid work. A common table expression that is used more than once is sorted by all
-its columns, so every reference sees the same rows, whatever order the query produced them in;
-PostgreSQL instead runs such a query once. A common table expression can refer to the ones defined
-before it, and with `WITH RECURSIVE` to [itself](#recursive-queries).
+can use like a table. It can refer to the ones defined before it, and with `WITH RECURSIVE` to
+[itself](#recursive-queries).
+
+Use it to make a query easier to read, not faster: Plasma runs the subquery again for each reference, where
+PostgreSQL runs it once. If there is more than one reference, Plasma sorts the rows by all columns, so
+that each reference sees the same rows.
 
 ```{doctest}
 >>> import plasma as pm
 >>> import pyarrow as pa
 >>> items = pa.table({"kind": ["a", "b", "a"], "price": [10, 5, 7]})
 >>> pm.sql("""
-... WITH big AS (SELECT kind, price FROM items WHERE price > 6)
-... SELECT kind, sum(price) AS total FROM big GROUP BY kind ORDER BY kind
+...     WITH big AS (SELECT kind, price FROM items WHERE price > 6)
+...     SELECT kind, sum(price) AS total
+...     FROM big
+...     GROUP BY kind
+...     ORDER BY kind
 ... """).to_arrow().to_pydict()
 {'kind': ['a'], 'total': [17]}
 ```
@@ -22,7 +26,13 @@ The list can name fewer columns than the query has; the others keep their names.
 read earlier ones:
 
 ```{doctest}
->>> pm.sql("WITH t(a, b) AS (SELECT 1, 'x'), u AS (SELECT a + 1 AS c, b FROM t) SELECT c, b FROM u").to_arrow().to_pydict()
+>>> pm.sql("""
+...     WITH t(a, b) AS (
+...         SELECT 1, 'x'
+...     ), u AS (SELECT a + 1 AS c, b FROM t)
+...     SELECT c, b
+...     FROM u
+... """).to_arrow().to_pydict()
 {'c': [2], 'b': ['x']}
 ```
 
@@ -36,14 +46,26 @@ subquery in `FROM`, and inside a [recursive](#recursive-queries) step.
 *first* `UNION [ALL]` *step*:
 
 ```{doctest}
->>> staff = pa.table({"id": [1, 2, 3, 4], "name": ["Ada", "Bo", "Cy", "Di"], "boss": [None, 1, 1, 2]})
->>> pm.sql("""
-... WITH RECURSIVE below(id, name, level) AS (
-...     SELECT id, name, 0 FROM staff WHERE boss IS NULL
-...     UNION ALL
-...     SELECT s.id, s.name, b.level + 1 FROM staff AS s JOIN below AS b ON s.boss = b.id
+>>> staff = pa.table(
+...     {
+...         "id": [1, 2, 3, 4],
+...         "name": ["Ada", "Bo", "Cy", "Di"],
+...         "boss": [None, 1, 1, 2],
+...     }
 ... )
-... SELECT name, level FROM below ORDER BY level, name
+>>> pm.sql("""
+...     WITH RECURSIVE below(id, name, level) AS (
+...         SELECT id, name, 0
+...         FROM staff
+...         WHERE boss IS NULL
+...         UNION ALL
+...         SELECT s.id, s.name, b.level + 1
+...         FROM staff AS s
+...         JOIN below AS b ON s.boss = b.id
+...     )
+...     SELECT name, level
+...     FROM below
+...     ORDER BY level, name
 ... """).to_arrow().to_pydict()
 {'name': ['Ada', 'Bo', 'Cy', 'Di'], 'level': [0, 1, 1, 2]}
 ```
@@ -54,7 +76,18 @@ With `UNION`, a round only keeps rows that are not in the result yet, and nulls 
 query that follows the edges of a graph also ends if the graph has cycles:
 
 ```{doctest}
->>> pm.sql("WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT n + 1 FROM t WHERE n < 5) SELECT n FROM t ORDER BY n").to_arrow().to_pydict()
+>>> pm.sql("""
+...     WITH RECURSIVE t(n) AS (
+...         SELECT 1
+...         UNION
+...         SELECT n + 1
+...         FROM t
+...         WHERE n < 5
+...     )
+...     SELECT n
+...     FROM t
+...     ORDER BY n
+... """).to_arrow().to_pydict()
 {'n': [1, 2, 3, 4, 5]}
 ```
 
@@ -74,7 +107,17 @@ A `LIMIT` in the query that reads the recursive one stops it once there are enou
 ends:
 
 ```{doctest}
->>> pm.sql("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t LIMIT 5").to_arrow().to_pydict()
+>>> pm.sql("""
+...     WITH RECURSIVE t(n) AS (
+...         SELECT 1
+...         UNION ALL
+...         SELECT n + 1
+...         FROM t
+...     )
+...     SELECT n
+...     FROM t
+...     LIMIT 5
+... """).to_arrow().to_pydict()
 {'n': [1, 2, 3, 4, 5]}
 ```
 
@@ -95,9 +138,16 @@ returns them as the rounds found them, each round ordered by the search columns:
 
 ```{doctest}
 >>> pm.sql("""
-... WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 4)
-... SEARCH BREADTH FIRST BY n SET seq
-... SELECT n, seq FROM t ORDER BY seq
+...     WITH RECURSIVE t(n) AS (
+...         SELECT 1
+...         UNION ALL
+...         SELECT n + 1
+...         FROM t
+...         WHERE n < 4
+...     ) SEARCH BREADTH FIRST BY n SET seq
+...     SELECT n, seq
+...     FROM t
+...     ORDER BY seq
 ... """).to_arrow().to_pydict()
 {'n': [1, 2, 3, 4], 'seq': [1, 2, 3, 4]}
 ```

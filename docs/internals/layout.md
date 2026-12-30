@@ -3,38 +3,61 @@
 Plasma's Blood code lives in `pkg/`, one package per folder, grouped by layer. The groups follow the
 path a query takes through the engine.
 
-```text
-pkg/
-├── core/            building blocks every layer uses
-│   ├── columnar/    plasma.columnar      Arrow-compatible arrays, bitmaps, string views, nested types,
-│   │                                     Arrow C Data / C Stream Interface
-│   ├── types/       plasma.types         logical types with SQL semantics (coercion, nullability, decimals)
-│   ├── kernels/     plasma.kernels       vectorized compute: arithmetic, comparison, cast, hash, filter, take
-│   └── memory/      plasma.memory        memory manager, budgets, reservations, spill files
-├── frontend/        ways to describe a query
-│   ├── sql/         plasma.sql           lexer, parser, lowering of SQL to the logical plan
-│   └── dataframe/   plasma.dataframe     expression API core used by the Python package
-├── planner/         what to compute
-│   ├── plan/        plasma.plan          logical plan, expressions, binder (names and types)
-│   └── optimizer/   plasma.optimizer     rewrites: pushdowns, folding, decorrelation, join order
-├── exec/            how to compute it
-│   ├── operators/   plasma.exec.operators  physical planner, pipelines, operators, metrics
-│   ├── scheduler/   plasma.exec.scheduler  morsel-driven worker threads, 1 to N cores
-│   └── explain/     plasma.exec.explain    EXPLAIN and EXPLAIN ANALYZE, text and JSON
-├── formats/         reading and writing data
-│   ├── csv/         plasma.formats.csv
-│   ├── json/        plasma.formats.json
-│   ├── parquet/     plasma.formats.parquet
-│   ├── delta/       plasma.formats.delta     Delta Lake tables (Parquet checkpoints, JSON log)
-│   └── iceberg/     plasma.formats.iceberg   Apache Iceberg tables (Parquet data, Avro manifests)
-├── bindings/        how other languages reach the engine
-│   └── capi/        plasma.capi          stable C API: libplasma and plasma.h
-└── libs/            generic Blood libraries, no Plasma dependencies
-    ├── thrift/      thrift               Thrift compact protocol (Parquet metadata)
-    ├── avro/        avro                 Avro container files (Iceberg manifests)
-    ├── golden/      golden               compares test output with the files in tests/golden/
-    └── objstore/    objstore             local, S3, GCS, Azure and HTTP storage
-```
+**`pkg/core/`**: building blocks every layer uses
+
+| Folder | Package | What it holds |
+|---|---|---|
+| `columnar/` | `plasma.columnar` | Arrow-compatible arrays, bitmaps, string views, nested types, Arrow C Data / C Stream Interface |
+| `types/` | `plasma.types` | logical types with SQL semantics (coercion, nullability, decimals) |
+| `kernels/` | `plasma.kernels` | vectorized compute: arithmetic, comparison, cast, hash, filter, take |
+| `memory/` | `plasma.memory` | memory manager, budgets, reservations, spill files |
+
+**`pkg/frontend/`**: ways to describe a query
+
+| Folder | Package | What it holds |
+|---|---|---|
+| `sql/` | `plasma.sql` | lexer, parser, lowering of SQL to the logical plan |
+| `dataframe/` | `plasma.dataframe` | expression API core used by the Python package |
+
+**`pkg/planner/`**: what to compute
+
+| Folder | Package | What it holds |
+|---|---|---|
+| `plan/` | `plasma.plan` | logical plan, expressions, binder (names and types) |
+| `optimizer/` | `plasma.optimizer` | rewrites: pushdowns, folding, decorrelation, join order |
+
+**`pkg/exec/`**: how to compute it
+
+| Folder | Package | What it holds |
+|---|---|---|
+| `operators/` | `plasma.exec.operators` | physical planner, pipelines, operators, metrics |
+| `scheduler/` | `plasma.exec.scheduler` | morsel-driven worker threads, 1 to N cores |
+| `explain/` | `plasma.exec.explain` | EXPLAIN and EXPLAIN ANALYZE, text and JSON |
+
+**`pkg/formats/`**: reading and writing data
+
+| Folder | Package | What it holds |
+|---|---|---|
+| `csv/` | `plasma.formats.csv` | CSV files |
+| `json/` | `plasma.formats.json` | JSON and NDJSON files |
+| `parquet/` | `plasma.formats.parquet` | Parquet files |
+| `delta/` | `plasma.formats.delta` | Delta Lake tables (Parquet checkpoints, JSON log) |
+| `iceberg/` | `plasma.formats.iceberg` | Apache Iceberg tables (Parquet data, Avro manifests) |
+
+**`pkg/bindings/`**: how other languages reach the engine
+
+| Folder | Package | What it holds |
+|---|---|---|
+| `capi/` | `plasma.capi` | stable C API: libplasma and plasma.h |
+
+**`pkg/libs/`**: generic Blood libraries, no Plasma dependencies
+
+| Folder | Package | What it holds |
+|---|---|---|
+| `thrift/` | `thrift` | Thrift compact protocol (Parquet metadata) |
+| `avro/` | `avro` | Avro container files (Iceberg manifests) |
+| `golden/` | `golden` | compares test output with the files in tests/golden/ |
+| `objstore/` | `objstore` | local, S3, GCS, Azure and HTTP storage |
 
 Every package has an `AGENTS.md` with its scope and tracking epic, and its unit tests sit next to
 the code.

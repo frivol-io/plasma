@@ -6,10 +6,14 @@ COPY name [(column, ...)] FROM 'file' [WITH (option, ...)]
 COPY (query) TO 'file' [WITH (option, ...)]
 ```
 
-`COPY` moves rows between a table — or any [query](select.md) in parentheses — and a local file. `TO`
-writes the file, overwriting it; `FROM` reads the file and appends its rows to the table, like
-[`INSERT INTO`](insert.md). A column list after the table name names the columns to write or to fill, in
-order; the rest of the table's columns get NULL on `FROM`.
+`COPY` moves rows between a table and a local file:
+
+- `COPY ... TO` writes the rows of a table, or of a [query](select.md) in parentheses, to a file. It replaces
+  the file if it exists.
+- `COPY ... FROM` reads a file and adds its rows to a table, like [`INSERT INTO`](insert.md).
+
+A column list after the table name says which columns to write or fill, and in which order. With `FROM`, the
+other columns get NULL.
 
 The file format is `FORMAT PARQUET` or `FORMAT CSV`, and without `FORMAT` the path decides: a path ending in
 `.parquet` is Parquet, anything else is CSV. The CSV options are `HEADER` (or `HEADER TRUE` / `HEADER
@@ -18,7 +22,11 @@ FALSE`), `DELIMITER 'c'`, `QUOTE 'c'` and `NULL 'text'`; they apply to reading a
 ```sql
 COPY items TO 'items.csv';
 COPY items TO 'backup.parquet' WITH (FORMAT PARQUET);
-COPY (SELECT kind, sum(price) AS total FROM items GROUP BY kind) TO 'totals.csv' WITH (HEADER, DELIMITER ';');
+COPY (
+    SELECT kind, sum(price) AS total
+    FROM items
+    GROUP BY kind
+) TO 'totals.csv' WITH (HEADER, DELIMITER ';');
 COPY items FROM 'more.csv' WITH (FORMAT CSV, HEADER, NULL 'N/A');
 COPY items FROM 'backup.dat' WITH (FORMAT PARQUET);
 ```
@@ -26,15 +34,17 @@ COPY items FROM 'backup.dat' WITH (FORMAT PARQUET);
 `STDIN`, `STDOUT` and `PROGRAM` are not supported; Plasma copies between tables and local files.
 
 :::{note}
-Status: copying runs on an engine session, which keeps its tables. `pm.sql` has no session yet, so from
-Python this statement is refused:
+This does not work from Python yet. It needs an engine session, which `pm.sql` does not have. See
+[what to use instead](../user-guide/statements.md#what-to-use-instead).
 
 ```{doctest}
 >>> import plasma as pm
 >>> pm.sql("COPY t TO 'out.csv'")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: COPY moves rows between a table and a file and returns no rows; run it as a statement on a session, not as a query
+plasma._sql.SqlError: syntax error: COPY moves rows between a
+    table and a file and returns no rows; run it as a statement on a
+    session, not as a query
 ```
 :::
 

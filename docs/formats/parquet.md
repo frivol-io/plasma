@@ -1,19 +1,23 @@
 # Parquet
 
 :::{note}
-Status: `pkg/formats/parquet` reads columns into record batches and writes them. It has no
-Python or SQL API yet. It reads bytes that are already in memory: the whole file, or the parts of it
-that a read needs.
+This page describes the Blood API, `pkg/formats/parquet`. From Python, see
+[Reading data](../user-guide/reading-data.md#parquet). The reader takes bytes that are already in memory: the
+whole file, or the parts of it that a read needs.
 :::
 
 ## Reading a file
 
 ```text
 let file = std.sys.Fs.read("orders.parquet")?
-let metadata = plasma.formats.parquet.read_metadata(file, plasma.formats.parquet.DEFAULT_MAX_MEMORY)?
-let r = plasma.formats.parquet.Reader.new(file, metadata, plasma.formats.parquet.ReadOptions {
+let metadata = plasma.formats.parquet.read_metadata(
+    file,
+    plasma.formats.parquet.DEFAULT_MAX_MEMORY,
+)?
+let options = plasma.formats.parquet.ReadOptions {
     columns: .Some(["id", "price"]),
-})?
+}
+let r = plasma.formats.parquet.Reader.new(file, metadata, options)?
 while r.next_batch()? is .Some(batch) {
     ...
 }
@@ -59,10 +63,14 @@ memory and load the row group's bytes:
 
 ```text
 let start = plasma.formats.parquet.footer_start(last_8_bytes, len)?
-let metadata = plasma.formats.parquet.read_metadata_from(FileBytes.parts(first_4_bytes, 0, footer, start, len), max)?
+let metadata = plasma.formats.parquet.read_metadata_from(
+    FileBytes.parts(first_4_bytes, 0, footer, start, len),
+    max,
+)?
 let tail_at = metadata.tail_start(start)
 let (group_at, group_end) = metadata.group_span(g, len)
-let r = plasma.formats.parquet.Reader.over(FileBytes.parts(group, group_at, tail, tail_at, len), metadata,
+let bytes = FileBytes.parts(group, group_at, tail, tail_at, len)
+let r = plasma.formats.parquet.Reader.over(bytes, metadata,
     plasma.formats.parquet.ReadOptions { row_groups: .Some([g]) })?
 ```
 
@@ -127,10 +135,17 @@ Queries do this [on their own](../user-guide/optimizing.md#data-in-parquet-files
 pass the condition yourself:
 
 ```text
-let r = plasma.formats.parquet.Reader.new(file, metadata, plasma.formats.parquet.ReadOptions {
+let options = plasma.formats.parquet.ReadOptions {
     columns: .Some(["id", "price"]),
-    condition: .Some(.Compare { column: "day", comparison: .GreaterOrEqual, value: .Date(20_000) }),
-})?
+    condition: .Some(
+        .Compare {
+            column: "day",
+            comparison: .GreaterOrEqual,
+            value: .Date(20_000),
+        },
+    ),
+}
+let r = plasma.formats.parquet.Reader.new(file, metadata, options)?
 ```
 
 A condition compares a column with a value (`Compare`), or with several (`In`), or asks for nulls
@@ -258,9 +273,10 @@ the row groups, and a column chunk size that leaves out the header of the dictio
 ## Writing a file
 
 ```text
-let w = plasma.formats.parquet.Writer.new(schema, plasma.formats.parquet.WriteOptions {
+let options = plasma.formats.parquet.WriteOptions {
     compression: .Zstd,
-})?
+}
+let w = plasma.formats.parquet.Writer.new(schema, options)?
 for batch in batches {
     w.write(batch)?
     file.append(w.take_output())

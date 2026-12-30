@@ -7,7 +7,10 @@ the differences are [listed below](#differences-from-postgresql).
 
 ```{doctest}
 >>> import plasma as pm
->>> pm.sql("SELECT 1 -- a comment\n/* a block comment */ AS one").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT 1 -- a comment
+...         /* a block comment */ AS one
+... """).to_arrow().to_pydict()
 {'one': [1]}
 ```
 
@@ -22,7 +25,10 @@ and `orders` are the same name. Other letters keep their case: `ÉTÉ` becomes `
 >>> t = pa.table({"Order ID": [1], "ÉtÉ": [2]})
 >>> pm.sql('SELECT "Order ID", "ÉtÉ" FROM t').to_arrow().to_pydict()
 {'Order ID': [1], 'ÉtÉ': [2]}
->>> pm.sql("SELECT order_id FROM (VALUES (1)) AS t(ORDER_ID)").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT order_id
+...     FROM (VALUES (1)) AS t(ORDER_ID)
+... """).to_arrow().to_pydict()
 {'order_id': [1]}
 ```
 
@@ -82,8 +88,13 @@ In both forms, code points above `FFFF` can also be written as a surrogate pair.
 `N'abc'` is refused: Plasma does not pad or limit text, so there is no `char` type.
 
 ```{doctest}
->>> pm.sql("SELECT 'it''s' AS a, E'a\\tb' AS b, U&'d\\0061ta' AS c, $$it's$$ AS d, $q$hi$q$ AS e, 'foo'\n'bar' AS f").to_arrow().to_pydict()
-{'a': ["it's"], 'b': ['a\tb'], 'c': ['data'], 'd': ["it's"], 'e': ['hi'], 'f': ['foobar']}
+>>> pm.sql(r"""
+...     SELECT 'it''s' AS a, E'a\tb' AS b, U&'d\0061ta' AS c,
+...         $$it's$$ AS d, $q$hi$q$ AS e, 'foo'
+...         'bar' AS f
+... """).to_arrow().to_pydict()
+{'a': ["it's"], 'b': ['a\tb'], 'c': ['data'], 'd': ["it's"],
+ 'e': ['hi'], 'f': ['foobar']}
 ```
 
 ## Bit-string constants
@@ -101,8 +112,14 @@ supported yet; use an integer such as `0b101`, or a `bytea`.
 | Decimal | `3.5`, `4.`, `.001`, `5e2`, `1.925e-3` |
 
 ```{doctest}
->>> pm.sql("SELECT 42 AS a, 1_500_000 AS b, 0x42F AS c, 0o273 AS d, 0b1001 AS e, CAST(3.5 AS text) AS f, CAST(5e2 AS text) AS g").to_arrow().to_pydict()
-{'a': [42], 'b': [1500000], 'c': [1071], 'd': [187], 'e': [9], 'f': ['3.5'], 'g': ['500']}
+>>> pm.sql("""
+...     SELECT
+...         42 AS a, 1_500_000 AS b, 0x42F AS c, 0o273 AS d,
+...         0b1001 AS e, CAST(3.5 AS text) AS f,
+...         CAST(5e2 AS text) AS g
+... """).to_arrow().to_pydict()
+{'a': [42], 'b': [1500000], 'c': [1071], 'd': [187], 'e': [9],
+ 'f': ['3.5'], 'g': ['500']}
 ```
 
 The lexer keeps every digit, with no rounding. A single `_` may separate digits. A minus sign is an

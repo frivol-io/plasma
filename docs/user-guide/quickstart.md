@@ -1,94 +1,98 @@
 # Quickstart
 
-Install Plasma:
+This page runs one query in SQL, the same kind of query with dataframes, and then reads and writes a
+file. [Install Plasma](../getting-started.md#install) first.
 
-```sh
-pip install blood-plasma
+```{testsetup}
+import os, shutil, tempfile
+folder, start = tempfile.mkdtemp(), os.getcwd()
+os.chdir(folder)
+with open("orders.csv", "w") as f:
+    _ = f.write("city,qty\nOslo,2\nLima,5\nOslo,3\n")
 ```
 
-:::{note}
-Plasma is **pre-alpha** and the package is not on PyPI yet; the name `blood-plasma` is reserved
-for it. To build from a checkout, follow the commands in
-[`AGENTS.md`](https://github.com/frivol-io/plasma/blob/main/AGENTS.md#commands).
-:::
+## Query with SQL
 
-Then import it as `plasma`:
-
-```{doctest}
->>> import plasma as pm
->>> pm.__version__
-'0.0.0'
-```
-
-## Your first query: `pm.sql`
-
-`pm.sql` runs one SQL statement on all cores and returns its rows as a `Result`. Tables are named in
-the query and found among the keyword arguments of the call, then the variables of the caller:
+Name your variables in the query. Plasma finds them:
 
 ```{doctest}
 >>> import pyarrow as pa
->>> orders = pa.table({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
->>> r = pm.sql("SELECT city, sum(qty) AS total FROM orders GROUP BY city ORDER BY city")
->>> r
-<plasma.Result: 2 rows, columns city, total>
->>> r.num_rows, r.columns
-(2, ['city', 'total'])
->>> r.to_arrow().to_pydict()
+>>> import plasma as pm
+>>> orders = pa.table({
+...     "city": ["Oslo", "Lima", "Oslo"],
+...     "qty": [2, 5, 3],
+... })
+>>> totals = pm.sql("""
+...     SELECT city, sum(qty) AS total
+...     FROM orders
+...     GROUP BY city
+...     ORDER BY city
+... """)
+>>> totals.to_arrow().to_pydict()
 {'city': ['Lima', 'Oslo'], 'total': [5, 5]}
 ```
 
-Queries join, aggregate and sort; a result of an earlier query is a table for the next one. See
-[SQL from Python](sql-from-python.md) for how tables are found and what a `Result` can do.
+You can use a result as a table in the next query, here to join it:
 
 ```{doctest}
->>> items = pa.table({"item": ["a", "b"], "label": ["Apple", "Banana"]})
->>> trips = pa.table({"city": ["Oslo", "Lima"], "item": ["a", "b"], "qty": [2, 5]})
->>> pm.sql("SELECT o.city, i.label, o.qty FROM trips o JOIN items i ON o.item = i.item ORDER BY o.city").to_arrow().to_pydict()
-{'city': ['Lima', 'Oslo'], 'label': ['Banana', 'Apple'], 'qty': [5, 2]}
+>>> countries = pa.table({
+...     "city": ["Oslo", "Lima"],
+...     "country": ["Norway", "Peru"],
+... })
+>>> pm.sql("""
+...     SELECT country, total
+...     FROM totals
+...     JOIN countries USING (city)
+...     ORDER BY country
+... """).to_arrow().to_pydict()
+{'country': ['Norway', 'Peru'], 'total': [5, 5]}
 ```
 
-## Your first lazy frame
+More: [SQL from Python](sql-from-python.md).
 
-The dataframe API builds frames from native objects — `pm.DataFrame({...})` takes a dict of columns —
-and keeps them in the engine. Arrow and pandas appear only at the edges, when you ask for them with
-`to_arrow()`/`to_pandas()`. A `LazyFrame` is lazy: `filter`, `select`, `sort` and `group_by` build a
-plan, and `collect()` runs it:
+## Query with dataframes
 
-```{doctest}
->>> orders = pm.DataFrame({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
->>> lf = orders.lazy().filter(pm.col("qty") > 2).select(pm.col("city"), (pm.col("qty") * 2).alias("double"))
->>> lf.collect().to_pylist()
-[{'city': 'Lima', 'double': 10}, {'city': 'Oslo', 'double': 6}]
-```
-
-See [Dataframes](dataframes.md) for the full tour of expressions, aggregation and sorting.
-
-## A file
-
-Scan a CSV file into a lazy frame and run it (the file is created under `/tmp` here; point the path
-at your own data in real use):
+`lazy()` starts a query. Add steps, then call `collect()` to run it:
 
 ```{doctest}
->>> import os, tempfile
->>> with tempfile.TemporaryDirectory(dir="/tmp") as d:
-...     csv = os.path.join(d, "orders.csv")
-...     with open(csv, "w") as f:
-...         _ = f.write("city,qty\nOslo,2\nLima,5\nOslo,3\n")
-...     print(pm.scan_csv(csv).filter(pm.col("qty") > 2).collect().to_pylist())
+>>> orders = pm.DataFrame({
+...     "city": ["Oslo", "Lima", "Oslo"],
+...     "qty": [2, 5, 3],
+... })
+>>> large = orders.lazy().filter(pm.col("qty") > 2)
+>>> large.collect().to_pylist()
 [{'city': 'Lima', 'qty': 5}, {'city': 'Oslo', 'qty': 3}]
 ```
 
-CSV, Parquet and Delta Lake tables are scan sources; see [Reading data](reading-data.md). Write
-results with the sinks in [Writing data](writing-data.md).
+More: [Dataframes from Python](dataframes.md).
 
-## What to read next
+## Read a file
 
-- [SQL from Python](sql-from-python.md): how `pm.sql` finds tables, and the `Result` API
-- [Dataframes](dataframes.md): `DataFrame`/`LazyFrame`, expressions, aggregation
-- [Reading data](reading-data.md): scans of CSV, Parquet and Delta Lake
-- [Writing data](writing-data.md): CSV and Parquet sinks
-- [Statements](statements.md): what `pm.sql` runs and what it refuses
-- [Inspecting queries](inspecting-queries.md): `explain()` and reading a plan
-- [Intervals and date arithmetic](intervals.md): `INTERVAL` literals in queries
-- [Errors](errors.md): how to read what went wrong
-- [SQL reference](../sql/index.md), [formats](../formats/index.md) and [Python API reference](../api/index.md)
+`scan_csv` starts a query on a file. Plasma reads the file when you call `collect()`:
+
+```{doctest}
+>>> large = pm.scan_csv("orders.csv").filter(pm.col("qty") > 2)
+>>> large.collect().to_pylist()
+[{'city': 'Lima', 'qty': 5}, {'city': 'Oslo', 'qty': 3}]
+```
+
+More: [Reading data](reading-data.md), also for Parquet and Delta Lake.
+
+## Write a file
+
+```{doctest}
+>>> large.sink_parquet("large_orders.parquet")
+>>> pm.read_parquet("large_orders.parquet").to_pylist()
+[{'city': 'Lima', 'qty': 5}, {'city': 'Oslo', 'qty': 3}]
+```
+
+More: [Writing data](writing-data.md).
+
+## When something goes wrong
+
+Every error is a `pm.SqlError`, with a message that says what to do. See [Errors](errors.md).
+
+```{testcleanup}
+os.chdir(start)
+shutil.rmtree(folder)
+```

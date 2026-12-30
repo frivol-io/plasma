@@ -38,9 +38,11 @@ rebased so the child holds only the values the lists use.
 `plasma_sql` runs one SQL query and returns all its rows as one record batch. Its `request` is JSON:
 
 ```json
-{"query": "SELECT city, count(*) FROM places JOIN visits USING (id) GROUP BY city",
- "files": [{"name": "visits", "path": "visits.parquet"}],
- "tables": ["places", "places"]}
+{
+  "query": "SELECT * FROM places JOIN visits USING (id)",
+  "files": [{"name": "visits", "path": "visits.parquet"}],
+  "tables": ["places", "places"]
+}
 ```
 
 `files` are tables read from disk: a `.parquet` path goes to the Parquet reader, any other path is read
