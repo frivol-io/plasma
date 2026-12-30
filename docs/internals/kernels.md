@@ -24,6 +24,12 @@ compiles to vector instructions. Only when the flag is set does the kernel run a
 skipping null rows, to find out whether the overflow was real and which error to raise. Integer `*`,
 `/` and `%` always take the row-by-row path.
 
+The row-by-row loops decide once per batch whether an input has nulls: a validity bitmap counts only
+when a bit in it is unset. Without nulls the loop reads the value slices and tests no validity.
+With nulls it reads the bitmap one 64-row word at a time to find each run of valid rows, skipping
+nulls with `trailing_zeros`, and loops over the run with no test per row. The decimal kernels below
+loop the same way.
+
 `decimal_arith`, `decimal_arith_scalar` and `scalar_decimal_arith` do the same for Decimal128. They
 take the `DecimalType` of each operand and get the result type from `plasma.types.decimal_result`,
 the function the planner uses, so the two cannot disagree ([rules](../sql/data-types.md#decimal)).
@@ -104,6 +110,11 @@ child rows their lists or structs use, recursively.
 unset there. It does not read those rows, so they may hold any number; decoding a dictionary uses
 it for null keys, and joins can use it for rows without a match. A dictionary array takes only its
 keys and keeps its values.
+
+A gather of a primitive array decides once whether `valid` and the source have nulls. Without
+either, it copies the values and the result has no validity bitmap. With them, it copies the runs
+of rows `valid` keeps, found a 64-row word at a time, and builds the result's validity one word at a
+time.
 
 ## Hashing
 
