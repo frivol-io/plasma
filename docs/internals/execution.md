@@ -134,6 +134,8 @@ explicit worker counts included, and an invalid value makes `run` fail with `Set
 (`plasma.memory.total_memory`), 0 — no limit — where that is unknown. `execute` makes one `plasma.memory.Manager` for the query and reserves the
 size of every batch that a sink collects or sorts and of every batch of an eagerly decoded Parquet file. Nothing
 is released before the query ends, except between the rounds of a [recursion](#recursion).
+`Manager.peak` keeps the most bytes reserved at one time; the memory-limit tests check that sorts,
+aggregates and joins that spill keep it within the limit on one and many workers.
 Each worker takes the next morsel from a shared atomic cursor, so fast workers simply take more
 morsels and no worker idles while work is left.
 
