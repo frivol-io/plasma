@@ -26,16 +26,6 @@ single JSON object; anything else is an error naming the file and line.
 | `batch_rows` | 2048 | Most rows in one batch |
 | `schema` | none | Use this schema instead of inferring it; values are cast to the column types |
 
-### On all cores
-
-`plasma.exec.operators.read_json(source, data, options, settings)` reads NDJSON on every worker. It infers
-the schema once with `schema_of`, cuts the data where lines end into pieces of about 1 MiB with
-`ndjson_chunks`, and each worker reads whole pieces with `read_lines`. The batches come back in the order
-of the file. A batch never spans two pieces, so the batches are the same on one worker or many, though
-smaller near the ends of pieces than those of one `Reader`. An error names the line in the whole file;
-with several, the first piece's error wins. A JSON array is read on one worker. `settings.workers` and
-`PLASMA_MAX_THREADS` cap the workers as for queries.
-
 ## Reading in chunks
 
 ```text
