@@ -1,0 +1,177 @@
+namespace plasma.optimizer
+
+// How many times as many rows a part must have as the table that tests it, before the test is worth a lookup.
+priv const MUCH_LARGER: f64 = 8.0
+
+// The most of its rows a table that tests others may keep after its filter.
+priv const MOST_KEPT: f64 = 0.8
+
+// A later join that can leave rows out of what an earlier join holds: the rows whose column `column` matches
+// column `key` of `tester`.
+priv struct KeyTest {
+    column: u64,
+    tester: plasma.plan.Plan,
+    key: u64,
+}
+
+priv struct Opened {
+    op: plasma.plan.Operation,
+    pending: Vec<plasma.plan.Plan>,
+    links: Vec<Vec<KeyTest>>,
+    tests: Vec<Vec<KeyTest>>,
+    done: Vec<plasma.plan.Plan>,
+}
+
+// In `lineitem JOIN supplier ON .. JOIN (nation WHERE n_name = ..) ON s_nationkey = n_nationkey` the hash table
+// of the first join holds every supplier, though the nation leaves out most of them. So the key of each inner or
+// semi join on one equality of plain columns is followed down its left input, through filters, sorts, plain
+// columns of projections, group keys and the side of a join that returns the column. Where it comes from the
+// right input of an earlier inner join, and the later join's right input is a filtered table that keeps at most
+// `MOST_KEPT` of its rows, that input becomes a semi join with the table if it has `MUCH_LARGER` times as many
+// rows. The rows it leaves out would be gone after the later join, which still runs. The key on the left input
+// of the earliest join needs nothing: the scans under a hash join already skip the keys its table lacks.
+priv fn filter_earlier_joins(move plan: plasma.plan.Plan, statistics: Statistics) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    if statistics.is_empty() { return .Unchanged(move plan) }
+    let changed = false
+    let stack: Vec<Opened> = [opened(move plan, [], statistics)]
+    while true {
+        let top = stack.len() - 1
+        if !stack[top].pending.is_empty() {
+            let child = stack[top].pending.pop() catch { NotFound => break }
+            let links = stack[top].links.pop() catch { NotFound => break }
+            stack.push(opened(move child, move links, statistics))
+            continue
+        }
+        let Opened { op, done, .. } = stack.pop() catch { NotFound => break }
+        let node = plasma.plan.Plan.from_parts(move op, move done)?
+        if stack.is_empty() { return if changed { .Changed(move node) } else { .Unchanged(move node) } }
+        let parent = stack.len() - 1
+        let tests = stack[parent].tests.pop() catch { NotFound => break }
+        stack[parent].done.push(tested(move node, tests, statistics, mut changed)?)
+    }
+    fail plasma.types.TypeError { message: "following join keys down the plan lost a node" }
+}
+
+priv fn opened(move p: plasma.plan.Plan, move links: Vec<KeyTest>, statistics: Statistics) -> Opened {
+    let count = p.inputs().len()
+    let down: Vec<Vec<KeyTest>> = [[] for _ in 0..count]
+    let tests: Vec<Vec<KeyTest>> = [[] for _ in 0..count]
+    match p.op() {
+        .Filter { .. } | .Sort { .. } => down[0] = move links,
+        .Project { exprs } | .Aggregate { groups: exprs, .. } => {
+            for l in move links {
+                if l.column < exprs.len() && exprs[l.column].expr.op() is .Column(c) && !c.outer {
+                    l.column = c.index
+                    down[0].push(move l)
+                }
+            }
+        },
+        .Join { kind, condition } => {
+            let width = p.inputs()[0].schema().len()
+            for l in move links {
+                match kind {
+                    .Inner => if l.column < width { down[0].push(move l) } else {
+                        l.column -= width
+                        tests[1].push(move l)
+                    },
+                    .Left => if l.column < width { down[0].push(move l) },
+                    .Semi | .Anti => down[0].push(move l),
+                    _ => {},
+                }
+            }
+            if kind is .Inner | .Semi && condition is .Some(c) && later_join(p, c, statistics) is .Some(l) { down[0].push(move l) }
+        },
+        _ => {},
+    }
+    down.reverse()
+    tests.reverse()
+    let (op, inputs) = p.into_parts()
+    inputs.reverse()
+    Opened { op, pending: move inputs, links: move down, tests: move tests, done: [] }
+}
+
+priv fn later_join(p: plasma.plan.Plan, condition: plasma.plan.BoundExpr, statistics: Statistics) -> Option<KeyTest> {
+    let width = p.inputs()[0].schema().len()
+    let .Some((left, right)) = key_pair(condition, width) else { return .None }
+    let tester = p.inputs()[1]
+    let .Some(table) = table_rows(tester, statistics) else { return .None }
+    let rows = estimate(tester, statistics)
+    if !filtered_table(tester) || rows.is_empty() || !(rows[0] is .Some(r) && rows_counted(r) <= MOST_KEPT * table) { return .None }
+    .Some(KeyTest { column: left, tester: tester.clone(), key: right - width })
+}
+
+priv fn tested(move p: plasma.plan.Plan, links: [KeyTest], statistics: Statistics, mut changed: bool) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    if links.is_empty() { return p }
+    let estimates = estimate(p, statistics)
+    let .Some(own) = estimates[0] else { return p }
+    let out = move p
+    for l in links {
+        let .Some(table) = table_rows(l.tester, statistics) else { continue }
+        if rows_counted(own) < MUCH_LARGER * table || already_tested(out, l.tester) { continue }
+        let width = out.schema().len()
+        let field = l.tester.schema().fields[l.key].clone()
+        let key = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: width + l.key, name: field.name, data_type: field.data_type, nullable: field.nullable })
+        let on = plasma.plan.BoundExpr.binary(.Comparison(.Eq), out.schema().column(l.column)?, move key)?
+        out = plasma.plan.Plan.join(move out, l.tester.clone(), .Semi, .Some(move on))?
+        changed = true
+    }
+    out
+}
+
+// As the order of joins counts them: a condition that nothing is known about keeps `UNKNOWN_KEEPS`.
+priv fn rows_counted(e: RowEstimate) -> f64 {
+    if e.at_most { e.rows * UNKNOWN_KEEPS } else { e.rows }
+}
+
+// Filters and projections over a scan, with a filter somewhere.
+priv fn filtered_table(p: plasma.plan.Plan) -> bool {
+    let (filtered, other) = (false, false)
+    plasma.plan.walk(p) { n =>
+        match n.op() {
+            .Filter { .. } => filtered = true,
+            .Project { .. } | .Scan { .. } => {},
+            _ => other = true,
+        }
+        if other { .Stop } else { .Continue }
+    }
+    filtered && !other
+}
+
+// The rows of the table that a chain of filters and projections reads.
+priv fn table_rows(p: plasma.plan.Plan, statistics: Statistics) -> Option<f64> {
+    let rows = estimate(p, statistics)
+    if rows.is_empty() { return .None }
+    let .Some(r) = rows[rows.len() - 1] else { return .None }
+    .Some(r.rows)
+}
+
+// Whether a semi join below `p` already reads the table of `tester` with at least its filters. The rules after
+// this one prune its columns, move it down and can add filters to it, so the plans differ.
+priv fn already_tested(p: plasma.plan.Plan, tester: plasma.plan.Plan) -> bool {
+    let (source, wanted) = test_of(tester)
+    let found = false
+    plasma.plan.walk(p) { n =>
+        if n.op() is .Join { kind: .Semi, .. } {
+            let (other, has) = test_of(n.inputs()[1])
+            if other == source && wanted.all({ w => has.contains(w) }) { found = true }
+        }
+        if found { .Stop } else { .Continue }
+    }
+    found
+}
+
+// The table that a chain of filters and projections reads, and its filters as text, which names columns.
+priv fn test_of(p: plasma.plan.Plan) -> (str, Vec<str>) {
+    let source = ""
+    let parts: Vec<str> = []
+    if !filtered_table(p) { return (source, parts) }
+    plasma.plan.walk(p) { n =>
+        match n.op() {
+            .Filter { condition } => each_conjunct(condition) { c => parts.push(c.outline(WHOLE_LEVELS)) },
+            .Scan { source: s, .. } => source = s.clone(),
+            _ => {},
+        }
+        .Continue
+    }
+    (source, parts)
+}
