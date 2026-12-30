@@ -1,46 +1,173 @@
 namespace plasma.kernels
 
-/// The integer keys of one column of a hash table, in a form the scan of the probe side tests rows with while it
-/// decodes them: the range of the keys, and either one bit for each value in it or a split-block Bloom filter.
-/// `holds` is true for every key of the table, so a row it rejects has no match.
+/// What the scan of a join's probe side may test its rows with: the range of one integer key column of the join's
+/// index, and for a key that is the only one either one bit for each value in the range or a split-block Bloom
+/// filter of the keys. `holds` is true for every key of the index, so a row it rejects has no match.
 pub struct KeyFilter {
     pub low: i64,
     pub high: i64,
-    priv dense: bool,
+    priv kind: FilterKind,
+    priv flip: u64,
+    priv start: u64,
     priv words: Vec<u64>,
 }
 
-// A bitset is exact and needs no hashing, so it is used while it takes at most this many bits per key.
-priv const DENSE_BITS_PER_KEY: u64 = 32
-priv const SMALLEST_DENSE_BITS: u64 = 65536
-// 16 keys in a block of 256 bits, 16 bits per key, let through about one value in 1000 that is no key.
-priv const KEYS_PER_BLOCK: u64 = 16
-priv const MAX_FILTER_WORDS: u64 = 1 << 21
+@derive(Copy, Eq)
+priv enum FilterKind {
+    Range,
+    Bitset,
+    Bloom,
+}
 
-/// A filter of the values of `a` without its nulls, or `.None` when `a` has no values or is not of an integer or
-/// date type that fits in 64 bits signed, or when the filter would take more than 16 MiB.
-pub fn KeyFilter.of(a: plasma.columnar.Array) -> Option<KeyFilter> {
-    match a {
-        .I8(x) => filter_of(x.view()),
-        .I16(x) => filter_of(x.view()),
-        .I32(x) => filter_of(x.view()),
-        .I64(x) => filter_of(x.view()),
-        .U8(x) => filter_of(x.view()),
-        .U16(x) => filter_of(x.view()),
-        .U32(x) => filter_of(x.view()),
-        _ => .None,
+/// How the `KeyFilter` of a key column of an index is made: `word_count` words, filled `piece_words` at a time by
+/// `JoinIndex.fill_filter` on as many workers.
+@derive(Copy)
+pub struct KeyFilterPlan {
+    priv low: i64,
+    priv high: i64,
+    priv kind: FilterKind,
+    priv flip: u64,
+    priv start: u64,
+    priv words: u64,
+    priv piece: u64,
+}
+
+// A Bloom filter has 8 bits for each distinct key, and from 64 KiB to 32 MiB.
+priv const BLOOM_BITS_PER_KEY: u64 = 8
+priv const BLOOM_MIN_BYTES: u64 = 65536
+priv const BLOOM_MAX_BYTES: u64 = 33554432
+// A bitset needs no hashing, so it is taken up to 1 MiB even where a Bloom filter would be smaller, and up to
+// 64 Mi bits where it is no larger than that filter.
+priv const BITSET_MAX_BITS: u64 = 67108864
+priv const BITSET_MIN_BYTES: u64 = 1048576
+// Workers that mark the keys of a hashed index in a bitset each take at least this many words, as each reads all
+// keys.
+priv const MARK_PIECE_WORDS: u64 = 4096
+priv const MARK_PIECES: u64 = 32
+
+/// The plan of a filter of key column `k`, or `.None` when that key is no integer or date that fits 64 bits
+/// signed, or the index holds no key.
+pub fn JoinIndex.filter_plan(ix: JoinIndex, k: u64) -> Option<KeyFilterPlan> {
+    let l = ix.layout
+    if l.shape != .Words || ix.rows == 0 || k >= l.low.len() { return .None }
+    let flip = l.flips[k]
+    if flip == 0 && l.high[k] >= TOP { return .None }
+    let plan = KeyFilterPlan { low: (l.low[k] ^ flip).to_i64(), high: (l.high[k] ^ flip).to_i64(), kind: .Range, flip, start: l.low[k], words: 0, piece: 1 }
+    if l.low.len() != 1 || !(l.placing is .Direct | .Hashed) { return .Some(plan) }
+    let distance = l.high[0] - l.low[0]
+    let distinct = ix.distinct_keys()
+    let bloom_bytes = std.num.max(distinct * BLOOM_BITS_PER_KEY / 8, BLOOM_MIN_BYTES)
+    if distance < BITSET_MAX_BITS && (distance + 1) / 8 <= std.num.max(bloom_bytes, BITSET_MIN_BYTES) {
+        if distinct == distance + 1 { return .Some(plan) }
+        plan.kind = .Bitset
+        plan.words = (distance + 1 + 63) / 64
+        plan.piece = if l.placing == .Direct && l.shift >= 6 { 1u64 << (l.shift - 6) } else if l.placing == .Direct { plan.words } else { std.num.max(plan.words / MARK_PIECES + 1, MARK_PIECE_WORDS) }
+        return .Some(plan)
+    }
+    if l.placing != .Hashed || bloom_bytes > BLOOM_MAX_BYTES { return .Some(plan) }
+    let per_shard = (bloom_bytes / 32 + l.shards - 1) / l.shards
+    plan.kind = .Bloom
+    plan.words = 4 * per_shard * l.shards
+    plan.piece = 4 * per_shard
+    .Some(plan)
+}
+
+pub fn KeyFilterPlan.word_count(p: KeyFilterPlan) -> u64 {
+    p.words
+}
+
+pub fn KeyFilterPlan.piece_words(p: KeyFilterPlan) -> u64 {
+    p.piece
+}
+
+/// Fills piece `piece` of the words of a filter, which `out` holds. A piece of a bitset of a direct index is the
+/// places of one shard, and a piece of a Bloom filter the blocks that the hashes of one shard pick.
+@overflow(wrap)
+pub fn JoinIndex.fill_filter(ix: JoinIndex, p: KeyFilterPlan, piece: u64, mut out: [u64]) {
+    let l = ix.layout
+    if p.kind == .Bitset && l.placing == .Direct {
+        let first = piece * p.piece * 64
+        for s in 0..ix.shards.len() {
+            let from = s << l.shift
+            let heads = ix.shards[s].heads
+            if from + heads.len() <= first || from >= first + out.len() * 64 { continue }
+            for i in 0..heads.len() {
+                let bit = from + i - first
+                if heads[i] != NO_ROW && bit < out.len() * 64 { out[bit >> 6] = out[bit >> 6] | (1u64 << (bit & 63)) }
+            }
+        }
+        return
+    }
+    if p.kind == .Bitset {
+        let low = p.start + piece * p.piece * 64
+        let n = out.len() * 64
+        for t in ix.shards {
+            for i in 0..t.heads.len() {
+                if t.heads[i] == NO_ROW { continue }
+                let bit = t.keys[i] - low
+                if bit < n { out[bit >> 6] = out[bit >> 6] | (1u64 << (bit & 63)) }
+            }
+        }
+        return
+    }
+    if p.kind == .Bloom {
+        let blocks = p.words / 4
+        let own = p.piece / 4
+        let t = ix.shards[piece]
+        for i in 0..t.heads.len() {
+            if t.heads[i] == NO_ROW { continue }
+            let h = hash_value(t.keys[i])
+            let block = (((h >> 32) * blocks) >> 32) - piece * own
+            bloom_set(mut out, block, h & 0xffffffff)
+        }
     }
 }
 
-/// Whether a key of the table may equal `x`.
+pub fn KeyFilter.of_plan(p: KeyFilterPlan, move words: Vec<u64>) -> KeyFilter {
+    KeyFilter { low: p.low, high: p.high, kind: p.kind, flip: p.flip, start: p.start, words }
+}
+
+/// The filter of key column `k`, made on the calling thread.
+pub fn JoinIndex.key_filter(ix: JoinIndex, k: u64) -> Option<KeyFilter> {
+    let p = ix.filter_plan(k) ?? return .None
+    let words = Vec.filled<u64>(p.words, 0)
+    let piece: u64 = 0
+    while piece * p.piece < p.words {
+        let from = piece * p.piece
+        ix.fill_filter(p, piece, mut words.items.slice_mut(from, std.num.min(from + p.piece, p.words)))
+        piece += 1
+    }
+    .Some(KeyFilter.of_plan(p, move words))
+}
+
+/// The filter of the values of `a` without its nulls, made on the calling thread, or `.None` when `a` has no
+/// values or is not of an integer or date type that fits 64 bits signed.
+pub fn KeyFilter.of(a: plasma.columnar.Array) -> Option<KeyFilter> {
+    let b = JoinBuilder.new([a.data_type()], [false], a.len()) catch { JoinError { .. } => return .None }
+    b.insert([a], 0) catch { JoinError { .. } => return .None }
+    let builders = [b]
+    let ix = JoinIndex.build(builders) catch { JoinError { .. } => return .None }
+    ix.key_filter(0)
+}
+
+/// The same filter without the bitset or Bloom filter, which tests the range alone.
+pub fn KeyFilter.range_only(f: KeyFilter) -> KeyFilter {
+    KeyFilter { low: f.low, high: f.high, kind: .Range, flip: f.flip, start: f.start, words: [] }
+}
+
+/// Whether a key of the index may equal `x`.
 @inline(always)
+@overflow(wrap)
 pub fn KeyFilter.holds(f: KeyFilter, x: i64) -> bool {
     if x < f.low || x > f.high { return false }
-    if f.dense {
-        let at = x.to_u64().wrapping_sub(f.low.to_u64())
-        return (f.words[at >> 6] >> (at & 63)) & 1 == 1
+    match f.kind {
+        .Range => true,
+        .Bitset => {
+            let at = (x.to_u64() ^ f.flip) - f.start
+            (f.words[at >> 6] >> (at & 63)) & 1 == 1
+        },
+        .Bloom => bloom_has(f.words, hash_value(x.to_u64() ^ f.flip)),
     }
-    bloom_has(f.words, hash_value(x.to_u64()))
 }
 
 /// Which rows of `a` may have a match: not null, and held by the filter. `.None` when `a` is not of an integer
@@ -58,50 +185,24 @@ pub fn KeyFilter.rows(f: KeyFilter, a: plasma.columnar.Array) -> Option<Vec<bool
     }
 }
 
-pub fn KeyFilter.is_exact(f: KeyFilter) -> bool {
-    f.dense
+/// Whether the filter rejects rows inside its range too.
+pub fn KeyFilter.filters_rows(f: KeyFilter) -> bool {
+    f.kind != .Range
 }
 
-/// The share of the values in the range that are keys, when the filter is a bitset; 0 for a Bloom filter, whose
-/// keys are much sparser than that.
+pub fn KeyFilter.is_exact(f: KeyFilter) -> bool {
+    f.kind == .Bitset
+}
+
+/// The share of the values in the range that are keys, when the filter is a bitset; 0 otherwise.
 pub fn KeyFilter.key_share(f: KeyFilter) -> f64 {
-    if !f.dense { return 0.0 }
+    if f.kind != .Bitset { return 0.0 }
     let keys = f.words.fold(0u64) { n, w => n + std.u64.popcount(w) }
     keys.to_f64() / (f.high.to_u64().wrapping_sub(f.low.to_u64()).to_f64() + 1.0)
 }
 
 pub fn KeyFilter.byte_size(f: KeyFilter) -> u64 {
     8 * f.words.len()
-}
-
-priv fn filter_of<T: HashKey + Copy>(v: plasma.columnar.PrimitiveView<T>) -> Option<KeyFilter> {
-    let (low, high, count) = (std.i64.MAX, std.i64.MIN, 0u64)
-    for r in 0..v.len() {
-        if !v.is_valid(r) { continue }
-        let x = HashKey.key_bits<T>(v.values[r]).to_i64()
-        if x < low { low = x }
-        if x > high { high = x }
-        count += 1
-    }
-    if count == 0 { return .None }
-    let span = high.to_u64().wrapping_sub(low.to_u64())
-    if span < std.num.max(DENSE_BITS_PER_KEY * count, SMALLEST_DENSE_BITS) && span < 64 * MAX_FILTER_WORDS {
-        let words = Vec.filled<u64>(span / 64 + 1, 0)
-        for r in 0..v.len() {
-            if !v.is_valid(r) { continue }
-            let at = HashKey.key_bits<T>(v.values[r]).wrapping_sub(low.to_u64())
-            words[at >> 6] = words[at >> 6] | (1u64 << (at & 63))
-        }
-        return .Some(KeyFilter { low, high, dense: true, words })
-    }
-    let blocks = (count + KEYS_PER_BLOCK - 1) / KEYS_PER_BLOCK
-    if 4 * blocks > MAX_FILTER_WORDS { return .None }
-    let words = Vec.filled<u64>(4 * blocks, 0)
-    for r in 0..v.len() {
-        if !v.is_valid(r) { continue }
-        bloom_add(mut words, hash_value(HashKey.key_bits<T>(v.values[r])))
-    }
-    .Some(KeyFilter { low, high, dense: false, words })
 }
 
 priv fn rows_held<T: HashKey + Copy>(f: KeyFilter, v: plasma.columnar.PrimitiveView<T>) -> Vec<bool> {
@@ -120,11 +221,9 @@ priv fn rows_held<T: HashKey + Copy>(f: KeyFilter, v: plasma.columnar.PrimitiveV
 
 // A split-block Bloom filter as Parquet defines it: the high half of the hash picks a block of eight 32-bit lanes,
 // and the low half times one odd constant per lane picks one bit in each lane.
-priv fn bloom_add(mut words: Vec<u64>, h: u64) {
-    let base = 4 * (((h >> 32) * (words.len() / 4)) >> 32)
-    let low = h & 0xffffffff
+priv fn bloom_set(mut words: [u64], block: u64, low: u64) {
     for w in 0..4u64 {
-        words[base + w] = words[base + w] | lane_pair(low, w)
+        words[4 * block + w] = words[4 * block + w] | lane_pair(low, w)
     }
 }
 

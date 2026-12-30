@@ -57,10 +57,12 @@ priv fn add_key_ranges(mut out: ScanFilter, probe: Probe, at: [Option<u64>], tab
     for k in 0..keys.len() {
         let .Some((t, b)) = scan_key(probe, keys, k, at, table, built) else { continue }
         let field = table[t]
-        if built.key_filters.len() == keys.len() && built.key_filters[k] is .Some(f) {
+        let filtered = built.key_filters.len() == keys.len()
+        if filtered && built.key_filters[k] is .Some(f) && f.filters_rows() {
             out.members.push(ScanMember { column: t, filter: f.clone() })
         }
-        let .Some((low, high)) = value_range(built.batch.column(b), field.data_type) else { continue }
+        let range = if filtered && built.key_filters[k] is .Some(f) { filter_range(f, field.data_type) } else { value_range(built.batch.column(b), field.data_type) }
+        let .Some((low, high)) = range else { continue }
         let column = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: t, name: field.name.clone(), data_type: field.data_type.clone(), nullable: true })
         let range = plasma.plan.BoundExpr.between(move column, plasma.plan.BoundExpr.literal(move low), plasma.plan.BoundExpr.literal(move high), false) catch { plasma.types.TypeError { .. } => continue }
         let joined = if std.mem.take(mut out.expr) is .Some(e) {
@@ -87,30 +89,42 @@ priv fn scan_key(probe: Probe, keys: [JoinKey], k: u64, at: [Option<u64>], table
 }
 
 // Works out, once per hash table, the filters of the keys that the scan of pipeline `i` may test its rows with.
-priv fn prepare_key_filters(plan: PhysicalPlan, i: u64, mut joins: Vec<Option<BuiltJoin>>) {
+priv fn prepare_key_filters(plan: PhysicalPlan, i: u64, mut joins: Vec<Option<BuiltJoin>>) needs { std.tasks.Tasks } {
     for op in plan.pipelines[i].operators {
         let .HashProbe(probe) = op else { continue }
         if !(probe.kind is .Inner | .Semi | .RightSemi | .RightAnti) { continue }
         let .HashTable { keys } = plan.pipelines[probe.build].sink else { continue }
         let .Some(built) = std.mem.take(mut joins[probe.build]) else { continue }
         if built.key_filters.len() != keys.len() && !built.swapped {
-            built.key_filters = [key_filter(built, keys[k]) for k in 0..keys.len()]
+            built.key_filters = [key_filter(built, keys[k], k) for k in 0..keys.len()]
         }
         joins[probe.build] = .Some(move built)
     }
 }
 
-priv fn key_filter(built: BuiltJoin, key: JoinKey) -> Option<plasma.kernels.KeyFilter> {
+// The filter of key `k` of a hash table, made from its index by one worker per shard. A bitset whose keys fill
+// most of their range is left out, as the range keeps nearly the same rows.
+priv fn key_filter(built: BuiltJoin, key: JoinKey, k: u64) -> Option<plasma.kernels.KeyFilter> needs { std.tasks.Tasks } {
     if key.nulls_equal { return .None }
     let .Column(b) = key.expr.op() else { return .None }
     if b.index >= built.batch.column_count() { return .None }
     if !(b.data_type is .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger | .Date) { return .None }
-    let f = plasma.kernels.KeyFilter.of(built.batch.column(b.index)) ?? return .None
-    // Keys that fill most of their range leave the rows inside it, which the range already keeps, nearly all in.
-    if f.key_share() > MOST_OF_RANGE { .None } else { .Some(f) }
+    let .Some(index) = built.index else { return .None }
+    let plan = index.filter_plan(k) ?? return .None
+    let words = Vec.filled<u64>(plan.word_count(), 0)
+    if words.len() > 0 {
+        std.tasks.par_for_chunks_mut(mut words.view_of_mut(), plan.piece_words(), { piece, mut out => index.fill_filter(plan, piece, mut out) })
+    }
+    let f = plasma.kernels.KeyFilter.of_plan(plan, move words)
+    if f.key_share() > MOST_OF_RANGE { .Some(f.range_only()) } else { .Some(f) }
 }
 
 priv const MOST_OF_RANGE: f64 = 0.5
+
+// The range of a filter as values of a column of type `t`.
+priv fn filter_range(f: plasma.kernels.KeyFilter, t: plasma.types.SqlType) -> Option<(plasma.plan.Literal, plasma.plan.Literal)> {
+    whole_literals(f.low, f.high, t)
+}
 
 // The smallest and largest value of a column of integers, dates or decimals, without its nulls.
 priv fn value_range(a: plasma.columnar.Array, t: plasma.types.SqlType) -> Option<(plasma.plan.Literal, plasma.plan.Literal)> {
@@ -125,6 +139,10 @@ priv fn value_range(a: plasma.columnar.Array, t: plasma.types.SqlType) -> Option
         .I128(x) => return decimal_range(x.view(), t),
         _ => return .None,
     }
+    whole_literals(low, high, t)
+}
+
+priv fn whole_literals(low: i64, high: i64, t: plasma.types.SqlType) -> Option<(plasma.plan.Literal, plasma.plan.Literal)> {
     if t is .Date {
         if low < std.i32.MIN.to_i64() || high > std.i32.MAX.to_i64() { return .None }
         return .Some((plasma.plan.Literal.date(low.to_i32()), plasma.plan.Literal.date(high.to_i32())))
