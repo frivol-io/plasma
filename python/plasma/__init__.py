@@ -6,7 +6,7 @@
 """
 
 from plasma._delta import DeltaTable
-from plasma._sql import Result, SqlError, sql
+from plasma._sql import Result, SqlError, run_script, sql
 from plasma.frame import (
     DataFrame,
     Expr,

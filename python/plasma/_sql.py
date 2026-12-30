@@ -231,6 +231,33 @@ def sql(query: str, /, **tables) -> Result:
         ) from None
 
 
+def run_script(script, /, *, dir: str = ".plasma", files=(), memory_limit: int = 0):
+    """Run a .sql file statement by statement on one session and return the last statement's outcome.
+
+    Unlike :func:`sql`, a script may contain CREATE VIEW, CREATE TABLE AS, INSERT and COPY: they run in
+    order on one session rooted at ``dir``, so later statements see what earlier ones created. The last
+    statement's outcome is returned as a ``pyarrow.Table``: a query's rows, or one text row saying what a
+    DDL/DML statement did. Needs pyarrow.
+
+    >>> import plasma as pm
+    >>> import pyarrow as pa, tempfile, os
+    >>> with tempfile.TemporaryDirectory() as tmp:
+    ...     path = os.path.join(tmp, "q.sql")
+    ...     _ = open(path, "w").write("SELECT 1 AS one; SELECT 2 AS two;")
+    ...     pm.run_script(path, dir=os.path.join(tmp, "data")).to_pydict()
+    {'two': [2]}
+    """
+    pa = _pyarrow("run_script()")
+    request = json.dumps({"script": os.fspath(script), "dir": dir, "files": list(files), "memory_limit": memory_limit}).encode()
+    lib = _native.library()
+    schema = (ctypes.c_uint64 * _SCHEMA_SLOTS)()
+    array = (ctypes.c_uint64 * _ARRAY_SLOTS)()
+    _engine("plasma_sql_script", request, len(request), ctypes.addressof(schema), ctypes.addressof(array), _address(lib.plasma_arrow_release_schema), _address(lib.plasma_arrow_release_array))
+    sch = pa.Schema._import_from_c(ctypes.addressof(schema))
+    batch = pa.RecordBatch._import_from_c(ctypes.addressof(array), sch)
+    return pa.Table.from_batches([batch], schema=sch)
+
+
 def _names(query: str) -> list[str]:
     names = []
     for match in _TOKENS.finditer(query):
