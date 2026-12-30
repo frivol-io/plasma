@@ -150,8 +150,8 @@ so all three read and write the same text.
 
 S3, GCS, Azure and HTTPS use Blood's TLS and crypto behind `Tls` and `Crypto` services in
 `pkg/libs/objstore`. Blood's maintainers say these are unaudited and not for production, so remote
-storage carries that warning in the README, `SECURITY.md` and these docs, and Plasma prints it once
-when it opens its first remote connection. The warning goes away when Blood's TLS passes an audit
+storage carries that warning in the README, `SECURITY.md` and these docs. Once queries can read
+remote files, Plasma will also print it, once, when it opens its first remote connection. The warning goes away when Blood's TLS passes an audit
 or a vetted backend (for example aws-lc through FFI) replaces it.
 
 Remote reads are latency-bound, so `objstore` never issues one request per small range read.

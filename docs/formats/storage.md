@@ -1,17 +1,22 @@
 # Storage
 
-`pkg/libs/objstore` gives every storage backend the same interface, `ObjectStore`. Only the backend
-for local files exists.
+`pkg/libs/objstore` gives every storage backend the same interface, `ObjectStore`.
+
+| Backend | Read | Write | Status |
+|---|---|---|---|
+| [Local files](#local-files) | Yes | Yes | Works |
+| [HTTP and HTTPS](#http-and-https) | Yes | No | Tested with a fake client only, not with a real server |
+| [S3](#s3) | Yes | Yes | Tested with a fake server only. Cannot connect to a real one yet |
+| Google Cloud Storage, Azure | No | No | Not there yet |
 
 :::{note}
-Plasma does not read or write through this interface yet: there is no scan operator. This page
+Queries do not use these backends yet. In Python and SQL, Plasma reads and writes local files only. This page
 describes the Blood library.
 :::
 
 :::{warning}
-There are no remote backends (S3, GCS, Azure, HTTP) yet. When they arrive they are **not for
-production** until Blood's TLS is audited or replaced
-([why](../internals/design.md#remote-storage-and-tls)).
+Remote backends are **not for production** until Blood's TLS is audited or replaced
+([why](../internals/design.md#remote-storage-and-tls)). Do not send credentials or sensitive data with them.
 :::
 
 ## Operations
@@ -130,3 +135,48 @@ error. With positioned reads a file that shrinks during a read is a `Failed` err
 
 Each call opens the file again. If a file is replaced between two `get_range` calls, they read
 different versions.
+
+## HTTP and HTTPS
+
+`Http` reads files from a web server. Every key is a path below `base_url`:
+
+```text
+let root = objstore.HttpRoot.open(objstore.HttpConfig { base_url: "https://data.example.com/wh" })?
+provide { http.Client.Live, objstore.Http(move root) } {
+    let bytes = objstore.ObjectStore.get_range("fact.parquet", 0, 4096)?
+}
+```
+
+`HttpConfig` also takes `headers` and a `bearer` token, which go with every request. Writing, deleting and
+listing fail, so `glob` does not work on this backend.
+
+## S3
+
+`S3` reads, writes and lists the objects of one bucket, on AWS or on a server with the same API. It signs
+every request with AWS Signature Version 4.
+
+It sends requests through a service called `Transport`. The only `Transport` so far is the fake one in the
+tests, so it cannot reach a real server yet.
+
+`S3Config.from_env()` reads the settings from environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The credentials. Required |
+| `AWS_S3_BUCKET` | The bucket. Required |
+| `AWS_SESSION_TOKEN` | The token of temporary credentials |
+| `AWS_REGION` or `AWS_DEFAULT_REGION` | The region. The default is `us-east-1` |
+| `AWS_ENDPOINT_URL_S3` or `AWS_ENDPOINT_URL` | The address of the server, such as `http://localhost:9000`. The default is AWS |
+| `AWS_S3_PREFIX` | A folder in the bucket. Keys are then relative to it |
+
+## Reading many ranges
+
+A remote request is slow to start, so do not send one per small read. `get_ranges` takes all ranges you need
+from one object, merges those that lie close together, and reads ahead:
+
+```text
+let limiter = objstore.RangeLimiter.new(objstore.REMOTE_IN_FLIGHT)
+let parts = objstore.get_ranges("fact.parquet", [(0, 4096), (1048576, 512)], objstore.RangeOptions.remote(), limiter)?
+```
+
+Use one limiter per store: it limits how many requests run at the same time.
