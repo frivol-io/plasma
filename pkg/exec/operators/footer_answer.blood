@@ -1,0 +1,73 @@
+namespace plasma.exec.operators
+
+priv fn footer_answer(p: Pipeline, tables: Tables) -> Option<plasma.columnar.RecordBatch> fails { Error } {
+    let .Aggregate { groups, aggregates, .. } = p.sink else { return .None }
+    if !groups.is_empty() { return .None }
+    let .Scan { source, table, columns, filter: .None } = p.source else { return .None }
+    let t = find_table(tables, source) ?? return .None
+    let .Some(file) = tables.files[t] else { return .None }
+    if file.repeats { return .None }
+    let at = columns.clone()
+    for op in p.operators {
+        let .Project { exprs } = op else { return .None }
+        let next = Vec.with_capacity<u64>(exprs.len())
+        for e in exprs {
+            let .Column(c) = e.expr.op() else { return .None }
+            next.push(at[c.index])
+        }
+        at = move next
+    }
+    let known = known_bytes(file, [], 0)
+    let one = new_batch(Vec.new<plasma.columnar.Field>(), Vec.new<plasma.columnar.Array>(), 1)?
+    let fields = Vec.with_capacity<plasma.columnar.Field>(aggregates.len())
+    let arrays = Vec.with_capacity<plasma.columnar.Array>(aggregates.len())
+    for item in aggregates {
+        let .Aggregate { function, distinct, has_filter } = item.expr.op() else { return .None }
+        let args = item.expr.args()
+        if has_filter || args.len() > 1 || args.is_empty() && function.name != "count" { return .None }
+        let out = item.expr.data_type().to_owned()
+        let literal = if args.is_empty() {
+            exact_literal(file.metadata.rows, out) ?? return .None
+        } else {
+            let .Column(c) = args[0].op() else { return .None }
+            let exact = plasma.formats.parquet.exact_column(known, file.metadata, table[at[c.index]].name.name) ?? return .None
+            match function.name {
+                "count" => if distinct { return .None } else { exact_literal(exact.values ?? return .None, out) ?? return .None },
+                "min" => bound_literal(exact.low, exact.values, out) ?? return .None,
+                "max" => bound_literal(exact.high, exact.values, out) ?? return .None,
+                _ => return .None,
+            }
+        }
+        let a = evaluate(plasma.plan.BoundExpr.literal(move literal), one)?
+        fields.push(plasma.columnar.Field { name: item.name.name.clone(), data_type: a.data_type(), nullable: true })
+        arrays.push(move a)
+    }
+    .Some(new_batch(move fields, move arrays, 1)?)
+}
+
+priv fn exact_literal(n: u64, out: plasma.types.SqlType) -> Option<plasma.plan.Literal> {
+    if n > std.i64.MAX.to_u64() { return .None }
+    let l = plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(n.to_i64()), out) catch { plasma.types.TypeError { .. } => return .None }
+    .Some(l)
+}
+
+priv fn bound_literal(bound: Option<(plasma.columnar.Int128, u32)>, values: Option<u64>, out: plasma.types.SqlType) -> Option<plasma.plan.Literal> {
+    let .Some((unscaled, scale)) = bound else {
+        return if values == .Some(0) { .Some(plasma.plan.Literal.null(out)) } else { .None }
+    }
+    let fits = match out {
+        .TinyInt | .SmallInt | .Integer | .BigInt => scale == 0,
+        .Decimal { spec } => scale == spec.scale(),
+        .Date => return if scale == 0 && days_of(unscaled) is .Some(d) { .Some(plasma.plan.Literal.date(d)) } else { .None },
+        _ => false,
+    }
+    if !fits { return .None }
+    let l = plasma.plan.Literal.exact(unscaled, out) catch { plasma.types.TypeError { .. } => return .None }
+    .Some(l)
+}
+
+priv fn days_of(v: plasma.columnar.Int128) -> Option<i32> {
+    if v.hi == 0 && v.lo <= std.i32.MAX.to_u64() { return .Some(v.lo.to_i32()) }
+    if v.hi == -1 && v.lo >= 0xffffffff80000000 { return .Some((0 - (0xffffffffffffffff - v.lo + 1).to_i64()).to_i32()) }
+    .None
+}

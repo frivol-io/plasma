@@ -63,6 +63,12 @@ This works for conditions that compare a column with a fixed value: `=`, `<>`, `
   does not either.
 - Put conditions that can fail, such as `10 / n > 1`, last. Only the conditions before them are used.
 
+## Some aggregates come from the footer
+
+`SELECT count(*), count(x), min(x), max(x) FROM t` on a Parquet file, without `WHERE` or `GROUP BY`, reads no row
+group: the footer has the answer. This works when every row group stores exact statistics for the column, and
+the column holds integers, decimals or dates. With anything else in the query, the rows are read as usual.
+
 ## Constants are computed once
 
 `price > 10 * 2` becomes `price > 20`. Conditions that are always true disappear. If a condition can never be
