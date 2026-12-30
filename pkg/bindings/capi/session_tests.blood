@@ -16,6 +16,9 @@ priv fn run(mut s: Session, sql: str) -> str needs { std.tasks.Tasks, std.sys.En
         .ViewCreated { name } => "created view ${std.text.join(name, ".")}",
         .ViewsDropped { names } => "dropped ${std.text.join([std.text.join(n, ".") for n in names], ", ")}",
         .TableCreated { name, path, rows } => "created table ${std.text.join(name, ".")} at $path with $rows rows",
+        .RowsInserted { name, rows } => "inserted $rows rows into ${std.text.join(name, ".")}",
+        .RowsLoaded { name, path, rows } => "loaded $rows rows from $path into ${std.text.join(name, ".")}",
+        .RowsCopied { path, rows } => "copied $rows rows to $path",
     }
 }
 
@@ -98,7 +101,7 @@ test "statements that Plasma does not support say so" {
         let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
         defer tmp.close_quiet()
         let s = session_in(tmp)?
-        assert run(mut s, "INSERT INTO items VALUES (5, 'e')").starts_with("error: syntax error: expected SELECT")
+        assert run(mut s, "UPDATE items SET id = 0").starts_with("error: syntax error: expected SELECT")
         assert run(mut s, "CREATE TABLE t (a INTEGER)").contains("CREATE TABLE with a column list is not supported")
         assert run(mut s, "DROP TABLE items").contains("DROP TABLE is not supported yet")
     }
@@ -132,7 +135,7 @@ test "EXPLAIN shows the plans, and EXPLAIN ANALYZE also runs the query and repor
     }
 }
 
-test "a DDL statement through run_sql is refused with its reason, like pm.sql shows it" {
+test "a DDL or DML statement through run_sql is refused with its reason, like pm.sql shows it" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let batches: Vec<plasma.columnar.RecordBatch> = [items()?]
         assert answer("CREATE VIEW v AS SELECT 1 AS x", [], ["items"], move batches) == "error: syntax error: CREATE VIEW stores a query under a name and returns no rows; run it as a statement on a session, not as a query"
@@ -143,6 +146,143 @@ test "a DDL statement through run_sql is refused with its reason, like pm.sql sh
         let batches: Vec<plasma.columnar.RecordBatch> = [items()?]
         assert answer("CREATE TABLE t (a INTEGER)", [], ["items"], move batches) == "error: syntax error: CREATE TABLE with a column list is not supported; write CREATE TABLE name AS query, which takes the columns from the query"
         let batches: Vec<plasma.columnar.RecordBatch> = [items()?]
-        assert answer("INSERT INTO items VALUES (5, 'e')", [], ["items"], move batches) == "error: syntax error: expected SELECT, but found `INSERT`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW and CREATE TABLE AS are supported so far"
+        assert answer("INSERT INTO items VALUES (5, 'e')", [], ["items"], move batches) == "error: syntax error: INSERT INTO adds rows to a table and returns no rows; run it as a statement on a session, not as a query"
+        let batches: Vec<plasma.columnar.RecordBatch> = [items()?]
+        assert answer("COPY items TO 'out.csv'", [], ["items"], move batches) == "error: syntax error: COPY moves rows between a table and a file and returns no rows; run it as a statement on a session, not as a query"
+        let batches: Vec<plasma.columnar.RecordBatch> = [items()?]
+        assert answer("DELETE FROM items", [], ["items"], move batches) == "error: syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW, CREATE TABLE AS, INSERT and COPY are supported so far"
+    }
+}
+
+test "INSERT INTO ... VALUES appends rows to a memory table" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "INSERT INTO items VALUES (5, 'e'), (6, 'f')") == "inserted 2 rows into items"
+        assert run(mut s, "SELECT id, name FROM items ORDER BY id") == "rows id,name|1,a;2,b;3,c;4,d;5,e;6,f"
+        assert run(mut s, "INSERT INTO items (name, id) VALUES ('g', 7)") == "inserted 1 rows into items"
+        assert run(mut s, "SELECT id, name FROM items WHERE id = 7") == "rows id,name|7,g"
+        assert run(mut s, "INSERT INTO items (name) VALUES ('h')") == "inserted 1 rows into items"
+        assert run(mut s, "SELECT id, name FROM items WHERE name = 'h'") == "rows id,name|null,h"
+    }
+}
+
+test "INSERT INTO ... SELECT appends the query's rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "INSERT INTO items SELECT id + 10, name FROM items WHERE id >= 3") == "inserted 2 rows into items"
+        assert run(mut s, "SELECT count(*) AS n, max(id) AS top FROM items") == "rows n,top|6,14"
+        assert run(mut s, "INSERT INTO items (id) SELECT id * 100 FROM items WHERE id < 3") == "inserted 2 rows into items"
+        assert run(mut s, "SELECT id, name FROM items WHERE id >= 100 ORDER BY id") == "rows id,name|100,null;200,null"
+    }
+}
+
+test "INSERT refuses what does not fit the table" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "INSERT INTO nosuch VALUES (1, 'a')").contains("table nosuch does not exist")
+        assert run(mut s, "INSERT INTO items VALUES (1)").contains("the source has 1 columns, but the table has 2 columns")
+        assert run(mut s, "INSERT INTO items (nope) VALUES (1)").contains("table items has no column `nope`; its columns are id, name")
+        assert run(mut s, "INSERT INTO items (id, id) VALUES (1, 2)").contains("column `id` is listed twice")
+        assert run(mut s, "INSERT INTO items VALUES (true, 'a')").contains("column `id`")
+        assert run(mut s, "CREATE VIEW v AS SELECT id FROM items") == "created view v"
+        assert run(mut s, "INSERT INTO v VALUES (1)").contains("v is a view, not a table; INSERT and COPY FROM write to tables, not views")
+        assert run(mut s, "SELECT count(*) AS n FROM items") == "rows n|4"
+    }
+}
+
+test "INSERT appends to a CTAS table by rewriting its Parquet file" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "CREATE TABLE big AS SELECT * FROM items WHERE id > 1") == "created table big at ${tmp.join("data/big.parquet")?} with 3 rows"
+        assert run(mut s, "INSERT INTO big VALUES (9, 'i')") == "inserted 1 rows into big"
+        assert run(mut s, "SELECT id, name FROM big ORDER BY id") == "rows id,name|2,b;3,c;4,d;9,i"
+        // A new session over the same directory sees the appended rows too.
+        let s2 = Session.new(tmp.join("data")?, plasma.exec.scheduler.Settings {})?
+        let s2 = s2.add_file("big", tmp.join("data/big.parquet")?)?
+        assert run(mut s2, "SELECT count(*) AS n FROM big") == "rows n|4"
+    }
+}
+
+test "COPY TO writes a CSV file with options, and COPY FROM reads it back" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let out = tmp.join("out.csv")?
+        assert run(mut s, "COPY items TO '$out'") == "copied 4 rows to $out"
+        assert std.sys.Fs.read_text(out)? == "id,name\n1,a\n2,b\n3,c\n4,d\n"
+        assert run(mut s, "COPY (SELECT id, name FROM items WHERE id > 2 ORDER BY id) TO '$out' WITH (FORMAT CSV, HEADER FALSE)") == "copied 2 rows to $out"
+        assert std.sys.Fs.read_text(out)? == "3,c\n4,d\n"
+        assert run(mut s, "COPY items TO '$out' WITH (FORMAT CSV, HEADER FALSE, DELIMITER ';', NULL 'N/A')") == "copied 4 rows to $out"
+        assert std.sys.Fs.read_text(out)? == "1;a\n2;b\n3;c\n4;d\n"
+        // Read the file back into a fresh table.
+        assert run(mut s, "CREATE TABLE copy_src AS SELECT id, name FROM items WHERE false") == "created table copy_src at ${tmp.join("data/copy_src.parquet")?} with 0 rows"
+        assert run(mut s, "COPY copy_src FROM '$out' WITH (FORMAT CSV, HEADER FALSE, DELIMITER ';')") == "loaded 4 rows from $out into copy_src"
+        assert run(mut s, "SELECT id, name FROM copy_src ORDER BY id") == "rows id,name|1,a;2,b;3,c;4,d"
+    }
+}
+
+test "COPY moves Parquet files, with FORMAT overriding the extension" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let dat = tmp.join("items.dat")?
+        assert run(mut s, "COPY items TO '$dat' WITH (FORMAT PARQUET)") == "copied 4 rows to $dat"
+        assert run(mut s, "CREATE TABLE copy_dst AS SELECT id, name FROM items WHERE false") == "created table copy_dst at ${tmp.join("data/copy_dst.parquet")?} with 0 rows"
+        assert run(mut s, "COPY copy_dst FROM '$dat' WITH (FORMAT PARQUET)") == "loaded 4 rows from $dat into copy_dst"
+        assert run(mut s, "SELECT id, name FROM copy_dst ORDER BY id") == "rows id,name|1,a;2,b;3,c;4,d"
+        // Without FORMAT the extension decides: a .dat file is read as CSV.
+        let plain = tmp.join("plain.dat")?
+        std.sys.Fs.write(plain, b"id,name\n7,g\n")?
+        assert run(mut s, "CREATE TABLE copy_dst2 AS SELECT id, name FROM items WHERE false") == "created table copy_dst2 at ${tmp.join("data/copy_dst2.parquet")?} with 0 rows"
+        assert run(mut s, "COPY copy_dst2 FROM '$plain'") == "loaded 1 rows from $plain into copy_dst2"
+        assert run(mut s, "SELECT id, name FROM copy_dst2") == "rows id,name|7,g"
+        assert run(mut s, "COPY items TO '$dat' WITH (FORMAT PARQUET, FORMAT CSV)") == "error: COPY has FORMAT twice; write it once"
+    }
+}
+
+test "COPY FROM a CSV-registered file appends by rewriting the CSV" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let csv = tmp.join("seed.csv")?
+        std.sys.Fs.write(csv, b"id,name\n1,a\n")?
+        let s = Session.new(tmp.join("data")?, plasma.exec.scheduler.Settings {})?
+        let s = s.add_file("seed", move csv)?
+        assert run(mut s, "SELECT id, name FROM seed") == "rows id,name|1,a"
+        assert run(mut s, "INSERT INTO seed VALUES (2, 'b')") == "inserted 1 rows into seed"
+        assert run(mut s, "SELECT id, name FROM seed ORDER BY id") == "rows id,name|1,a;2,b"
+        assert std.sys.Fs.read_text(tmp.join("seed.csv")?)? == "id,name\n1,a\n2,b\n"
+        // COPY FROM the same file into another table works too.
+        let s2 = s.add_file("seed2", tmp.join("seed.csv")?)?
+        assert run(mut s2, "CREATE TABLE into_csv AS SELECT id, name FROM seed WHERE false") == "created table into_csv at ${tmp.join("data/into_csv.parquet")?} with 0 rows"
+        assert run(mut s2, "COPY into_csv FROM '${tmp.join("seed.csv")?}'") == "loaded 2 rows from ${tmp.join("seed.csv")?} into into_csv"
+        assert run(mut s2, "SELECT id, name FROM into_csv ORDER BY id") == "rows id,name|1,a;2,b"
+    }
+}
+
+test "COPY refuses what it cannot do" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        assert run(mut s, "COPY nosuch TO '${tmp.join("x.csv")?}'").contains("table nosuch does not exist")
+        assert run(mut s, "COPY items FROM '${tmp.join("missing.csv")?}'").contains("the file does not exist")
+        assert run(mut s, "CREATE VIEW v AS SELECT id FROM items") == "created view v"
+        assert run(mut s, "COPY v TO '${tmp.join("v.csv")?}'").contains("v is a view, not a table; write COPY (SELECT * FROM v) TO 'file'")
+        assert run(mut s, "COPY v FROM '${tmp.join("v.csv")?}'").contains("v is a view, not a table")
+        assert run(mut s, "COPY (SELECT 1) FROM '${tmp.join("x.csv")?}'").contains("COPY (query) can only write TO a file")
+        assert run(mut s, "COPY items (nope) TO '${tmp.join("x.csv")?}'").contains("has no column `nope`")
+        assert run(mut s, "COPY items TO '${tmp.join("x.csv")?}' WITH (DELIMITER 'ab')").contains("one ASCII character")
+        assert run(mut s, "COPY items TO '${tmp.join("x.csv")?}' WITH (DELIMITER ';', QUOTE ';')").contains("the quote and the delimiter must be different")
     }
 }

@@ -1,7 +1,8 @@
 namespace plasma.sql
 
-/// The logical plan of one statement, ready to run or to store. Unlike a query, the DDL statements return
-/// no rows: the caller runs `Query`, stores `CreateView`, removes `DropView` and writes `CreateTableAs`.
+/// The logical plan of one statement, ready to run or to store. Unlike a query, the DDL and DML statements
+/// return no rows: the caller runs `Query`, stores `CreateView`, removes `DropView`, writes `CreateTableAs`,
+/// appends `Insert` and `CopyFrom` and writes `CopyTo`.
 pub enum StatementPlan {
     Query(plasma.plan.Plan),
     /// `EXPLAIN`: the plan of the explained query, to show; with `analyze` from `EXPLAIN ANALYZE`, the
@@ -12,6 +13,12 @@ pub enum StatementPlan {
     DropView { names: Vec<Vec<str>>, if_exists: bool },
     /// `CREATE TABLE AS`: the plan whose rows become the table.
     CreateTableAs { name: Vec<str>, plan: plasma.plan.Plan },
+    /// `INSERT INTO name [(column, ...)] source`: the plan whose rows are appended to the table.
+    Insert { name: Vec<str>, columns: Vec<str>, plan: plasma.plan.Plan },
+    /// `COPY table [(column, ...)] TO 'path'` or `COPY (query) TO 'path'`: the plan whose rows go to the file.
+    CopyTo { plan: plasma.plan.Plan, path: str, options: Vec<CopyOption> },
+    /// `COPY table [(column, ...)] FROM 'path'`: the file is read and its rows appended to the table.
+    CopyFrom { name: Vec<str>, columns: Vec<str>, path: str, options: Vec<CopyOption> },
 }
 
 /// Parses one statement, resolves its names in `catalog` and `views` and returns its plan.
@@ -39,5 +46,118 @@ pub fn lower_statement<C: plasma.plan.Catalog, V: plasma.plan.Views>(move statem
             let plan = lower_with_views(stmt.query, catalog, views)?
             .CreateTableAs { name: texts(stmt.name), plan: move plan }
         },
+        .Insert(stmt) => {
+            let name = texts(stmt.name)
+            let columns = texts(stmt.columns)
+            let table = writable_table(catalog, views, name.view_of(), stmt.span)?
+            let source = lower_with_views(stmt.source, catalog, views)?
+            let plan = append_plan(move source, table, columns.view_of(), stmt.span)?
+            .Insert { name, columns, plan: move plan }
+        },
+        .Copy(stmt) => {
+            match move stmt.target {
+                .Query(ast) => {
+                    if !stmt.to {
+                        fail BindError { message: "COPY (query) can only write TO a file; to read a file into a table, name the table: COPY table FROM 'file'", span: stmt.span }
+                    }
+                    let plan = lower_with_views(ast, catalog, views)?
+                    .CopyTo { plan: move plan, path: stmt.path, options: move stmt.options }
+                },
+                .Table { name, columns } => {
+                    let name = texts(name)
+                    let columns = texts(columns)
+                    if stmt.to {
+                        let table = readable_table(catalog, views, name.view_of(), stmt.span)?
+                        let plan = scan_plan(table, columns.view_of(), stmt.span)?
+                        .CopyTo { plan: move plan, path: stmt.path, options: move stmt.options }
+                    } else {
+                        let table = writable_table(catalog, views, name.view_of(), stmt.span)?
+                        listed_columns(table, columns.view_of(), stmt.span)?
+                        .CopyFrom { name, columns, path: stmt.path, options: move stmt.options }
+                    }
+                },
+            }
+        },
     }
+}
+
+/// The table an `INSERT INTO` or `COPY ... FROM` writes to: it must be a table, not a view.
+priv fn writable_table<C: plasma.plan.Catalog, V: plasma.plan.Views>(catalog: C, views: V, name: [str], span: Span) -> plasma.plan.Table fails { BindError } {
+    if (V.find_view(views, name) catch { plasma.plan.NameError { message, .. } => fail BindError { message, span } }) is .Some(_) {
+        fail BindError { message: "${plasma.plan.shown_path(name)} is a view, not a table; INSERT and COPY FROM write to tables, not views", span }
+    }
+    plasma.plan.require_table(catalog, name) catch { plasma.plan.NameError { message, .. } => fail BindError { message, span } }
+}
+
+/// The table a `COPY ... TO` reads: it must be a table, not a view; a view is copied with `COPY (SELECT * FROM view) TO ...`.
+priv fn readable_table<C: plasma.plan.Catalog, V: plasma.plan.Views>(catalog: C, views: V, name: [str], span: Span) -> plasma.plan.Table fails { BindError } {
+    if (V.find_view(views, name) catch { plasma.plan.NameError { message, .. } => fail BindError { message, span } }) is .Some(_) {
+        fail BindError { message: "${plasma.plan.shown_path(name)} is a view, not a table; write COPY (SELECT * FROM ${plasma.plan.shown_path(name)}) TO 'file'", span }
+    }
+    plasma.plan.require_table(catalog, name) catch { plasma.plan.NameError { message, .. } => fail BindError { message, span } }
+}
+
+/// The positions of the listed columns in `table`, checking that each exists and is listed once. An empty
+/// `columns` means all columns of the table, in their order.
+priv fn listed_columns(table: plasma.plan.Table, columns: [str], span: Span) -> Vec<u64> fails { BindError } {
+    let listed: Vec<str> = if columns.is_empty() { [c.name.clone() for c in table.columns] } else { [c.clone() for c in columns] }
+    let positions: Vec<u64> = []
+    for name in move listed {
+        let found: Option<u64> = .None
+        for i in 0..table.columns.len() {
+            if table.columns[i].name == name { found = .Some(i) }
+        }
+        let .Some(position) = found else {
+            let names = std.text.join([c.name.clone() for c in table.columns], ", ")
+            fail BindError { message: "table ${plasma.plan.shown_path(table.name)} has no column `$name`; its columns are $names", span }
+        }
+        for j in 0..positions.len() {
+            if positions[j] == position {
+                fail BindError { message: "column `$name` is listed twice", span }
+            }
+        }
+        positions.push(position)
+    }
+    positions
+}
+
+/// A plan that reads the listed columns of `table` (all of them when `columns` is empty), in the order listed.
+priv fn scan_plan(table: plasma.plan.Table, columns: [str], span: Span) -> plasma.plan.Plan fails { BindError } {
+    let positions = listed_columns(table, columns, span)?
+    let fields: Vec<plasma.plan.Field> = [field_of(c) for c in table.columns]
+    with_type_span(try plasma.plan.Plan.scan(table.source, move fields, move positions), span)?
+}
+
+priv fn field_of(column: plasma.plan.TableColumn) -> plasma.plan.Field {
+    plasma.plan.Field { name: plasma.plan.ColumnName.new(column.name), data_type: column.data_type.clone(), nullable: column.nullable }
+}
+
+/// The plan whose rows are appended to `table`: `source` projected onto the table's columns in their order,
+/// each value converted to its column's type with an assignment cast. The source's columns map to `columns`
+/// by position (to all columns of the table when `columns` is empty); a column that is not listed gets NULL.
+pub fn append_plan(move source: plasma.plan.Plan, table: plasma.plan.Table, columns: [str], span: Span) -> plasma.plan.Plan fails { BindError } {
+    let positions = listed_columns(table, columns, span)?
+    let schema = plasma.plan.Plan.schema(source)
+    let width = schema.len()
+    if width != positions.len() {
+        let what = if columns.is_empty() { "the table has ${positions.len()} columns" } else { "${positions.len()} columns are listed" }
+        fail BindError { message: "the source has $width columns, but $what; give one value for each", span }
+    }
+    let exprs: Vec<plasma.plan.NamedExpr> = []
+    for i in 0..table.columns.len() {
+        let column = table.columns[i]
+        let from: Option<u64> = .None
+        for j in 0..positions.len() {
+            if positions[j] == i { from = .Some(j) }
+        }
+        let expr = match from {
+            .Some(j) => schema.column(j) catch { plasma.types.TypeError { message } => fail BindError { message, span } },
+            .None => plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(column.data_type)),
+        }
+        let coerced = plasma.plan.BoundExpr.coerce(expr, column.data_type, .Assignment) catch {
+            plasma.types.TypeError { message } => fail BindError { message: "column `${column.name}` of ${plasma.plan.shown_path(table.name)}: $message", span },
+        }
+        exprs.push(plasma.plan.NamedExpr { expr: move coerced, name: plasma.plan.ColumnName.new(column.name) })
+    }
+    with_type_span(try plasma.plan.Plan.from_parts(.Project { exprs: move exprs }, [move source]), span)?
 }

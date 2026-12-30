@@ -25,6 +25,9 @@ priv fn statement_of(source: str, catalog: plasma.plan.MemoryCatalog, views: pla
         .CreateView { or_replace, view } => "create view ${std.text.join(view.name, ".")}(${std.text.join(view.columns, ", ")})${if or_replace { " or replace" } else { "" }} ${lines(view.plan)}"
         .DropView { names, if_exists } => "drop view ${std.text.join([std.text.join(n, ".") for n in names], ", ")}${if if_exists { " if exists" } else { "" }}"
         .CreateTableAs { name, plan } => "create table ${std.text.join(name, ".")} ${lines(plan)}"
+        .Insert { name, columns, plan } => "insert into ${std.text.join(name, ".")}(${std.text.join(columns, ", ")}) ${lines(plan)}"
+        .CopyTo { plan, path, options } => "copy to '$path'(${options.len()} options) ${lines(plan)}"
+        .CopyFrom { name, columns, path, options } => "copy ${std.text.join(name, ".")}(${std.text.join(columns, ", ")}) from '$path'(${options.len()} options)"
     }
 }
 
@@ -103,4 +106,46 @@ test "a view used in its own definition is not found" {
 test "too many column names for a view are refused" {
     let views = plasma.plan.MemoryViews.new()
     assert statement_of("CREATE VIEW v(a, b, c) AS SELECT 1, 2", catalog()?, views) == "error v has 2 columns, but 3 column names were given; remove the extra names"
+}
+
+test "INSERT lowers its source onto the table's columns" {
+    let views = plasma.plan.MemoryViews.new()
+    let plain = statement_of("INSERT INTO items VALUES (1, 'a', 10)", catalog()?, views)
+    assert plain.starts_with("insert into items() Project ") && plain.contains("Values, 1 rows")
+    // A column list reorders the source's columns and fills the rest with NULL.
+    let listed = statement_of("INSERT INTO items (price, id) VALUES (10, 1)", catalog()?, views)
+    assert listed == "insert into items(price, id) Project column2 AS id, CAST(NULL AS text) AS kind, column1 AS price <- Values, 1 rows"
+    let partial = statement_of("INSERT INTO items (id) VALUES (1)", catalog()?, views)
+    assert partial.contains("NULL") && partial.contains("AS kind") && partial.contains("AS price")
+    // A SELECT source works too, coerced to the column types.
+    let selected = statement_of("INSERT INTO items SELECT id, kind, price FROM items WHERE id > 1", catalog()?, views)
+    assert selected.contains("Scan items (id, kind, price)") && selected.contains("AS id")
+}
+
+test "INSERT refuses what does not fit the table" {
+    let views = plasma.plan.MemoryViews.new()
+    assert statement_of("INSERT INTO items VALUES (1, 'a')", catalog()?, views) == "error the source has 2 columns, but the table has 3 columns; give one value for each"
+    assert statement_of("INSERT INTO items (nope) VALUES (1)", catalog()?, views) == "error table public.items has no column `nope`; its columns are id, kind, price"
+    assert statement_of("INSERT INTO items (id, id) VALUES (1, 2)", catalog()?, views) == "error column `id` is listed twice"
+    assert statement_of("INSERT INTO nosuch VALUES (1)", catalog()?, views) == "error table nosuch does not exist; the tables are items"
+    let views = with_view("CREATE VIEW v AS SELECT id FROM items", move plasma.plan.MemoryViews.new(), catalog()?)?
+    assert statement_of("INSERT INTO v VALUES (1)", catalog()?, views) == "error v is a view, not a table; INSERT and COPY FROM write to tables, not views"
+}
+
+test "COPY lowers its target and keeps its path and options" {
+    let views = plasma.plan.MemoryViews.new()
+    let table = statement_of("COPY items TO 'out.csv'", catalog()?, views)
+    assert table == "copy to 'out.csv'(0 options) Scan items (id, kind, price)"
+    let listed = statement_of("COPY items (price, id) TO 'x'", catalog()?, views)
+    assert listed == "copy to 'x'(0 options) Scan items (price, id)"
+    let queried = statement_of("COPY (SELECT id FROM items WHERE id > 1) TO 'x.csv' WITH (FORMAT CSV, HEADER)", catalog()?, views)
+    assert queried.starts_with("copy to 'x.csv'(2 options) ") && queried.contains("Scan items (id, kind, price)")
+    let from = statement_of("COPY items (id) FROM 'in.csv' WITH (DELIMITER ';')", catalog()?, views)
+    assert from == "copy items(id) from 'in.csv'(1 options)"
+    assert statement_of("COPY nosuch TO 'x'", catalog()?, views) == "error table nosuch does not exist; the tables are items"
+    assert statement_of("COPY items (nope) TO 'x'", catalog()?, views) == "error table public.items has no column `nope`; its columns are id, kind, price"
+    let views = with_view("CREATE VIEW v AS SELECT id FROM items", move plasma.plan.MemoryViews.new(), catalog()?)?
+    assert statement_of("COPY v TO 'x'", catalog()?, views) == "error v is a view, not a table; write COPY (SELECT * FROM v) TO 'file'"
+    assert statement_of("COPY v FROM 'x'", catalog()?, views) == "error v is a view, not a table; INSERT and COPY FROM write to tables, not views"
+    assert statement_of("COPY (SELECT 1) FROM 'x'", catalog()?, views) == "syntax COPY (query) can only write TO a file; to read a file into a table, name the table: COPY table FROM 'file'"
 }
