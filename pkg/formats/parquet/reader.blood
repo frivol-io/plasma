@@ -117,6 +117,13 @@ pub fn Reader.over(file: FileBytes, metadata: FileMetadata, options: ReadOptions
     let filters: Vec<FilterColumn> = []
     if options.filter_rows && options.condition is .Some(c) && selected.all({ s => !s.nested }) {
         filters = filter_columns(c, metadata, selected)
+        for f in 0..filters.len() {
+            if filters[f].selected is .None {
+                let leaf = filters[f].leaf
+                let name = filters[f].name.clone()
+                filters[f].data_type = .Some(arrow_type(name, leaf, options.wide_timestamp_unit)?)
+            }
+        }
     }
     Reader {
         file,
@@ -263,15 +270,22 @@ priv fn Reader.read_filtered(mut r: Reader, ranges: Vec<RowRange>, rows: u64) ->
     let kept = ranges.clone()
     let left = rows
     for f in filter_order(r.filters) {
-        let i = r.filters[f].selected
-        let array = r.read_flat(i, kept, left)?
+        let array = if r.filters[f].selected is .Some(i) {
+            r.read_flat(i, kept, left)?
+        } else {
+            r.read_extra(f, kept, left)?
+        }
         let keep = rows_meeting(r.filters[f], array)
         let next = narrow(kept, keep)
         let n = row_count(next)
         r.filters[f].seen += left
         r.filters[f].kept += n
-        decoded[i] = .Some(move array)
-        decoded_at[i] = std.mem.replace(mut kept, move next)
+        if r.filters[f].selected is .Some(i) {
+            decoded[i] = .Some(array)
+            decoded_at[i] = std.mem.replace(mut kept, move next)
+        } else {
+            kept = move next
+        }
         left = n
         if left == 0 { break }
     }
@@ -303,6 +317,17 @@ priv fn Reader.read_flat(mut r: Reader, i: u64, ranges: Vec<RowRange>, rows: u64
     array
 }
 
+/// Reads a filter column that the read does not select, for the rows that the filters before it kept.
+priv fn Reader.read_extra(mut r: Reader, f: u64, ranges: Vec<RowRange>, rows: u64) -> plasma.columnar.Array fails { Error } {
+    let at = r.filters[f].cursor_at
+    let name = r.filters[f].name.clone()
+    let data_type = r.filters[f].data_type.clone() ?? fail malformed("filter column `$name` has no type")
+    let array = read_array(r.file, data_type, ranges, rows, mut r.cursors[at], mut r.indices, mut r.memory) catch {
+        Error { kind, message } => fail Error { kind, message: "row group ${r.row_groups[r.next_group - 1]}, column `$name`, page at byte ${r.cursors[at].page_at}: $message" }
+    }
+    r.counts.values_read += rows
+    array
+}
 priv fn Reader.place(r: Reader, i: u64) -> str {
     "row group ${r.row_groups[r.next_group - 1]}, column `${r.schema.fields[i].name}`"
 }
@@ -357,6 +382,24 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
             r.cursors.push(move cursor)
             at += 1
         }
+    }
+    // Filter columns that the read does not select get a cursor of their own.
+    for f in 0..r.filters.len() {
+        if r.filters[f].selected is .Some(_) { continue }
+        let leaf = r.filters[f].leaf
+        let name = r.filters[f].name.clone()
+        let chunk = r.filters[f].chunk
+        let max_def = if leaf.optional { 1u32 } else { 0 }
+        let cursor = open_chunk(r.file, leaf, r.metadata.row_groups[g].chunks[chunk], max_def, 0, .Some(rows), r.verify) catch {
+            Error { kind, message } => fail Error { kind, message: "row group $g, column `$name`: $message" }
+        }
+        if partial || !r.filters.is_empty() {
+            cursor.pages = read_offset_index(r.file, r.metadata.row_groups[g].chunks[chunk], rows, r.memory.limit - r.memory.used)
+            r.memory.used += index_memory(cursor)
+        }
+        r.filters[f].cursor_at = at
+        r.cursors.push(move cursor)
+        at += 1
     }
     r.ranges = move kept
     r.ranges_done = 0

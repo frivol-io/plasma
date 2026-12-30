@@ -62,7 +62,8 @@ let r = plasma.formats.parquet.Reader.over(FileBytes.parts(group, group_at, tail
 `tail_start` is where the page indexes and Bloom filters written after the data start; the tail from there to the
 end holds them and the footer. `group_span` is the range of bytes that holds all column chunks of row group `g`.
 `needed_ranges(tail_bytes, g, options)` lists the ranges that a reader with `options` needs: the chunks of the
-selected columns only, sorted, with chunks less than `RANGE_GAP` (1 MiB) apart merged into one range. It is empty
+selected columns, and with `filter_rows` those of the condition's columns too, sorted, with chunks less than
+`RANGE_GAP` (1 MiB) apart merged into one range. It is empty
 when the statistics rule the row group out for `options.condition`. A reader given only the tail skips such a row
 group by the same check, without reading its data. `FileBytes.ranges(parts, parts_at, tail, tail_at, len)` gives a
 reader those ranges and the tail. A read that needs bytes that are in none of the pieces fails with an error.
@@ -151,19 +152,20 @@ When in doubt, the reader keeps the data. It does so for:
 ### Filtering rows
 
 With `filter_rows: true` the reader also leaves out rows of the row groups it reads. It splits the condition
-at its top-level `All` into parts, and uses each part that depends on one selected flat column alone. For each
-batch it decodes those filter columns first, one after another, each only for the rows that the ones before
-kept, and then decodes the other columns only for the rows that all of them kept. Within a page it walks past
-the values of rows it leaves out without decoding them, and with an offset index it does not read pages that
-hold none of the kept rows.
+at its top-level `All` into parts, and uses each part that depends on one flat column alone, whether or not the
+read selects it. For each batch it decodes those filter columns first, one after another, each only for the rows
+that the ones before kept, and then decodes the other columns only for the rows that all of them kept. Within a
+page it walks past the values of rows it leaves out without decoding them, and with an offset index it does not
+read pages that hold none of the kept rows. A filter column the read does not select is decoded on its own, and
+`needed_ranges` takes its chunk as well.
 
 The filter column that kept the smallest share of its rows so far in the row group goes first. Once the filter
 columns keep more than half of the rows of a row group, the rest of it is decoded whole, as without
 `filter_rows`, because walking past a few rows at a time is then slower than decoding them.
 
-Rows that do not meet the condition can still come back: parts that use several columns, or a column that is
-not selected, filter nothing, and neither does a row group decoded whole. Filter the batches as well. Reads with
-a nested column do not filter rows.
+Rows that do not meet the condition can still come back: parts that use several columns filter nothing, and
+neither does a row group decoded whole. Filter the batches as well. Reads with a nested column do not filter
+rows.
 
 A damaged index or Bloom filter is ignored if the damage shows. A page that does not have the rows the
 index gives it is an error. Otherwise the reader has to believe what the file says about its data, and it
