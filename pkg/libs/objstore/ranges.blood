@@ -1,0 +1,188 @@
+namespace objstore
+
+/// The most bytes one request reads. Bigger requests have better throughput on a fast link;
+/// smaller ones keep memory bounded and a first byte arriving soon. The coalescing range
+/// reader for latency-bound remote stores (HTTP(S), S3, GCS, Azure) turns the many small
+/// `get_range` reads of one object that a Parquet scan issues into few big requests like this,
+/// and fetches the next chunks while the current one is consumed; like every remote backend
+/// in this package, it is not for production until Blood's TLS is audited or replaced.
+pub const REMOTE_CHUNK: u64 = 8 << 20
+
+/// Ranges whose gap is at most this many bytes share one request: on a latency-bound link,
+/// reading the gap costs less than another round trip.
+pub const REMOTE_GAP: u64 = 1 << 20
+
+/// How many requests are started ahead of the one whose bytes are being assembled.
+pub const REMOTE_DEPTH: u64 = 2
+
+/// How many range requests one store has in flight at most, across all its readers.
+pub const REMOTE_IN_FLIGHT: u64 = 8
+
+/// How [`get_ranges`] reads. [`RangeOptions.remote`] holds the defaults above.
+@derive(Copy, Eq, Show)
+pub struct RangeOptions {
+    /// The most bytes one request reads.
+    pub chunk: u64,
+    /// Ranges whose gap is at most this many bytes share one request.
+    pub gap: u64,
+    /// Requests started ahead of the one being assembled.
+    pub depth: u64,
+    /// Requests of one call in flight at most; the store-wide limit is the `RangeLimiter`.
+    pub concurrency: u64,
+}
+
+/// The remote defaults: [`REMOTE_CHUNK`], [`REMOTE_GAP`], [`REMOTE_DEPTH`] and
+/// [`REMOTE_IN_FLIGHT`].
+pub fn RangeOptions.remote() -> RangeOptions {
+    RangeOptions { chunk: REMOTE_CHUNK, gap: REMOTE_GAP, depth: REMOTE_DEPTH, concurrency: REMOTE_IN_FLIGHT }
+}
+
+/// The store-wide limit of range requests in flight. Create one next to a remote store and
+/// pass it to every [`get_ranges`] call on that store, so that readers running in parallel on
+/// one store together never exceed `in_flight` requests.
+pub struct RangeLimiter {
+    priv sem: std.sync.Semaphore,
+}
+
+/// A limiter allowing `in_flight` requests at once.
+pub fn RangeLimiter.new(in_flight: u64) -> RangeLimiter requires in_flight > 0 {
+    RangeLimiter { sem: std.sync.Semaphore.new(in_flight) }
+}
+
+/// Sorts `ranges` by offset, merges ranges that overlap or end within `gap` bytes of the
+/// next one into a single covering request, and splits every merged request into consecutive
+/// requests of at most `chunk` bytes. Empty ranges drop out. The result is sorted by offset
+/// and covers exactly the non-empty input ranges.
+///
+/// ```blood
+/// assert coalesce_ranges([(10, 4), (0, 5), (6, 2), (100, 1)], 2, 8) == [(0, 8), (8, 6), (100, 1)]
+/// assert coalesce_ranges([(0, 20)], 0, 8) == [(0, 8), (8, 8), (16, 4)]
+/// ```
+pub fn coalesce_ranges(ranges: [(u64, u64)], gap: u64, chunk: u64) -> Vec<(u64, u64)> requires chunk > 0 {
+    let sorted: Vec<(u64, u64)> = []
+    for r in ranges {
+        if r.1 > 0 { sorted.push(r) }
+    }
+    sorted.sort_by({ a, b => range_order(a, b) })
+    let merged: Vec<(u64, u64)> = []
+    for (off, len) in sorted {
+        if !merged.is_empty() {
+            let last = merged.len() - 1
+            let (lo, ll) = merged[last]
+            if off <= std.u64.saturating_add(std.u64.saturating_add(lo, ll), gap) {
+                let end = std.num.max(std.u64.saturating_add(lo, ll), std.u64.saturating_add(off, len))
+                merged[last] = (lo, end - lo)
+                continue
+            }
+        }
+        merged.push((off, len))
+    }
+    let out: Vec<(u64, u64)> = []
+    for (off, len) in merged {
+        let at = off
+        let left = len
+        while left > 0 {
+            let take = std.num.min(left, chunk)
+            out.push((at, take))
+            at = std.u64.saturating_add(at, take)
+            left -= take
+        }
+    }
+    out
+}
+
+priv fn range_order(a: (u64, u64), b: (u64, u64)) -> std.Ordering {
+    if a.0 != b.0 {
+        if a.0 < b.0 { return .Less }
+        return .Greater
+    }
+    if a.1 != b.1 {
+        if a.1 < b.1 { return .Less }
+        return .Greater
+    }
+    .Equal
+}
+
+/// One request of a [`get_ranges`] call, run on a forked task: takes a permit of the
+/// store-wide limiter and reads the range, returning the request with its bytes.
+priv fn fetch_range(k: str, lim: view RangeLimiter, off: u64, len: u64) -> (u64, u64, Vec<u8>) needs { ObjectStore } fails { Error } {
+    lim.sem.acquire(1u64)
+    defer lim.sem.release(1u64)
+    let bytes = ObjectStore.get_range(k, off, len)?
+    (off, len, bytes)
+}
+
+/// Reads the `ranges` — `(offset, len)` pairs — of `key` and returns their bytes in the same
+/// order. Nearby ranges are coalesced into requests of at most `opts.chunk` bytes
+/// ([`coalesce_ranges`]); while the bytes of one request are assembled, up to `opts.depth`
+/// further requests are already running, at most `opts.concurrency` at a time, and every
+/// request takes a permit of `limiter`, so that all readers of one store together stay within
+/// its in-flight limit. The prefetch runs on forked tasks and so needs `std.tasks.Tasks`.
+///
+/// ```blood
+/// provide { std.tasks.PoolTasks, objstore.Local(root) } {
+///     objstore.ObjectStore.put("f", b"0123456789", .Overwrite)?
+///     let limiter = objstore.RangeLimiter.new(objstore.REMOTE_IN_FLIGHT)
+///     // (2,3) and (8,2) are within REMOTE_GAP of each other, so one request reads both.
+///     let got = objstore.get_ranges("f", [(2, 3), (8, 2)], objstore.RangeOptions.remote(), limiter)?
+///     assert got == [b"234", b"89"]
+/// }
+/// ```
+pub fn get_ranges(
+    key: str,
+    ranges: [(u64, u64)],
+    opts: RangeOptions,
+    limiter: view RangeLimiter,
+) -> Vec<Vec<u8>> needs { ObjectStore, std.tasks.Tasks } fails { Error } requires opts.chunk > 0 && opts.concurrency > 0 {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(ranges.len())
+    for _ in 0..ranges.len() { out.push(Vec.new<u8>()) }
+    if ranges.is_empty() { return out }
+    let requests = coalesce_ranges(ranges, opts.gap, opts.chunk)
+    // The non-empty ranges as (offset, len, index), sorted by offset, to slice each request's
+    // bytes into the ranges it covers.
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..ranges.len() {
+        if ranges[i].1 > 0 { order.push((ranges[i].0, ranges[i].1, i)) }
+    }
+    order.sort_by({ a, b => range_order((a.0, a.1), (b.0, b.1)) })
+    let window = std.num.min(opts.concurrency, opts.depth + 1)
+    // The first range of `order` that no assembled request has covered completely yet.
+    let covered = 0u64
+    scope {
+        // Forked requests, each carrying the request it fetches. Up to `window` of them run at
+        // once: while the bytes of one are assembled below, the next ones are already in flight.
+        let pending: Vec<std.tasks.Task<(u64, u64, Vec<u8>), Error>> = []
+        // On any failure the scope unwinds; join whatever is still in flight so no forked
+        // handle is abandoned.
+        errdefer pending.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
+        let forked = 0u64
+        let done: Vec<(u64, u64, Vec<u8>)> = []
+        while forked < requests.len() || !pending.is_empty() {
+            while forked < requests.len() && pending.len() < window {
+                let (off, len) = requests[forked]
+                pending.push(fork { fetch_range(key.clone(), limiter, off, len)? })
+                forked += 1
+            }
+            if pending.try_pop() is .Some(task) { done.push(std.tasks.Task.join(move task)?) }
+        }
+        // Normally empty by now; join whatever is left so no forked handle is abandoned.
+        pending.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
+        // Assemble in request order, so that a range spanning several requests gets its bytes
+        // in offset order.
+        done.sort_by({ a, b => range_order((a.0, a.1), (b.0, b.1)) })
+        for (ro, rl, bytes) in done {
+            let j = covered
+            while j < order.len() && order[j].0 < std.u64.saturating_add(ro, rl) {
+                let (so, sl, idx) = order[j]
+                let from = std.num.max(so, ro)
+                let to = std.num.min(std.u64.saturating_add(so, sl), std.u64.saturating_add(ro, rl))
+                if from < to { out[idx].push_bytes(bytes[from - ro .. to - ro]) }
+                j += 1
+            }
+            while covered < order.len()
+                && std.u64.saturating_add(order[covered].0, order[covered].1) <= std.u64.saturating_add(ro, rl)
+            { covered += 1 }
+        }
+    }
+    out
+}

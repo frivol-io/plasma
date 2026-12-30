@@ -136,6 +136,18 @@ storage carries that warning in the README, `SECURITY.md` and these docs, and Pl
 when it opens its first remote connection. The warning goes away when Blood's TLS passes an audit
 or a vetted backend (for example aws-lc through FFI) replaces it.
 
+Remote reads are latency-bound, so `objstore` never issues one request per small range read.
+`objstore.get_ranges` (in `ranges.blood`) plans all ranges of one object first
+(`objstore.coalesce_ranges`): ranges that overlap or end within `REMOTE_GAP` bytes of the next one
+are covered by a single request, and every request is split into pieces of at most `REMOTE_CHUNK`
+bytes. The requests then run on forked tasks (`std.tasks`) in a sliding window of
+`min(concurrency, depth + 1)`: while the bytes of the current request are assembled, the next
+`REMOTE_DEPTH` chunks are already in flight, which is what keeps a scan of many row groups close
+to local throughput. Every request takes a permit of the store-wide `objstore.RangeLimiter`
+(`REMOTE_IN_FLIGHT` by default), so readers running in parallel on one store together never
+exceed that many requests in flight. The planning is pure and unit-tested; the request pattern is
+tested against a fake in-memory backend that records every `get_range`.
+
 (design-libraries)=
 ## Generic Blood libraries
 
