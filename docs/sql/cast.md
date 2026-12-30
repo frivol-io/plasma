@@ -33,6 +33,9 @@ convert at all.
 | Decimal | String | Every digit of the scale: `1.50`. |
 | String | Boolean | `true`, `t`, `yes`, `y`, `on`, `1` and `false`, `f`, `no`, `n`, `off`, `0`, in any case. |
 | String | Date | `YYYY-MM-DD`. Impossible dates such as `2023-02-29` are errors. |
-| String | Timestamp | `YYYY-MM-DD HH:MM[:SS[.fraction]]`, with a space or `T` between date and time, or a date alone for midnight. Up to nine fraction digits. Time zone offsets are not accepted yet. |
-| Date or timestamp | String | `YYYY-MM-DD` and `YYYY-MM-DD HH:MM:SS[.fraction]`, with trailing zeros of the fraction removed. |
-| Date or timestamp | Date or timestamp | A timestamp keeps its date when cast to a date; a date becomes midnight. |
+| String | Timestamp | `YYYY-MM-DD HH:MM[:SS[.fraction]]`, with a space or `T` between date and time, or a date alone for midnight. Up to nine fraction digits. An offset may follow, also after a space: `Z`, `UTC`, `+02`, `+0230`, `+02:30` or `+02:30:15`. A `timestamp with time zone` uses it, and the column's zone when there is none; a `timestamp` ignores it, as in PostgreSQL. |
+| Date or timestamp | String | `YYYY-MM-DD` and `YYYY-MM-DD HH:MM:SS[.fraction]`, with trailing zeros of the fraction removed. A `timestamp with time zone` is shown in its zone with the offset, as in PostgreSQL: `2024-03-01 10:00:00+00`, `2024-03-01 15:30:00+05:30`. |
+| Date or timestamp | Date or timestamp | A timestamp keeps its date when cast to a date; a date becomes midnight. Between a `timestamp with time zone` and a date or `timestamp`, the wall clock time in the zone is kept; between two zones, the point in time is. |
+
+Time zones are UTC or a fixed offset such as `+02:00`. A column in a named zone such as `Europe/Amsterdam`, which can
+come from Parquet or Arrow data, casts to other zones, but a cast that needs its offset is an error naming the zone.
