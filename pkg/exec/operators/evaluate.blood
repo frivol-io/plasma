@@ -4,13 +4,25 @@ namespace plasma.exec.operators
 /// the rows are, and if a row that needs a value cannot compute it, for example because it divides by zero.
 pub fn evaluate(e: plasma.plan.BoundExpr, batch: plasma.columnar.RecordBatch) -> plasma.columnar.Array fails { Error } {
     let program = compile(e)?
-    if batch.rows() == 0 { return null_array(e.data_type().to_arrow(), 0)? }
-    match run_program(program, batch)? {
+    let want = e.data_type().to_arrow()
+    if batch.rows() == 0 { return null_array(want, 0)? }
+    let a = match run_program(program, batch)? {
         .Rows(a) => a,
         .Same(a) => spread(a, batch.rows())?,
         .Column(i) => copied(batch.column(i))?,
         .Nothing => fail Error { message: "an expression has no value. This is a bug in Plasma; please report it with the query" },
     }
+    materialize(a, want)?
+}
+
+/// A dictionary column gives way to its plain values, in the type the expression has.
+priv fn materialize(move a: plasma.columnar.Array, want: plasma.columnar.DataType) -> plasma.columnar.Array fails { Error } {
+    if a is .Dictionary(d) {
+        let plain = plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+        if plain.data_type() == want { return plain }
+        return plasma.kernels.cast(plain, want) catch { plasma.kernels.CastError { message } => fail Error { message } }
+    }
+    a
 }
 
 // Refuses an expression that Plasma cannot compute, whatever the rows are.
@@ -91,11 +103,26 @@ priv fn computed(step: Instruction, values: [Value], selections: [Selection], ba
         .Pick { selections: parts, data_type } => picked(values, step.inputs, parts, selection, selections, data_type, batch)?,
         _ => {
             let same = true
-            let args: Vec<view plasma.columnar.Array> = []
+            let raw: Vec<view plasma.columnar.Array> = []
+            let spots: Vec<u64> = []
+            let decoded: Vec<plasma.columnar.Array> = []
             for v in step.inputs {
                 if !(values[v] is .Same(_)) { same = false }
                 let a = array_of(values[v], batch)?
-                args.push(a)
+                raw.push(a)
+                // Comparisons read the dictionary codes; every other kernel gets the plain values.
+                if step.action is .Compare(_) {
+                    spots.push(std.u64.MAX)
+                } else if a is .Dictionary(d) {
+                    decoded.push(plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+                    spots.push(decoded.len() - 1)
+                } else {
+                    spots.push(std.u64.MAX)
+                }
+            }
+            let args: Vec<plasma.columnar.Array> = []
+            for i in 0..raw.len() {
+                if spots[i] == std.u64.MAX { args.push(raw[i].to_owned()) } else { args.push(decoded[spots[i]].clone()) }
             }
             let out = apply(step.action, args, [values[v] is .Same(_) for v in step.inputs])?
             if same { .Same(move out) } else { .Rows(move out) }
@@ -200,22 +227,35 @@ priv fn picked(values: [Value], inputs: [u64], parts: [u64], selection: Selectio
     let used = [i for i in 0..parts.len() if selections[parts[i]].len(batch.rows()) > 0]
     if used.len() == 1 && selections[parts[used[0]]].len(batch.rows()) == count { return values[inputs[used[0]]].clone() }
     let places = Vec.filled(count, Place { source: NOWHERE, row: 0 })
-    let sources: Vec<view plasma.columnar.Array> = []
+    let raw: Vec<view plasma.columnar.Array> = []
+    let spots: Vec<u64> = []
+    let decoded: Vec<plasma.columnar.Array> = []
     for i in used {
         let same = values[inputs[i]] is .Same(_)
-        let source = sources.len().to_u32()
+        let source = raw.len().to_u32()
         let a = array_of(values[inputs[i]], batch)?
-        sources.push(a)
+        raw.push(a)
+        if a is .Dictionary(d) {
+            decoded.push(plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+            spots.push(decoded.len() - 1)
+        } else {
+            spots.push(std.u64.MAX)
+        }
         let at: u32 = 0
         for p in positions(selection, selections[parts[i]], batch.rows()) {
             places[p.to_u64()] = Place { source, row: if same { 0 } else { at } }
             at += 1
         }
     }
-    .Rows(pick_rows(sources, places, t) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+    let sources: Vec<plasma.columnar.Array> = []
+    for i in 0..raw.len() {
+        if spots[i] == std.u64.MAX { sources.push(raw[i].to_owned()) } else { sources.push(decoded[spots[i]].clone()) }
+    }
+    let picked = pick_rows(sources, places, t) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+    .Rows(picked)
 }
 
-priv fn apply(action: Action, args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn apply(action: Action, args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     match action {
         .Not => .Boolean(plasma.kernels.not(boolean_of(args[0])?.view())),
         .IsNull { negated } => null_test(args[0], negated),
@@ -390,6 +430,7 @@ priv fn mirrored(op: plasma.kernels.CmpOp) -> plasma.kernels.CmpOp {
 
 priv fn compared_arrays(op: plasma.kernels.CmpOp, a: plasma.columnar.Array, b: plasma.columnar.Array, a_same: bool, b_same: bool) -> plasma.columnar.Array fails { Error } {
     if a_same && !b_same { return compared_arrays(mirrored(op), b, a, false, true)? }
+    if a is .Dictionary(_) || b is .Dictionary(_) { return compare_dictionaries(op, a, b, a_same, b_same)? }
     let scalar = b_same && !a_same
     .Boolean(match (a, b) {
         (.I8(x), .I8(y)) => compare_numbers(op, x, y, scalar),
@@ -411,6 +452,29 @@ priv fn compared_arrays(op: plasma.kernels.CmpOp, a: plasma.columnar.Array, b: p
 
 priv fn compare_numbers<T: plasma.columnar.Native + plasma.kernels.SqlOrd + Copy>(op: plasma.kernels.CmpOp, a: plasma.columnar.PrimitiveArray<T>, b: plasma.columnar.PrimitiveArray<T>, scalar: bool) -> plasma.columnar.BooleanArray {
     if scalar { plasma.kernels.compare_scalar(op, a.view(), b.view().get(0)) } else { plasma.kernels.compare(op, a.view(), b.view()) }
+}
+
+/// Compares with a dictionary-encoded side. Against one constant the dictionary values are compared
+/// once and the rows take the result of their codes; otherwise the dictionary is decoded and compared
+/// as plain values.
+priv fn compare_dictionaries(op: plasma.kernels.CmpOp, a: plasma.columnar.Array, b: plasma.columnar.Array, a_same: bool, b_same: bool) -> plasma.columnar.Array fails { Error } {
+    if a is .Dictionary(d) && b_same && b is .Views(v) && d.values().data_type().is_utf8() {
+        let found = plasma.kernels.compare_dictionary_scalar(op, d, v.get(0)) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+        return .Boolean(found)
+    }
+    let left = if a is .Dictionary(d) { plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail Error { message } } } else { a }
+    let right = if b is .Dictionary(d) { plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail Error { message } } } else { b }
+    let left = as_views(left)?
+    let right = as_views(right)?
+    compared_arrays(op, left, right, a_same, b_same)?
+}
+
+/// String columns that are not views yet become views, so that comparisons have a kernel for them.
+priv fn as_views(move a: plasma.columnar.Array) -> plasma.columnar.Array fails { Error } {
+    if a.data_type().is_utf8() && a.data_type() != .Utf8View {
+        return plasma.kernels.cast(a, .Utf8View) catch { plasma.kernels.CastError { message } => fail Error { message } }
+    }
+    a
 }
 
 priv fn boolean_pair(a: Option<bool>, b: Option<bool>) -> plasma.kernels.Pair {
@@ -448,7 +512,7 @@ priv fn only_nulls(rows: u64) -> plasma.columnar.BooleanArray {
     b.finish()
 }
 
-priv fn num_result(function: NumFunction, args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn num_result(function: NumFunction, args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
     try {
@@ -521,11 +585,11 @@ priv fn quote_literal_one(s: str) -> str {
     std.text.from_utf8_slice(out.view_of()) ?? ""
 }
 
-priv fn num_arg(args: [view plasma.columnar.Array], same: [bool], i: u64, rows: u64) -> plasma.columnar.Array fails { Error } {
-    if same[i] { spread(args[i], rows)? } else { args[i].to_owned() }
+priv fn num_arg(args: [plasma.columnar.Array], same: [bool], i: u64, rows: u64) -> plasma.columnar.Array fails { Error } {
+    if same[i] { spread(args[i], rows)? } else { args[i].clone() }
 }
 
-priv fn text_result(function: TextFunction, args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn text_result(function: TextFunction, args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     try {
         match function {
             .Lower => plasma.kernels.lower(args[0])?,
@@ -589,7 +653,7 @@ priv fn text_result(function: TextFunction, args: [view plasma.columnar.Array], 
     }
 }
 
-priv fn substring(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
+priv fn substring(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
     let constant = true
@@ -604,14 +668,14 @@ priv fn substring(args: [view plasma.columnar.Array], same: [bool]) -> plasma.co
         let from = start.view().get(0) ?? return null_array(args[0].data_type(), args[0].len())?
         return plasma.kernels.substring_scalar(args[0], from, length)?
     }
-    let text = if same[0] { spread(args[0], rows)? } else { args[0].to_owned() }
+    let text = if same[0] { spread(args[0], rows)? } else { args[0].clone() }
     if same[1] { start = position_values(spread(args[1], rows)?)? }
     if args.len() == 2 { return plasma.kernels.substring(text, start.view(), .None)? }
-    let lengths = position_values(if same[2] { spread(args[2], rows)? } else { args[2].to_owned() })?
+    let lengths = position_values(if same[2] { spread(args[2], rows)? } else { args[2].clone() })?
     plasma.kernels.substring(text, start.view(), .Some(lengths.view()))?
 }
 
-priv fn made_times(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn made_times(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..3 { if !same[i] { rows = args[i].len() } }
     let .I32(h) = num_arg(args, same, 0, rows)? else { fail no_kernel(args[0], args[0]) }
@@ -620,7 +684,7 @@ priv fn made_times(args: [view plasma.columnar.Array], same: [bool]) -> plasma.c
     .I64(plasma.kernels.time_from_parts(h.view(), m.view(), sec.view()) catch { plasma.kernels.CastError { message } => fail Error { message } })
 }
 
-priv fn made_timestamps(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn made_timestamps(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..6 { if !same[i] { rows = args[i].len() } }
     let .I32(y) = num_arg(args, same, 0, rows)? else { fail no_kernel(args[0], args[0]) }
@@ -632,7 +696,7 @@ priv fn made_timestamps(args: [view plasma.columnar.Array], same: [bool]) -> pla
     .I64(plasma.kernels.timestamp_from_parts(y.view(), mo.view(), d.view(), h.view(), mi.view(), sec.view()) catch { plasma.kernels.CastError { message } => fail Error { message } })
 }
 
-priv fn made_interval(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn made_interval(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..7 { if !same[i] { rows = args[i].len() } }
     let .I32(y) = num_arg(args, same, 0, rows)? else { fail no_kernel(args[0], args[0]) }
@@ -645,7 +709,7 @@ priv fn made_interval(args: [view plasma.columnar.Array], same: [bool]) -> plasm
     .I64(plasma.kernels.interval_from_parts(y.view(), mo.view(), w.view(), d.view(), h.view(), mi.view(), sec.view()) catch { plasma.kernels.CastError { message } => fail Error { message } })
 }
 
-priv fn binned_dates(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn binned_dates(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..3 { if !same[i] { rows = args[i].len() } }
     let .I64(stride) = num_arg(args, same, 0, rows)? else { fail no_kernel(args[0], args[0]) }
@@ -656,13 +720,13 @@ priv fn binned_dates(args: [view plasma.columnar.Array], same: [bool]) -> plasma
 
 // justify_days, justify_hours and justify_interval only move whole days or hours around, which an interval of
 // microseconds already has; the value is the same.
-priv fn justified(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn justified(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     if !same[0] { rows = args[0].len() }
     num_arg(args, same, 0, rows)?
 }
 
-priv fn made_dates(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn made_dates(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..3 { if !same[i] { rows = args[i].len() } }
     let .I32(y) = num_arg(args, same, 0, rows)? else { fail no_kernel(args[0], args[0]) }
@@ -672,11 +736,11 @@ priv fn made_dates(args: [view plasma.columnar.Array], same: [bool]) -> plasma.c
 }
 
 // to_date(text, format) or to_timestamp(text, format).
-priv fn parsed_dates(args: [view plasma.columnar.Array], same: [bool], timestamp: bool) -> plasma.columnar.Array fails { Error } {
+priv fn parsed_dates(args: [plasma.columnar.Array], same: [bool], timestamp: bool) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..2 { if !same[i] { rows = args[i].len() } }
-    let a = if same[0] { spread(args[0], rows)? } else { args[0].to_owned() }
-    let f = if same[1] { spread(args[1], rows)? } else { args[1].to_owned() }
+    let a = if same[0] { spread(args[0], rows)? } else { args[0].clone() }
+    let f = if same[1] { spread(args[1], rows)? } else { args[1].clone() }
     if timestamp {
         plasma.kernels.to_timestamp(a, f) catch { plasma.kernels.CastError { message } => fail Error { message } }
     } else {
@@ -685,11 +749,11 @@ priv fn parsed_dates(args: [view plasma.columnar.Array], same: [bool], timestamp
 }
 
 // nullif(a, b): a with null where a = b.
-priv fn null_if(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn null_if(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..2 { if !same[i] { rows = args[i].len() } }
-    let a = if same[0] { spread(args[0], rows)? } else { args[0].to_owned() }
-    let b = if same[1] { spread(args[1], rows)? } else { args[1].to_owned() }
+    let a = if same[0] { spread(args[0], rows)? } else { args[0].clone() }
+    let b = if same[1] { spread(args[1], rows)? } else { args[1].clone() }
     let eq = if a.data_type() == b.data_type() {
         compared_arrays(plasma.kernels.CmpOp.Eq, a, b, false, false)?
     } else {
@@ -701,7 +765,7 @@ priv fn null_if(args: [view plasma.columnar.Array], same: [bool]) -> plasma.colu
 }
 
 // lpad/rpad: the fill defaults to one space.
-priv fn padded(args: [view plasma.columnar.Array], same: [bool], side: plasma.kernels.TrimSide) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
+priv fn padded(args: [plasma.columnar.Array], same: [bool], side: plasma.kernels.TrimSide) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
     let fill = if args.len() == 3 {
@@ -717,26 +781,26 @@ priv fn padded(args: [view plasma.columnar.Array], same: [bool], side: plasma.ke
 }
 
 // The text of argument `i`, spread over all rows when it is a constant.
-priv fn text_arg(args: [view plasma.columnar.Array], same: [bool], i: u64) -> plasma.columnar.Array fails { Error } {
+priv fn text_arg(args: [plasma.columnar.Array], same: [bool], i: u64) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for j in 0..args.len() { if !same[j] { rows = args[j].len() } }
-    if same[i] { spread(args[i], rows)? } else { args[i].to_owned() }
+    if same[i] { spread(args[i], rows)? } else { args[i].clone() }
 }
 
 // format(fmt, args...): the format in argument 0, the values after it, all spread over the rows.
-priv fn format_call(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
+priv fn format_call(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
-    let fmt = if same[0] { spread(args[0], rows)? } else { args[0].to_owned() }
+    let fmt = if same[0] { spread(args[0], rows)? } else { args[0].clone() }
     let rest: Vec<plasma.columnar.Array> = []
     for i in 1..args.len() {
-        if same[i] { rest.push(spread(args[i], rows)?) } else { rest.push(args[i].to_owned()) }
+        if same[i] { rest.push(spread(args[i], rows)?) } else { rest.push(args[i].clone()) }
     }
     plasma.kernels.format(fmt, rest)?
 }
 
 // sha256(bytea) or sha512(bytea).
-priv fn sha_digest(args: [view plasma.columnar.Array], same: [bool], bits: u64) -> plasma.columnar.Array fails { Error } {
+priv fn sha_digest(args: [plasma.columnar.Array], same: [bool], bits: u64) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
     plasma.kernels.sha(num_arg(args, same, 0, rows)?, bits) catch {
@@ -746,7 +810,7 @@ priv fn sha_digest(args: [view plasma.columnar.Array], same: [bool], bits: u64) 
     }
 }
 
-priv fn concat(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
+priv fn concat(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
     let keep: Vec<plasma.columnar.Array> = []
@@ -766,7 +830,7 @@ priv fn concat(args: [view plasma.columnar.Array], same: [bool]) -> plasma.colum
     plasma.kernels.concat(parts, .Skip, rows, .Utf8View)?
 }
 
-priv fn repeat(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
+priv fn repeat(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error, plasma.kernels.StringError } {
     let text = text_arg(args, same, 0)?
     let counts = position_values(text_arg(args, same, 1)?)?
     plasma.kernels.repeat(text, counts.view())?
@@ -830,7 +894,7 @@ priv fn regex_matched(a: plasma.columnar.Array, pat: plasma.columnar.Array, same
     if negated { plasma.kernels.not(found.view()) } else { found }
 }
 
-priv fn regex_fn(f: RegexFunction, args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn regex_fn(f: RegexFunction, args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
     let texts = views_of(text_arg(args, same, 0)?)?
@@ -919,7 +983,7 @@ priv fn regex_fn(f: RegexFunction, args: [view plasma.columnar.Array], same: [bo
 }
 
 // The flags argument at `i`: `i` for case-insensitive, `g` for replace-all. Anything else is an error.
-priv fn regex_flags(args: [view plasma.columnar.Array], same: [bool], rows: u64, i: u64) -> (bool, bool) fails { Error } {
+priv fn regex_flags(args: [plasma.columnar.Array], same: [bool], rows: u64, i: u64) -> (bool, bool) fails { Error } {
     if args.len() <= i { return (false, false) }
     let flags = text_arg(args, same, i)?
     let views = views_of(flags)?
@@ -1073,7 +1137,7 @@ priv fn push_regex_literal(mut out: std.bytes.Bytes, c: u8) {
 }
 
 // encode(bytea, 'base64' | 'hex') and decode(text, 'base64' | 'hex'), via std.enc.
-priv fn codec(c: Codec, args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn codec(c: Codec, args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
     let format = views_of(text_arg(args, same, 1)?)?
@@ -1151,7 +1215,7 @@ priv fn codec(c: Codec, args: [view plasma.columnar.Array], same: [bool]) -> pla
 
 // get_byte, set_byte, get_bit and set_bit: positions are from 0, bits count from the most significant
 // bit of each byte.
-priv fn bytea_op(op: ByteaOp, args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn bytea_op(op: ByteaOp, args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     if op is .Crc32 { return crc32_op(args, same)? }
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
@@ -1220,7 +1284,7 @@ priv fn bytea_op(op: ByteaOp, args: [view plasma.columnar.Array], same: [bool]) 
 }
 
 // crc32(bytea): the IEEE polynomial, as in PostgreSQL, returned as an unsigned bigint.
-priv fn crc32_op(args: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn crc32_op(args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
     let rows: u64 = 1
     for i in 0..args.len() { if !same[i] { rows = args[i].len() } }
     let data = num_arg(args, same, 0, rows)?
