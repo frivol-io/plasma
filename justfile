@@ -38,6 +38,11 @@ py-test:
     prek run pytest --all-files --stage pre-push
 
 [group('check')]
+[doc('Run the sqllogictest files against Plasma and print the pass rate per directory; pass paths to narrow')]
+slt *args:
+    uv run --locked python tests/sqllogictest/runner.py {{args}}
+
+[group('check')]
 [doc('Python tests with every query under a tiny memory limit, so that breakers spill')]
 spill-stress limit="64KiB":
     PLASMA_SPILL_STRESS={{limit}} uv run --locked pytest -q -rs
