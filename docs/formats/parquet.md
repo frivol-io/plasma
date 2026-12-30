@@ -132,6 +132,11 @@ overlap, their numbers add up. Otherwise the row group with the most different v
 
 Anything that some row group does not say, or that skipping would not trust, is unknown. Nested columns are left out.
 
+`exact_column(file, metadata, name)` returns what the statistics say for certain about one column: how many values
+it has and, for integers, decimals, dates and times, its lowest and highest value. A field is `.None` when some row
+group does not say it, or marks a bound as not exact. Queries use it to answer `count`, `min` and `max` without
+reading rows.
+
 ## Types
 
 | Parquet | Arrow |
