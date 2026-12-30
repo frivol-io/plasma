@@ -1,0 +1,261 @@
+namespace objstore
+
+/// AWS credentials for Signature Version 4
+/// (<https://docs.aws.amazon.com/general/latest/gr/aws-sec-creds.html>): a static access key pair,
+/// plus the session token when the credentials are temporary.
+@derive(Eq, Show)
+pub struct Credentials {
+    pub access_key: str,
+    pub secret_key: str,
+    /// Temporary credentials carry a session token, sent as the `x-amz-security-token` header.
+    pub session_token: Option<str>,
+}
+
+/// One request to sign with AWS Signature Version 4
+/// (<https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-authenticating-requests.html>).
+/// `path` is the canonical URI path, already percent-encoded exactly as it goes on the wire,
+/// starting with `/`; `query` holds the decoded query parameters, which signing encodes and
+/// sorts; `headers` are the extra headers to sign besides `host`, `x-amz-content-sha256`,
+/// `x-amz-date` and `x-amz-security-token` (names are lowercased, values trimmed).
+pub struct SignRequest {
+    /// The method, uppercase: `GET`, `HEAD`, `PUT`, `POST` or `DELETE`.
+    pub method: str,
+    /// The value of the `Host` header, including a non-default port, e.g. `minio.local:9000`.
+    pub host: str,
+    /// The canonical URI path, percent-encoded, starting with `/`.
+    pub path: str,
+    /// The decoded query parameters.
+    pub query: Vec<(str, str)>,
+    /// Extra headers to sign, e.g. `("range", "bytes=0-99")`; unsigned headers must not be here.
+    pub headers: Vec<(str, str)>,
+    /// The lowercase hex SHA-256 of the request body ([`sha256_hex`]).
+    pub payload_hash: str,
+    /// The signing time as `YYYYMMDDTHHMMSSZ`, e.g. `20150830T123600Z`.
+    pub amz_date: str,
+    pub r#region: str,
+    /// The service name, `s3` for this package.
+    pub service: str,
+    pub access_key: str,
+    pub secret_key: str,
+    pub session_token: Option<str>,
+}
+
+/// The lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    std.enc.hex_32(h.finish())
+}
+
+/// The canonical query string of SigV4: every name and value percent-encoded with the RFC 3986
+/// unreserved set kept (`A`-`Z`, `a`-`z`, `0`-`9`, `-`, `.`, `_`, `~`), pairs sorted by encoded
+/// name then value, joined as `name=value` with `&`.
+///
+/// ```blood
+/// assert encode_query([("prefix", "a/b "), ("list-type", "2")]) == "list-type=2&prefix=a%2Fb%20"
+/// assert encode_query([]) == ""
+/// ```
+pub fn encode_query(query: [(str, str)]) -> str {
+    let enc: Vec<(str, str)> = []
+    for i in 0..query.len() {
+        let k = ""
+        std.url.encode_component(mut k, query[i].0)
+        let v = ""
+        std.url.encode_component(mut v, query[i].1)
+        enc.push((k, v))
+    }
+    enc.sort_by({ a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    let out = ""
+    for i in 0..enc.len() {
+        if i > 0u64 { out.push("&") }
+        out.push(enc[i].0)
+        out.push("=")
+        out.push(enc[i].1)
+    }
+    out
+}
+
+/// The canonical request of SigV4: method, encoded path, canonical query, the canonical
+/// headers (each `name:value` on its own line), the signed header list and the payload hash.
+pub fn canonical_request(r: SignRequest) -> str {
+    let (block, signed) = canonical_headers(r)
+    let out = ""
+    out.push(r.method)
+    out.push("\n")
+    out.push(r.path)
+    out.push("\n")
+    out.push(encode_query(r.query))
+    out.push("\n")
+    out.push(block)
+    out.push("\n")
+    out.push(signed)
+    out.push("\n")
+    out.push(r.payload_hash)
+    out
+}
+
+/// The string to sign: the algorithm, the signing time, the credential scope and the hash of
+/// the canonical request.
+pub fn string_to_sign(r: SignRequest, canonical_hash: str) -> str {
+    let date = date_stamp(r.amz_date)
+    let out = "AWS4-HMAC-SHA256\n"
+    out.push(r.amz_date)
+    out.push("\n")
+    out.push(date)
+    out.push("/")
+    out.push(r.r#region)
+    out.push("/")
+    out.push(r.service)
+    out.push("/aws4_request\n")
+    out.push(canonical_hash)
+    out
+}
+
+/// The credential scope of a signature: the date stamp, the region and the service.
+@derive(Eq, Show)
+pub struct CredentialScope {
+    pub date: str,
+    pub r#region: str,
+    pub service: str,
+}
+
+/// The SigV4 signing key: `HMAC(HMAC(HMAC(HMAC("AWS4" + secret, date), region), service),
+/// "aws4_request")`.
+pub fn signing_key(secret_key: str, move scope: CredentialScope) -> [u8; 32] {
+    let prefix = "AWS4${secret_key}"
+    let kb = std.bytes.of_str(prefix)
+    let m = std.crypto.HmacSha256.new(kb)
+    let db: [u8] = scope.date
+    m.update(db)
+    let k_date: [u8; 32] = m.finish()
+    hmac_chain(k_date, scope.r#region, scope.service)
+}
+
+/// Signs `r` and returns the value of the `Authorization` header:
+/// `AWS4-HMAC-SHA256 Credential=…, SignedHeaders=…, Signature=…`.
+///
+/// ```blood
+/// let r = SignRequest {
+///     method: "GET",
+///     host: "s3.amazonaws.com",
+///     path: "/examplebucket/test.txt",
+///     query: [],
+///     headers: [],
+///     payload_hash: sha256_hex([]),
+///     amz_date: "20150830T123600Z",
+///     r#region: "us-east-1",
+///     service: "s3",
+///     access_key: "AKIDEXAMPLE",
+///     secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+///     session_token: .None,
+/// }
+/// assert sign(r) == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=df5a8efb05ab3100233baf4d3a9b8630edf6fe8b8912084298e884ddcd73ba1d"
+/// ```
+pub fn sign(r: SignRequest) -> str {
+    let canonical = canonical_request(r)
+    let cb: [u8] = canonical
+    let canonical_hash = sha256_hex(cb)
+    let sts = string_to_sign(r, canonical_hash)
+    let sb: [u8] = sts
+    let date = date_stamp(r.amz_date)
+    let key = signing_key(r.secret_key, CredentialScope {
+        date: date.clone(),
+        r#region: r.r#region.clone(),
+        service: r.service.clone(),
+    })
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(sb)
+    let sig_hex = std.enc.hex_32(m.finish())
+    let (_, signed) = canonical_headers(r)
+    let out = "AWS4-HMAC-SHA256 Credential="
+    out.push(r.access_key)
+    out.push("/")
+    out.push(date)
+    out.push("/")
+    out.push(r.r#region)
+    out.push("/")
+    out.push(r.service)
+    out.push("/aws4_request, SignedHeaders=")
+    out.push(signed)
+    out.push(", Signature=")
+    out.push(sig_hex)
+    out
+}
+
+/// The `YYYYMMDD` date stamp of an `YYYYMMDDTHHMMSSZ` signing time.
+pub fn date_stamp(amz_date: str) -> str {
+    amz_date[0u64..8u64].clone()
+}
+
+/// The canonical headers block (each `name:value` on its own line) and the `;`-joined signed
+/// header list: `host`, the `x-amz-*` headers and `r.headers`, names lowercased, values
+/// trimmed, sorted by name then value.
+priv fn canonical_headers(r: SignRequest) -> (str, str) {
+    let headers: Vec<(str, str)> = []
+    headers.push(("host", r.host.clone()))
+    headers.push(("x-amz-content-sha256", r.payload_hash.clone()))
+    headers.push(("x-amz-date", r.amz_date.clone()))
+    match r.session_token {
+        .Some(t) => headers.push(("x-amz-security-token", t.clone())),
+        .None => {},
+    }
+    for i in 0..r.headers.len() {
+        headers.push((std.text.ascii_lower_str(r.headers[i].0), normalize_header_value(r.headers[i].1)))
+    }
+    headers.sort_by({ a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    let block = ""
+    let signed = ""
+    for i in 0..headers.len() {
+        let (name, value) = headers[i]
+        if i > 0u64 { signed.push(";") }
+        signed.push(name)
+        block.push(name)
+        block.push(":")
+        block.push(value)
+        block.push("\n")
+    }
+    (block, signed)
+}
+
+/// Trims leading and trailing spaces and tabs and collapses inner runs of them into one space,
+/// as SigV4 requires of signed header values.
+priv fn normalize_header_value(v: str) -> str {
+    let b: [u8] = v
+    let n = b.len()
+    let start = 0u64
+    while start < n && (b[start] == ' ' || b[start] == '\t') { start += 1 }
+    let end = n
+    while end > start && (b[end - 1u64] == ' ' || b[end - 1u64] == '\t') { end -= 1 }
+    let out = ""
+    let i = start
+    let pending_space = false
+    while i < end {
+        let c = b[i]
+        if c == ' ' || c == '\t' {
+            pending_space = true
+            i += 1
+            continue
+        }
+        if pending_space && !out.is_empty() { out.push(" ") }
+        pending_space = false
+        let next = v.floor_char_boundary(i + 1u64)
+        out.push(v[i..next])
+        i = next
+    }
+    out
+}
+
+priv fn hmac_chain(k_date: [u8; 32], r#region: str, service: str) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(k_date)
+    let rb: [u8] = r#region
+    m.update(rb)
+    let k_region: [u8; 32] = m.finish()
+    let m = std.crypto.HmacSha256.new(k_region)
+    let sb: [u8] = service
+    m.update(sb)
+    let k_service: [u8; 32] = m.finish()
+    let m = std.crypto.HmacSha256.new(k_service)
+    let req: [u8] = "aws4_request"
+    m.update(req)
+    m.finish()
+}
