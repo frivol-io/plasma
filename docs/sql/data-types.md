@@ -1,13 +1,18 @@
 # Data types
 
 :::{note}
-Status: Plasma cannot run SQL yet. The type rules on this page are implemented and tested in
-`pkg/core/types`, and decimal arithmetic in `pkg/core/kernels`. The [CAST page](cast.md) lists which
-casts exist.
+Status: the type rules on this page run in SQL queries; the examples below execute against the
+engine. The [CAST page](cast.md) lists which casts exist.
 :::
 
 The rules follow the SQL standard, and PostgreSQL where the standard leaves the choice open.
 [Differences from PostgreSQL](#differences-from-postgresql) lists the exceptions.
+
+```{doctest}
+>>> import plasma as pm
+>>> pm.sql("SELECT pg_typeof(1) AS int, pg_typeof(10000000000) AS big, pg_typeof(1.5) AS dec, pg_typeof(1e20) AS exp, pg_typeof('x') AS str, pg_typeof(TRUE) AS bool, pg_typeof(NULL) AS nil").to_arrow().to_pydict()
+{'int': ['integer'], 'big': ['bigint'], 'dec': ['decimal(2, 1)'], 'exp': ['decimal(21, 0)'], 'str': ['unknown'], 'bool': ['boolean'], 'nil': ['unknown']}
+```
 
 ## Types
 
@@ -132,6 +137,16 @@ The precision is the sum of the two columns. When it exceeds 38:
 | `decimal(38, 10) * decimal(38, 10)` | `decimal(38, 20)` |
 | `decimal(38, 0) / decimal(38, 0)` | `decimal(38, 6)` |
 
+```{doctest}
+>>> pm.sql("""
+... SELECT pg_typeof(CAST(1.5 AS decimal(10, 2)) + CAST(1.0001 AS decimal(5, 4))) AS plus,
+...        pg_typeof(CAST(1.5 AS decimal(10, 2)) * CAST(1.001 AS decimal(5, 3))) AS times,
+...        pg_typeof(CAST(1.5 AS decimal(10, 2)) / CAST(1.001 AS decimal(5, 3))) AS divided,
+...        pg_typeof(CAST(1.5 AS decimal(10, 2)) % CAST(1.001 AS decimal(5, 3))) AS rem
+... """).to_arrow().to_pydict()
+{'plus': ['decimal(13, 4)'], 'times': ['decimal(15, 5)'], 'divided': ['decimal(27, 16)'], 'rem': ['decimal(5, 3)']}
+```
+
 ### Dates and times
 
 | Expression | Result |
@@ -148,6 +163,15 @@ The precision is the sum of the two columns. When it exceeds 38:
 
 `timestamp with time zone` works like `timestamp` and keeps its time zone. The result has the larger
 `n` of the two operands. `bigint` and `uinteger` day counts need a cast to `integer`.
+
+```{doctest}
+>>> pm.sql("""
+... SELECT CAST(DATE '2024-01-31' + INTERVAL '1' DAY AS text) AS date_plus,
+...        CAST(DATE '2024-01-31' - DATE '2024-01-01' AS integer) AS date_minus_date,
+...        CAST(TIMESTAMP '2024-01-02 00:00:00' - TIMESTAMP '2024-01-01 00:00:00' = INTERVAL '1' DAY AS text) AS ts_diff
+... """).to_arrow().to_pydict()
+{'date_plus': ['2024-02-01 00:00:00'], 'date_minus_date': [30], 'ts_diff': ['true']}
+```
 
 An `unknown` operand takes the type of the other one, except where PostgreSQL reads it differently:
 next to `+`, a `timestamp` or `time` makes it an `interval`; next to an `interval`, `*` and `/` make it

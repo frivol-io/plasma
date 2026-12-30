@@ -1,9 +1,5 @@
 # SELECT
 
-:::{note}
-Status: Plasma parses, checks and plans the statements described here but cannot run them yet.
-:::
-
 ```text
 SELECT [ALL | DISTINCT] item [, ...]
 [FROM source [, ...]]
@@ -17,29 +13,52 @@ SELECT [ALL | DISTINCT] item [, ...]
 ```
 
 Clauses must come in this order, except that `OFFSET` may come before `LIMIT`. Each can appear once.
-`FETCH {FIRST | NEXT} [count] {ROW | ROWS} ONLY` is the standard spelling of `LIMIT count`; without a
-count it means one row.
+`FETCH {FIRST | NEXT} [count] {ROW | ROWS} ONLY` is the standard spelling of `LIMIT count`; without
+a count it means one row. `FETCH ... WITH TIES` also returns the rows tied with the last one.
 
-```sql
-SELECT l_returnflag, sum(l_quantity) AS quantity
-FROM tpch.lineitem AS l
-WHERE l_shipdate <= DATE '1998-12-01' - INTERVAL '90' DAY
-GROUP BY l_returnflag
-HAVING count(*) > 10
-ORDER BY quantity DESC NULLS LAST
-LIMIT 5;
+```{doctest}
+>>> import plasma as pm
+>>> import pyarrow as pa
+>>> items = pa.table({"kind": ["a", "b", "a"], "price": [10, 5, 7]})
+>>> pm.sql("""
+... SELECT kind, sum(price) AS total, count(*) AS n
+... FROM items
+... WHERE price > 4
+... GROUP BY kind
+... HAVING count(*) >= 1
+... ORDER BY total DESC
+... LIMIT 10
+... """).to_arrow().to_pydict()
+{'kind': ['a', 'b'], 'total': [17, 5], 'n': [2, 1]}
 ```
 
-Plasma takes one statement at a time. Semicolons before and after it are ignored; a second statement
-or an empty text is an error.
+Plasma takes one statement at a time; see [statements](statements.md).
 
 ## FROM
 
-A source is a table, a [subquery](subqueries.md), a [join](joins.md) or `generate_series(start, stop [, step])`,
-which returns the integers from `start` to `stop` by `step`, 1 if left out. A subquery can be `LATERAL`,
-which lets it read the columns of the sources to its left: `FROM a, LATERAL (SELECT ... WHERE b.id = a.id) s`. Its one column is named
-`generate_series`. Write a table as `name`, `schema.name` or `catalog.schema.name`, with an optional alias:
-`lineitem AS l` or `lineitem l`. An alias can also rename the columns: `lineitem AS l (order_key, part_key)`.
+A source is a table, a [subquery](subqueries.md), a [join](joins.md) or
+`generate_series(start, stop [, step])`, which returns the integers from `start` to `stop` by
+`step`, 1 if left out. Its one column is named `generate_series`; give the source an alias with
+column names to rename it. A subquery can be `LATERAL`, which lets it read the columns of the
+sources to its left: `FROM a, LATERAL (SELECT ... WHERE b.id = a.id) s`. Write a table as `name`,
+`schema.name` or `catalog.schema.name`, with an optional alias: `lineitem AS l` or `lineitem l`.
+An alias can also rename the columns: `lineitem AS l (order_key, part_key)`.
+
+```{doctest}
+>>> pm.sql("SELECT generate_series FROM generate_series(1, 5) ORDER BY 1").to_arrow().to_pydict()
+{'generate_series': [1, 2, 3, 4, 5]}
+>>> pm.sql("SELECT generate_series AS g FROM generate_series(10, 2, -3) ORDER BY 1").to_arrow().to_pydict()
+{'g': [4, 7, 10]}
+>>> pm.sql("""
+... SELECT i.kind, s.doubled
+... FROM items AS i, LATERAL (SELECT i.price * 2 AS doubled) AS s
+... ORDER BY 1, 2
+... """).to_arrow().to_pydict()
+{'kind': ['a', 'a', 'b'], 'doubled': [14, 20, 10]}
+```
+
+`generate_series` is a table source, not a scalar function: `SELECT generate_series(1, 3)` is an
+error that says so.
 
 ## Select list
 
@@ -47,77 +66,151 @@ An item is an expression, `*`, or `*` with a table name, such as `l.*`. Name an 
 `AS label`. Any keyword can be a label after `AS`. `AS` can be left out, except before some keywords
 such as `YEAR`; the error message says when it is needed.
 
-The select list and `ORDER BY` can have 200,000 columns together, counting each column that `*` returns.
+```{doctest}
+>>> pm.sql("SELECT * FROM items ORDER BY price").to_arrow().to_pydict()
+{'kind': ['b', 'a', 'a'], 'price': [5, 7, 10]}
+>>> pm.sql("SELECT i.* FROM items AS i ORDER BY i.price").to_arrow().to_pydict()
+{'kind': ['b', 'a', 'a'], 'price': [5, 7, 10]}
+>>> pm.sql("SELECT count(t.*) FROM items AS t").to_arrow().to_pydict()
+{'count': [3]}
+```
 
-A column without a label gets the name PostgreSQL gives it: the name of the column or function, the
-type of a cast, `case`, or `?column?`. A cast and a `CASE` take the name of the column or function inside
-them if there is one; for `CASE` that is the `ELSE` value. A quoted string or `NULL` without a type is
-returned as `text`.
+The select list and `ORDER BY` can have 200,000 columns together, counting each column that `*`
+returns.
+
+A column without a label gets the name PostgreSQL gives it: the name of the column or function,
+the type of a cast, `case`, or `?column?`. A cast and a `CASE` take the name of the column or
+function inside them if there is one; for `CASE` that is the `ELSE` value. A quoted string or
+`NULL` without a type is returned as `text`.
+
+## WHERE
+
+```{doctest}
+>>> pm.sql("SELECT kind, price FROM items WHERE price > 6 ORDER BY price").to_arrow().to_pydict()
+{'kind': ['a', 'a'], 'price': [7, 10]}
+```
 
 ## DISTINCT and DISTINCT ON
 
-`SELECT DISTINCT` returns each row once. `SELECT DISTINCT ON (expr, ...)` returns the first row of each
-group of equal `expr` values, where "first" is decided by `ORDER BY` as in PostgreSQL: without `ORDER BY`
-the choice is arbitrary, and `ORDER BY` items need not be in the select list. `DISTINCT ON` cannot be
-combined with `GROUP BY`, `HAVING`, grouping sets or aggregate functions; group in a subquery in `FROM`
-instead. Unlike `DISTINCT`, the `DISTINCT ON` expressions need not be in the select list.
+`SELECT DISTINCT` returns each row once. `SELECT DISTINCT ON (expr, ...)` returns the first row of
+each group of equal `expr` values, where "first" is decided by `ORDER BY` as in PostgreSQL: without
+`ORDER BY` the choice is arbitrary, and `ORDER BY` items need not be in the select list.
+`DISTINCT ON` cannot be combined with `GROUP BY`, `HAVING`, grouping sets or aggregate functions;
+group in a subquery in `FROM` instead. Unlike `DISTINCT`, the `DISTINCT ON` expressions need not be
+in the select list.
 
-```sql
-SELECT DISTINCT ON (kind) name, price FROM items ORDER BY kind, price DESC;
+```{doctest}
+>>> pm.sql("SELECT DISTINCT kind FROM items ORDER BY kind").to_arrow().to_pydict()
+{'kind': ['a', 'b']}
+>>> pm.sql("SELECT DISTINCT ON (kind) kind, price FROM items ORDER BY kind, price DESC").to_arrow().to_pydict()
+{'kind': ['a', 'b'], 'price': [10, 5]}
 ```
 
 ## GROUP BY and HAVING
 
-A query with `GROUP BY`, `HAVING` or an aggregate returns one row for each group. Without `GROUP BY` the
-whole input is one group, so there is exactly one row, also when the input is empty.
+A query with `GROUP BY`, `HAVING` or an aggregate returns one row for each group. Without
+`GROUP BY` the whole input is one group, so there is exactly one row, also when the input is
+empty.
+
+```{doctest}
+>>> pm.sql("SELECT kind, count(*) AS n, sum(price) AS total FROM items GROUP BY kind ORDER BY kind").to_arrow().to_pydict()
+{'kind': ['a', 'b'], 'n': [2, 1], 'total': [17, 5]}
+>>> pm.sql("SELECT count(*) AS n, sum(price) AS total FROM items WHERE price > 100").to_arrow().to_pydict()
+{'n': [0], 'total': [None]}
+>>> pm.sql("SELECT kind, count(*) AS n FROM items GROUP BY kind HAVING count(*) > 1 ORDER BY kind").to_arrow().to_pydict()
+{'kind': ['a'], 'n': [2]}
+```
 
 An item of `GROUP BY` is one of these:
 
 - an expression over the columns of `FROM`
 - the position of a column in the select list, such as `1`
 - a label from the select list, alone. If `FROM` has a column with that name, the column is used.
-- `ALL`, which groups by every select item that is not an aggregate or window call, as in PostgreSQL;
-  `DISTINCT` after `BY` is accepted and changes nothing, because every item already groups once
+- `ALL`, which groups by every select item that is not an aggregate or window call, as in
+  PostgreSQL; `DISTINCT` after `BY` is accepted and changes nothing, because every item already
+  groups once
 
-Outside aggregates, the select list, `HAVING` and `ORDER BY` can use only grouped expressions, on their own or
-inside bigger ones:
-
-```sql
-SELECT (x + 1) * 2 FROM t GROUP BY x + 1;  -- fine
-SELECT x FROM t GROUP BY x + 1;            -- error: x has more than one value in a group
+```{doctest}
+>>> pm.sql("SELECT price % 2 AS parity, count(*) FROM items GROUP BY price % 2 ORDER BY 1").to_arrow().to_pydict()
+{'parity': [0, 1], 'count': [1, 2]}
+>>> pm.sql("SELECT kind, count(*) FROM items GROUP BY 1 ORDER BY 1").to_arrow().to_pydict()
+{'kind': ['a', 'b'], 'count': [2, 1]}
 ```
 
-Plasma tables have no primary keys, so grouping by a key does not make the other columns of that table
-available, as it does in PostgreSQL. Add them to `GROUP BY`.
+Outside aggregates, the select list, `HAVING` and `ORDER BY` can use only grouped expressions, on
+their own or inside bigger ones:
+
+```{doctest}
+>>> pm.sql("SELECT (price + 1) * 2 AS doubled FROM items GROUP BY price + 1 ORDER BY 1").to_arrow().to_pydict()
+{'doubled': [12, 16, 22]}
+>>> pm.sql("SELECT price FROM items GROUP BY kind")
+Traceback (most recent call last):
+  ...
+plasma._sql.SqlError: column items.price has more than one value in a group; add it to GROUP BY, or use an aggregate such as max(items.price); grouping by a key is not enough, because Plasma tables have no primary keys
+```
+
+Plasma tables have no primary keys, so grouping by a key does not make the other columns of that
+table available, as it does in PostgreSQL. Add them to `GROUP BY`. `HAVING` cannot use a label of
+the select list; write out what it stands for.
 
 ### Grouping sets: ROLLUP, CUBE, GROUPING SETS
 
-`GROUP BY ROLLUP(a, b)`, `CUBE(a, b)` and `GROUPING SETS ((a), (b), ())` aggregate over several sets of
-grouping expressions at once, as if the query were the `UNION ALL` of one query per set. A column that the
-current set does not group by is NULL in its rows. `ROLLUP(a, b)` is `GROUPING SETS ((a, b), (a), ())`,
-`CUBE(a, b)` is every subset of `{a, b}`, and a parenthesized list such as `(a, b)` groups as one element.
+`GROUP BY ROLLUP(a, b)`, `CUBE(a, b)` and `GROUPING SETS ((a), (b), ())` aggregate over several
+sets of grouping expressions at once, as if the query were the `UNION ALL` of one query per set. A
+column that the current set does not group by is NULL in its rows. `ROLLUP(a, b)` is
+`GROUPING SETS ((a, b), (a), ())`, `CUBE(a, b)` is every subset of `{a, b}`, and a parenthesized
+list such as `(a, b)` groups as one element.
 
-```sql
-SELECT n % 3, sum(q) FROM items GROUP BY ROLLUP(n % 3) ORDER BY 1;
+```{doctest}
+>>> pm.sql("SELECT kind, sum(price) AS total FROM items GROUP BY ROLLUP(kind) ORDER BY 1 NULLS LAST").to_arrow().to_pydict()
+{'kind': ['a', 'b', None], 'total': [17, 5, 22]}
+>>> pm.sql("SELECT kind, sum(price) AS total FROM items GROUP BY GROUPING SETS ((kind), ()) ORDER BY 1 NULLS LAST").to_arrow().to_pydict()
+{'kind': ['a', 'b', None], 'total': [17, 5, 22]}
 ```
 
-`GROUPING(a, b)` returns the bitmask of the arguments that the current set does not have; the leftmost
-argument is the highest bit. It is only allowed with `ROLLUP`, `CUBE` or `GROUPING SETS`.
+`GROUPING(a, b)` returns the bitmask of the arguments that the current set does not have; the
+leftmost argument is the highest bit. It is only allowed with `ROLLUP`, `CUBE` or
+`GROUPING SETS`.
+
+```{doctest}
+>>> pm.sql("SELECT grouping(kind) AS g, count(*) FROM items GROUP BY ROLLUP(kind) ORDER BY 1").to_arrow().to_pydict()
+{'g': [0, 0, 1], 'count': [2, 1, 3]}
+```
 
 ## ORDER BY
 
-An item is a position, a label or an expression. A label must stand alone and wins over a column of the same
-name, the opposite of `GROUP BY`. An expression need not be in the select list, except with
-`SELECT DISTINCT`.
+An item is a position, a label or an expression. A label must stand alone and wins over a column
+of the same name, the opposite of `GROUP BY`. An expression need not be in the select list, except
+with `SELECT DISTINCT`.
 
-Nulls sort as if they were larger than every value: last for `ASC`, first for `DESC`. `NULLS FIRST` and
-`NULLS LAST` change that.
+```{doctest}
+>>> pm.sql("SELECT kind FROM items ORDER BY price DESC LIMIT 1").to_arrow().to_pydict()
+{'kind': ['a']}
+>>> pm.sql("SELECT x FROM (VALUES (1), (NULL), (2)) AS t(x) ORDER BY x DESC NULLS LAST").to_arrow().to_pydict()
+{'x': [2, 1, None]}
+```
+
+Nulls sort as if they were larger than every value: last for `ASC`, first for `DESC`. `NULLS
+FIRST` and `NULLS LAST` change that.
 
 ## LIMIT and OFFSET
 
-Both take a whole number from 0, written out. `NULL` means no limit, or no offset. `FETCH FIRST n ROWS ONLY`
-is the same as `LIMIT n`. `FETCH FIRST n ROWS WITH TIES` also returns the rows that are tied with the last
-returned one in every `ORDER BY` key, so it needs `ORDER BY`.
+Both take a whole number from 0, written out. `NULL` means no limit, or no offset.
+`FETCH FIRST n ROWS ONLY` is the same as `LIMIT n`. `FETCH FIRST n ROWS WITH TIES` also returns the
+rows that are tied with the last returned one in every `ORDER BY` key, so it needs `ORDER BY`.
+
+```{doctest}
+>>> pm.sql("SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x LIMIT 2 OFFSET 1").to_arrow().to_pydict()
+{'x': [2, 3]}
+>>> pm.sql("SELECT x FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x FETCH FIRST 2 ROWS ONLY").to_arrow().to_pydict()
+{'x': [1, 2]}
+>>> pm.sql("SELECT x FROM (VALUES (1), (2), (2), (3)) AS t(x) ORDER BY x FETCH FIRST 2 ROWS WITH TIES").to_arrow().to_pydict()
+{'x': [1, 2, 2]}
+>>> pm.sql("SELECT x FROM (VALUES (1)) AS t(x) LIMIT x")
+Traceback (most recent call last):
+  ...
+plasma._sql.SqlError: syntax error: LIMIT must be a constant number, such as 10 or 2 * 5; columns and subqueries are not supported there
+```
 
 ## Operator precedence
 
@@ -152,7 +245,7 @@ From tightest to loosest, as in
 | `42`, `1.5`, `'text'`, `TRUE`, `NULL` | [Constants](lexical-structure.md#string-constants) |
 | `DATE '2024-01-31'`, `INTERVAL '90' DAY` | A type name and a string make a constant of that type |
 | `INTERVAL '1 day 02:03:04'`, `INTERVAL '02:03:04.5'` | An interval string, as PostgreSQL reads it: quantities with units or a clock time; months and years are refused |
-| `$1` | Parameter |
+| `$1` | Parameter; not supported yet, see [statements](statements.md#parameters) |
 | `x IS [NOT] NULL`, `TRUE`, `FALSE`, `UNKNOWN` | `x ISNULL` and `x NOTNULL` mean the same as the `NULL` forms |
 | `x IS [NOT] DISTINCT FROM y` | Comparison that treats nulls as equal |
 | `x [NOT] BETWEEN [SYMMETRIC] low AND high` | `SYMMETRIC` swaps the bounds if they are the wrong way round |
@@ -162,16 +255,36 @@ From tightest to loosest, as in
 | `x [NOT] LIKE pattern [ESCAPE c]` | `ILIKE` is the same, ignoring letter case |
 | `CASE WHEN condition THEN a ELSE b END` | |
 | `CASE x WHEN value THEN a ELSE b END` | |
-| `CAST(x AS type)`, `x::type` | |
-| `f(a, b)`, `count(*)`, `count(DISTINCT a)` | |
-| `sum(a) FILTER (WHERE condition)` | |
+| `CAST(x AS type)`, `x::type` | see [CAST](cast.md) |
+| `f(a, b)`, `count(*)`, `count(DISTINCT a)` | see [functions](functions.md) |
+| `sum(a) FILTER (WHERE condition)` | parsed, but aggregates with `FILTER` cannot run yet |
 | `rank() OVER (PARTITION BY a ORDER BY b)` | [Window function](window-functions.md) |
+
+```{doctest}
+>>> pm.sql("""
+... SELECT 2 ^ 10 AS power, 7 / 2 AS quotient, 7 % 3 AS remainder, 'Post' || 'gre' || 'SQL' AS word
+... """).to_arrow().to_pydict()
+{'power': [1024.0], 'quotient': [3], 'remainder': [1], 'word': ['PostgreSQL']}
+>>> pm.sql("SELECT 2 BETWEEN 1 AND 3 AS a, 5 BETWEEN SYMMETRIC 3 AND 1 AS b, 2 IN (1, 2, 3) AS c, 3 IN (1, 2, NULL) AS d").to_arrow().to_pydict()
+{'a': [True], 'b': [False], 'c': [True], 'd': [None]}
+>>> pm.sql("SELECT NULL IS NULL AS a, 1 NOTNULL AS b, NULL IS DISTINCT FROM NULL AS c, 1 IS NOT DISTINCT FROM 1 AS d").to_arrow().to_pydict()
+{'a': [True], 'b': [True], 'c': [False], 'd': [True]}
+>>> pm.sql("SELECT (1, 2) = (1, 2) AS a, (1, 2) < (1, 3) AS b, (1, 2) IN ((1, 2), (3, 4)) AS c").to_arrow().to_pydict()
+{'a': [True], 'b': [True], 'c': [True]}
+>>> pm.sql("SELECT (DATE '2024-01-01', DATE '2024-01-10') OVERLAPS (DATE '2024-01-05', DATE '2024-01-20') AS v").to_arrow().to_pydict()
+{'v': [True]}
+>>> pm.sql("SELECT CAST('42' AS INTEGER) AS n, 42::text AS s, CAST(DATE '2024-01-31' + INTERVAL '1' DAY AS text) AS next_day").to_arrow().to_pydict()
+{'n': [42], 's': ['42'], 'next_day': ['2024-02-01 00:00:00']}
+>>> pm.sql("SELECT CASE WHEN price > 6 THEN 'big' ELSE 'small' END AS size FROM items ORDER BY price").to_arrow().to_pydict()
+{'size': ['small', 'big', 'big']}
+```
 
 Put parentheses around a lower bound of `BETWEEN` that uses `AND`, `OR`, `NOT`, `IN`, `LIKE` or
 `IS NULL`.
 
-Expressions can nest 250 levels deep. Each pair of parentheses, function call or right-hand operand is a
-level. A chain such as `a + b + c + ...` or `a OR b OR ...` does not count, so it can be any length.
+Expressions can nest 250 levels deep. Each pair of parentheses, function call or right-hand
+operand is a level. A chain such as `a + b + c + ...` or `a OR b OR ...` does not count, so it can be
+any length.
 
 ## Set operations
 
@@ -179,105 +292,41 @@ level. A chain such as `a + b + c + ...` or `a OR b OR ...` does not count, so i
 
 ## Common table expressions
 
-`WITH name [(column, ...)] AS (query), ...` before a query defines a named subquery that the query can
-use like a table. Each reference inlines the query, so use it for clarity, not to avoid work. A common table
-expression that is used more than once is sorted by all its columns, so every reference sees the same rows,
-whatever order the query produced them in; PostgreSQL instead runs such a query once.
-A common table expression can refer to the ones defined before it. With `WITH RECURSIVE` it can also refer to
-later ones, and to [itself](#recursive-queries). The list can name fewer columns than the query has; the others keep
-their names.
-
-```sql
-WITH big AS (SELECT a, b FROM t WHERE a > 1), pair(a, b) AS (SELECT big.a, big.b FROM big JOIN u ON big.a = u.id)
-SELECT a FROM pair ORDER BY a LIMIT 10
-```
-
-(recursive-queries)=
-### Recursive queries
-
-A query in a `WITH RECURSIVE` list that reads itself has the form *first* `UNION [ALL]` *step*:
-
-```sql
-WITH RECURSIVE below(id, name, level) AS (
-    SELECT id, name, 0 FROM staff WHERE boss IS NULL
-    UNION ALL
-    SELECT staff.id, staff.name, below.level + 1 FROM staff JOIN below ON staff.boss = below.id
-)
-SELECT name, level FROM below ORDER BY level, name
-```
-
-*first* runs once. Then *step* runs in rounds. In *step*, the name of the query stands for the rows that the round
-before returned, not for all rows so far. The query ends after a round without rows. With `UNION`, a round only keeps
-rows that are not in the result yet, and nulls are equal. So a query that follows the edges of a graph also ends
-if the graph has cycles.
-
-The rules for *step* are those of PostgreSQL:
-
-- It reads the query once, in `FROM`. To use the rows of the last round twice, read them in a `WITH` list inside
-  *step*, and use that twice: `UNION ALL (WITH last AS (SELECT n FROM t) SELECT ... FROM last a JOIN last b ...)`.
-- It cannot read the query in a subquery in an expression, on the optional side of an outer join, on the right side of
-  `EXCEPT`, in `EXCEPT ALL` or in `INTERSECT ALL`.
-- The `SELECT` that reads the query cannot use aggregate functions.
-- `ORDER BY`, `LIMIT` and `OFFSET` cannot follow *step*, unless it is in parentheses.
-- *first* decides the types of the columns. If *step* needs a wider type, cast the column in *first*.
-
-A `LIMIT` in the query that reads the recursive one stops it once there are enough rows, so this ends:
-
-```sql
-WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT n FROM t LIMIT 5
-```
-
-This only works if nothing but a select list is between them. With a `WHERE`, `ORDER BY`, join or aggregate the recursive
-query has to end by itself. Any other query without an end stops with an error:
-
-- after 1,000,000 rounds, or
-- when the rows and what a round holds need more memory than the [limit](../user-guide/memory.md). Without a limit,
-  recursive queries get 1 GiB.
-
-Add a condition to *step*, such as `WHERE n < 100`. If the query does end but needs more memory, set
-`PLASMA_MEMORY_LIMIT`.
-
-`SEARCH BREADTH FIRST BY column, ... SET name` after the query orders the rounds breadth-first and adds a column
-`name` of type `bigint` that numbers the rows from 1 in that order, so `ORDER BY name` returns them as the rounds
-found them, each round ordered by the search columns:
-
-```sql
-WITH RECURSIVE below(id, name, level) AS (
-    SELECT id, name, 0 FROM staff WHERE boss IS NULL
-    UNION ALL
-    SELECT staff.id, staff.name, below.level + 1 FROM staff JOIN below ON staff.boss = below.id
-) SEARCH BREADTH FIRST BY id SET seq
-SELECT id, name, seq FROM below ORDER BY seq
-```
-
-PostgreSQL gives the search column a composite value `(round, column, ...)` instead of a number; ordering by it
-gives the same rows in the same order. `SEARCH DEPTH FIRST` and `CYCLE` are not supported yet. The search columns
-must be columns of the query, the search column needs a new name, and `SEARCH` needs a query that reads itself.
+`WITH name AS (query) ...` before a query defines named subqueries, including recursive ones. See
+[common table expressions](common-table-expressions.md).
 
 ## VALUES and TABLE
 
-`VALUES (row), ...` is a query that returns the given rows, with columns named `column1`, `column2` and so on:
+`VALUES (row), ...` is a query that returns the given rows, with columns named `column1`,
+`column2` and so on:
 
-```sql
-VALUES (1, 'a'), (2, 'b')
+```{doctest}
+>>> pm.sql("VALUES (1, 'a'), (2, 'b')").to_arrow().to_pydict()
+{'column1': [1, 2], 'column2': ['a', 'b']}
 ```
 
 A `VALUES` query in `FROM` can be given an alias and column names:
 
-```sql
-SELECT a, b FROM (VALUES (1, 'x'), (2, 'y')) AS t(a, b)
+```{doctest}
+>>> pm.sql("SELECT a, b FROM (VALUES (1, 'x'), (2, 'y')) AS t(a, b) ORDER BY a").to_arrow().to_pydict()
+{'a': [1, 2], 'b': ['x', 'y']}
 ```
 
-`TABLE name` is `SELECT * FROM name`. Both work anywhere a query does, including set operations and subqueries
-in `FROM`.
+`TABLE name` is `SELECT * FROM name`. Both work anywhere a query does, including set operations
+and subqueries in `FROM`.
+
+```{doctest}
+>>> pm.sql("TABLE items ORDER BY price").to_arrow().to_pydict()
+{'kind': ['b', 'a', 'a'], 'price': [5, 7, 10]}
+```
 
 ## Not supported yet
 
-
-These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet); recursive queries that
-use columns of an outer query or refer to each other; `SEARCH` and `CYCLE`; arrays and field selection; `COLLATE`; `AT TIME ZONE`;
-A `ORDER BY` inside a call; `WITHIN GROUP`; named arguments;
-`CURRENT_DATE` and similar words.
+These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet);
+recursive queries that use columns of an outer query or refer to each other; `SEARCH DEPTH FIRST`
+and `CYCLE`; arrays and field selection; `COLLATE`; `AT TIME ZONE`; an `ORDER BY` inside a call;
+`WITHIN GROUP`; named arguments; `CURRENT_DATE` and similar words; positional parameters `$1`;
+aggregates with `FILTER (WHERE ...)` (parsed, but they cannot run yet).
 
 ## Differences from PostgreSQL
 
@@ -286,8 +335,9 @@ A `ORDER BY` inside a call; `WITHIN GROUP`; named arguments;
   which counts rows like `count(*)`, as in PostgreSQL.
 - `LIMIT` and `OFFSET` take constant calculations, such as `LIMIT 5 + 5`, and round fractions to the
   nearest integer, halves to even, as PostgreSQL does. Columns and subqueries are not allowed there.
-- A `LIMIT` stops a [recursive query](#recursive-queries) only from directly above it. PostgreSQL also stops it through a
-  `WHERE` or a join.
+- A `LIMIT` stops a [recursive query](common-table-expressions.md#recursive-queries) only from
+  directly above it. PostgreSQL also stops it through a `WHERE` or a join.
 - The size or precision of a type must be a whole number, not an expression.
-- The type of a constant such as `DATE '2024-01-31'` can have a size only if it is a built-in type, as
-  in `NUMERIC(10, 2) '1.5'`.
+- The type of a constant such as `DATE '2024-01-31'` can have a size only if it is a built-in type,
+  as in `NUMERIC(10, 2) '1.5'`.
+- `generate_series` is only a table source in `FROM`; PostgreSQL also allows it in the select list.
