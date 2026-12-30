@@ -1,0 +1,251 @@
+namespace plasma.formats.iceberg
+
+/// AWS credentials for [Signature Version 4](https://docs.aws.amazon.com/general/latest/gr/signature-version-4.html)
+/// signing: a long-term access key pair, and optionally a session token for temporary credentials.
+pub struct AwsCredentials {
+    pub access_key: str,
+    pub secret_key: str,
+    pub session_token: Option<str> = .None,
+}
+
+/// The headers a SigV4-signed request carries in addition to its own headers: the signing time,
+/// the hash of the body, the session token when there is one, and the `Authorization` header.
+pub struct SigV4Headers {
+    /// `YYYYMMDDTHHMMSSZ`, sent as `X-Amz-Date`.
+    pub amz_date: str,
+    /// The lowercase hex SHA-256 of the body; it is the last line of the canonical request. Sent
+    /// as `X-Amz-Content-Sha256` only by S3, so it is not in the header vec.
+    pub payload_hash: str,
+    /// `AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`
+    pub authorization: str,
+    /// Sent as `X-Amz-Security-Token` when the credentials are temporary.
+    pub session_token: Option<str>,
+}
+
+/// The header pairs to send along with the request's own headers.
+pub fn SigV4Headers.to_header_vec(h: SigV4Headers) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("X-Amz-Date", h.amz_date.clone())]
+    match h.session_token {
+        .Some(token) => out.push(("X-Amz-Security-Token", token.clone())),
+        .None => (),
+    }
+    out.push(("Authorization", h.authorization.clone()))
+    out
+}
+
+/// The target of a SigV4 signature: the AWS `region` and `service` the credentials are scoped
+/// to, and the request line (`method` and `url`).
+pub struct SignTarget {
+    pub r#region: str,
+    pub service: str,
+    pub method: str,
+    pub url: str,
+}
+
+/// The credential scope of a signature: `$date_stamp/$region/$service/aws4_request`.
+pub struct CredentialScope {
+    pub date_stamp: str,
+    pub r#region: str,
+    pub service: str,
+}
+
+pub fn CredentialScope.text(s: CredentialScope) -> str {
+    "${s.date_stamp}/${s.r#region}/${s.service}/aws4_request"
+}
+
+/// Signs the request `target` with body `body` and the extra `headers` (not including `host`,
+/// which comes from the URL), at wall-clock time `when`.
+///
+/// The returned headers sign every header of the request, including `host` and `x-amz-date`;
+/// `host` itself is set by the transport, not sent here. The payload hash is the last line of
+/// the canonical request; services other than S3 do not send it as a header.
+pub fn sign_v4(
+    move creds: AwsCredentials,
+    move target: SignTarget,
+    move headers: Vec<(str, str)>,
+    body: [u8],
+    when: std.time.Timestamp,
+) -> SigV4Headers fails { Error } {
+    let view = std.url.parse_view(target.url.clone()) catch {
+        std.Malformed { .. } => fail catalog_error("cannot sign `${target.url}`: it is not a valid URL"),
+    }
+    if view.host.len == 0u64 {
+        fail catalog_error("cannot sign `${target.url}`: it has no host")
+    }
+    let payload_hash = std.enc.hex_32(std.crypto.sha256(body))
+    let (amz_date, date_stamp) = amz_dates(when)
+    let all: Vec<(str, str)> = []
+    for (name, value) in headers {
+        all.push((std.text.ascii_lower_str(name), canonical_header_value(value)))
+    }
+    all.push(("host", host_header(view.host.to_owned(), view.scheme.to_owned(), view.port)))
+    all.push(("x-amz-date", amz_date.clone()))
+    match creds.session_token {
+        .Some(token) => all.push(("x-amz-security-token", canonical_header_value(token))),
+        .None => (),
+    }
+    std.sort.sort_by_key<(str, str), str>(mut all, { x => x.0.clone() })
+    let canonical_headers = ""
+    let signed_headers = ""
+    for i in 0..all.len() {
+        canonical_headers.push(all[i].0)
+        canonical_headers.push(":")
+        canonical_headers.push(all[i].1)
+        canonical_headers.push("\n")
+        if i > 0u64 { signed_headers.push(";") }
+        signed_headers.push(all[i].0)
+    }
+    let canonical = canonical_request(target.method, view.path, view.query.map({ move x => x.to_owned() }), canonical_headers, signed_headers, payload_hash)
+    let scope_text = CredentialScope.text(CredentialScope { date_stamp: date_stamp.clone(), r#region: target.r#region.clone(), service: target.service.clone() })
+    let string_to_sign = string_to_sign(amz_date, scope_text, canonical)
+    let scope = CredentialScope { date_stamp, r#region: target.r#region, service: target.service }
+    let signature = std.enc.hex_32(signing_signature(creds.secret_key.clone(), move scope, string_to_sign))
+    SigV4Headers {
+        amz_date,
+        payload_hash,
+        authorization: "AWS4-HMAC-SHA256 Credential=${creds.access_key}/$scope_text, SignedHeaders=$signed_headers, Signature=$signature",
+        session_token: creds.session_token,
+    }
+}
+
+/// The canonical request of SigV4, for tests: method, canonical URI, canonical query, canonical
+/// headers (each `name:value\n`), the signed header list, and the payload hash, joined with `\n`.
+pub fn canonical_request(method: str, path: str, query: Option<str>, canonical_headers: str, signed_headers: str, payload_hash: str) -> str {
+    let uri = uri_encode_path(path)
+    let qs = canonical_query(query ?? "")
+    let out = ""
+    out.push(method)
+    out.push("\n")
+    out.push(uri)
+    out.push("\n")
+    out.push(qs)
+    out.push("\n")
+    out.push(canonical_headers)
+    out.push("\n")
+    out.push(signed_headers)
+    out.push("\n")
+    out.push(payload_hash)
+    out
+}
+
+/// The string to sign: the algorithm, the signing time, the credential scope, and the hash of the
+/// canonical request.
+pub fn string_to_sign(amz_date: str, scope: str, canonical: str) -> str {
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical)))
+    "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$hash"
+}
+
+/// The SigV4 signature: HMAC-SHA-256 of the string to sign under the derived signing key.
+pub fn signing_signature(move secret_key: str, move scope: CredentialScope, move string_to_sign: str) -> [u8; 32] {
+    let k_date = std.crypto.hmac_sha256(std.bytes.of_str("AWS4$secret_key"), std.bytes.of_str(scope.date_stamp))
+    let k_region = std.crypto.hmac_sha256(k_date[..], std.bytes.of_str(scope.r#region))
+    let k_service = std.crypto.hmac_sha256(k_region[..], std.bytes.of_str(scope.service))
+    let k_signing = std.crypto.hmac_sha256(k_service[..], std.bytes.of_str("aws4_request"))
+    std.crypto.hmac_sha256(k_signing[..], std.bytes.of_str(string_to_sign))
+}
+
+/// The `host` header of the URL: the lowercased host, plus the port when it is not the scheme's
+/// default.
+priv fn host_header(host_in: str, scheme_in: str, port: Option<u16>) -> str {
+    let host = std.text.ascii_lower_str(host_in)
+    match port {
+        .None => host,
+        .Some(p) => {
+            let scheme = std.text.ascii_lower_str(scheme_in)
+            let is_default = (scheme == "http" && p == 80u16) || (scheme == "https" && p == 443u16)
+            if is_default { host } else { "$host:$p" }
+        },
+    }
+}
+
+/// `(YYYYMMDDTHHMMSSZ, YYYYMMDD)` of `when` in UTC, the two date forms SigV4 uses.
+priv fn amz_dates(when: std.time.Timestamp) -> (str, str) {
+    let dt = std.time.utc(when)
+    let date = ""
+    push4(mut date, dt.date.year)
+    push2(mut date, dt.date.month.to_u64())
+    push2(mut date, dt.date.day.to_u64())
+    let time = ""
+    push2(mut time, dt.time.hour.to_u64())
+    push2(mut time, dt.time.minute.to_u64())
+    push2(mut time, dt.time.second.to_u64())
+    ("${date}T${time}Z", date)
+}
+
+priv fn push2(mut out: str, n: u64) {
+    if n < 10u64 { out.push("0") }
+    out.push("$n")
+}
+
+priv fn push4(mut out: str, n: i32) {
+    let v = if n < 0 { 0i32 - n } else { n }
+    let digits = "$v"
+    for _ in 0..(4u64 - digits.len()) { out.push("0") }
+    out.push(digits)
+}
+
+/// Trims leading and trailing spaces and collapses runs of spaces to one, as SigV4 does to a
+/// header value before signing.
+priv fn canonical_header_value(value: str) -> str {
+    let bytes: [u8] = value
+    let out = ""
+    let n = bytes.len
+    let i = 0u64
+    while i < n {
+        if bytes[i] == ' ' {
+            while i < n && bytes[i] == ' ' { i += 1u64 }
+            if i < n && out.len > 0u64 { out.push(" ") }
+        } else {
+            std.text.push_char(mut out, std.text.Char(bytes[i].to_u32()))
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// The canonical URI: every byte outside the RFC 3986 unreserved set percent-encoded in
+/// uppercase hex, keeping `/`.
+priv fn uri_encode_path(path: str) -> str {
+    if path.is_empty() { return "/" }
+    uri_encode(path, true)
+}
+
+/// The canonical query string: parameters sorted by encoded name, then encoded value, joined
+/// with `&`; names and values percent-encoded (a space is `%20`).
+priv fn canonical_query(query: str) -> str {
+    if query.is_empty() { return "" }
+    let pairs: Vec<(str, str)> = []
+    for part in query.split("&") {
+        let eq = part.find("=") catch { std.NotFound { .. } => part.len() }
+        let key = uri_encode(part[..eq], false)
+        let value = if eq < part.len() { uri_encode(part[eq + 1u64..], false) } else { "" }
+        pairs.push((key, value))
+    }
+    std.sort.sort_by_key<(str, str), str>(mut pairs, { x => "${x.0}\x1f${x.1}" })
+    let out = ""
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push("&") }
+        out.push(pairs[i].0)
+        out.push("=")
+        out.push(pairs[i].1)
+    }
+    out
+}
+
+/// Percent-encodes `s` per RFC 3986 (uppercase hex), keeping `/` when `keep_slash`.
+priv fn uri_encode(s: str, keep_slash: bool) -> str {
+    let bytes: [u8] = s
+    let out = ""
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        let unreserved = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~' || (keep_slash && b == '/')
+        if unreserved {
+            std.text.push_char(mut out, std.text.Char(b.to_u32()))
+        } else {
+            out.push("%")
+            std.enc.push_hex_in(mut out, [b], 1u64, .Upper)
+        }
+    }
+    out
+}
