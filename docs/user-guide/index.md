@@ -15,10 +15,10 @@ reading-data
 writing-data
 statements
 intervals
-data-types
+inspecting-queries
 optimizing
 threads
 memory
+data-types
 errors
-inspecting-queries
 ```
