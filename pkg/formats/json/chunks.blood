@@ -1,0 +1,110 @@
+namespace plasma.formats.json
+
+/// Bytes `start` to `end` of a buffer. They hold whole lines, the first of which starts on line `line`.
+@derive(Copy, Eq, Show)
+pub struct Chunk {
+    pub start: u64,
+    pub end: u64,
+    pub line: u64,
+}
+
+/// What it takes to read NDJSON chunk by chunk, each with a `ChunkReader`: the schema, the options and
+/// the chunks cut at line ends.
+pub struct Layout {
+    pub schema: plasma.columnar.Schema,
+    pub options: ReadOptions,
+    pub chunks: Vec<Chunk>,
+    /// Lines that end in the buffer: the rows, if no line is blank.
+    pub rows: u64,
+}
+
+/// Infers the schema from the first `sample_rows` lines, like `Reader.new`, and cuts the buffer into
+/// chunks of at least `chunk_bytes` bytes that end after a line end, so that every worker can parse one
+/// chunk without seeing half a line. A top-level JSON array is a single chunk, so it is read on one
+/// worker.
+pub fn Layout.of(move source: str, data: [u8], move options: ReadOptions, chunk_bytes: u64) -> Layout fails { Error } requires chunk_bytes > 0 {
+    let schema = schema_of(source, data, options)?
+    if options.format == .Array {
+        let pos = skip_ws(data, 0)
+        if pos >= data.len() || data[pos] != 91 {
+            fail Error { source, line: 1, message: "expected a JSON array; the file does not start with '['" }
+        }
+        let chunks = if pos + 1 < data.len() { let one = Vec.new<Chunk>(); one.push(Chunk { start: pos + 1, end: data.len(), line: 1 }); one } else { Vec.new<Chunk>() }
+        return Layout { schema, options, chunks, rows: line_count(data) }
+    }
+    let chunks = cut(data, chunk_bytes, 0, 1)
+    Layout { schema, options, chunks, rows: line_count(data) }
+}
+
+/// Cuts `data` from `start`, which is on line `line`, into chunks of at least `chunk_bytes` bytes that end
+/// after a line end: a cut that would fall inside a line moves forward to the end of that line, so no
+/// line is split between two chunks. A last line without a line end ends the last chunk.
+pub fn cut(data: [u8], chunk_bytes: u64, start: u64, line: u64) -> Vec<Chunk> requires chunk_bytes > 0 {
+    let chunks = Vec.new<Chunk>()
+    let newline = std.simd.u8x32.splat('\n')
+    let at = start
+    let chunk_start = start
+    let chunk_line = line
+    let lines = line
+    while at < data.len() {
+        let v = std.simd.u8x32.load_tail(data, at, 0)
+        let mask = (v == newline).bitmask().to_u64()
+        while mask != 0 {
+            let bit = mask.trailing_zeros()
+            mask = mask & (mask - 1)
+            let end = at + bit + 1
+            lines += 1
+            if end - chunk_start >= chunk_bytes {
+                chunks.push(Chunk { start: chunk_start, end, line: chunk_line })
+                chunk_start = end
+                chunk_line = lines
+            }
+        }
+        at += 32
+    }
+    if chunk_start < data.len() {
+        chunks.push(Chunk { start: chunk_start, end: data.len(), line: chunk_line })
+    }
+    chunks
+}
+
+/// The number of lines in `data`: its line ends, plus one for a last line that has none.
+pub fn line_count(data: [u8]) -> u64 {
+    let newline = std.simd.u8x32.splat('\n')
+    let count = 0u64
+    let at = 0u64
+    while at < data.len() {
+        let v = std.simd.u8x32.load_tail(data, at, 0)
+        count += (v == newline).bitmask().popcount().to_u64()
+        at += 32
+    }
+    if data.len() > 0 && data[data.len() - 1] != 10 { count += 1 }
+    count
+}
+
+/// One chunk of NDJSON, read into batches like a `Reader` over the whole buffer.
+pub struct ChunkReader {
+    priv source: str,
+    priv data: [u8],
+    priv schema: plasma.columnar.Schema,
+    priv options: ReadOptions,
+    priv at: u64,
+    priv end: u64,
+    priv line: u64,
+}
+
+/// Reads chunk `c` of `data`, which `layout` describes. `data` is the whole buffer, shared by every
+/// chunk's reader; the chunk is bytes `c` of it, and its first line is line `c.line`, so errors name the
+/// line in the file.
+pub fn ChunkReader.new(move source: str, data: [u8], layout: Layout, c: Chunk, batch_rows: u64) -> ChunkReader {
+    let options = ReadOptions { format: layout.options.format, sample_rows: layout.options.sample_rows, batch_rows: std.num.max(batch_rows, 1), schema: layout.options.schema.clone() }
+    ChunkReader { source, data, schema: layout.schema.clone(), options, at: c.start, end: c.end, line: c.line }
+}
+
+pub fn ChunkReader.schema(r: ChunkReader) -> view plasma.columnar.Schema {
+    r.schema
+}
+
+pub fn ChunkReader.next_batch(mut r: ChunkReader) -> Option<plasma.columnar.RecordBatch> fails { Error } {
+    next_rows(r.source, r.data[0..r.end], mut r.at, mut r.line, r.schema, r.options)?
+}
