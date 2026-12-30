@@ -9,6 +9,11 @@
 - `handmade_v2`, a format-version 2 table built by hand: JSON metadata and fastavro manifests with
   exactly known entries, including a deleted-entry tombstone and a file with no rows, for the pruning
   tests.
+- `deleted_v2`, a format-version 2 table built by hand with real Parquet data files and delete files:
+  a position delete file for two data files, an equality delete file on `id`, and a position delete
+  file that deletes every row of one data file and names it in its `file_path` bounds.
+- `deleted_v3`, a format-version 3 table built by hand with a Puffin file whose two deletion-vector
+  blobs delete rows of two data files, one of them fully.
 
 All paths inside the fixtures are relative to the table folder, so the tables read the same from any
 checkout. Regenerate them from the repo root with:
