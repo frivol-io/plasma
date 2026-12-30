@@ -8,9 +8,11 @@ workers. This page maps the code. [Compute kernels](kernels.md#grouping) describ
 ## The pieces
 
 - `GroupTable` (`pkg/core/kernels/groups.blood`) maps each distinct key to a dense group id.
-  `insert(keys, ids)` encodes each row's key — a validity byte, then canonical bytes: 8 for numbers,
-  booleans and dates, 16 for decimals, a length and the bytes for strings — and finds or adds its
-  group in an open-addressing table that doubles when half full. Keys follow SQL grouping: nulls
+  `insert(keys, ids)` hashes the keys of a block of 256 rows, then finds or adds each one's group in
+  an open-addressing table that doubles when half full. Keys are stored encoded — a validity byte, then
+  canonical bytes: 8 for numbers, booleans and dates, 16 for decimals, a length and the bytes for
+  strings — but a single fixed-width key is read straight from its column, and dictionary-coded keys
+  with few combinations find their group through their codes. Keys follow SQL grouping: nulls
   form one group, `NaN` matches `NaN`, `0.0` matches `-0.0`, and `1.5` and `1.50` match only after the
   cast to one type that the planner adds. `with_ranges` packs keys that fit in 64 bits together,
   using the ranges the optimizer's statistics give for plain column keys (the physical planner passes

@@ -39,6 +39,10 @@ pub struct Accumulator {
     priv sums: Vec<DecimalSum>,
     priv fast_sums: Vec<i64>,
     priv wide: Vec<bool>,
+    priv lane_counts: Vec<i64>,
+    priv lane_ints: Vec<i64>,
+    priv lane_uints: Vec<u64>,
+    priv lane_floats: Vec<f64>,
     priv distinct: Option<GroupTable>,
     priv pair_ids: Vec<u64>,
     priv text_bytes: u64,
@@ -89,6 +93,10 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
         sums: Vec.new<DecimalSum>(),
         fast_sums: Vec.new<i64>(),
         wide: Vec.new<bool>(),
+        lane_counts: Vec.new<i64>(),
+        lane_ints: Vec.new<i64>(),
+        lane_uints: Vec.new<u64>(),
+        lane_floats: Vec.new<f64>(),
         distinct,
         pair_ids: Vec.new<u64>(),
         text_bytes: 0,
@@ -102,12 +110,18 @@ pub fn Accumulator.growth(acc: Accumulator, groups: u64) -> u64 {
     let n = vec_growth(len, acc.counts.cap(), add, 8) + vec_growth(len, acc.ints.cap(), add, 8) + vec_growth(len, acc.uints.cap(), add, 8) + vec_growth(len, acc.floats.cap(), add, 8)
     if acc.kind == .Bytes { n += vec_growth(len, acc.texts.cap(), add, 24) }
     if acc.kind == .Decimal { n += vec_growth(len, acc.decimals.cap(), add, 16) + vec_growth(len, acc.sums.cap(), add, 24) + vec_growth(len, acc.fast_sums.cap(), add, 8) + vec_growth(len, acc.wide.cap(), add, 1) }
+    if groups >= 2 && 2 * groups <= LANE_SLOTS {
+        if acc.lane_counts.cap() == 0 && acc.kind != .Decimal { n += 8 * LANE_SLOTS }
+        let state = (acc.func == .Sum || acc.func == .Avg) && acc.kind != .Decimal && acc.lane_ints.cap() + acc.lane_uints.cap() + acc.lane_floats.cap() == 0
+        if state { n += 8 * LANE_SLOTS }
+    }
     n
 }
 
 pub fn Accumulator.byte_size(acc: Accumulator) -> u64 {
     let values = 8 * (acc.counts.cap() + acc.ints.cap() + acc.uints.cap() + acc.floats.cap() + acc.pair_ids.cap())
-    let texts = 24 * acc.texts.cap() + acc.text_bytes
+    let lanes = 8 * (acc.lane_counts.cap() + acc.lane_ints.cap() + acc.lane_uints.cap() + acc.lane_floats.cap())
+    let texts = 24 * acc.texts.cap() + acc.text_bytes + lanes
     let decimals = 16 * acc.decimals.cap() + 24 * acc.sums.cap() + 8 * acc.fast_sums.cap() + acc.wide.cap()
     let distinct = if acc.distinct is .Some(t) { t.byte_size() } else { 0 }
     values + texts + decimals + distinct
@@ -133,9 +147,7 @@ priv fn output_of(func: AggFunc, kind: Kind, input: plasma.columnar.DataType) ->
 
 pub fn Accumulator.update_rows(mut acc: Accumulator, groups: [u64], group_count: u64) {
     ensure_groups(mut acc, group_count)
-    for g in groups {
-        acc.counts[g] = acc.counts[g] + 1
-    }
+    add_counts(mut acc.counts, mut acc.lane_counts, groups, .None, spread_of(groups, group_count))
 }
 
 pub fn Accumulator.update(mut acc: Accumulator, groups: [u64], group_count: u64, values: plasma.columnar.Array) fails { AggregateError } requires groups.len() == values.len() {
@@ -155,25 +167,19 @@ pub fn Accumulator.update_view(mut acc: Accumulator, groups: [u64], group_count:
     if group_count == 1 && (acc.func == .Sum || acc.func == .Min || acc.func == .Max) && values is .I64(x) && x.validity() is .None && x.len() < 2147483648 {
         return update_single_i64(mut acc, x.values())?
     }
+    let spread = spread_of(groups, group_count)
     match values {
-        .Boolean(x) => {
-            let v = x.view()
-            for r in 0..v.len() {
-                if v.is_valid(r) {
-                    acc.counts[groups[r]] = acc.counts[groups[r]] + 1
-                }
-            }
-        },
-        .I8(x) => update_numbers(mut acc, groups, x.view())?,
-        .I16(x) => update_numbers(mut acc, groups, x.view())?,
-        .I32(x) => update_numbers(mut acc, groups, x.view())?,
-        .I64(x) => update_numbers(mut acc, groups, x.view())?,
-        .U8(x) => update_numbers(mut acc, groups, x.view())?,
-        .U16(x) => update_numbers(mut acc, groups, x.view())?,
-        .U32(x) => update_numbers(mut acc, groups, x.view())?,
-        .U64(x) => update_numbers(mut acc, groups, x.view())?,
-        .F32(x) => update_numbers(mut acc, groups, x.view())?,
-        .F64(x) => update_numbers(mut acc, groups, x.view())?,
+        .Boolean(x) => add_counts(mut acc.counts, mut acc.lane_counts, groups, present(x.view().validity()), spread),
+        .I8(x) => update_numbers(mut acc, groups, x.view(), spread)?,
+        .I16(x) => update_numbers(mut acc, groups, x.view(), spread)?,
+        .I32(x) => update_numbers(mut acc, groups, x.view(), spread)?,
+        .I64(x) => update_numbers(mut acc, groups, x.view(), spread)?,
+        .U8(x) => update_numbers(mut acc, groups, x.view(), spread)?,
+        .U16(x) => update_numbers(mut acc, groups, x.view(), spread)?,
+        .U32(x) => update_numbers(mut acc, groups, x.view(), spread)?,
+        .U64(x) => update_numbers(mut acc, groups, x.view(), spread)?,
+        .F32(x) => update_numbers(mut acc, groups, x.view(), spread)?,
+        .F64(x) => update_numbers(mut acc, groups, x.view(), spread)?,
         .I128(x) => update_decimals(mut acc, groups, x.view()),
         .Offsets32(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
         .Offsets64(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
@@ -363,45 +369,29 @@ priv fn merge_distinct(mut acc: Accumulator, other: Accumulator, ids: [u64]) fai
     }
 }
 
-priv fn update_numbers<T: CastNative + plasma.columnar.Native + Copy>(mut acc: Accumulator, groups: [u64], v: plasma.columnar.PrimitiveView<T>) fails { AggregateError } {
+// One loop per aggregate and kind of state, chosen once per batch; `count` comes from its own loop.
+priv fn update_numbers<T: CastNative + plasma.columnar.Native + Copy>(mut acc: Accumulator, groups: [u64], v: plasma.columnar.PrimitiveView<T>, spread: Spread) fails { AggregateError } {
+    add_counts(mut acc.counts, mut acc.lane_counts, groups, present(v.validity()), spread)
     let func = acc.func
-    for r in 0..v.len() {
-        if !v.is_valid(r) {
-            continue
+    if func == .Count { return }
+    let float_state = acc.kind == .Float || func == .Avg
+    if func == .Sum || func == .Avg {
+        let over = if float_state {
+            add_floats(mut acc.floats, mut acc.lane_floats, groups, v, spread)
+            false
+        } else if acc.kind == .Unsigned {
+            add_uints(mut acc.uints, mut acc.lane_uints, groups, v, spread)
+        } else {
+            add_ints(mut acc.ints, mut acc.lane_ints, groups, v, spread)
         }
-        let g = groups[r]
-        let first = acc.counts[g] == 0
-        acc.counts[g] = acc.counts[g] + 1
-        if func == .Count {
-            continue
-        }
-        match CastNative.widen<T>(v.values[r]) {
-            .Signed(x) => {
-                if func == .Sum {
-                    acc.ints[g] = std.i64.checked_add(acc.ints[g], x) catch { std.Overflow { .. } => fail sum_overflow() }
-                } else if func == .Avg {
-                    acc.floats[g] = acc.floats[g] + x.to_f64()
-                } else if first || (func == .Min && x < acc.ints[g]) || (func == .Max && x > acc.ints[g]) {
-                    acc.ints[g] = x
-                }
-            },
-            .Unsigned(x) => {
-                if func == .Sum {
-                    acc.uints[g] = std.u64.checked_add(acc.uints[g], x) catch { std.Overflow { .. } => fail sum_overflow() }
-                } else if func == .Avg {
-                    acc.floats[g] = acc.floats[g] + x.to_f64()
-                } else if first || (func == .Min && x < acc.uints[g]) || (func == .Max && x > acc.uints[g]) {
-                    acc.uints[g] = x
-                }
-            },
-            .Float(x) => {
-                if func == .Sum || func == .Avg {
-                    acc.floats[g] = acc.floats[g] + x
-                } else if first || (func == .Min && float_less(x, acc.floats[g])) || (func == .Max && float_less(acc.floats[g], x)) {
-                    acc.floats[g] = x
-                }
-            },
-        }
+        if over { fail sum_overflow() }
+        return
+    }
+    let min = func == .Min
+    match acc.kind {
+        .Signed => extreme_ints(mut acc.ints, groups, v, min),
+        .Unsigned => extreme_uints(mut acc.uints, groups, v, min),
+        _ => extreme_floats(mut acc.floats, groups, v, min),
     }
 }
 
@@ -502,12 +492,20 @@ priv fn values_is_null(a: plasma.columnar.Array, r: u64) -> bool {
     }
 }
 
+// Minimums and maximums start at the value that loses every comparison.
 priv fn ensure_groups(mut acc: Accumulator, n: u64) {
+    if acc.counts.len() >= n { return }
+    let (int, uint, float): (i64, u64, f64) = match acc.func {
+        .Min => (std.i64.MAX, std.u64.MAX, std.f64.NAN),
+        .Max => (std.i64.MIN, 0, std.f64.NEG_INFINITY),
+        .Sum => (0, 0, -0.0),
+        _ => (0, 0, 0.0),
+    }
     while acc.counts.len() < n {
         acc.counts.push(0)
-        acc.ints.push(0)
-        acc.uints.push(0)
-        acc.floats.push(if acc.func == .Sum { -0.0 } else { 0.0 })
+        acc.ints.push(int)
+        acc.uints.push(uint)
+        acc.floats.push(float)
         if acc.kind == .Bytes {
             acc.texts.push(Vec.new<u8>())
         } else if acc.kind == .Decimal {
