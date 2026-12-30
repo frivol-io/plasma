@@ -10,9 +10,11 @@ maps the pieces and says where to change them.
 
 `Settings` (`pkg/exec/scheduler/scheduler.blood`) carries the three knobs of a run:
 
-- `morsel_rows` — rows per morsel, 65,536 by default. `fit_morsel_rows` shrinks the morsels of a
-  small input to about four per worker, but never below `MIN_MORSEL_ROWS` (8,192) or above
-  `morsel_rows`; scans cut their tables with the fitted size, so a small table still uses every core.
+- `morsel_rows` — rows per morsel, 100,000 by default. `fit_morsel_rows` cuts an input into a whole
+  number of morsels per worker, at least four each so fast cores take more than slow ones, none above
+  `morsel_rows` and none below `MIN_MORSEL_ROWS` (8,192);
+  scans cut their tables with the fitted size, so a small table still uses every core and the workers
+  finish together.
 - `workers` — worker threads on `std.tasks`. `0`, the default, means one worker per core, and the
   count never exceeds the number of morsels (`worker_count`, `plan_workers`). `PLASMA_MAX_THREADS`
   caps it, explicit worker counts included; an invalid value fails `run` with `SettingsError`.
