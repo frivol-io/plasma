@@ -83,6 +83,29 @@ that run with `blood test` in CI. Run just those with
 [Fuzzing](https://github.com/frivol-io/plasma/blob/main/docs/internals/fuzzing.md) in the
 internals docs for how they work and how to add a crashing input to the corpus.
 
+## SQL conformance tests (sqllogictest)
+
+SQL conformance tests live in `tests/sqllogictest/` as `.test` files in the
+[sqllogictest](https://sqlite.org/sqllogictest/doc/trunk/about.wiki) format. Run them against
+Plasma with:
+
+```sh
+just slt                                           # every .test file, with the pass rate per directory
+uv run python tests/sqllogictest/runner.py tests/sqllogictest/smoke   # one directory or file
+uv run python tests/sqllogictest/runner.py -v                       # every record, pass/fail/skip
+```
+
+The runner (`tests/sqllogictest/runner.py`) executes each `statement`/`query` record through the
+Python API (`plasma.sql`, with the catalog emulated in Python), honors `skipif`/`onlyif` against
+the engine name `plasma`, the sort modes `nosort`/`rowsort`/`valuesort`, and the column type
+strings (`T`/`I`/`R`/`B` letters or `text`/`integer`/`real`/`blob` words). A failing record
+prints its file, line, SQL, and the expected and actual results, and the runner exits non-zero
+when any record fails. `uv run pytest tests/sqllogictest` checks that all files parse, unit-tests
+the runner with a fake session, and runs the green smoke suite (`smoke/basic.test`) plus a subset
+of the vendored SQLite suite against the real engine. See
+[`tests/sqllogictest/AGENTS.md`](https://github.com/frivol-io/plasma/blob/main/tests/sqllogictest/AGENTS.md)
+for the format details, the skip list and how to add tests.
+
 ## CI
 
 CI runs the hooks from `.pre-commit-config.yaml`. `prek install` sets up the `commit-msg` and
