@@ -103,6 +103,8 @@ Physical plan
 (1, ['Logical plan', 'Optimized plan', 'Physical plan'])
 ```
 
+[EXPLAIN as JSON](../sql/explain-json.md) describes every field.
+
 `explain(analyze=True)` also runs the query. The output then ends with an `Execution` part: the number of rows,
 the bytes written to temporary files and, for a Parquet file, how much was read and skipped:
 
