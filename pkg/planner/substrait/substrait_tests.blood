@@ -1,0 +1,327 @@
+namespace plasma.substrait
+
+priv fn field(name: str, t: plasma.types.SqlType, nullable: bool) -> plasma.plan.Field {
+    plasma.plan.Field { name: plasma.plan.ColumnName.new(name), data_type: t.clone(), nullable }
+}
+
+priv fn table_fields() -> Vec<plasma.plan.Field> fails { plasma.types.TypeError } {
+    [
+        field("id", .Integer, false),
+        field("price", plasma.types.SqlType.decimal(10, 2)?, true),
+        field("ok", .Boolean, false),
+        field("name", .Text, true),
+    ]
+}
+
+priv fn scan_all() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    plasma.plan.Plan.scan("t", table_fields()?, [0, 1, 2, 3])?
+}
+
+priv fn scan_subset() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    plasma.plan.Plan.scan("t", table_fields()?, [2, 0])?
+}
+
+priv fn col(i: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    scan_all()?.schema().column(i)?
+}
+
+priv fn num(text: str) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.literal(plasma.plan.Literal.number(text)?)
+}
+
+/// A plan and its Substrait bytes must say the same twice: the decoded plan equals the original,
+/// and encoding it again gives the same bytes.
+priv fn assert_round_trip(p: plasma.plan.Plan) needs { std.test.Asserts } fails { SubstraitError } {
+    let bytes = to_substrait(p.clone())?
+    let back = from_substrait(bytes)?
+    assert back == p
+    assert to_substrait(back.clone())? == bytes
+}
+
+priv fn catalog() -> plasma.plan.MemoryCatalog fails { plasma.plan.NameError, plasma.types.TypeError } {
+    let c = plasma.plan.MemoryCatalog.new()
+    c.add(plasma.plan.Table {
+        name: ["public", "t"],
+        source: "t",
+        columns: [
+            plasma.plan.TableColumn { name: "id", data_type: .Integer, nullable: false },
+            plasma.plan.TableColumn { name: "price", data_type: plasma.types.SqlType.decimal(10, 2)?, nullable: true },
+            plasma.plan.TableColumn { name: "ok", data_type: .Boolean, nullable: false },
+            plasma.plan.TableColumn { name: "name", data_type: .Text, nullable: true },
+        ],
+    })?
+    c.add(plasma.plan.Table {
+        name: ["public", "u"],
+        source: "u",
+        columns: [
+            plasma.plan.TableColumn { name: "id", data_type: .BigInt, nullable: false },
+            plasma.plan.TableColumn { name: "city", data_type: .Text, nullable: true },
+        ],
+    })?
+    c
+}
+
+priv fn plan_of(source: str) -> plasma.plan.Plan fails { plasma.sql.SyntaxError, plasma.sql.BindError, plasma.plan.NameError, plasma.types.TypeError } {
+    match plasma.sql.parse_statement(source)? {
+        .Query(ast) => plasma.sql.lower(move ast, catalog()?)?,
+        _ => fail plasma.sql.SyntaxError { message: "not a query", span: plasma.sql.Span { start: 0, end: 0 } },
+    }
+}
+
+priv fn assert_sql_round_trip(source: str) needs { std.test.Asserts } fails { plasma.sql.SyntaxError, plasma.sql.BindError, plasma.plan.NameError, plasma.types.TypeError, SubstraitError } {
+    assert_round_trip(plan_of(source)?)?
+}
+
+test "a scan round-trips, with all columns and with a subset" {
+    assert_round_trip(scan_all()?)?
+    assert_round_trip(scan_subset()?)?
+}
+
+test "a scan with a filter round-trips" {
+    let filter = plasma.plan.BoundExpr.binary(.Comparison(.Gt), col(1)?, num("10.5")?)?
+    let p = plasma.plan.Plan.from_parts(.Scan { source: "t", table: table_fields()?, columns: [0, 1], filter: .Some(move filter) }, [])?
+    assert_round_trip(p)?
+}
+
+test "filter, project, sort and limit round-trip" {
+    let input = scan_all()?
+    let cond = plasma.plan.BoundExpr.binary(.Comparison(.Gt), col(0)?, num("3")?)?
+    let filtered = plasma.plan.Plan.filter(input, move cond)?
+    let exprs: Vec<plasma.plan.BoundExpr> = [
+        col(3)?,
+        plasma.plan.BoundExpr.binary(.Arithmetic(.Add), col(0)?, num("1")?)?,
+    ]
+    let projected = plasma.plan.Plan.project(filtered, move exprs)?
+    let keys: Vec<plasma.plan.SortKey> = [plasma.plan.SortKey { expr: projected.schema().column(0)?, descending: true, nulls_first: false }]
+    let sorted = plasma.plan.Plan.sort(projected, move keys)?
+    let limited = plasma.plan.Plan.limit(sorted, .Some(10), 5)?
+    assert_round_trip(limited)?
+}
+
+test "limit without count round-trips" {
+    let limited = plasma.plan.Plan.limit(scan_all()?, .None, 0)?
+    let bytes = to_substrait(limited.clone())?
+    let back = from_substrait(bytes)?
+    assert back == limited
+    assert back.op() is .Limit { count: .None, offset: 0 }
+}
+
+test "joins round-trip: inner with a condition, left, and cross" {
+    let u_fields: Vec<plasma.plan.Field> = [
+        field("id", .BigInt, false),
+        field("city", .Text, true),
+    ]
+    let u = plasma.plan.Plan.scan("u", move u_fields, [0, 1])?
+    let t = scan_all()?
+    let on = plasma.plan.BoundExpr.binary(.Comparison(.Eq), col(0)?, plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: 4, name: plasma.plan.ColumnName.new("id"), data_type: .BigInt, nullable: false }))?
+    let inner = plasma.plan.Plan.join(t, move u, .Inner, .Some(move on))?
+    assert_round_trip(inner)?
+    let t2 = scan_all()?
+    let u2 = plasma.plan.Plan.scan("u", [field("id", .BigInt, false), field("city", .Text, true)], [0, 1])?
+    let on2 = plasma.plan.BoundExpr.binary(.Comparison(.Eq), col(0)?, plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: 4, name: plasma.plan.ColumnName.new("id"), data_type: .BigInt, nullable: false }))?
+    let left = plasma.plan.Plan.join(move t2, move u2, .Left, .Some(move on2))?
+    assert_round_trip(left)?
+    let t3 = scan_all()?
+    let u3 = plasma.plan.Plan.scan("u", [field("id", .BigInt, false), field("city", .Text, true)], [0, 1])?
+    let cross = plasma.plan.Plan.join(move t3, move u3, .Inner, .None)?
+    assert_round_trip(cross)?
+}
+
+test "an aggregate with groups, measures, distinct and a filter round-trips" {
+    let input = scan_all()?
+    let groups: Vec<plasma.plan.BoundExpr> = [col(2)?]
+    let sum = plasma.plan.bind_aggregate("sum", [col(1)?], false, .None)?
+    let count = plasma.plan.bind_aggregate("count", [], false, .None)?
+    let distinct_name = plasma.plan.bind_aggregate("count", [col(3)?], true, .None)?
+    let filtered = plasma.plan.bind_aggregate("sum", [col(1)?], false, .Some(plasma.plan.BoundExpr.binary(.Comparison(.Lt), col(0)?, num("100"))?))?
+    let agg = plasma.plan.Plan.aggregate(input, move groups, [move sum, move count, move distinct_name, move filtered])?
+    assert_round_trip(agg)?
+}
+
+test "every literal kind round-trips inside a projection" {
+    let money = plasma.types.SqlType.decimal(12, 3)?
+    let literals: Vec<plasma.plan.BoundExpr> = [
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(.Integer)),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(true)),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(-42), .BigInt)?),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(7), .Integer)?),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.exact(plasma.columnar.Int128.from_limbs([123456789012u64, 0]), money)?),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.real(-1.5)),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.double(6.25e-300)),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("héllo")),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.bytea([0x00, 0xff, 0x10])),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.date(-719162)),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.time(3723000000, .Microsecond)?),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.timestamp(1700000000000000, .Microsecond, .None)?),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.timestamp(1700000000000000, .Microsecond, .Some("UTC"))?),
+        plasma.plan.BoundExpr.literal(plasma.plan.Literal.interval(-3661000000000, .Microsecond)),
+    ]
+    let p = plasma.plan.Plan.project(scan_all()?, move literals)?
+    assert_round_trip(p)?
+}
+
+test "expressions round-trip: operators, casts, case, in, between, like, functions" {
+    let base = scan_all()?
+    let searched_branches: Vec<(plasma.plan.BoundExpr, plasma.plan.BoundExpr)> = [
+        (col(2)?, col(0)?),
+        (plasma.plan.BoundExpr.is_null(col(3)?, false)?, num("0")?),
+    ]
+    let operand_branches: Vec<(plasma.plan.BoundExpr, plasma.plan.BoundExpr)> = [
+        (num("1")?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("one"))),
+        (num("2")?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("two"))),
+    ]
+    let exprs: Vec<plasma.plan.BoundExpr> = [
+        plasma.plan.BoundExpr.not(col(2)?)?,
+        plasma.plan.BoundExpr.negate(num("5")?)?,
+        plasma.plan.BoundExpr.binary(.Arithmetic(.Rem), col(0)?, num("3")?)?,
+        plasma.plan.BoundExpr.binary(.Comparison(.NotEq), col(3)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("x")))?,
+        plasma.plan.BoundExpr.binary(.Comparison(.IsNotDistinctFrom), col(1)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(.Unknown)))?,
+        plasma.plan.BoundExpr.binary(.And, col(2)?, plasma.plan.BoundExpr.binary(.Or, col(2)?, plasma.plan.BoundExpr.is_null(col(3)?, false)?)?)?,
+        plasma.plan.BoundExpr.is_null(col(1)?, true)?,
+        plasma.plan.BoundExpr.between(col(0)?, num("1")?, num("9")?, false)?,
+        plasma.plan.BoundExpr.in_list(col(0)?, [num("1")?, num("2")?, num("3")?], false)?,
+        plasma.plan.BoundExpr.like(col(3)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("a%")), .None, false, false)?,
+        plasma.plan.BoundExpr.cast(col(0)?, .Text, false)?,
+        plasma.plan.BoundExpr.cast(col(0)?, .BigInt, true)?,
+        plasma.plan.BoundExpr.case(.None, move searched_branches, .Some(num("-1")?))?,
+        plasma.plan.BoundExpr.case(.Some(col(0)?), move operand_branches, .None)?,
+        plasma.plan.bind_function("upper", [col(3)?])?,
+        plasma.plan.bind_function("concat", [col(3)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("!"))])?,
+    ]
+    let p = plasma.plan.Plan.project(base, move exprs)?
+    assert_round_trip(p)?
+}
+
+test "sql round trip 0: SELECT id, price FROM t WHERE id > 3 ORD" {
+    assert_sql_round_trip("SELECT id, price FROM t WHERE id > 3 ORDER BY id DESC LIMIT 10 OFFSET 5")?
+}
+
+test "sql round trip 1: SELECT name, upper(name) AS big FROM t W" {
+    assert_sql_round_trip("SELECT name, upper(name) AS big FROM t WHERE name LIKE 'a%' AND ok")?
+}
+
+test "sql round trip 2: SELECT id FROM t WHERE id IN (1, 2, 3) O" {
+    assert_sql_round_trip("SELECT id FROM t WHERE id IN (1, 2, 3) OR price BETWEEN 1 AND 9")?
+}
+
+test "sql round trip 3: SELECT ok, count(*), sum(price), count(D" {
+    assert_sql_round_trip("SELECT ok, count(*), sum(price), count(DISTINCT name) FROM t GROUP BY ok")?
+}
+
+test "sql round trip 4: SELECT sum(price) FILTER (WHERE id > 1) " {
+    assert_sql_round_trip("SELECT sum(price) FILTER (WHERE id > 1) FROM t")?
+}
+
+test "sql round trip 5: SELECT t.id, u.city FROM t JOIN u ON t.i" {
+    assert_sql_round_trip("SELECT t.id, u.city FROM t JOIN u ON t.id = u.id WHERE u.city IS NOT NULL")?
+}
+
+test "sql round trip 6: SELECT t.id, u.city FROM t LEFT JOIN u O" {
+    assert_sql_round_trip("SELECT t.id, u.city FROM t LEFT JOIN u ON t.id = u.id ORDER BY t.id")?
+}
+
+test "sql round trip 7: SELECT CASE WHEN id > 5 THEN 'big' ELSE " {
+    assert_sql_round_trip("SELECT CASE WHEN id > 5 THEN 'big' ELSE 'small' END AS size FROM t")?
+}
+
+test "sql round trip 8: SELECT CASE id WHEN 1 THEN 'one' WHEN 2 " {
+    assert_sql_round_trip("SELECT CASE id WHEN 1 THEN 'one' WHEN 2 THEN 'two' END FROM t")?
+}
+
+test "sql round trip 9: SELECT CAST(id AS text), price::double F" {
+    assert_sql_round_trip("SELECT CAST(id AS text), CAST(price AS float8) FROM t")?
+}
+
+test "sql round trip 10: SELECT * FROM t, u" {
+    assert_sql_round_trip("SELECT * FROM t, u")?
+}
+
+
+
+test "export refuses operations outside the subset with a clear error" {
+    let values = plasma.plan.Plan.values([[num("1")?]])?
+    match try to_substrait(values) {
+        .Err(e) => assert e.message.contains("Values"),
+        .Ok(_) => assert false,
+    }
+    let union = plasma.plan.Plan.union([scan_all()?, scan_all()?])?
+    match try to_substrait(union) {
+        .Err(e) => assert e.message.contains("Union"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "export refuses expressions outside the subset with a clear error" {
+    let p = plasma.plan.Plan.project(scan_all()?, [plasma.plan.BoundExpr.regex(col(3)?, plasma.plan.BoundExpr.literal(plasma.plan.Literal.text("a+")), false, false)?])?
+    match try to_substrait(p) {
+        .Err(e) => assert e.message.contains("regular-expression"),
+        .Ok(_) => assert false,
+    }
+    let p2 = plasma.plan.Plan.project(scan_all()?, [plasma.plan.BoundExpr.between(col(0)?, num("1")?, num("2")?, true)?])?
+    match try to_substrait(p2) {
+        .Err(e) => assert e.message.contains("negated BETWEEN"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "import refuses bytes that are not a Substrait plan" {
+    match try from_substrait([0x08, 0x01]) {
+        .Err(e) => assert e.message.contains("no relations"),
+        .Ok(_) => assert false,
+    }
+    match try from_substrait([0xff, 0xff, 0xff]) {
+        .Err(e) => assert e.message.contains("not a Substrait protobuf message"),
+        .Ok(_) => assert false,
+    }
+    let bytes = to_substrait(scan_all()?)?
+    let truncated = bytes[0..bytes.len() - 1]
+    match try from_substrait(truncated) {
+        .Err(e) => assert !e.message.is_empty(),
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn substrait_of(source: str) -> str {
+    try {
+        match plasma.sql.parse_statement(source)? {
+            .Query(ast) => {
+                let plan = plasma.sql.lower(move ast, catalog()?)?
+                "${std.enc.hex_str(to_substrait(plan)?)}\n"
+            },
+            _ => "not a query\n",
+        }
+    } catch {
+        plasma.sql.SyntaxError { message, span } => "Error at `${source[span.start..span.end]}`: $message\n",
+        plasma.sql.BindError { message, span } => "Error at `${source[span.start..span.end]}`: $message\n",
+        plasma.plan.NameError { message, .. } => "Name error: $message\n",
+        plasma.types.TypeError { message } => "Type error: $message\n",
+        SubstraitError { message } => "Substrait error: $message\n",
+    }
+}
+
+test "plans of a few queries serialize to tests/golden/substrait" {
+    provide { std.sys.Host } {
+        golden.check_folder("substrait", ".sql", { source => substrait_of(source) })
+    }
+}
+
+test "a plan written by the substrait python library imports into a Plasma plan" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("tests/substrait/fixtures/import/filter_project_upper.pb")?
+        let p = from_substrait(bytes)?
+        match p.op() {
+            .Project { exprs } => {
+                assert exprs.len() == 1
+                assert exprs[0].name.name == "upper"
+                assert exprs[0].expr.op() is .Function(_)
+            },
+            _ => assert false,
+        }
+        match p.inputs()[0].op() {
+            .Filter { condition } => assert condition.op() is .Binary(.Comparison(.Eq)),
+            _ => assert false,
+        }
+        let again = from_substrait(to_substrait(p.clone())?)?
+        assert again == p
+    }
+}

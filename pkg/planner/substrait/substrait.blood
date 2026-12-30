@@ -1,0 +1,1849 @@
+namespace plasma.substrait
+
+/// Why `to_substrait` or `from_substrait` refused: the plan has a node or expression
+/// outside the supported subset, or the bytes are not a Substrait plan of the supported shape.
+pub struct SubstraitError {
+    pub message: str,
+}
+
+/// The Substrait version `to_substrait` writes into the plan's `version` field.
+pub const VERSION_MAJOR: u32 = 0
+pub const VERSION_MINOR: u32 = 37
+pub const VERSION_PATCH: u32 = 0
+
+priv const ARITHMETIC_URN: str = "extension:io.substrait:functions_arithmetic"
+priv const BOOLEAN_URN: str = "extension:io.substrait:functions_boolean"
+priv const COMPARISON_URN: str = "extension:io.substrait:functions_comparison"
+priv const STRING_URN: str = "extension:io.substrait:functions_string"
+priv const AGGREGATE_URN: str = "extension:io.substrait:functions_aggregate_generic"
+priv const PLASMA_URN: str = "extension:frivol.io:plasma_functions"
+
+/// Serializes the plan to a [Substrait](https://substrait.io) `Plan` protobuf message: one
+/// `PlanRel` with a `RelRoot` over the mapped relation tree, plus the function declarations the
+/// plan's expressions reference. `from_substrait` reads it back.
+///
+/// The supported subset is the relations `Scan`, `Filter`, `Project`, `Aggregate`, `Sort`, `Limit`
+/// and `Join` (an inner join without a condition becomes a `CrossRel`), and the expressions
+/// columns, literals, `NOT`, negation, arithmetic, comparisons, `AND`/`OR`, `IS NULL`, `BETWEEN`,
+/// `IN`, `LIKE`, `CAST`, `CASE`, scalar function calls and aggregates. Anything else is refused
+/// with a `SubstraitError` that names it; see `docs/internals/substrait.md`.
+///
+/// ```blood
+/// let fields = [plasma.plan.Field { name: plasma.plan.ColumnName.new("a"), data_type: .Integer, nullable: false }]
+/// let plan = plasma.plan.Plan.scan("t", move fields, [0])?
+/// let bytes = plasma.substrait.to_substrait(plan)?
+/// assert plasma.substrait.from_substrait(bytes)? == plan
+/// ```
+pub fn to_substrait(move p: plasma.plan.Plan) -> Vec<u8> fails { SubstraitError } {
+    let names = [f.name.clone() for f in p.schema().fields]
+    let ex = Exporter.new()
+    let rel = encode_rel(mut ex, p)?
+    let root = protobuf.Writer.new()
+    root.bytes_field(1, rel)
+    for name in names { root.str_field(2, encode_name(name)) }
+    let plan_rel = protobuf.Writer.new()
+    plan_rel.bytes_field(2, root.into_vec())
+    let w = protobuf.Writer.new()
+    let version = protobuf.Writer.new()
+    version.varint_field(1, VERSION_MAJOR.to_u64())
+    version.varint_field(2, VERSION_MINOR.to_u64())
+    version.varint_field(3, VERSION_PATCH.to_u64())
+    w.bytes_field(6, version.into_vec())
+    for (urn, anchor) in ex.urns {
+        let u = protobuf.Writer.new()
+        u.varint_field(1, anchor.to_u64())
+        u.str_field(2, urn)
+        w.bytes_field(8, u.into_vec())
+    }
+    for f in ex.functions {
+        let decl = protobuf.Writer.new()
+        let fn_msg = protobuf.Writer.new()
+        fn_msg.varint_field(4, f.urn_anchor.to_u64())
+        fn_msg.varint_field(2, f.anchor.to_u64())
+        fn_msg.str_field(3, f.name)
+        decl.bytes_field(3, fn_msg.into_vec())
+        w.bytes_field(2, decl.into_vec())
+    }
+    w.bytes_field(3, plan_rel.into_vec())
+    w.into_vec()
+}
+
+/// Deserializes a Substrait `Plan` message that `to_substrait` wrote, or one from another system
+/// that stays inside the supported subset. Every node is rebuilt through `plasma.plan.Plan.from_parts`
+/// and every expression through the same constructors the binder uses, so the schema, types and
+/// nullability are recomputed and a message whose parts do not fit together is refused with a
+/// `SubstraitError` that says what is wrong.
+///
+/// ```blood
+/// let fields = [plasma.plan.Field { name: plasma.plan.ColumnName.new("a"), data_type: .BigInt, nullable: true }]
+/// let plan = plasma.plan.Plan.limit(plasma.plan.Plan.scan("t", move fields, [0])?, .Some(3), 1)?
+/// let back = plasma.substrait.from_substrait(plasma.substrait.to_substrait(plan)?)?
+/// assert back == plan
+/// assert back.op() is .Limit { count: .Some(3), offset: 1 }
+/// ```
+pub fn from_substrait(bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError } {
+    build_plan(bytes) catch {
+        SubstraitError { message } => fail SubstraitError { message },
+        plasma.types.TypeError { message } => fail SubstraitError { message: "the plan's parts do not fit together: $message" },
+        plasma.plan.NameError { message, .. } => fail SubstraitError { message },
+        protobuf.DecodeError { message } => fail SubstraitError { message: "not a Substrait protobuf message: $message" },
+        std.Malformed { .. } => fail SubstraitError { message: "a string in the plan is not valid UTF-8" },
+    }
+}
+
+priv struct FnDecl {
+    name: str,
+    anchor: u32,
+    urn_anchor: u32,
+}
+
+priv struct Exporter {
+    functions: Vec<FnDecl>,
+    urns: Vec<(str, u32)>,
+    next_function: u32,
+    next_urn: u32,
+}
+
+priv fn Exporter.new() -> Exporter {
+    Exporter { functions: [], urns: [], next_function: 1, next_urn: 1 }
+}
+
+priv fn Exporter.urn_anchor(mut ex: Exporter, urn: str) -> u32 {
+    for (u, a) in ex.urns {
+        if u == urn { return a }
+    }
+    let anchor = ex.next_urn
+    ex.next_urn = anchor + 1
+    ex.urns.push((urn.clone(), anchor))
+    anchor
+}
+
+priv fn Exporter.anchor(mut ex: Exporter, name: str, urn: str) -> u32 {
+    for f in ex.functions {
+        if f.name == name { return f.anchor }
+    }
+    let urn_anchor = ex.urn_anchor(urn)
+    let anchor = ex.next_function
+    ex.next_function = anchor + 1
+    ex.functions.push(FnDecl { name: name.clone(), anchor, urn_anchor })
+    anchor
+}
+
+priv struct Importer {
+    functions: Vec<(u32, str)>,
+}
+
+priv fn Importer.name(im: Importer, anchor: u32) -> str fails { SubstraitError } {
+    for (a, name) in im.functions {
+        if a == anchor { return name.clone() }
+    }
+    fail SubstraitError { message: "the plan references function anchor $anchor, which its extension declarations do not define; add the declaration or use a plan that declares its functions" }
+}
+
+priv fn build_plan(bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let relations: Vec<[u8]> = []
+    let extensions: Vec<[u8]> = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            3 => relations.push(r.bytes()?),
+            2 => extensions.push(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    if relations.is_empty() {
+        fail SubstraitError { message: "the Substrait plan has no relations; a Plan message carries at least one PlanRel" }
+    }
+    if relations.len() > 1 {
+        fail SubstraitError { message: "the Substrait plan has ${relations.len()} relations; Plasma reads one root relation per plan" }
+    }
+    let im = Importer { functions: decode_extensions(extensions)? }
+    let plan_rel = protobuf.Reader.new(relations[0])
+    let root = loop {
+        let tag = plan_rel.next_tag()?
+        let (field, wire) = match tag {
+            .None => fail SubstraitError { message: "the PlanRel has neither a root nor a rel" },
+            .Some(t) => t,
+        }
+        match field {
+            1 => break plan_rel.bytes()?,
+            2 => break plan_rel.bytes()?,
+            _ => plan_rel.skip(wire)?,
+        }
+    }
+    let root_r = protobuf.Reader.new(root)
+    let rel_bytes = loop {
+        let tag = root_r.next_tag()?
+        let (field, wire) = match tag {
+            .None => fail SubstraitError { message: "the RelRoot has no input relation" },
+            .Some(t) => t,
+        }
+        match field {
+            1 => break root_r.bytes()?,
+            _ => root_r.skip(wire)?,
+        }
+    }
+    decode_rel(im, rel_bytes)?
+}
+
+priv fn decode_extensions(extensions: [[u8]]) -> Vec<(u32, str)> fails { protobuf.DecodeError, std.Malformed } {
+    let out: Vec<(u32, str)> = []
+    for ext in extensions {
+        let r = protobuf.Reader.new(ext)
+        loop {
+            let tag = r.next_tag()?
+            let (field, wire) = match tag {
+                .None => break,
+                .Some(t) => t,
+            }
+            if field != 3 { r.skip(wire)?; continue }
+            let decl = protobuf.Reader.new(r.bytes()?)
+            let anchor = 0u32
+            let name = ""
+            loop {
+                let dtag = decl.next_tag()?
+                let (f, w) = match dtag {
+                    .None => break,
+                    .Some(t) => t,
+                }
+                match f {
+                    2 => anchor = decl.varint()?.to_u32(),
+                    3 => name = decl.str()?,
+                    _ => decl.skip(w)?,
+                }
+            }
+            if name != "" { out.push((anchor, name)) }
+        }
+    }
+    out
+}
+
+priv fn decode_rel(im: Importer, bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let rel_type = 0u32
+    let body: [u8] = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => { rel_type = 1; body = r.bytes()? },
+            2 => { rel_type = 2; body = r.bytes()? },
+            3 => { rel_type = 3; body = r.bytes()? },
+            4 => { rel_type = 4; body = r.bytes()? },
+            5 => { rel_type = 5; body = r.bytes()? },
+            6 => { rel_type = 6; body = r.bytes()? },
+            7 => { rel_type = 7; body = r.bytes()? },
+            12 => { rel_type = 12; body = r.bytes()? },
+            _ => fail SubstraitError { message: "the Substrait Rel kind $field is not supported; Plasma reads read(1), filter(2), fetch(3), aggregate(4), sort(5), join(6), project(7) and cross(12)" },
+        }
+    }
+    match rel_type {
+        1 => decode_read(im, body)?,
+        2 => decode_filter(im, body)?,
+        3 => decode_fetch(im, body)?,
+        4 => decode_aggregate(im, body)?,
+        5 => decode_sort(im, body)?,
+        6 => decode_join(im, body)?,
+        7 => decode_project(im, body)?,
+        12 => decode_cross(im, body)?,
+        _ => fail SubstraitError { message: "the Substrait Rel has no rel_type; one of read, filter, fetch, aggregate, sort, join, project or cross is required" },
+    }
+}
+
+priv fn decode_read(im: Importer, bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let schema_b: [u8] = []
+    let filter_b: Option<[u8]> = .None
+    let mask_b: Option<[u8]> = .None
+    let table_b: Option<[u8]> = .None
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            2 => schema_b = r.bytes()?,
+            3 => filter_b = .Some(r.bytes()?),
+            4 => mask_b = .Some(r.bytes()?),
+            7 => table_b = .Some(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    if schema_b.is_empty() {
+        fail SubstraitError { message: "the ReadRel has no base_schema; the table's columns are required" }
+    }
+    let fields = decode_named_struct(schema_b)?
+    let source = match table_b {
+        .Some(b) => decode_named_table(b)?,
+        .None => fail SubstraitError { message: "the ReadRel has no named_table; only named tables are supported, not virtual tables or files" },
+    }
+    let columns = match mask_b {
+        .Some(b) => decode_mask(b, fields.len())?,
+        .None => [i for i in 0..fields.len()],
+    }
+    let filter: Option<plasma.plan.BoundExpr> = match filter_b {
+        .Some(b) => .Some(decode_expr(im, b, fields)?),
+        .None => .None,
+    }
+    plasma.plan.Plan.from_parts(.Scan { source, table: move fields, columns, filter }, [])?
+}
+
+priv fn decode_named_table(bytes: [u8]) -> str fails { SubstraitError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let names: Vec<str> = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => names.push(r.str()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    if names.is_empty() {
+        fail SubstraitError { message: "the NamedTable has no names" }
+    }
+    std.text.join(names, ".")
+}
+
+priv fn decode_named_struct(bytes: [u8]) -> Vec<plasma.plan.Field> fails { SubstraitError, plasma.types.TypeError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let names: Vec<str> = []
+    let types: Vec<(plasma.types.SqlType, bool)> = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => names.push(r.str()?),
+            2 => {
+                let st = protobuf.Reader.new(r.bytes()?)
+                loop {
+                    let ttag = st.next_tag()?
+                    let (f, w) = match ttag {
+                        .None => break,
+                        .Some(t) => t,
+                    }
+                    match f {
+                        1 => types.push(decode_type(st.bytes()?)?),
+                        _ => st.skip(w)?,
+                    }
+                }
+            },
+            _ => r.skip(wire)?,
+        }
+    }
+    if names.len() != types.len() {
+        fail SubstraitError { message: "the base schema has ${names.len()} names but ${types.len()} types; they must match one to one" }
+    }
+    let fields: Vec<plasma.plan.Field> = []
+    for i in 0..names.len() {
+        let (data_type, nullable) = types[i].clone()
+        fields.push(plasma.plan.Field { name: decode_name(names[i].clone()), data_type, nullable })
+    }
+    fields
+}
+
+priv fn decode_mask(bytes: [u8], width: u64) -> Vec<u64> fails { SubstraitError, protobuf.DecodeError } {
+    let out: Vec<u64> = []
+    let select = match find_field(bytes, 1)? {
+        .Some(b) => b,
+        .None => fail SubstraitError { message: "the ReadRel projection mask has no select" },
+    }
+    let struct_sel = match find_field(select, 1)? {
+        .Some(b) => b,
+        .None => fail SubstraitError { message: "the ReadRel projection mask selects nothing; it needs struct_items with the columns to read" },
+    }
+    let r = protobuf.Reader.new(struct_sel)
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        if field != 1 { r.skip(wire)?; continue }
+        let item = r.bytes()?
+        let index = find_varint_field(item, 1)?.unwrap_or(0)
+        if index >= width {
+            fail SubstraitError { message: "the ReadRel projection selects column $index, but the table has only $width columns" }
+        }
+        out.push(index)
+    }
+    if out.is_empty() {
+        fail SubstraitError { message: "the ReadRel projection mask selects nothing; it needs struct_items with the columns to read" }
+    }
+    out
+}
+
+priv fn find_field(bytes: [u8], wanted: u32) -> Option<[u8]> fails { protobuf.DecodeError } {
+    let r = protobuf.Reader.new(bytes)
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => return .None,
+            .Some(t) => t,
+        }
+        if field == wanted {
+            let (start, len) = r.bytes_span()?
+            return .Some(bytes[start..start + len])
+        }
+        r.skip(wire)?
+    }
+}
+
+priv fn find_varint_field(bytes: [u8], wanted: u32) -> Option<u64> fails { protobuf.DecodeError } {
+    let r = protobuf.Reader.new(bytes)
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => return .None,
+            .Some(t) => t,
+        }
+        if field == wanted && wire is .Varint { return .Some(r.varint()?) }
+        r.skip(wire)?
+    }
+}
+
+priv fn decode_filter(im: Importer, bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let input_b: [u8] = []
+    let cond_b: [u8] = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            2 => input_b = r.bytes()?,
+            3 => cond_b = r.bytes()?,
+            _ => r.skip(wire)?,
+        }
+    }
+    let input = decode_rel(im, input_b)?
+    let condition = decode_expr(im, cond_b, input.schema().fields)?
+    plasma.plan.Plan.from_parts(.Filter { condition }, [move input])?
+}
+
+priv fn decode_project(im: Importer, bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let common_b: Option<[u8]> = .None
+    let input_b: [u8] = []
+    let exprs_b: Vec<[u8]> = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => common_b = .Some(r.bytes()?),
+            2 => input_b = r.bytes()?,
+            3 => exprs_b.push(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    let input = decode_rel(im, input_b)?
+    let width = input.schema().len()
+    let fields = input.schema().fields
+    let exprs: Vec<plasma.plan.BoundExpr> = []
+    for b in exprs_b { exprs.push(decode_expr(im, b, fields)?) }
+    let (mapping, names) = decode_common(common_b)?
+    let out: Vec<plasma.plan.BoundExpr> = []
+    match mapping {
+        .Some(map) => {
+            for m in map {
+                if m < 0 || m.to_u64() >= width + exprs.len() {
+                    fail SubstraitError { message: "the ProjectRel emit maps to column $m, but only ${width + exprs.len()} columns exist" }
+                }
+                if m.to_u64() < width { out.push(input.schema().column(m.to_u64())?) } else { out.push(exprs[m.to_u64() - width].clone()) }
+            }
+        },
+        .None => {
+            for i in 0..width { out.push(input.schema().column(i)?) }
+            for i in 0..exprs.len() { out.push(exprs[i].clone()) }
+        },
+    }
+    let named_exprs = named_with(out, names)?
+    plasma.plan.Plan.from_parts(.Project { exprs: named_exprs }, [move input])?
+}
+
+priv fn read_packed_varints(mut r: protobuf.Reader, wire: protobuf.Wire) -> Vec<i64> fails { protobuf.DecodeError } {
+    if wire is .Varint { return [r.varint()?.to_i64()] }
+    let payload = r.bytes()?
+    let sub = protobuf.Reader.new(payload)
+    let out: Vec<i64> = []
+    while !sub.done() { out.push(sub.varint()?.to_i64()) }
+    out
+}
+
+priv fn decode_common(common_b: Option<[u8]>) -> (Option<Vec<i64>>, Option<Vec<str>>) fails { protobuf.DecodeError, std.Malformed } {
+    let map: Option<Vec<i64>> = .None
+    let names: Option<Vec<str>> = .None
+    let bytes = match common_b {
+        .Some(b) => b,
+        .None => return (.None, .None),
+    }
+    let r = protobuf.Reader.new(bytes)
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            2 => {
+                let emit = protobuf.Reader.new(r.bytes()?)
+                let list: Vec<i64> = []
+                loop {
+                    let etag = emit.next_tag()?
+                    let (f, w) = match etag {
+                        .None => break,
+                        .Some(t) => t,
+                    }
+                    match f {
+                        1 => list.append_move(read_packed_varints(mut emit, w)?),
+                        _ => emit.skip(w)?,
+                    }
+                }
+                map = .Some(move list)
+            },
+            3 => {
+                let hint = protobuf.Reader.new(r.bytes()?)
+                let list: Vec<str> = []
+                loop {
+                    let htag = hint.next_tag()?
+                    let (f, w) = match htag {
+                        .None => break,
+                        .Some(t) => t,
+                    }
+                    match f {
+                        4 => list.push(hint.str()?),
+                        _ => hint.skip(w)?,
+                    }
+                }
+                names = .Some(move list)
+            },
+            _ => r.skip(wire)?,
+        }
+    }
+    (map, names)
+}
+
+priv fn named_with(exprs: Vec<plasma.plan.BoundExpr>, names: Option<Vec<str>>) -> Vec<plasma.plan.NamedExpr> fails { SubstraitError } {
+    match names {
+        .Some(given) => {
+            if given.len() != exprs.len() {
+                fail SubstraitError { message: "the relation's hint names ${given.len()} columns but the relation has ${exprs.len()}; they must match one to one" }
+            }
+            let out: Vec<plasma.plan.NamedExpr> = []
+            for i in 0..exprs.len() {
+                out.push(plasma.plan.NamedExpr { expr: exprs[i].clone(), name: decode_name(given[i].clone()) })
+            }
+            out
+        },
+        .None => {
+            let out: Vec<plasma.plan.NamedExpr> = []
+            for i in 0..exprs.len() {
+                out.push(plasma.plan.NamedExpr { expr: exprs[i].clone(), name: plasma.plan.ColumnName.new("?column?") })
+            }
+            out
+        },
+    }
+}
+
+priv fn decode_aggregate(im: Importer, bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let common_b: Option<[u8]> = .None
+    let input_b: [u8] = []
+    let groupings_b: Vec<[u8]> = []
+    let measures_b: Vec<[u8]> = []
+    let grouping_exprs_b: Vec<[u8]> = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => common_b = .Some(r.bytes()?),
+            2 => input_b = r.bytes()?,
+            3 => groupings_b.push(r.bytes()?),
+            4 => measures_b.push(r.bytes()?),
+            5 => grouping_exprs_b.push(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    let input = decode_rel(im, input_b)?
+    let fields = input.schema().fields
+    let grouping_exprs: Vec<plasma.plan.BoundExpr> = []
+    for b in grouping_exprs_b { grouping_exprs.push(decode_expr(im, b, fields)?) }
+    if groupings_b.len() > 1 {
+        fail SubstraitError { message: "the AggregateRel has ${groupings_b.len()} grouping sets; Plasma reads one GROUP BY, not GROUPING SETS" }
+    }
+    let refs: Vec<u64> = []
+    if !groupings_b.is_empty() {
+        let g = protobuf.Reader.new(groupings_b[0])
+        loop {
+            let tag = g.next_tag()?
+            let (f, w) = match tag {
+                .None => break,
+                .Some(t) => t,
+            }
+            match f {
+                2 => {
+                    for v in read_packed_varints(mut g, w)? {
+                        if v < 0 || v.to_u64() >= grouping_exprs.len() {
+                            fail SubstraitError { message: "the grouping references expression $v, but only ${grouping_exprs.len()} grouping expressions exist" }
+                        }
+                        refs.push(v.to_u64())
+                    }
+                },
+                _ => g.skip(w)?,
+            }
+        }
+    }
+    let groups: Vec<plasma.plan.BoundExpr> = []
+    for i in 0..refs.len() { groups.push(grouping_exprs[refs[i]].clone()) }
+    let aggregates: Vec<plasma.plan.BoundExpr> = []
+    for b in measures_b {
+        aggregates.push(decode_measure(im, b, fields)?)
+    }
+    let (_, names) = decode_common(common_b)?
+    let n_groups = groups.len()
+    let n_aggs = aggregates.len()
+    if names is .Some(n) && n.len() == n_groups + n_aggs {
+        let all = named_with(joined(move groups, move aggregates), names)?
+        let g_named = Vec.with_capacity<plasma.plan.NamedExpr>(n_groups)
+        let a_named = Vec.with_capacity<plasma.plan.NamedExpr>(n_aggs)
+        for i in 0..n_groups { g_named.push(all[i].clone()) }
+        for i in 0..n_aggs { a_named.push(all[n_groups + i].clone()) }
+        plasma.plan.Plan.from_parts(.Aggregate { groups: move g_named, aggregates: move a_named }, [move input])?
+    } else {
+        plasma.plan.Plan.aggregate(move input, move groups, move aggregates)?
+    }
+}
+
+priv fn joined(move a: Vec<plasma.plan.BoundExpr>, move b: Vec<plasma.plan.BoundExpr>) -> Vec<plasma.plan.BoundExpr> {
+    a.append_move(move b)
+    a
+}
+
+priv fn decode_measure(im: Importer, bytes: [u8], fields: [plasma.plan.Field]) -> plasma.plan.BoundExpr fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let measure_b: Option<[u8]> = .None
+    let filter_b: Option<[u8]> = .None
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => measure_b = .Some(r.bytes()?),
+            2 => filter_b = .Some(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    let af_bytes = match measure_b {
+        .Some(b) => b,
+        .None => fail SubstraitError { message: "an AggregateRel measure has no AggregateFunction" },
+    }
+    let af = protobuf.Reader.new(af_bytes)
+    let anchor = 0u32
+    let invocation = 0u64
+    let args_b: Vec<[u8]> = []
+    loop {
+        let tag = af.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => anchor = af.varint()?.to_u32(),
+            6 => invocation = af.varint()?,
+            7 => args_b.push(af.bytes()?),
+            _ => af.skip(wire)?,
+        }
+    }
+    let name = im.name(anchor)?
+    let args: Vec<plasma.plan.BoundExpr> = []
+    for b in args_b {
+        let value = match find_field(b, 3)? {
+            .Some(v) => v,
+            .None => fail SubstraitError { message: "an argument of $name has no value; only value arguments are supported" },
+        }
+        args.push(decode_expr(im, value, fields)?)
+    }
+    let filter: Option<plasma.plan.BoundExpr> = match filter_b {
+        .Some(b) => .Some(decode_expr(im, b, fields)?),
+        .None => .None,
+    }
+    plasma.plan.bind_aggregate(name, move args, invocation == 2, move filter)?
+}
+
+priv fn decode_sort(im: Importer, bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let input_b: [u8] = []
+    let sorts_b: Vec<[u8]> = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            2 => input_b = r.bytes()?,
+            3 => sorts_b.push(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    let input = decode_rel(im, input_b)?
+    let fields = input.schema().fields
+    let keys: Vec<plasma.plan.SortKey> = []
+    for b in sorts_b {
+        let expr_b = match find_field(b, 1)? {
+            .Some(v) => v,
+            .None => fail SubstraitError { message: "a SortField has no expression" },
+        }
+        let direction = match find_varint_field(b, 2)? {
+            .Some(v) => v,
+            .None => fail SubstraitError { message: "a SortField has no direction; SORT_DIRECTION_UNSPECIFIED is not enough" },
+        }
+        let (descending, nulls_first) = match direction {
+            1 => (false, true),
+            2 => (false, false),
+            3 => (true, true),
+            4 => (true, false),
+            _ => fail SubstraitError { message: "sort direction $direction is not supported; use asc/desc with nulls first/last" },
+        }
+        keys.push(plasma.plan.SortKey { expr: decode_expr(im, expr_b, fields)?, descending, nulls_first })
+    }
+    plasma.plan.Plan.sort(move input, move keys)?
+}
+
+priv fn decode_fetch(im: Importer, bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let input_b: [u8] = []
+    let offset_b: Option<[u8]> = .None
+    let count_b: Option<[u8]> = .None
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            2 => input_b = r.bytes()?,
+            5 => offset_b = .Some(r.bytes()?),
+            6 => count_b = .Some(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    let input = decode_rel(im, input_b)?
+    let offset = match offset_b {
+        .Some(b) => fetch_i64(im, b, "offset")?,
+        .None => 0,
+    }
+    let count: Option<u64> = match count_b {
+        .Some(b) => .Some(fetch_i64(im, b, "count")?.to_u64()),
+        .None => .None,
+    }
+    plasma.plan.Plan.limit(move input, count, offset.to_u64())?
+}
+
+priv fn fetch_i64(im: Importer, bytes: [u8], what: str) -> i64 fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let e = decode_expr(im, bytes, [])?
+    match e.op() {
+        .Literal(l) => match l.value() {
+            .Exact(v) => match l.data_type() {
+                .BigInt => return v.limbs()[0].to_i64(),
+                _ => {},
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    fail SubstraitError { message: "the FetchRel $what is not an i64 literal; Plasma reads a plain LIMIT/OFFSET" }
+}
+
+priv fn decode_join(im: Importer, bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let left_b: [u8] = []
+    let right_b: [u8] = []
+    let expr_b: Option<[u8]> = .None
+    let join_type = 0u64
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            2 => left_b = r.bytes()?,
+            3 => right_b = r.bytes()?,
+            4 => expr_b = .Some(r.bytes()?),
+            6 => join_type = r.varint()?,
+            _ => r.skip(wire)?,
+        }
+    }
+    let kind = match join_type {
+        1 => plasma.plan.JoinKind.Inner,
+        2 => plasma.plan.JoinKind.Full,
+        3 => plasma.plan.JoinKind.Left,
+        4 => plasma.plan.JoinKind.Right,
+        5 => plasma.plan.JoinKind.Semi,
+        6 => plasma.plan.JoinKind.Anti,
+        7 => plasma.plan.JoinKind.Single,
+        8 => plasma.plan.JoinKind.RightSemi,
+        9 => plasma.plan.JoinKind.RightAnti,
+        _ => fail SubstraitError { message: "join type $join_type is not supported; use inner, outer, left, right, semi, anti, single or their right forms" },
+    }
+    let left = decode_rel(im, left_b)?
+    let right = decode_rel(im, right_b)?
+    let both = left.schema().fields.clone()
+    both.append_move(right.schema().fields.clone())
+    let condition: Option<plasma.plan.BoundExpr> = match expr_b {
+        .Some(b) => .Some(decode_expr(im, b, both)?),
+        .None => .None,
+    }
+    plasma.plan.Plan.join(move left, move right, kind, move condition)?
+}
+
+priv fn decode_cross(im: Importer, bytes: [u8]) -> plasma.plan.Plan fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let left_b: [u8] = []
+    let right_b: [u8] = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            2 => left_b = r.bytes()?,
+            3 => right_b = r.bytes()?,
+            _ => r.skip(wire)?,
+        }
+    }
+    let left = decode_rel(im, left_b)?
+    let right = decode_rel(im, right_b)?
+    plasma.plan.Plan.join(move left, move right, .Inner, .None)?
+}
+
+priv fn decode_expr(im: Importer, bytes: [u8], fields: [plasma.plan.Field]) -> plasma.plan.BoundExpr fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let found: Option<(u32, [u8])> = .None
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 | 2 | 3 | 6 | 7 | 8 | 11 => found = .Some((field, r.bytes()?)),
+            _ => r.skip(wire)?,
+        }
+    }
+    let (kind, body) = match found {
+        .Some(t) => t,
+        .None => fail SubstraitError { message: "an Expression has no rex_type; one of literal, selection, scalar_function, if_then, switch_expression, singular_or_list or cast is required" },
+    }
+    match kind {
+        1 => plasma.plan.BoundExpr.literal(decode_literal(body)?),
+        2 => decode_selection(body, fields)?,
+        3 => decode_scalar_fn(im, body, fields)?,
+        6 => decode_if_then(im, body, fields)?,
+        7 => decode_switch(im, body, fields)?,
+        8 => decode_singular_or_list(im, body, fields)?,
+        11 => decode_cast(im, body, fields)?,
+        _ => fail SubstraitError { message: "the Expression kind $kind is not supported" },
+    }
+}
+
+priv fn decode_selection(bytes: [u8], fields: [plasma.plan.Field]) -> plasma.plan.BoundExpr fails { SubstraitError, protobuf.DecodeError } {
+    if find_field(bytes, 4)? is .None {
+        fail SubstraitError { message: "a FieldReference that is not rooted at the input record (an outer or lambda reference) is not supported" }
+    }
+    let direct = match find_field(bytes, 1)? {
+        .Some(b) => b,
+        .None => fail SubstraitError { message: "the FieldReference has no direct_reference" },
+    }
+    let sf_b = match find_field(direct, 2)? {
+        .Some(b) => b,
+        .None => fail SubstraitError { message: "the FieldReference is not a struct field; only plain columns are supported" },
+    }
+    // proto3 omits a zero field number, so an absent one means column 0
+    let index = find_varint_field(sf_b, 1)?.unwrap_or(0)
+    if index >= fields.len() {
+        fail SubstraitError { message: "the expression reads column $index, but its input has ${fields.len()} columns" }
+    }
+    let field = fields[index].clone()
+    plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index, name: field.name.clone(), data_type: field.data_type.clone(), nullable: field.nullable })
+}
+
+priv fn decode_scalar_fn(im: Importer, bytes: [u8], fields: [plasma.plan.Field]) -> plasma.plan.BoundExpr fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let anchor = 0u32
+    let args_b: Vec<[u8]> = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => anchor = r.varint()?.to_u32(),
+            4 => args_b.push(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    let name = im.name(anchor)?
+    let args: Vec<plasma.plan.BoundExpr> = []
+    for b in args_b {
+        let value = match find_field(b, 3)? {
+            .Some(v) => v,
+            .None => fail SubstraitError { message: "an argument of $name has no value; only value arguments are supported" },
+        }
+        args.push(decode_expr(im, value, fields)?)
+    }
+    scalar_of(name, move args)?
+}
+
+priv fn scalar_of(name: str, move args: Vec<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.types.TypeError, plasma.plan.NameError } {
+    let two = args.len() == 2
+    let one = args.len() == 1
+    match name {
+        "and" if two => return plasma.plan.BoundExpr.binary(.And, args[0].clone(), args[1].clone())?,
+        "or" if two => return plasma.plan.BoundExpr.binary(.Or, args[0].clone(), args[1].clone())?,
+        "not" if one => return plasma.plan.BoundExpr.not(args[0].clone())?,
+        "negate" if one => return plasma.plan.BoundExpr.negate(args[0].clone())?,
+        "add" if two => return plasma.plan.BoundExpr.binary(.Arithmetic(.Add), args[0].clone(), args[1].clone())?,
+        "subtract" if two => return plasma.plan.BoundExpr.binary(.Arithmetic(.Sub), args[0].clone(), args[1].clone())?,
+        "multiply" if two => return plasma.plan.BoundExpr.binary(.Arithmetic(.Mul), args[0].clone(), args[1].clone())?,
+        "divide" if two => return plasma.plan.BoundExpr.binary(.Arithmetic(.Div), args[0].clone(), args[1].clone())?,
+        "modulus" if two => return plasma.plan.BoundExpr.binary(.Arithmetic(.Rem), args[0].clone(), args[1].clone())?,
+        "equal" if two => return plasma.plan.BoundExpr.binary(.Comparison(.Eq), args[0].clone(), args[1].clone())?,
+        "not_equal" if two => return plasma.plan.BoundExpr.binary(.Comparison(.NotEq), args[0].clone(), args[1].clone())?,
+        "lt" if two => return plasma.plan.BoundExpr.binary(.Comparison(.Lt), args[0].clone(), args[1].clone())?,
+        "lte" if two => return plasma.plan.BoundExpr.binary(.Comparison(.LtEq), args[0].clone(), args[1].clone())?,
+        "gt" if two => return plasma.plan.BoundExpr.binary(.Comparison(.Gt), args[0].clone(), args[1].clone())?,
+        "gte" if two => return plasma.plan.BoundExpr.binary(.Comparison(.GtEq), args[0].clone(), args[1].clone())?,
+        "is_distinct_from" if two => return plasma.plan.BoundExpr.binary(.Comparison(.IsDistinctFrom), args[0].clone(), args[1].clone())?,
+        "is_not_distinct_from" if two => return plasma.plan.BoundExpr.binary(.Comparison(.IsNotDistinctFrom), args[0].clone(), args[1].clone())?,
+        "is_null" if one => return plasma.plan.BoundExpr.is_null(args[0].clone(), false)?,
+        "is_not_null" if one => return plasma.plan.BoundExpr.is_null(args[0].clone(), true)?,
+        "between" if args.len() == 3 => return plasma.plan.BoundExpr.between(args[0].clone(), args[1].clone(), args[2].clone(), false)?,
+        "like" if two => return plasma.plan.BoundExpr.like(args[0].clone(), args[1].clone(), .None, false, false)?,
+        _ => {},
+    }
+    match plasma.plan.function_kind(name)? {
+        .Aggregate => plasma.plan.bind_aggregate(name, move args, false, .None)?,
+        _ => plasma.plan.bind_function(name, move args)?,
+    }
+}
+
+priv fn decode_if_then(im: Importer, bytes: [u8], fields: [plasma.plan.Field]) -> plasma.plan.BoundExpr fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let ifs_b: Vec<[u8]> = []
+    let else_b: Option<[u8]> = .None
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => ifs_b.push(r.bytes()?),
+            2 => else_b = .Some(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    let branches: Vec<(plasma.plan.BoundExpr, plasma.plan.BoundExpr)> = []
+    for b in ifs_b {
+        let if_b = match find_field(b, 1)? {
+            .Some(v) => v,
+            .None => fail SubstraitError { message: "an IfClause has no if" },
+        }
+        let then_b = match find_field(b, 2)? {
+            .Some(v) => v,
+            .None => fail SubstraitError { message: "an IfClause has no then" },
+        }
+        branches.push((decode_expr(im, if_b, fields)?, decode_expr(im, then_b, fields)?))
+    }
+    let otherwise: Option<plasma.plan.BoundExpr> = match else_b {
+        .Some(b) => .Some(decode_expr(im, b, fields)?),
+        .None => .None,
+    }
+    plasma.plan.BoundExpr.case(.None, move branches, move otherwise)?
+}
+
+priv fn decode_switch(im: Importer, bytes: [u8], fields: [plasma.plan.Field]) -> plasma.plan.BoundExpr fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    let ifs_b: Vec<[u8]> = []
+    let match_b: Option<[u8]> = .None
+    let else_b: Option<[u8]> = .None
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => ifs_b.push(r.bytes()?),
+            2 => else_b = .Some(r.bytes()?),
+            3 => match_b = .Some(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    let operand = match match_b {
+        .Some(b) => decode_expr(im, b, fields)?,
+        .None => fail SubstraitError { message: "a SwitchExpression has no match operand" },
+    }
+    let branches: Vec<(plasma.plan.BoundExpr, plasma.plan.BoundExpr)> = []
+    for b in ifs_b {
+        let if_b = match find_field(b, 1)? {
+            .Some(v) => v,
+            .None => fail SubstraitError { message: "an IfValue has no if literal" },
+        }
+        let then_b = match find_field(b, 2)? {
+            .Some(v) => v,
+            .None => fail SubstraitError { message: "an IfValue has no then" },
+        }
+        branches.push((plasma.plan.BoundExpr.literal(decode_literal(if_b)?), decode_expr(im, then_b, fields)?))
+    }
+    let otherwise: Option<plasma.plan.BoundExpr> = match else_b {
+        .Some(b) => .Some(decode_expr(im, b, fields)?),
+        .None => .None,
+    }
+    plasma.plan.BoundExpr.case(.Some(move operand), move branches, move otherwise)?
+}
+
+priv fn decode_singular_or_list(im: Importer, bytes: [u8], fields: [plasma.plan.Field]) -> plasma.plan.BoundExpr fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let value_b = match find_field(bytes, 1)? {
+        .Some(b) => b,
+        .None => fail SubstraitError { message: "a SingularOrList has no value" },
+    }
+    let r = protobuf.Reader.new(bytes)
+    let options_b: Vec<[u8]> = []
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            2 => options_b.push(r.bytes()?),
+            _ => r.skip(wire)?,
+        }
+    }
+    let value = decode_expr(im, value_b, fields)?
+    let options: Vec<plasma.plan.BoundExpr> = []
+    for b in options_b { options.push(decode_expr(im, b, fields)?) }
+    plasma.plan.BoundExpr.in_list(move value, move options, false)?
+}
+
+priv fn decode_cast(im: Importer, bytes: [u8], fields: [plasma.plan.Field]) -> plasma.plan.BoundExpr fails { SubstraitError, plasma.types.TypeError, plasma.plan.NameError, protobuf.DecodeError, std.Malformed } {
+    let type_b = match find_field(bytes, 1)? {
+        .Some(b) => b,
+        .None => fail SubstraitError { message: "a Cast has no target type" },
+    }
+    let input_b = match find_field(bytes, 2)? {
+        .Some(b) => b,
+        .None => fail SubstraitError { message: "a Cast has no input" },
+    }
+    let or_null = match find_varint_field(bytes, 3)? {
+        .Some(v) => v == 1,
+        .None => false,
+    }
+    let target = decode_type(type_b)?
+    let input = decode_expr(im, input_b, fields)?
+    plasma.plan.BoundExpr.cast(move input, target.0, or_null)?
+}
+
+priv fn decode_literal(bytes: [u8]) -> plasma.plan.Literal fails { SubstraitError, plasma.types.TypeError, protobuf.DecodeError, std.Malformed } {
+    let r = protobuf.Reader.new(bytes)
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => return plasma.plan.Literal.boolean(r.bool()?),
+            2 => return plasma.plan.Literal.exact(int128(r.varint()?), .TinyInt)?,
+            3 => return plasma.plan.Literal.exact(int128(r.varint()?), .SmallInt)?,
+            5 => return plasma.plan.Literal.exact(int128(r.varint()?), .Integer)?,
+            7 => return plasma.plan.Literal.exact(int128(r.varint()?), .BigInt)?,
+            10 => return plasma.plan.Literal.real(std.f32.from_bits(r.fixed32()?)),
+            11 => return plasma.plan.Literal.double(std.f64.from_bits(r.fixed64()?)),
+            12 => return plasma.plan.Literal.text(r.str()?),
+            13 => return plasma.plan.Literal.bytea(r.bytes()?),
+            16 => return plasma.plan.Literal.date(r.varint()?.to_i64().to_i32()),
+            20 => return decode_interval_literal(r.bytes()?)?,
+            24 => return decode_decimal_literal(r.bytes()?)?,
+            29 => {
+                let (t, _) = decode_type(r.bytes()?)?
+                return plasma.plan.Literal.null(t)
+            },
+            33 => return decode_timestamp_literal(r.bytes()?, .None)?,
+            34 => return decode_timestamp_literal(r.bytes()?, .Some("UTC"))?,
+            35 => return decode_timestamp_literal(r.bytes()?, .Some("UTC"))?,
+            37 => return decode_time_literal(r.bytes()?)?,
+            50 => { let _ = r.bool()? },
+            _ => r.skip(wire)?,
+        }
+    }
+    fail SubstraitError { message: "a Literal has no literal_type; one value field is required" }
+}
+
+priv fn int128(v: u64) -> plasma.columnar.Int128 {
+    plasma.columnar.Int128.from_limbs([v, if v > std.i64.MAX.to_u64() { std.u64.MAX } else { 0 }])
+}
+
+priv fn decode_interval_literal(bytes: [u8]) -> plasma.plan.Literal fails { SubstraitError, protobuf.DecodeError } {
+    let r = protobuf.Reader.new(bytes)
+    let days = 0i64
+    let seconds = 0i64
+    let precision = 0u64
+    let subseconds = 0i64
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => days = r.varint()?.to_i64(),
+            2 => seconds = r.varint()?.to_i64(),
+            4 => precision = r.varint()?,
+            5 => subseconds = r.varint()?.to_i64(),
+            _ => r.skip(wire)?,
+        }
+    }
+    let unit = unit_of(precision)?
+    let per = per_second(unit)
+    plasma.plan.Literal.interval(days * 86400 * per + seconds * per + subseconds, unit)
+}
+
+priv fn decode_decimal_literal(bytes: [u8]) -> plasma.plan.Literal fails { SubstraitError, plasma.types.TypeError, protobuf.DecodeError } {
+    let r = protobuf.Reader.new(bytes)
+    let value: [u8] = []
+    let precision = 0u64
+    let scale = 0u64
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => value = r.bytes()?,
+            2 => precision = r.varint()?,
+            3 => scale = r.varint()?,
+            _ => r.skip(wire)?,
+        }
+    }
+    if value.len() != 16 {
+        fail SubstraitError { message: "a decimal literal has ${value.len()} value bytes; exactly 16 are required" }
+    }
+    let v = plasma.columnar.Int128.from_limbs([std.bytes.load_u64_le(value, 0), std.bytes.load_u64_le(value, 8)])
+    let t = plasma.types.SqlType.decimal(precision, scale)?
+    plasma.plan.Literal.exact(v, t)?
+}
+
+priv fn decode_time_literal(bytes: [u8]) -> plasma.plan.Literal fails { SubstraitError, plasma.types.TypeError, protobuf.DecodeError } {
+    let r = protobuf.Reader.new(bytes)
+    let precision = 0u64
+    let value = 0i64
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => precision = r.varint()?,
+            2 => value = r.varint()?.to_i64(),
+            _ => r.skip(wire)?,
+        }
+    }
+    plasma.plan.Literal.time(value, unit_of(precision)?)?
+}
+
+priv fn decode_timestamp_literal(bytes: [u8], timezone: Option<str>) -> plasma.plan.Literal fails { SubstraitError, plasma.types.TypeError, protobuf.DecodeError } {
+    let r = protobuf.Reader.new(bytes)
+    let precision = 0u64
+    let value = 0i64
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        match field {
+            1 => precision = r.varint()?,
+            2 => value = r.varint()?.to_i64(),
+            _ => r.skip(wire)?,
+        }
+    }
+    plasma.plan.Literal.timestamp(value, unit_of(precision)?, timezone)?
+}
+
+priv fn unit_of(precision: u64) -> plasma.columnar.TimeUnit fails { SubstraitError } {
+    match precision {
+        0 => .Second,
+        3 => .Millisecond,
+        6 => .Microsecond,
+        9 => .Nanosecond,
+        _ => fail SubstraitError { message: "time precision $precision is not supported; use 0 (s), 3 (ms), 6 (us) or 9 (ns)" },
+    }
+}
+
+priv fn precision_of(unit: plasma.columnar.TimeUnit) -> u64 {
+    match unit {
+        .Second => 0,
+        .Millisecond => 3,
+        .Microsecond => 6,
+        .Nanosecond => 9,
+    }
+}
+
+priv fn per_second(unit: plasma.columnar.TimeUnit) -> i64 {
+    match unit {
+        .Second => 1,
+        .Millisecond => 1000,
+        .Microsecond => 1000000,
+        .Nanosecond => 1000000000,
+    }
+}
+
+priv fn decode_type(bytes: [u8]) -> (plasma.types.SqlType, bool) fails { SubstraitError, plasma.types.TypeError, protobuf.DecodeError } {
+    let r = protobuf.Reader.new(bytes)
+    let found: Option<(u32, [u8])> = .None
+    loop {
+        let tag = r.next_tag()?
+        let (field, wire) = match tag {
+            .None => break,
+            .Some(t) => t,
+        }
+        if field >= 1 && field <= 39 {
+            found = .Some((field, r.bytes()?))
+        } else {
+            r.skip(wire)?
+        }
+    }
+    let (kind, body) = match found {
+        .Some(t) => t,
+        .None => fail SubstraitError { message: "a Type has no kind; one of the type fields is required" },
+    }
+    let nullability = decode_nullability(body, kind)?
+    let t: plasma.types.SqlType = match kind {
+        1 => plasma.types.SqlType.Boolean,
+        2 => .TinyInt,
+        3 => .SmallInt,
+        5 => .Integer,
+        7 => .BigInt,
+        10 => .Real,
+        11 => .Double,
+        12 => .Text,
+        13 => .Bytea,
+        16 => .Date,
+        20 => .Interval { unit: unit_of(decode_precision(body, 3)?)? },
+        24 => {
+            let (scale, precision) = decode_decimal_type(body)?
+            plasma.types.SqlType.decimal(precision, scale)?
+        },
+        33 => .Timestamp { unit: unit_of(decode_precision(body, 1)?)?, timezone: .None },
+        34 => .Timestamp { unit: unit_of(decode_precision(body, 1)?)?, timezone: .Some("UTC") },
+        36 => .Time { unit: unit_of(decode_precision(body, 1)?)? },
+        39 => .Unknown,
+        _ => fail SubstraitError { message: "the Type kind $kind is not supported; Plasma reads the scalar types, decimal, time, timestamp, interval and unbound" },
+    }
+    (t, nullability)
+}
+
+priv fn decode_nullability(bytes: [u8], kind: u32) -> bool fails { protobuf.DecodeError } {
+    if kind == 39 { return false }
+    let field = match kind {
+        24 | 28 => 4,
+        21 | 22 | 23 | 25 | 27 | 33 | 34 | 36 => 3,
+        _ => 2,
+    }
+    match find_varint_field(bytes, field)? {
+        .Some(v) => v == 1,
+        .None => false,
+    }
+}
+
+priv fn decode_precision(bytes: [u8], field: u32) -> u64 fails { protobuf.DecodeError } {
+    match find_varint_field(bytes, field)? {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+priv fn decode_decimal_type(bytes: [u8]) -> (u64, u64) fails { SubstraitError, protobuf.DecodeError } {
+    let scale = match find_varint_field(bytes, 1)? {
+        .Some(v) => v,
+        .None => fail SubstraitError { message: "a decimal type has no scale" },
+    }
+    let precision = match find_varint_field(bytes, 2)? {
+        .Some(v) => v,
+        .None => fail SubstraitError { message: "a decimal type has no precision" },
+    }
+    (scale, precision)
+}
+
+priv fn encode_rel(mut ex: Exporter, move p: plasma.plan.Plan) -> Vec<u8> fails { SubstraitError } {
+    let name = op_name(p.op())
+    let (op, inputs) = p.into_parts()
+    match move op {
+        .Scan { source, table, columns, filter } => {
+            let w = protobuf.Writer.new()
+            w.bytes_field(1, direct_common())
+            let schema = protobuf.Writer.new()
+            for f in table { schema.str_field(1, encode_name(f.name)) }
+            let st = protobuf.Writer.new()
+            for f in table { st.bytes_field(1, encode_type(f.data_type, f.nullable)?) }
+            st.varint_field(3, 2)
+            schema.bytes_field(2, st.into_vec())
+            w.bytes_field(2, schema.into_vec())
+            let nt = protobuf.Writer.new()
+            nt.str_field(1, source)
+            w.bytes_field(7, nt.into_vec())
+            if !is_identity(columns, table.len()) {
+                let mask = protobuf.Writer.new()
+                let select = protobuf.Writer.new()
+                let sel = protobuf.Writer.new()
+                for c in columns {
+                    let item = protobuf.Writer.new()
+                    item.varint_field(1, c)
+                    sel.bytes_field(1, item.into_vec())
+                }
+                select.bytes_field(1, sel.into_vec())
+                mask.bytes_field(1, select.into_vec())
+                w.bytes_field(4, mask.into_vec())
+            }
+            if move filter is .Some(e) { w.bytes_field(3, encode_expr(mut ex, e)?) }
+            let rel = protobuf.Writer.new()
+            rel.bytes_field(1, w.into_vec())
+            rel.into_vec()
+        },
+        .Filter { condition } => {
+            let input = encode_rel(mut ex, pop_input(mut inputs))?
+            let w = protobuf.Writer.new()
+            w.bytes_field(1, direct_common())
+            w.bytes_field(2, input)
+            w.bytes_field(3, encode_expr(mut ex, condition)?)
+            let rel = protobuf.Writer.new()
+            rel.bytes_field(2, w.into_vec())
+            rel.into_vec()
+        },
+        .Project { exprs } => {
+            let width_in = inputs[0].schema().len()
+            let input = encode_rel(mut ex, pop_input(mut inputs))?
+            let w = protobuf.Writer.new()
+            let common = protobuf.Writer.new()
+            let emit = protobuf.Writer.new()
+            for i in 0..exprs.len() { emit.varint_field(1, width_in + i) }
+            common.bytes_field(2, emit.into_vec())
+            let hint = protobuf.Writer.new()
+            for item in exprs { hint.str_field(4, encode_name(item.name)) }
+            common.bytes_field(3, hint.into_vec())
+            w.bytes_field(1, common.into_vec())
+            w.bytes_field(2, input)
+            for item in exprs { w.bytes_field(3, encode_expr(mut ex, item.expr)?) }
+            let rel = protobuf.Writer.new()
+            rel.bytes_field(7, w.into_vec())
+            rel.into_vec()
+        },
+        .Aggregate { groups, aggregates } => {
+            let input = encode_rel(mut ex, pop_input(mut inputs))?
+            let w = protobuf.Writer.new()
+            let names = [g.name.clone() for g in groups]
+            for a in aggregates { names.push(a.name.clone()) }
+            w.bytes_field(1, hint_common([encode_name(n) for n in names]))
+            w.bytes_field(2, input)
+            let grouping = protobuf.Writer.new()
+            for i in 0..groups.len() { grouping.varint_field(2, i) }
+            w.bytes_field(3, grouping.into_vec())
+            for g in groups { w.bytes_field(5, encode_expr(mut ex, g.expr)?) }
+            for a in aggregates { w.bytes_field(4, encode_measure(mut ex, a)?) }
+            let rel = protobuf.Writer.new()
+            rel.bytes_field(4, w.into_vec())
+            rel.into_vec()
+        },
+        .Sort { keys } => {
+            let input = encode_rel(mut ex, pop_input(mut inputs))?
+            let w = protobuf.Writer.new()
+            w.bytes_field(1, direct_common())
+            w.bytes_field(2, input)
+            for key in keys {
+                let sf = protobuf.Writer.new()
+                sf.bytes_field(1, encode_expr(mut ex, key.expr)?)
+                let direction = match (key.descending, key.nulls_first) {
+                    (false, true) => 1u64,
+                    (false, false) => 2,
+                    (true, true) => 3,
+                    (true, false) => 4,
+                }
+                sf.varint_field(2, direction)
+                w.bytes_field(3, sf.into_vec())
+            }
+            let rel = protobuf.Writer.new()
+            rel.bytes_field(5, w.into_vec())
+            rel.into_vec()
+        },
+        .Limit { count, offset } => {
+            let input = encode_rel(mut ex, pop_input(mut inputs))?
+            let w = protobuf.Writer.new()
+            w.bytes_field(1, direct_common())
+            w.bytes_field(2, input)
+            if offset > 0 { w.bytes_field(5, i64_literal_expr(offset.to_i64())) }
+            if move count is .Some(n) { w.bytes_field(6, i64_literal_expr(n.to_i64())) }
+            let rel = protobuf.Writer.new()
+            rel.bytes_field(3, w.into_vec())
+            rel.into_vec()
+        },
+        .Join { kind, condition } => {
+            let right = encode_rel(mut ex, pop_input(mut inputs))?
+            let left = encode_rel(mut ex, pop_input(mut inputs))?
+            if condition.is_none() && kind is .Inner {
+                let w = protobuf.Writer.new()
+                w.bytes_field(1, direct_common())
+                w.bytes_field(2, left)
+                w.bytes_field(3, right)
+                let rel = protobuf.Writer.new()
+                rel.bytes_field(12, w.into_vec())
+                return rel.into_vec()
+            }
+            let join_type = match kind {
+                .Inner => 1u64,
+                .Full => 2,
+                .Left => 3,
+                .Right => 4,
+                .Semi => 5,
+                .Anti => 6,
+                .Single => 7,
+                .RightSemi => 8,
+                .RightAnti => 9,
+            }
+            let w = protobuf.Writer.new()
+            w.bytes_field(1, direct_common())
+            w.bytes_field(2, left)
+            w.bytes_field(3, right)
+            if condition is .Some(e) { w.bytes_field(4, encode_expr(mut ex, e)?) }
+            w.varint_field(6, join_type)
+            let rel = protobuf.Writer.new()
+            rel.bytes_field(6, w.into_vec())
+            rel.into_vec()
+        },
+        _ => fail SubstraitError { message: "the $name operation has no Substrait mapping yet; the supported relations are Scan, Filter, Project, Aggregate, Sort, Limit and Join" },
+    }
+}
+
+priv fn pop_input(mut inputs: Vec<plasma.plan.Plan>) -> plasma.plan.Plan fails { SubstraitError } {
+    inputs.pop() catch {
+        std.NotFound { .. } => fail SubstraitError { message: "a plan node has no input; the plan is malformed" },
+    }
+}
+
+priv fn is_identity(columns: [u64], width: u64) -> bool {
+    if columns.len() != width { return false }
+    for i in 0..columns.len() {
+        if columns[i] != i { return false }
+    }
+    true
+}
+
+priv fn direct_common() -> Vec<u8> {
+    let w = protobuf.Writer.new()
+    w.bytes_field(1, [])
+    w.into_vec()
+}
+
+priv fn hint_common(move names: Vec<str>) -> Vec<u8> {
+    let common = protobuf.Writer.new()
+    common.bytes_field(1, direct_common())
+    let hint = protobuf.Writer.new()
+    for name in names { hint.str_field(4, name) }
+    common.bytes_field(3, hint.into_vec())
+    common.into_vec()
+}
+
+priv fn encode_measure(mut ex: Exporter, item: plasma.plan.NamedExpr) -> Vec<u8> fails { SubstraitError } {
+    let .Aggregate { function, distinct, has_filter } = item.expr.op() else {
+        fail SubstraitError { message: "the aggregation output ${item.name.name} is not an aggregate call; compute it in a projection above or below the aggregation" }
+    }
+    let anchor = ex.anchor(function.name, aggregate_urn(function.name))
+    let args = item.expr.args()
+    let n_args = if has_filter { args.len() - 1 } else { args.len() }
+    let af = protobuf.Writer.new()
+    af.varint_field(1, anchor.to_u64())
+    for i in 0..n_args {
+        let aw = protobuf.Writer.new()
+        aw.bytes_field(3, encode_expr(mut ex, args[i].clone())?)
+        af.bytes_field(7, aw.into_vec())
+    }
+    af.bytes_field(5, encode_type(item.expr.data_type(), item.expr.nullable())?)
+    af.varint_field(4, 3)
+    af.varint_field(6, if distinct { 2u64 } else { 1 })
+    let m = protobuf.Writer.new()
+    m.bytes_field(1, af.into_vec())
+    if has_filter { m.bytes_field(2, encode_expr(mut ex, args[args.len() - 1].clone())?) }
+    m.into_vec()
+}
+
+priv fn aggregate_urn(name: str) -> str {
+    for known in ["sum", "count", "min", "max", "avg", "arbitrary", "bool_and", "bool_or", "every", "some"] {
+        if name == known { return AGGREGATE_URN }
+    }
+    PLASMA_URN
+}
+
+priv fn encode_expr(mut ex: Exporter, e: plasma.plan.BoundExpr) -> Vec<u8> fails { SubstraitError } {
+    let w = protobuf.Writer.new()
+    match e.op() {
+        .Column(c) => {
+            if c.outer {
+                fail SubstraitError { message: "an outer column of an Apply has no Substrait mapping yet; Apply is not in the supported subset" }
+            }
+            let sf = protobuf.Writer.new()
+            sf.varint_field(1, c.index)
+            let seg = protobuf.Writer.new()
+            seg.bytes_field(2, sf.into_vec())
+            let fr = protobuf.Writer.new()
+            fr.bytes_field(1, seg.into_vec())
+            fr.bytes_field(4, [])
+            w.bytes_field(2, fr.into_vec())
+        },
+        .Literal(l) => w.bytes_field(1, encode_literal(l, e.nullable())?),
+        .Not => w.bytes_field(3, encode_scalar(mut ex, "not", BOOLEAN_URN, e.args(), e.data_type())?),
+        .Negate => w.bytes_field(3, encode_scalar(mut ex, "negate", ARITHMETIC_URN, e.args(), e.data_type())?),
+        .Binary(b) => {
+            let (name, urn) = match b {
+                .And => ("and", BOOLEAN_URN),
+                .Or => ("or", BOOLEAN_URN),
+                .Arithmetic(a) => match a {
+                    .Add => ("add", ARITHMETIC_URN),
+                    .Sub => ("subtract", ARITHMETIC_URN),
+                    .Mul => ("multiply", ARITHMETIC_URN),
+                    .Div => ("divide", ARITHMETIC_URN),
+                    .Rem => ("modulus", ARITHMETIC_URN),
+                },
+                .Comparison(c) => match c {
+                    .Eq => ("equal", COMPARISON_URN),
+                    .NotEq => ("not_equal", COMPARISON_URN),
+                    .Lt => ("lt", COMPARISON_URN),
+                    .LtEq => ("lte", COMPARISON_URN),
+                    .Gt => ("gt", COMPARISON_URN),
+                    .GtEq => ("gte", COMPARISON_URN),
+                    .IsDistinctFrom => ("is_distinct_from", COMPARISON_URN),
+                    .IsNotDistinctFrom => ("is_not_distinct_from", COMPARISON_URN),
+                },
+            }
+            w.bytes_field(3, encode_scalar(mut ex, name, urn, e.args(), e.data_type())?)
+        },
+        .IsNull { negated } => {
+            let name = if negated { "is_not_null" } else { "is_null" }
+            w.bytes_field(3, encode_scalar(mut ex, name, COMPARISON_URN, e.args(), .Boolean)?)
+        },
+        .Between { negated } => {
+            if negated { fail SubstraitError { message: "a negated BETWEEN has no Substrait mapping yet; write NOT (x BETWEEN a AND b)" } }
+            w.bytes_field(3, encode_scalar(mut ex, "between", COMPARISON_URN, e.args(), .Boolean)?)
+        },
+        .InList { negated } => {
+            if negated { fail SubstraitError { message: "a negated IN has no Substrait mapping yet; write NOT (x IN (...))" } }
+            let args = e.args()
+            let sol = protobuf.Writer.new()
+            sol.bytes_field(1, encode_expr(mut ex, args[0].clone())?)
+            for i in 1..args.len() { sol.bytes_field(2, encode_expr(mut ex, args[i].clone())?) }
+            w.bytes_field(8, sol.into_vec())
+        },
+        .Like { negated, has_escape, ignore_case } => {
+            if negated || has_escape || ignore_case {
+                fail SubstraitError { message: "a LIKE with NOT, ESCAPE or IGNORE CASE has no Substrait mapping yet; only plain LIKE is supported" }
+            }
+            w.bytes_field(3, encode_scalar(mut ex, "like", STRING_URN, e.args(), .Boolean)?)
+        },
+        .Cast { target, or_null } => {
+            let cast = protobuf.Writer.new()
+            cast.bytes_field(1, encode_type(target, e.nullable())?)
+            cast.bytes_field(2, encode_expr(mut ex, e.args()[0].clone())?)
+            cast.varint_field(3, if or_null { 1u64 } else { 2 })
+            w.bytes_field(11, cast.into_vec())
+        },
+        .Case { has_operand, has_else } => {
+            let args = e.args()
+            if !has_operand {
+                let it = protobuf.Writer.new()
+                let pairs = if has_else { (args.len() - 1) / 2 } else { args.len() / 2 }
+                for i in 0..pairs {
+                    let clause = protobuf.Writer.new()
+                    clause.bytes_field(1, encode_expr(mut ex, args[i * 2].clone())?)
+                    clause.bytes_field(2, encode_expr(mut ex, args[i * 2 + 1].clone())?)
+                    it.bytes_field(1, clause.into_vec())
+                }
+                if has_else { it.bytes_field(2, encode_expr(mut ex, args[args.len() - 1].clone())?) }
+                w.bytes_field(6, it.into_vec())
+            } else {
+                let sw = protobuf.Writer.new()
+                sw.bytes_field(3, encode_expr(mut ex, args[0].clone())?)
+                let pairs = if has_else { (args.len() - 2) / 2 } else { (args.len() - 1) / 2 }
+                for i in 0..pairs {
+                    let when = args[1 + i * 2].clone()
+                    let lit = match when.op() {
+                        .Literal(l) => l.clone(),
+                        _ => fail SubstraitError { message: "a CASE with an operand needs literal WHEN values in Substrait; rewrite it as a searched CASE" },
+                    }
+                    let iv = protobuf.Writer.new()
+                    iv.bytes_field(1, encode_literal(lit, when.nullable())?)
+                    iv.bytes_field(2, encode_expr(mut ex, args[2 + i * 2].clone())?)
+                    sw.bytes_field(1, iv.into_vec())
+                }
+                if has_else { sw.bytes_field(2, encode_expr(mut ex, args[args.len() - 1].clone())?) }
+                w.bytes_field(7, sw.into_vec())
+            }
+        },
+        .Function(f) => w.bytes_field(3, encode_scalar(mut ex, f.name, PLASMA_URN, e.args(), e.data_type())?),
+        .Aggregate { .. } => fail SubstraitError { message: "an aggregate call outside an AggregateRel has no Substrait mapping; aggregates belong to the measures of an AggregateRel" },
+        .Window { .. } => fail SubstraitError { message: "window functions have no Substrait mapping yet in Plasma" },
+        .Alias(_) => fail SubstraitError { message: "an alias inside an expression has no Substrait mapping; the name belongs to the output column of the relation" },
+        .Similar { .. } => fail SubstraitError { message: "SIMILAR TO has no Substrait mapping yet" },
+        .Regex { .. } => fail SubstraitError { message: "a regular-expression match has no Substrait mapping yet" },
+    }
+    w.into_vec()
+}
+
+priv fn encode_scalar(mut ex: Exporter, name: str, urn: str, args: [plasma.plan.BoundExpr], output: plasma.types.SqlType) -> Vec<u8> fails { SubstraitError } {
+    let anchor = ex.anchor(name, urn)
+    let sf = protobuf.Writer.new()
+    sf.varint_field(1, anchor.to_u64())
+    for a in args {
+        let aw = protobuf.Writer.new()
+        aw.bytes_field(3, encode_expr(mut ex, a)?)
+        sf.bytes_field(4, aw.into_vec())
+    }
+    sf.bytes_field(3, encode_type(output, false)?)
+    sf.into_vec()
+}
+
+priv fn i64_literal_expr(v: i64) -> Vec<u8> {
+    let lit = protobuf.Writer.new()
+    lit.varint_field(7, v.to_u64())
+    let e = protobuf.Writer.new()
+    e.bytes_field(1, lit.into_vec())
+    e.into_vec()
+}
+
+priv fn encode_literal(l: plasma.plan.Literal, nullable: bool) -> Vec<u8> fails { SubstraitError } {
+    let w = protobuf.Writer.new()
+    match l.value() {
+        .Null => w.bytes_field(29, encode_type(l.data_type(), true)?),
+        .Boolean(b) => {
+            w.bool_field(1, b)
+            w.bool_field(50, nullable)
+        },
+        .Exact(v) => {
+            match l.data_type() {
+                .TinyInt | .UTinyInt => w.varint_field(2, v.limbs()[0]),
+                .SmallInt | .USmallInt => w.varint_field(3, v.limbs()[0]),
+                .Integer | .UInteger => w.varint_field(5, v.limbs()[0]),
+                .BigInt => w.varint_field(7, v.limbs()[0]),
+                .UBigInt => {
+                    if v.limbs()[1] != 0 {
+                        fail SubstraitError { message: "a ubigint literal above ${std.i64.MAX} has no Substrait type; Substrait has no unsigned 64-bit integer" }
+                    }
+                    w.varint_field(7, v.limbs()[0])
+                },
+                .Decimal { spec } => {
+                    let d = protobuf.Writer.new()
+                    let bytes = std.bytes.Bytes.new()
+                    bytes.push_u64_le(v.limbs()[0])
+                    bytes.push_u64_le(v.limbs()[1])
+                    d.bytes_field(1, bytes.view_of())
+                    d.varint_field(2, spec.precision())
+                    d.varint_field(3, spec.scale())
+                    w.bytes_field(24, d.into_vec())
+                },
+                _ => fail SubstraitError { message: "an integer literal of type ${l.data_type().name()} has no Substrait mapping" },
+            }
+            if !(l.data_type() is .Decimal { .. }) { w.bool_field(50, nullable) }
+        },
+        .Real(f) => {
+            w.float_field(10, f)
+            w.bool_field(50, nullable)
+        },
+        .Double(f) => {
+            w.double_field(11, f)
+            w.bool_field(50, nullable)
+        },
+        .Text(s) => {
+            w.str_field(12, s)
+            w.bool_field(50, nullable)
+        },
+        .Bytea(b) => {
+            w.bytes_field(13, b)
+            w.bool_field(50, nullable)
+        },
+        .Date(days) => {
+            w.varint_field(16, days.to_i64().to_u64())
+            w.bool_field(50, nullable)
+        },
+        .Time(v) => {
+            let unit: plasma.columnar.TimeUnit = match l.data_type() {
+                .Time { unit } => unit,
+                _ => .Second,
+            }
+            let t = protobuf.Writer.new()
+            t.varint_field(1, precision_of(unit))
+            t.varint_field(2, v.to_u64())
+            w.bytes_field(37, t.into_vec())
+            w.bool_field(50, nullable)
+        },
+        .Timestamp(v) => {
+            let (unit, has_tz): (plasma.columnar.TimeUnit, bool) = match l.data_type() {
+                .Timestamp { unit, timezone } => (unit, timezone is .Some(_)),
+                _ => (.Second, false),
+            }
+            let field = if has_tz { 35u32 } else { 33 }
+            let t = protobuf.Writer.new()
+            t.varint_field(1, precision_of(unit))
+            t.varint_field(2, v.to_u64())
+            w.bytes_field(field, t.into_vec())
+            w.bool_field(50, nullable)
+        },
+        .Interval(v) => {
+            let unit: plasma.columnar.TimeUnit = match l.data_type() {
+                .Interval { unit } => unit,
+                _ => .Second,
+            }
+            let per = per_second(unit)
+            let (whole, sub) = floor_div_rem(v, per)
+            let iv = protobuf.Writer.new()
+            iv.varint_field(1, 0)
+            iv.varint_field(2, whole.to_u64())
+            iv.varint_field(4, precision_of(unit))
+            iv.varint_field(5, sub.to_u64())
+            w.bytes_field(20, iv.into_vec())
+            w.bool_field(50, nullable)
+        },
+    }
+    w.into_vec()
+}
+
+priv fn floor_div_rem(v: i64, by: i64) -> (i64, i64) {
+    let q = v / by
+    let r = v % by
+    if r < 0 { (q - 1, r + by) } else { (q, r) }
+}
+
+priv fn encode_type(t: plasma.types.SqlType, nullable: bool) -> Vec<u8> fails { SubstraitError } {
+    let w = protobuf.Writer.new()
+    let nullability = if nullable { 1u64 } else { 2u64 }
+    match t {
+        .Unknown => w.bytes_field(39, []),
+        .Boolean => w.bytes_field(1, simple_kind(2, nullability)),
+        .TinyInt => w.bytes_field(2, simple_kind(2, nullability)),
+        .SmallInt => w.bytes_field(3, simple_kind(2, nullability)),
+        .Integer => w.bytes_field(5, simple_kind(2, nullability)),
+        .BigInt => w.bytes_field(7, simple_kind(2, nullability)),
+        .UTinyInt | .USmallInt | .UInteger => w.bytes_field(5, simple_kind(2, nullability)),
+        .UBigInt => w.bytes_field(7, simple_kind(2, nullability)),
+        .Real => w.bytes_field(10, simple_kind(2, nullability)),
+        .Double => w.bytes_field(11, simple_kind(2, nullability)),
+        .Text => w.bytes_field(12, simple_kind(2, nullability)),
+        .Bytea => w.bytes_field(13, simple_kind(2, nullability)),
+        .Date => w.bytes_field(16, simple_kind(2, nullability)),
+        .Decimal { spec } => {
+            let k = protobuf.Writer.new()
+            k.varint_field(1, spec.scale())
+            k.varint_field(2, spec.precision())
+            k.varint_field(4, nullability)
+            w.bytes_field(24, k.into_vec())
+        },
+        .Time { unit } => {
+            let k = protobuf.Writer.new()
+            k.varint_field(1, precision_of(unit))
+            k.varint_field(3, nullability)
+            w.bytes_field(36, k.into_vec())
+        },
+        .Timestamp { unit, timezone } => {
+            let field = match timezone {
+                .None => 33u32,
+                .Some(tz) => {
+                    if tz != "UTC" {
+                        fail SubstraitError { message: "a timestamp with time zone '$tz' has no Substrait mapping; only UTC is supported, because Substrait's timestamp_tz carries no zone name" }
+                    }
+                    34
+                },
+            }
+            let k = protobuf.Writer.new()
+            k.varint_field(1, precision_of(unit))
+            k.varint_field(3, nullability)
+            w.bytes_field(field, k.into_vec())
+        },
+        .Interval { unit } => {
+            let k = protobuf.Writer.new()
+            k.varint_field(2, nullability)
+            k.varint_field(3, precision_of(unit))
+            w.bytes_field(20, k.into_vec())
+        },
+    }
+    w.into_vec()
+}
+
+priv fn simple_kind(nullability_field: u32, nullability: u64) -> Vec<u8> {
+    let k = protobuf.Writer.new()
+    k.varint_field(nullability_field, nullability)
+    k.into_vec()
+}
+
+priv fn encode_name(c: plasma.plan.ColumnName) -> str {
+    if c.qualifier.is_empty() { return c.name.clone() }
+    let parts = c.qualifier.clone()
+    parts.push(c.name.clone())
+    std.text.join(parts, ".")
+}
+
+priv fn decode_name(text: str) -> plasma.plan.ColumnName {
+    if !text.contains(".") { return plasma.plan.ColumnName.new(text) }
+    let parts = text.split(".")
+    let name = parts[parts.len() - 1].clone()
+    let qualifier: Vec<str> = [parts[i].clone() for i in 0..parts.len() - 1]
+    plasma.plan.ColumnName.qualified(qualifier, name)
+}
+
+priv fn op_name(op: plasma.plan.Operation) -> str {
+    match op {
+        .Scan { .. } => "Scan",
+        .Values { .. } => "Values",
+        .Filter { .. } => "Filter",
+        .Project { .. } => "Project",
+        .Aggregate { .. } => "Aggregate",
+        .Join { .. } => "Join",
+        .Apply { .. } => "Apply",
+        .Window { .. } => "Window",
+        .Sort { .. } => "Sort",
+        .Limit { .. } => "Limit",
+        .Union => "Union",
+        .Intersect { .. } => "Intersect",
+        .Except { .. } => "Except",
+        .Recursive { .. } => "Recursive",
+        .LastRound { .. } => "LastRound",
+    }
+}
