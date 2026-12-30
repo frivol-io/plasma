@@ -79,6 +79,14 @@ every non-null key is non-negative and inside `values`; the key under a null row
 `decode_dictionary` gathers `values` by key with `take_nullable`, so null keys never index into the
 values. Batches encoded apart have different values for the same key, so
 `unify_dictionaries` builds one set of values for all of them and remaps each batch's keys into it.
+`decode_batch` decodes every dictionary column of a batch and sets its fields to the value types.
+
+A schema field may name the plain type of a column that arrives as a dictionary of it: the Parquet
+reader keeps a dictionary-encoded string column as `Dictionary(UInt32, Utf8)` under a `Utf8` field
+when every page of the batch is dictionary-encoded and there are at least four rows per value, so
+filters compare the codes instead of the strings. `RecordBatch` accepts that, and the scan hands
+the dictionary to the pipeline; kernels that do not read codes (`GroupTable`, joins, sort keys,
+writers, the C API) decode it first.
 
 ## Schemas and record batches
 
@@ -87,7 +95,8 @@ values. Batches encoded apart have different values for the same key, so
 
 A `Schema` is a list of `Field`s (name, type, nullability, metadata). `RecordBatch.new` checks that
 there is one column per field, that all columns have the same length, that each column's type
-matches its field, and that non-nullable columns have no nulls. `RecordBatch.with_rows` also takes the
+matches its field (a dictionary column may stand in for a field of its value type), and that
+non-nullable columns have no nulls. `RecordBatch.with_rows` also takes the
 number of rows, so a batch without columns can still have rows. `RecordBatch.project` moves the
 chosen columns into a new batch without copying them.
 

@@ -25,6 +25,12 @@ row. Several readers can share one `FileMetadata`. A reader that reads several r
 one set of read buffers: it returns the decompression buffers of a row group to a pool keyed by
 their size and takes them back for the next, instead of allocating new ones per row group.
 
+A string column whose pages are all dictionary-encoded and that has at least four rows per
+dictionary value comes back as a `Dictionary(UInt32, Utf8)` array under its plain `Utf8` field,
+with one u32 code per row instead of the string; the dictionary values are the `values` array.
+A batch that mixes dictionary and plain pages, or that has fewer rows per value, decodes to plain
+strings. Other column types always decode.
+
 | `ReadOptions` | Default | Meaning |
 |---|---|---|
 | `columns` | all | Names of top-level columns, in the order you want them |
