@@ -156,11 +156,31 @@ so all three read and write the same text.
 (design-tls)=
 ## Remote storage and TLS
 
-S3, GCS, Azure and HTTPS use Blood's TLS and crypto behind `Tls` and `Crypto` services in
-`pkg/libs/objstore`. Blood's maintainers say these are unaudited and not for production, so remote
-storage carries that warning in the README, `SECURITY.md` and these docs. Once queries can read
-remote files, Plasma will also print it, once, when it opens its first remote connection. The warning goes away when Blood's TLS passes an audit
-or a vetted backend (for example aws-lc through FFI) replaces it.
+S3, GCS, Azure and HTTPS send requests through the `objstore.Transport` seam in
+`pkg/libs/objstore/transport.blood`: one buffered HTTP request/response exchange, with a
+`TransportError.Tls` variant for handshake and certificate-verification failures. Which TLS
+library sits behind the seam is a config choice, the `tls: TlsBackend` field of `S3Config`,
+`HttpConfig` and `AzureConfig`:
+
+- `.Blood` (the default) provides `objstore.HttpTransport` (`http_transport.blood`), which runs
+  over an `http.Client` such as `http.Client.Live` — Blood's own TLS and crypto, which Blood's
+  maintainers say are **unaudited and not for production**.
+- `.AwsLc` provides `awslc.Transport` from `pkg/libs/awslc`, whose handshakes and certificate
+  verification run on AWS-LC through Blood FFI (`tls.awslc`, pinned prebuilt aws-lc archives for
+  tier-1 platforms; FFI is provided at the root with `tls.awslc.Sys, tls.awslc.Live`). The
+  transport speaks HTTP/1.1 with one connection per request and full verification against a
+  configured CA root set (`awslc.Config.roots`: system roots, PEM bytes or DER certificates).
+  `pkg/libs/awslc` also wraps the whole store — `awslc.S3`, `awslc.Azure`, `awslc.Http` select on
+  the config's `tls` field and provide the matching transport under the inner `objstore` layer.
+
+Because remote storage carries the not-for-production warning in the README, `SECURITY.md` and
+these docs, and because the aws-lc path itself has not been audited end to end, **the warning
+stays for both backends** until an audit lands. Once queries can read remote files, Plasma will
+also print it, once, when it opens its first remote connection. The warning goes away when
+Blood's TLS passes an audit or the aws-lc path is audited as a whole. The aws-lc tests in
+`pkg/libs/awslc/awslc_tests.blood` pin the verification behaviour: against a local test server, a
+self-signed certificate fails without the CA configured and succeeds with it, and a hostname
+mismatch or an expired certificate fails.
 
 Remote reads are latency-bound, so `objstore` never issues one request per small range read.
 `objstore.get_ranges` (in `ranges.blood`) plans all ranges of one object first
@@ -179,8 +199,9 @@ tested against a fake in-memory backend that records every `get_range`.
 
 `pkg/libs/` holds libraries useful to any Blood program: `thrift` (Parquet metadata, plus the
 RPC message layer and `Transport` service a Thrift client like the Iceberg Hive catalog needs),
-`avro` (Iceberg manifests) and `objstore` (remote storage). They must not depend on any `plasma.*`
-package, and each moves to its own `frivol-io/blood-*` repository once its API settles.
+`avro` (Iceberg manifests), `objstore` (remote storage) and `awslc` (the aws-lc TLS transport for
+`objstore`, see above). They must not depend on any `plasma.*` package, and each moves to its
+own `frivol-io/blood-*` repository once its API settles.
 Table formats (Delta Lake, Iceberg) live in `pkg/formats/` with the file formats, because they
 build on Plasma's Parquet and JSON readers.
 

@@ -5,9 +5,9 @@
 | Backend | Read | Write | Status |
 |---|---|---|---|
 | [Local files](#local-files) | Yes | Yes | Works |
-| [HTTP and HTTPS](#http-and-https) | Yes | No | Tested with a fake client only, not with a real server |
-| [S3](#s3) | Yes | Yes | Tested with a fake server only. Cannot connect to a real one yet |
-| [Azure Blob and ADLS Gen2](#azure-blob-and-adls-gen2) | Yes | Yes | Tested with a fake transport only. Entra ID tokens are passed through, not acquired |
+| [HTTP and HTTPS](#http-and-https) | Yes | No | Tested against a local test server over aws-lc TLS; the Blood-TLS path with a fake client only |
+| [S3](#s3) | Yes | Yes | Tested end to end over aws-lc TLS against a local test server; unit tests use a fake transport |
+| [Azure Blob and ADLS Gen2](#azure-blob-and-adls-gen2) | Yes | Yes | Tested end to end over aws-lc TLS against a local test server; unit tests use a fake transport. Entra ID tokens are passed through, not acquired |
 | Google Cloud Storage | No | No | Not there yet |
 
 :::{note}
@@ -16,7 +16,8 @@ describes the Blood library.
 :::
 
 :::{warning}
-Remote backends are **not for production** until Blood's TLS is audited or replaced
+Remote backends are **not for production**: the default TLS path is Blood's own, which is unaudited, and the
+aws-lc path (`pkg/libs/awslc`) uses a vetted library but is not audited end to end either
 ([why](../internals/design.md#remote-storage-and-tls)). Do not send credentials or sensitive data with them.
 :::
 
@@ -142,22 +143,45 @@ different versions.
 `Http` reads files from a web server. Every key is a path below `base_url`:
 
 ```text
-let root = objstore.HttpRoot.open(objstore.HttpConfig { base_url: "https://data.example.com/wh" })?
-provide { http.Client.Live, objstore.Http(move root) } {
-    let bytes = objstore.ObjectStore.get_range("fact.parquet", 0, 4096)?
+provide { tls.awslc.Sys, tls.awslc.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+    provide { awslc.Http(objstore.HttpConfig { base_url: "https://data.example.com/wh", tls: .AwsLc }, awslc.Config { roots: .System }) } {
+        let bytes = objstore.ObjectStore.get_range("fact.parquet", 0, 4096)?
+    }
 }
 ```
 
 `HttpConfig` also takes `headers` and a `bearer` token, which go with every request. Writing, deleting and
 listing fail, so `glob` does not work on this backend.
 
+## TLS backends
+
+Remote backends send every request through the `objstore.Transport` service (one buffered request/response
+exchange). The `tls` field of `S3Config`, `HttpConfig` and `AzureConfig` selects which TLS library verifies
+HTTPS connections, and the choice is honored where the transport is provided:
+
+- `.Blood` (the default): provide `objstore.HttpTransport` next to an `http.Client`, for example
+  `provide { http.Client.Live, objstore.HttpTransport, objstore.S3(config) } { ... }`. This runs over
+  Blood's own TLS, which is **unaudited and not for production**.
+- `.AwsLc`: use the wrappers in `pkg/libs/awslc`, which provide `awslc.Transport` (AWS-LC through Blood
+  FFI, with full certificate verification against `awslc.Config.roots`: `.System`, `.Pem { bytes }` or
+  `.Ders { certs }`) under the inner store layer — for example
+  `provide { awslc.S3(config, awslc.Config { roots: .System }) } { ... }`. Because FFI can only be provided
+  at a root, the aws-lc layers must be wired there too:
+  `provide { tls.awslc.Sys, tls.awslc.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty }`.
+
+The aws-lc path uses a vetted crypto library (AWS-LC, via pinned prebuilt archives in Blood's `tls.awslc`
+package) and its certificate verification is tested against a local server: a self-signed certificate fails
+without the CA configured and succeeds with it, and hostname mismatch and expiry fail. It is still **not
+audited end to end, so the not-for-production warning above applies to both backends** until the audit lands.
+
 ## S3
 
 `S3` reads, writes and lists the objects of one bucket, on AWS or on a server with the same API. It signs
 every request with AWS Signature Version 4.
 
-It sends requests through a service called `Transport`. The only `Transport` so far is the fake one in the
-tests, so it cannot reach a real server yet.
+It sends requests through the `objstore.Transport` service; see [TLS backends](#tls-backends) for how to
+provide one. With `tls: .AwsLc` the `awslc.S3` wrapper provides an aws-lc transport that verifies certificates;
+with the default `tls: .Blood` provide `objstore.HttpTransport` and an `http.Client` yourself.
 
 `S3Config.from_env()` reads the settings from environment variables:
 
@@ -177,8 +201,9 @@ hierarchical namespace uses the same REST shape). It authenticates every request
 (Shared Key: an HMAC-SHA256 over the string-to-sign, sent as `Authorization: SharedKey <account>:<signature>`),
 with an Entra ID bearer token for ADLS Gen2, or with a SAS token in the request URL.
 
-Like S3, it sends requests through a `Transport`. The only `Transport` so far is the fake one in the tests, so
-it cannot reach a real server yet.
+Like S3, it sends requests through the `objstore.Transport` service; see [TLS backends](#tls-backends) for
+how to provide one (`awslc.Azure` for `tls: .AwsLc`, `objstore.HttpTransport` plus an `http.Client` for the
+default `tls: .Blood`).
 
 `AzureConfig.from_env()` reads the settings from environment variables:
 
@@ -196,8 +221,10 @@ it cannot reach a real server yet.
 
 ```text
 let config = objstore.AzureConfig.from_env()?
-provide { <a Transport transport>, std.sys.Clock.Live, objstore.Azure(config) } {
-    let bytes = objstore.ObjectStore.get("sales/part-0.parquet", 1 << 30)?
+provide { tls.awslc.Sys, tls.awslc.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.TlsRoots.Empty } {
+    provide { awslc.Azure(config, awslc.Config { roots: .System }) } {
+        let bytes = objstore.ObjectStore.get("sales/part-0.parquet", 1 << 30)?
+    }
 }
 ```
 
@@ -209,8 +236,9 @@ On Blob, `put` is `Put Blob` and multipart uploads are block blobs (`Put Block` 
 block ID, then `Put Block List`; aborting sends nothing, because uncommitted blocks are garbage-collected
 after seven days). On ADLS Gen2, `put` creates the file, appends the body and flushes it. `Create` mode maps
 `409 BlobAlreadyExists` / `PathAlreadyExists` to `AlreadyExists`. Listings are the container listing (XML on
-Blob, JSON on ADLS Gen2). HTTPS endpoints go over Blood's unaudited TLS: **not for production** until it is
-audited or replaced.
+Blob, JSON on ADLS Gen2). HTTPS endpoints go over the configured TLS backend (see
+[TLS backends](#tls-backends)): Blood's unaudited TLS by default, aws-lc with certificate verification via
+`pkg/libs/awslc` — both **not for production** until audited.
 
 ## Reading many ranges
 
