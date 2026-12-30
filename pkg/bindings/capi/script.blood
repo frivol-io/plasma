@@ -1,0 +1,92 @@
+namespace plasma.capi
+
+/// A .sql script run statement by statement on one session.
+@derive(std.Json)
+priv struct ScriptRequest {
+    script: str,
+    dir: str = ".plasma",
+    files: Vec<FileSource> = [],
+    memory_limit: u64 = 0,
+}
+
+/// Runs the statements of a .sql file in order on one session in `dir`, so CREATE VIEW, CREATE TABLE AS,
+/// INSERT and COPY work and later statements see them. The last statement's outcome goes to
+/// `out_schema`/`out_array`: a query's rows as a batch, any other outcome as one text row saying what it did.
+/// `request` is JSON: `{"script": "path.sql", "dir": ".plasma", "files": [{"name": "...", "path": "..."}], "memory_limit": 0}`.
+/// Returns 0, or the length of the message written into `error`.
+@export("plasma_sql_script")
+pub fn sql_script(request: [u8], out_schema: u64, out_array: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let cb = Callbacks { release_schema, release_array }
+        let result = try {
+            let batch = answer_script(request)?
+            export_batch_schema(batch.schema(), out_schema, cb)?
+            export_batch(batch, out_array, cb)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+priv fn answer_script(request: [u8]) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let r = std.json.decode_bytes<ScriptRequest>(request) catch {
+        std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {script: path.sql, dir: .plasma, files: [{name, path}], memory_limit: 0}" },
+    }
+    let s = Session.new(r.dir.clone(), plasma.exec.scheduler.Settings { memory_limit: r.memory_limit })?
+    for f in r.files {
+        s = Session.add_file(move s, f.name.clone(), f.path.clone())?
+    }
+    let text = read_text(r.script)?
+    let statements = plasma.sql.split_statements(text) catch {
+        plasma.sql.SyntaxError { message, span } => fail QueryError { message: "syntax error in ${r.script} at ${span.start}..${span.end}: $message" },
+    }
+    let last: Option<Outcome> = .None
+    for stmt in statements {
+        last = .Some(s.run(stmt)?)
+    }
+    match last {
+        .Some(.Rows(batch)) => batch,
+        .Some(otherwise) => text_batch(outcome_text(otherwise)) catch { plasma.columnar.InvalidBatch { message } => fail QueryError { message }, plasma.columnar.InvalidArray { message } => fail QueryError { message } },
+        .None => fail QueryError { message: "${r.script} has no statement" },
+    }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { QueryError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot open $path: ${kind.message()}" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let len = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path: ${kind.message()}" } }
+    let data = std.sys.Fs.read_exact_at(fd, 0, len.len) catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path: ${kind.message()}" } }
+    std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail QueryError { message: "$path is not UTF-8 text" } }
+}
+
+priv fn outcome_text(move o: Outcome) -> str {
+    match o {
+        .Rows(_) => "rows",
+        .Explained { text } => text,
+        .ViewCreated { name } => "created view ${plasma.plan.shown_path(name.view_of())}",
+        .ViewsDropped { names } => {
+            let shown = Vec.with_capacity<str>(names.len())
+            for n in names { shown.push(plasma.plan.shown_path(n.view_of())) }
+            let joined = ""
+            for x in shown {
+                if joined.len() > 0 { joined.push(", ") }
+                joined.push(x)
+            }
+            "dropped views $joined"
+        },
+        .TableCreated { name, path, rows } => "created table ${plasma.plan.shown_path(name.view_of())} at $path with $rows rows",
+        .RowsInserted { name, rows } => "inserted $rows rows into ${plasma.plan.shown_path(name.view_of())}",
+        .RowsLoaded { name, path, rows } => "loaded $rows rows from $path into ${plasma.plan.shown_path(name.view_of())}",
+        .RowsCopied { path, rows } => "copied $rows rows to $path",
+    }
+}
+
+priv fn text_batch(text: str) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidBatch, plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(1)
+    plasma.columnar.VarBinaryBuilder.push(mut b, std.bytes.of_str(text))?
+    let column = plasma.columnar.Array.Offsets32(plasma.columnar.VarBinaryBuilder.finish(move b, .Utf8)?)
+    plasma.columnar.RecordBatch.with_rows(plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "result", data_type: .Utf8, nullable: false }] }, [column], 1)?
+}

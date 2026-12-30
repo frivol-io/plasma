@@ -21,7 +21,16 @@ plasma._sql.SqlError: syntax error: found a second statement; run
 
 ## What to use instead
 
-Other statements do not work in `pm.sql`. From Python, do this:
+Other statements do not work in `pm.sql`. From the `plasma` command, they do: `plasma sql script.sql`
+runs a whole file statement by statement on one session (so `CREATE VIEW`, `CREATE TABLE AS`, `INSERT`
+and `COPY` work and later statements see them), printing the last statement's outcome:
+
+```sh
+plasma sql setup.sql --dir .plasma --table events=events.parquet
+```
+
+From Python, `pm.run_script("script.sql", dir=".plasma")` does the same and returns the outcome as a
+`pyarrow.Table`. Within `pm.sql`, do this instead:
 
 | Instead of | Do this |
 |---|---|
