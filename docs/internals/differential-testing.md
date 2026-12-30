@@ -88,8 +88,7 @@ minimal reproduction (`minimized:` line) instead of the original query.
 `tests/differential/skip.list` lists records that are known to differ, one per line as
 `path/relative/to/repo:line # reason` or `generated:query-name # reason`; an entry ending in `/`
 skips a whole directory. The default run is green with these skipped, so any *new* mismatch makes
-the harness exit 1. To triage one: reproduce it by hand (`uv run python tests/differential/harness.py
-<path> --minimize`), then either fix Plasma or add the key to `skip.list` with the reason. The
+the harness exit 1. To triage one: reproduce it by hand (`uv run python tests/differential/harness.py PATH --minimize`), then either fix Plasma or add the key to `skip.list` with the reason. The
 sqllogictest runner's own skip list is merged in for paths under `tests/sqllogictest/`.
 
 ## CI
