@@ -9,6 +9,7 @@ Plasma is measured against other leading engines on the same machine, with the s
 | [Scaling](#scaling) | 8M rows, made in memory | runs; one worker against all cores |
 | [ClickBench](#clickbench) | 1M rows by default, up to 100M | 42 of 43 queries run |
 | [H2O db-benchmark](#h2o-db-benchmark) (groupby, join) | 0.5 GB, 5 GB, 50 GB | 13 of 15 questions give the right answer at 0.5 GB; 6 and 9 need functions Plasma lacks |
+| [Other engines](#other-engines) | the same data as above | DuckDB and Polars run the same TPC-H and ClickBench queries |
 
 ## TPC-H
 
@@ -199,6 +200,44 @@ answer is `WRONG`; both get a line with the reason, and `run.py` then exits with
 whole output to `bench/results/h2o/<date>-<time>-<size>.md`, and adds one line per run to
 `bench/results/h2o/time.csv`, with the time, rows, columns and sums of the answer and the machine and versions,
 like the `time.csv` of the benchmark. Git ignores `bench/results`.
+
+## Other engines
+
+`bench/compare/run.py` runs the same suites on other engines, so that Plasma's numbers have their comparison
+next to them on the same machine. One command prints the comparison table:
+
+```sh
+uv run --script bench/compare/run.py                    # or: just bench-compare; TPC-H at SF1 on DuckDB and Polars
+uv run --script bench/compare/run.py --suite clickbench # the 43 ClickBench queries on the first 1M-row file
+```
+
+It needs no Blood compiler, only uv: the engines are Python packages pinned in the script's header, DuckDB 2.0.1
+(the version the TPC-H answers come from) and Polars 2.2.0. `--engines duckdb` runs only one of them, and
+`run.py --help` lists the other options (`--scale`, `--format`, `--queries`, `--runs`, `--files`, `--single`).
+
+**What runs.** The query texts, the data files and the run protocol are the ones of the Plasma runs. TPC-H reads
+`bench/data/tpch/sf*/queries` and checks every run against the answers of `sf*/answers`, with one warm-up and then
+`--runs` timed runs (5 by default). ClickBench reads the same `bench/data/clickbench/queries.sql` that
+`bench/clickbench/run.py` downloads, with `--runs` runs (3 by default) and no warm-up, as in ClickBench, and the
+`hits` view gives the columns the same names and types as the one Plasma's runner makes. Every run reads what it
+needs from the data files. A query an engine cannot run is `failed`, a wrong TPC-H answer is `WRONG`, and the exit
+code is 1 then, as in the Plasma runs.
+
+**Output.** Above the tables, the date, machine, OS, the Plasma commit for reference, the engine versions and their
+settings (threads), the data and the runs are printed, as the rules at the end of this file require. The first
+table has one median column per engine; below it, every engine gets a table in the same format as Plasma's own
+tables, so the three can be read side by side. The whole output and a JSON record with the same numbers are saved
+to `bench/results/<suite>/compare-*.md` and `compare-*.json`, which git ignores. Copy the whole output when you
+share numbers. At SF1 all 22 TPC-H queries give the right answer on both engines, and on the first ClickBench
+file all 43 queries run on both.
+
+**Smoke test.** `tests/bench/test_compare.py` runs the runner on a tiny TPC-H data set (SF 0.01, made by
+`bench/tpch/prepare.py`) and checks that it produces a table for both engines. The `bench` workflow runs it
+whenever the benchmarks run:
+
+```sh
+uv run --no-sync pytest tests/bench/test_compare.py -q
+```
 
 ## Kernel baseline
 
