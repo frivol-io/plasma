@@ -1,0 +1,314 @@
+namespace objstore
+
+// A fake remote backend for the range reader's tests: objects in a map, every `get_range`
+// recorded as an (offset, len) request, and a count of the requests running at once, so the
+// tests can see coalescing, prefetch and the in-flight limit. With `rendezvous` set, a
+// request spins (bounded, so a sequential reader only burns the spins) until that many
+// requests run at once — which completes only if the reader really runs them in parallel.
+
+priv const SPIN_LIMIT: u64 = 50_000
+
+priv struct MemState {
+    objects: Map<str, Vec<u8>>,
+    requests: Vec<(u64, u64)>,
+    running: u64,
+    max_running: u64,
+    rendezvous: u64,
+}
+
+/// Test-only control surface of the fake backend `Memory`: what it recorded, and how many
+/// requests it makes run at once.
+priv shareable service MemCtl {
+    fn requests() -> Vec<(u64, u64)>;
+    fn max_running() -> u64;
+    fn set_rendezvous(n: u64);
+}
+
+priv layer Memory: ObjectStore, MemCtl {
+    let state: std.sync.Shared<std.sync.Mutex<MemState>> = std.sync.Shared.new_mutex(MemState {
+        objects: Map.new<str, Vec<u8>>(),
+        requests: [],
+        running: 0,
+        max_running: 0,
+        rendezvous: 0,
+    })
+
+    fn get(key: str, limit: u64) -> Vec<u8> fails { Error } {
+        std.sync.Shared.with_mutex(state, |mut s: MemState| -> Vec<u8> {
+            let data = match s.objects.get_view_str(key.clone()) {
+                .Some(v) => v,
+                .None => fail .NotFound { key: key.clone() },
+            }
+            let bytes: [u8] = data.view_of()
+            if bytes.len() > limit { fail .TooLarge { key: key.clone(), size: bytes.len(), limit } }
+            bytes.to_vec()
+        })
+    }
+
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        let prep = std.sync.Shared.with_mutex(state, |mut s: MemState| -> (std.Result<Vec<u8>, Error>, u64) {
+            s.running += 1
+            s.max_running = std.num.max(s.max_running, s.running)
+            s.requests.push((offset, len))
+            let out = match s.objects.get_view_str(key.clone()) {
+                .Some(v) => {
+                    let bytes: [u8] = v.view_of()
+                    if offset > bytes.len() || len > bytes.len() - offset {
+                        std.Result<Vec<u8>, Error>.Err {
+                            error: .InvalidRange { key: key.clone(), offset, len, size: bytes.len() },
+                        }
+                    } else {
+                        std.Result<Vec<u8>, Error>.Ok { value: bytes[offset..offset + len].to_vec() }
+                    }
+                },
+                .None => std.Result<Vec<u8>, Error>.Err { error: .NotFound { key: key.clone() } },
+            }
+            (out, s.rendezvous)
+        })
+        let (out, rendezvous) = prep
+        // Spin until `rendezvous` requests run at once, to observe parallel prefetch.
+        if rendezvous > 1 {
+            let spins = 0u64
+            while spins < SPIN_LIMIT {
+                let running = std.sync.Shared.with_mutex(state, |mut s: MemState| -> u64 { s.running })
+                if running >= rendezvous { break }
+                spins += 1
+            }
+        }
+        std.sync.Shared.with_mutex(state, |mut s: MemState| -> () { s.running -= 1 })
+        out?
+    }
+
+    fn head(key: str) -> ObjectMeta fails { Error } {
+        std.sync.Shared.with_mutex(state, |mut s: MemState| -> ObjectMeta {
+            let data = match s.objects.get_view_str(key.clone()) {
+                .Some(v) => v,
+                .None => fail .NotFound { key: key.clone() },
+            }
+            ObjectMeta { key: key.clone(), size: data.view_of().len(), modified: .None }
+        })
+    }
+
+    fn put(key: str, bytes: [u8], mode: PutMode) fails { Error } {
+        std.sync.Shared.with_mutex(state, |mut s: MemState| -> () {
+            if mode is .Create && s.objects.contains_str(key.clone()) {
+                fail .AlreadyExists { key: key.clone() }
+            }
+            s.objects.insert(key.clone(), bytes.to_vec())
+        })
+    }
+
+    fn delete(key: str) fails { Error } {
+        std.sync.Shared.with_mutex(state, |mut s: MemState| -> () {
+            let _ = s.objects.remove(key)
+        })
+    }
+
+    fn list(prefix: str, depth: Depth, cursor: Option<str>, limit: u64) -> ListPage fails { Error } {
+        std.sync.Shared.with_mutex(state, |mut s: MemState| -> ListPage {
+            let objects: Vec<ObjectMeta> = []
+            for k in s.objects.keys() {
+                if k.starts_with(prefix) {
+                    let size = match s.objects.get_view_str(k.clone()) {
+                        .Some(v) => v.view_of().len(),
+                        .None => 0,
+                    }
+                    objects.push(ObjectMeta { key: k.clone(), size, modified: .None })
+                }
+            }
+            ListPage { objects, prefixes: [], next: .None }
+        })
+    }
+
+    fn create_multipart(key: str) -> Upload fails { Error } {
+        fail .Failed { key: key.clone(), reason: "the fake backend has no multipart uploads" }
+    }
+
+    fn put_part(upload: Upload, number: u32, bytes: [u8]) -> Part fails { Error } {
+        fail .Failed { key: upload.key().to_owned(), reason: "the fake backend has no multipart uploads" }
+    }
+
+    fn complete_multipart(upload: Upload, parts: [Part], mode: PutMode) fails { Error } {
+        fail .Failed { key: upload.key().to_owned(), reason: "the fake backend has no multipart uploads" }
+    }
+
+    fn abort_multipart(upload: Upload) fails { Error } {
+        fail .Failed { key: upload.key().to_owned(), reason: "the fake backend has no multipart uploads" }
+    }
+
+    fn requests() -> Vec<(u64, u64)> {
+        std.sync.Shared.with_mutex(state, |mut s: MemState| -> Vec<(u64, u64)> { s.requests.clone() })
+    }
+
+    fn max_running() -> u64 {
+        std.sync.Shared.with_mutex(state, |mut s: MemState| -> u64 { s.max_running })
+    }
+
+    fn set_rendezvous(n: u64) {
+        std.sync.Shared.with_mutex(state, |mut s: MemState| -> () { s.rendezvous = n })
+    }
+}
+
+priv fn issued() -> Vec<(u64, u64)> needs { MemCtl } {
+    let r = MemCtl.requests()
+    r.sort_by({ a, b =>
+        if a.0 != b.0 {
+            if a.0 < b.0 { return .Less }
+            return .Greater
+        }
+        if a.1 < b.1 { return .Less }
+        if a.1 > b.1 { return .Greater }
+        .Equal
+    })
+    r
+}
+
+test "coalesce_ranges sorts, merges nearby ranges and splits big ones" {
+    assert coalesce_ranges([(10, 4), (0, 5), (6, 2), (100, 1)], 2, 8) == [(0, 8), (8, 6), (100, 1)]
+    assert coalesce_ranges([(0, 20)], 0, 8) == [(0, 8), (8, 8), (16, 4)]
+    assert coalesce_ranges([], 4, 8) == []
+    assert coalesce_ranges([(5, 0), (0, 3)], 4, 8) == [(0, 3)]
+    // Overlapping ranges merge into the span they cover.
+    assert coalesce_ranges([(0, 10), (5, 10)], 0, 100) == [(0, 15)]
+    // A gap of exactly `gap` bytes still merges, one byte more does not.
+    assert coalesce_ranges([(0, 4), (8, 4)], 4, 100) == [(0, 12)]
+    assert coalesce_ranges([(0, 4), (9, 4)], 4, 100) == [(0, 4), (9, 4)]
+    // One range larger than `chunk` becomes several requests.
+    assert coalesce_ranges([(3, 25)], 0, 10) == [(3, 10), (13, 10), (23, 5)]
+}
+
+test "coalesced requests cover exactly the requested ranges" {
+    let ranges: [(u64, u64)] = [(0, 5), (7, 3), (20, 40), (70, 2), (200, 100)]
+    let requests = coalesce_ranges(ranges, 4, 16)
+    // Sorted, disjoint, never longer than `chunk`.
+    let prev_end = 0u64
+    for (ro, rl) in requests {
+        assert rl > 0 && rl <= 16
+        assert ro >= prev_end
+        prev_end = ro + rl
+    }
+    // Every requested range is covered completely by the requests overlapping it.
+    for (off, len) in ranges {
+        let covered_to = off
+        for (ro, rl) in requests {
+            if ro <= covered_to && covered_to < ro + rl { covered_to = ro + rl }
+        }
+        assert covered_to >= off + len
+    }
+}
+
+test "nearby ranges are read in one bigger request" {
+    provide { std.tasks.Tasks.Deterministic, Memory } {
+        ObjectStore.put("f", b"0123456789abcdefghij", .Overwrite)?
+        let limiter = RangeLimiter.new(4)
+        let opts = RangeOptions { chunk: 64, gap: 4, depth: 1, concurrency: 4 }
+        let got = get_ranges("f", [(0, 4), (6, 4), (16, 4)], opts, limiter)?
+        assert got == [b"0123", b"6789", b"ghij"]
+        // (0,4) and (6,4) are 2 bytes apart, so one request reads both; (16,4) is far.
+        assert issued() == [(0, 10), (16, 4)]
+    }
+}
+
+test "a big range is split into chunk-sized requests" {
+    provide { std.tasks.Tasks.Deterministic, Memory } {
+        ObjectStore.put("f", b"0123456789abcdefghijklmnopqrst", .Overwrite)?
+        let limiter = RangeLimiter.new(4)
+        let opts = RangeOptions { chunk: 10, gap: 0, depth: 1, concurrency: 4 }
+        let got = get_ranges("f", [(0, 30)], opts, limiter)?
+        assert got == [b"0123456789abcdefghijklmnopqrst"]
+        assert issued() == [(0, 10), (10, 10), (20, 10)]
+    }
+}
+
+test "results come back in the order the ranges were given" {
+    provide { std.tasks.Tasks.Deterministic, Memory } {
+        ObjectStore.put("f", b"0123456789abcdefghij", .Overwrite)?
+        let limiter = RangeLimiter.new(4)
+        let opts = RangeOptions { chunk: 64, gap: 4, depth: 1, concurrency: 4 }
+        let got = get_ranges("f", [(16, 4), (0, 4), (6, 4)], opts, limiter)?
+        assert got == [b"ghij", b"0123", b"6789"]
+    }
+}
+
+test "overlapping ranges each get their own bytes" {
+    provide { std.tasks.Tasks.Deterministic, Memory } {
+        ObjectStore.put("f", b"0123456789abcdefghij", .Overwrite)?
+        let limiter = RangeLimiter.new(4)
+        let opts = RangeOptions { chunk: 64, gap: 0, depth: 1, concurrency: 4 }
+        let got = get_ranges("f", [(0, 10), (5, 10)], opts, limiter)?
+        assert got == [b"0123456789", b"56789abcde"]
+        assert issued() == [(0, 15)]
+    }
+}
+
+test "empty ranges read nothing" {
+    provide { std.tasks.Tasks.Deterministic, Memory } {
+        ObjectStore.put("f", b"0123456789", .Overwrite)?
+        let limiter = RangeLimiter.new(4)
+        let opts = RangeOptions { chunk: 64, gap: 4, depth: 1, concurrency: 4 }
+        let got = get_ranges("f", [(3, 0), (5, 2), (9, 0)], opts, limiter)?
+        assert got == [b"", b"56", b""]
+        assert issued() == [(5, 2)]
+        assert get_ranges("f", [], opts, limiter)?.is_empty()
+        assert issued() == [(5, 2)]
+    }
+}
+
+test "store errors reach the caller of get_ranges" {
+    provide { std.tasks.Tasks.Deterministic, Memory } {
+        ObjectStore.put("f", b"0123456789", .Overwrite)?
+        let limiter = RangeLimiter.new(4)
+        let opts = RangeOptions { chunk: 64, gap: 4, depth: 1, concurrency: 4 }
+        assert (try get_ranges("missing", [(0, 1)], opts, limiter)).err()
+            == .Some(.NotFound { key: "missing" })
+        assert (try get_ranges("f", [(0, 11)], opts, limiter)).err()
+            == .Some(.InvalidRange { key: "f", offset: 0, len: 11, size: 10 })
+    }
+}
+
+test "the store-wide in-flight limit serializes the requests of all readers" {
+    provide { std.tasks.PoolTasks, Memory } {
+        ObjectStore.put("f", b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ", .Overwrite)?
+        let limiter = RangeLimiter.new(1)
+        let opts = RangeOptions { chunk: 10, gap: 0, depth: 3, concurrency: 8 }
+        let ranges: [(u64, u64)] = [(i * 10, 10) for i in 0..4]
+        let got = get_ranges("f", ranges, opts, limiter)?
+        assert got.len() == 4
+        assert got[3] == b"uvwxyzABCD"
+        assert issued().len() == 4
+        // One permit: no two requests ever ran at once, though the window allowed four.
+        assert MemCtl.max_running() == 1
+    }
+}
+
+test "the next chunks are fetched while the current one is consumed" {
+    provide { std.tasks.PoolTasks, Memory } {
+        ObjectStore.put("f", b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ", .Overwrite)?
+        // The first requests spin until two of them run at once.
+        MemCtl.set_rendezvous(2)
+        let limiter = RangeLimiter.new(8)
+        let opts = RangeOptions { chunk: 10, gap: 0, depth: 2, concurrency: 4 }
+        let ranges: [(u64, u64)] = [(i * 10, 10) for i in 0..4]
+        let got = get_ranges("f", ranges, opts, limiter)?
+        assert got == [b"0123456789", b"abcdefghij", b"klmnopqrst", b"uvwxyzABCD"]
+        // The requests may be issued in any order when they run in parallel.
+        assert issued() == [(0, 10), (10, 10), (20, 10), (30, 10)]
+        // At least two requests ran at once: the window of three was in flight while the
+        // first request's bytes were consumed.
+        assert MemCtl.max_running() >= 2
+    }
+}
+
+test "get_ranges reads through the local backend" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("objstore-ranges")?
+        defer t.close_quiet()
+        provide { std.tasks.Tasks.Deterministic, Local(LocalRoot.open(t.path())?) } {
+            ObjectStore.put("f", b"0123456789", .Overwrite)?
+            let limiter = RangeLimiter.new(2)
+            let opts = RangeOptions { chunk: 4, gap: 1, depth: 1, concurrency: 2 }
+            let got = get_ranges("f", [(2, 3), (8, 2)], opts, limiter)?
+            assert got == [b"234", b"89"]
+        }
+    }
+}
