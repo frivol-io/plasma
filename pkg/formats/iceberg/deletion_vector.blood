@@ -1,0 +1,261 @@
+namespace plasma.formats.iceberg
+
+/// The magic bytes at the start of a serialized deletion vector: the Roaring bitmap cookie that Delta
+/// deletion vectors use too, stored little-endian.
+pub const VECTOR_MAGIC: u32 = 1681511377
+
+priv const COOKIE: u32 = 12347
+priv const COOKIE_NO_RUNS: u32 = 12346
+priv const OFFSETS_FROM: u64 = 4
+priv const MAX_ARRAY: u64 = 4096
+priv const BITSET_BYTES: u64 = 8192
+priv const MAX_BLOB: u64 = 1 << 28
+
+/// The deleted positions of one data file, as a deletion vector (format version 3) stores them: a
+/// Roaring bitmap over 64-bit positions, in its portable serialization. It is only read where rows
+/// are, because a small vector can stand for billions of rows.
+pub struct DeletionVector {
+    /// The serialized bitmap: the magic, the bucket count, then one keyed 32-bit bitmap per bucket.
+    data: Vec<u8>,
+    blocks: Vec<Block>,
+    cardinality: u64,
+    last: Option<u64>,
+}
+
+/// One 65,536-position bucket of a vector: its values start at `at` in `data`.
+@derive(Copy)
+priv struct Block {
+    base: u64,
+    kind: Container,
+    at: u64,
+    /// Values of an array, or runs.
+    count: u64,
+}
+
+@derive(Copy)
+priv enum Container { Array, Bitset, Runs }
+
+/// Reads the blob of a deletion-vector-v1 that a Puffin file stores at `offset` for `size` bytes:
+/// a big-endian length, the magic and the bitmap, and a big-endian CRC-32 of the magic and bitmap.
+pub fn read_deletion_vector_blob(blob: [u8], place: str) -> DeletionVector fails { Error } {
+    if blob.len() < 12 { fail damaged("$place is ${blob.len()} bytes; a deletion vector blob has at least 12") }
+    if blob.len() > MAX_BLOB { fail unsupported("$place is ${blob.len()} bytes; Plasma reads up to $MAX_BLOB") }
+    let size = big_endian(blob, 0)
+    if size != blob.len() - 8 { fail damaged("$place says it holds $size bytes, but the blob has ${blob.len()}") }
+    let magic = std.bytes.load_u32_le(blob, 4)
+    if magic != VECTOR_MAGIC { fail unsupported("$place starts with $magic; Plasma only reads the format $VECTOR_MAGIC") }
+    let want = big_endian(blob, 4 + size)
+    let got = std.hash.crc32(blob[4..4 + size]).to_u64()
+    if want != got { fail damaged("$place: the checksum of a deletion vector is $want, but its data gives $got; the file is damaged") }
+    parse_vector(blob[4..4 + size].to_vec(), place)?
+}
+
+/// How many positions the vector deletes.
+pub fn DeletionVector.cardinality(v: DeletionVector) -> u64 {
+    v.cardinality
+}
+
+/// The largest deleted position, if the vector deletes any.
+pub fn DeletionVector.last(v: DeletionVector) -> Option<u64> {
+    v.last
+}
+
+/// Whether the vector deletes `row` of the data file.
+pub fn DeletionVector.is_deleted(v: DeletionVector, row: u64) -> bool {
+    let key = row >> 32
+    for b in v.blocks {
+        if b.base == key << 32 { return block_has(v.data, b, row - b.base) }
+    }
+    false
+}
+
+/// The positions of `from..from + rows` that the vector deletes, counted from `from`, in order.
+pub fn DeletionVector.deleted_in(v: DeletionVector, from: u64, rows: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let end = from + rows
+    for b in v.blocks {
+        if b.base + 65536 <= from { continue }
+        if b.base >= end { break }
+        match b.kind {
+            .Array => {
+                for i in 0..b.count {
+                    let row = b.base + pair_at(v.data, b.at + 2 * i)
+                    if row >= end { break }
+                    if row >= from { out.push(row) }
+                }
+            },
+            .Runs => {
+                for i in 0..b.count {
+                    let first = b.base + pair_at(v.data, b.at + 4 * i)
+                    if first >= end { break }
+                    let after = first + pair_at(v.data, b.at + 4 * i + 2) + 1
+                    let lo = std.num.max(first, from)
+                    let hi = std.num.min(after, end)
+                    for row in lo..hi { out.push(row) }
+                }
+            },
+            .Bitset => {
+                let lo = std.num.max(b.base, from)
+                let hi = std.num.min(b.base + 65536, end)
+                for row in lo..hi {
+                    let bit = row - b.base
+                    if v.data[b.at + bit / 8] >> (bit % 8).to_u8() & 1 == 1 { out.push(row) }
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn block_has(data: [u8], b: Block, pos: u64) -> bool {
+    if pos > 65535 { return false }
+    match b.kind {
+        .Array => {
+            for i in 0..b.count {
+                if pair_at(data, b.at + 2 * i) == pos { return true }
+            }
+            false
+        },
+        .Runs => {
+            for i in 0..b.count {
+                let first = pair_at(data, b.at + 4 * i)
+                if first > pos { return false }
+                if pos <= first + pair_at(data, b.at + 4 * i + 2) { return true }
+            }
+            false
+        },
+        .Bitset => data[b.at + pos / 8] >> (pos % 8).to_u8() & 1 == 1,
+    }
+}
+
+priv fn big_endian(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64()
+}
+
+priv struct Bytes {
+    data: [u8],
+    at: u64,
+    place: str,
+}
+
+priv fn take_bytes(mut b: Bytes, n: u64) -> u64 fails { Error } {
+    if n > b.data.len() - b.at { fail damaged("${b.place} ends too early") }
+    b.at += n
+    b.at - n
+}
+
+priv fn take_u16(mut b: Bytes) -> u64 fails { Error } {
+    let at = take_bytes(mut b, 2)?
+    pair_at(b.data, at)
+}
+
+priv fn take_u32(mut b: Bytes) -> u32 fails { Error } {
+    let at = take_bytes(mut b, 4)?
+    std.bytes.load_u32_le(b.data, at)
+}
+
+@inline
+priv fn pair_at(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | data[at + 1].to_u64() << 8
+}
+
+priv fn parse_vector(move data: Vec<u8>, place: str) -> DeletionVector fails { Error } {
+    let blocks: Vec<Block> = []
+    let (cardinality, last) = parse_buckets(data, place, mut blocks)?
+    DeletionVector { data, blocks, cardinality, last }
+}
+
+// The buckets of the bitmap: a count, then one keyed 32-bit bitmap per bucket, keys ascending.
+priv fn parse_buckets(data: [u8], place: str, mut blocks: Vec<Block>) -> (u64, Option<u64>) fails { Error } {
+    let b = Bytes { data, at: 0, place: place.clone() }
+    let magic = take_u32(mut b)?
+    if magic != VECTOR_MAGIC { fail unsupported("$place starts with $magic; Plasma only reads the format $VECTOR_MAGIC") }
+    let at = take_bytes(mut b, 8)?
+    let buckets = std.bytes.load_u64_le(data, at)
+    let cardinality: u64 = 0
+    let last: Option<u64> = .None
+    let previous: Option<u32> = .None
+    let done: u64 = 0
+    while done < buckets {
+        done += 1
+        let key = take_u32(mut b)?
+        if key > std.i32.MAX.to_u32() || previous is .Some(p) && p >= key { fail damaged("$place has its buckets in the wrong order") }
+        previous = .Some(key)
+        let found = parse_bitmap(mut b, key.to_u64() << 32, mut blocks, mut last, place)?
+        cardinality += found
+    }
+    if b.at != data.len() { fail damaged("$place has ${data.len() - b.at} bytes too many") }
+    (cardinality, last)
+}
+
+priv fn parse_bitmap(mut b: Bytes, base: u64, mut blocks: Vec<Block>, mut last: Option<u64>, place: str) -> u64 fails { Error } {
+    let start = b.at
+    let cookie = take_u32(mut b)?
+    let runs: Option<u64> = .None
+    let count: u64 = 0
+    if cookie & 0xffff == COOKIE {
+        count = (cookie >> 16).to_u64() + 1
+        runs = .Some(take_bytes(mut b, (count + 7) / 8)?)
+    } else if cookie == COOKIE_NO_RUNS {
+        count = take_u32(mut b)?.to_u64()
+        if count > 65536 { fail damaged("$place has a bitmap of $count containers; 65536 is the most") }
+    } else {
+        fail damaged("$place has a bitmap with the unknown header $cookie")
+    }
+    let header = take_bytes(mut b, 4 * count)?
+    let offsets: Option<u64> = if runs.is_none() || count >= OFFSETS_FROM { .Some(take_bytes(mut b, 4 * count)?) } else { .None }
+    let found: u64 = 0
+    for i in 0..count {
+        let key = pair_at(b.data, header + 4 * i)
+        if i > 0 && key <= pair_at(b.data, header + 4 * i - 4) { fail damaged("$place has its containers in the wrong order") }
+        let values = pair_at(b.data, header + 4 * i + 2) + 1
+        if offsets is .Some(o) && std.bytes.load_u32_le(b.data, o + 4 * i).to_u64() != b.at - start {
+            fail damaged("$place names a wrong position for a container")
+        }
+        let is_runs = runs is .Some(r) && b.data[r + i / 8] >> (i % 8).to_u8() & 1 == 1
+        let block = if is_runs { runs_block(mut b, values, place)? } else if values <= MAX_ARRAY { array_block(mut b, values, place)? } else { bitset_block(mut b, values, place)? }
+        block.0.base = base + (key << 16)
+        last = .Some(block.0.base + block.1)
+        blocks.push(block.0)
+        found += values
+    }
+    found
+}
+
+priv fn array_block(mut b: Bytes, values: u64, place: str) -> (Block, u64) fails { Error } {
+    let at = take_bytes(mut b, 2 * values)?
+    for i in 1..values {
+        if pair_at(b.data, at + 2 * i) <= pair_at(b.data, at + 2 * i - 2) { fail damaged("$place has rows in the wrong order") }
+    }
+    (Block { base: 0, kind: .Array, at, count: values }, pair_at(b.data, at + 2 * values - 2))
+}
+
+priv fn runs_block(mut b: Bytes, values: u64, place: str) -> (Block, u64) fails { Error } {
+    let runs = take_u16(mut b)?
+    let at = take_bytes(mut b, 4 * runs)?
+    let found: u64 = 0
+    let next: u64 = 0
+    for i in 0..runs {
+        let first = pair_at(b.data, at + 4 * i)
+        let more = pair_at(b.data, at + 4 * i + 2)
+        if first < next || first + more > 65535 { fail damaged("$place has rows in the wrong order") }
+        next = first + more + 1
+        found += more + 1
+    }
+    if found != values { fail damaged("$place has a container with $found rows that says it has $values") }
+    (Block { base: 0, kind: .Runs, at, count: runs }, next - 1)
+}
+
+priv fn bitset_block(mut b: Bytes, values: u64, place: str) -> (Block, u64) fails { Error } {
+    let at = take_bytes(mut b, BITSET_BYTES)?
+    let found: u64 = 0
+    let last: u64 = 0
+    for i in 0..BITSET_BYTES / 8 {
+        let word = std.bytes.load_u64_le(b.data, at + 8 * i)
+        if word == 0 { continue }
+        found += std.u64.popcount(word)
+        last = 64 * i + 63 - std.u64.leading_zeros(word)
+    }
+    if found != values { fail damaged("$place has a container with $found rows that says it has $values") }
+    (Block { base: 0, kind: .Bitset, at, count: 0 }, last)
+}

@@ -1,0 +1,137 @@
+namespace plasma.formats.iceberg
+
+priv const DELETE_TABLES: str = "pkg/formats/iceberg/testdata/tables"
+
+priv fn delete_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("$DELETE_TABLES/$name")?
+}
+
+priv fn delete_open_store() -> objstore.LocalRoot needs { std.sys.Fs } fails { objstore.Error } {
+    objstore.LocalRoot.open(DELETE_TABLES)?
+}
+
+priv fn delete_err<T>(move r: Result<T, Error>) -> str {
+    if r.err() is .Some(e) { e.message.clone() } else { "no error" }
+}
+
+test "a v2 snapshot reads its delete manifests" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(delete_open_store()?) } {
+            let t = Table.open("deleted_v2")?
+            assert t.metadata.format_version == 2
+
+            // The first snapshot has data files only.
+            let s1 = t.snapshot(1)?
+            assert s1.files.len() == 3 && s1.deletes.is_empty()
+            assert s1.files[0].path == "data/d1.parquet" && s1.files[0].record_count == 5
+
+            let s2 = t.snapshot(2)?
+            assert s2.files.len() == 3
+            assert s2.deletes.len() == 3
+            assert s2.manifests.len() == 2 && s2.manifests[1].content == 1
+            let pd1 = s2.deletes[0]
+            assert pd1.kind == .Position && pd1.path == "data/pd1.parquet" && pd1.format == "PARQUET"
+            assert pd1.record_count == 3 && pd1.sequence_number == .Some(2)
+            assert pd1.target_path() == .None
+            let ed1 = s2.deletes[1]
+            assert ed1.kind == .Equality && ed1.equality_ids == [1] && ed1.record_count == 2
+            let pd2 = s2.deletes[2]
+            assert pd2.kind == .Position && pd2.record_count == 4
+            assert pd2.target_path() == .Some("data/d3.parquet")
+            assert s2.delete_key(2)? == "deleted_v2/data/pd2.parquet"
+        }
+    }
+}
+test "a deletion vector blob is parsed and checked" {
+    provide { std.sys.Host } {
+        let puffin = delete_fixture("deleted_v3/data/dv.puffin")?
+        // The first blob: offset 4, 44 bytes.
+        let blob = puffin[4..48].to_vec()
+        let v = read_deletion_vector_blob(blob, "dv")?
+        assert v.cardinality() == 2 && v.last() == .Some(4)
+        assert v.is_deleted(1) && v.is_deleted(4) && !v.is_deleted(0) && !v.is_deleted(5)
+        assert v.deleted_in(0, 6) == [1u64, 4u64]
+        assert v.deleted_in(2, 3) == [4]
+        assert v.deleted_in(5, 1) == []
+
+        // A flipped byte breaks the checksum.
+        let bad = blob.clone()
+        bad[20] = bad[20] ^ 1
+        let err = delete_err(try { read_deletion_vector_blob(bad, "dv")? })
+        assert err.contains("checksum")
+        // A wrong magic is an unsupported format.
+        let wrong_magic = blob.clone()
+        wrong_magic[4] = 0
+        assert delete_err(try { read_deletion_vector_blob(wrong_magic, "dv")? }).contains("only reads the format")
+        // A truncated blob is damaged.
+        assert delete_err(try { read_deletion_vector_blob(blob[..20], "dv")? }).contains("dv")
+        // A blob whose length field lies is damaged.
+        let lying = blob.clone()
+        lying[0] = 99
+        assert delete_err(try { read_deletion_vector_blob(lying, "dv")? }).contains("says it holds")
+    }
+}
+
+test "equality rows match on equal values, and null matches only null" {
+    assert equality_row_matches([(1, .Integer(5))], [(1, .Integer(5))])
+    assert equality_row_matches([(1, .Integer(5)), (2, .Text("a"))], [(1, .Integer(5)), (2, .Text("a"))])
+    // An integer column matches a long delete value.
+    assert equality_row_matches([(1, .Integer(5))], [(1, .Double(5.0))])
+    assert !equality_row_matches([(1, .Integer(5))], [(1, .Integer(6))])
+    assert !equality_row_matches([(1, .Integer(5))], [(2, .Integer(5))])
+    assert equality_row_matches([(1, .Null)], [(1, .Null)])
+    assert !equality_row_matches([(1, .Null)], [(1, .Integer(5))])
+    assert !equality_row_matches([(1, .Integer(5))], [(1, .Null)])
+    assert !equality_row_matches([(1, .Integer(5)), (2, .Text("a"))], [(1, .Integer(5))])
+}
+priv fn manifest_entry_of(move path: str, content: i32, equality_ids: [i32]) -> ManifestEntry {
+    ManifestEntry {
+        status: 1,
+        file: DataFile {
+            path,
+            format: "PARQUET",
+            content,
+            snapshot_id: .None,
+            sequence_number: .None,
+            file_sequence_number: .None,
+            partition: [],
+            record_count: 1,
+            size: 10,
+            column_sizes: [],
+            value_counts: [],
+            null_counts: [],
+            nan_counts: [],
+            lower_bounds: [],
+            upper_bounds: [],
+            split_offsets: [],
+            equality_ids: equality_ids.to_vec(),
+            sort_order_id: .None,
+            referenced_data_file: .None,
+            content_offset: .None,
+            content_size_in_bytes: .None,
+            path_lower_bound: .None,
+            path_upper_bound: .None,
+        },
+    }
+}
+
+test "a delete manifest entry is classified by its content" {
+    let pos = delete_file_of(manifest_entry_of("data/pd.parquet", 1, []), "m.avro")?
+    assert pos.kind == .Position
+    let eq = delete_file_of(manifest_entry_of("data/ed.parquet", 2, [1]), "m.avro")?
+    assert eq.kind == .Equality
+    // An unknown content is damaged; an equality delete without ids is damaged.
+    assert delete_err(try { delete_file_of(manifest_entry_of("data/x.parquet", 7, []), "m.avro")? }).contains("content 7")
+    assert delete_err(try { delete_file_of(manifest_entry_of("data/x.parquet", 2, []), "m.avro")? }).contains("no equality ids")
+    // A deletion vector needs its referenced file and its offset and size.
+    let dv = manifest_entry_of("data/dv.puffin", 1, [])
+    dv.file.format = "PUFFIN"
+    assert delete_err(try { delete_file_of(dv, "m.avro")? }).contains("no referenced data file")
+    let dv2 = manifest_entry_of("data/dv.puffin", 1, [])
+    dv2.file.format = "PUFFIN"
+    dv2.file.referenced_data_file = .Some("data/v1.parquet")
+    assert delete_err(try { delete_file_of(dv2, "m.avro")? }).contains("no offset and size")
+    dv2.file.content_offset = .Some(4)
+    dv2.file.content_size_in_bytes = .Some(44)
+    assert delete_file_of(dv2, "m.avro")?.kind == .Vector
+}
