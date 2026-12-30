@@ -1,0 +1,412 @@
+namespace plasma.formats.iceberg
+
+/// Configuration of an AWS Glue catalog (the Iceberg [Glue catalog](https://iceberg.apache.org/docs/latest/aws/#glue-catalog)).
+///
+/// `region` is the AWS region, e.g. `us-east-1`. `endpoint` overrides the service URL, defaulting to
+/// `https://glue.{region}.amazonaws.com`; point it at a fake or a VPC endpoint in tests.
+/// `catalog_id` is the Glue catalog (account) id, sent as `CatalogId` with every call when set —
+/// needed for cross-account catalogs. `credentials` are the AWS keys the requests are SigV4-signed
+/// with. `headers` are extra headers sent (and signed) with every request.
+pub struct GlueConfig {
+    pub r#region: str,
+    pub endpoint: str = "",
+    pub catalog_id: str = "",
+    pub credentials: AwsCredentials,
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// Builds a configuration from the environment:
+///
+/// | Variable | Meaning |
+/// |---|---|
+/// | `AWS_REGION` or `AWS_DEFAULT_REGION` | the region, required, e.g. `us-east-1` |
+/// | `AWS_ACCESS_KEY_ID` | access key, required |
+/// | `AWS_SECRET_ACCESS_KEY` | secret key, required |
+/// | `AWS_SESSION_TOKEN` | session token for temporary credentials |
+/// | `GLUE_ENDPOINT` | optional service URL override |
+/// | `GLUE_CATALOG_ID` | optional Glue catalog (account) id |
+pub fn GlueConfig.from_env() -> GlueConfig needs { std.sys.Env } fails { Error } {
+    let r#region = match std.sys.Env.var("AWS_REGION") {
+        .Some(r) => r,
+        .None => match std.sys.Env.var("AWS_DEFAULT_REGION") {
+            .Some(r) => r,
+            .None => fail catalog_error("neither AWS_REGION nor AWS_DEFAULT_REGION is set; point one at the Glue region, e.g. `us-east-1`"),
+        },
+    }
+    let access_key = match std.sys.Env.var("AWS_ACCESS_KEY_ID") {
+        .Some(k) => k,
+        .None => fail catalog_error("AWS_ACCESS_KEY_ID is not set"),
+    }
+    let secret_key = match std.sys.Env.var("AWS_SECRET_ACCESS_KEY") {
+        .Some(k) => k,
+        .None => fail catalog_error("AWS_SECRET_ACCESS_KEY is not set"),
+    }
+    GlueConfig {
+        r#region,
+        endpoint: std.sys.Env.var("GLUE_ENDPOINT") ?? "",
+        catalog_id: std.sys.Env.var("GLUE_CATALOG_ID") ?? "",
+        credentials: AwsCredentials {
+            access_key,
+            secret_key,
+            session_token: std.sys.Env.var("AWS_SESSION_TOKEN"),
+        },
+        headers: [],
+    }
+}
+
+/// A client for the AWS Glue API as an Iceberg catalog: a Glue database is one namespace, a Glue
+/// table is a table. Every call needs an `http.Client` (any layer stack over a transport; tests
+/// provide `http.Client.Stub`, an in-process fake) and a `std.sys.Clock` for the signing time.
+///
+/// The requests are the Glue [JSON 1.1 protocol](https://docs.aws.amazon.com/glue/latest/dg/service-code-examples.html):
+/// a `POST` to the endpoint with `Content-Type: application/x-amz-json-1.1`, `X-Amz-Target:
+/// AWSGlue.<operation>` and a JSON body, signed with [SigV4](sigv4.blood) for the `glue` service.
+///
+/// HTTPS endpoints go over Blood's unaudited TLS: **not for production** until it is audited or
+/// replaced.
+pub struct GlueCatalog {
+    priv endpoint: str,
+    priv r#region: str,
+    priv catalog_id: str,
+    priv credentials: AwsCredentials,
+    priv headers: Vec<(str, str)>,
+}
+
+pub fn GlueCatalog.new(move config: GlueConfig) -> GlueCatalog fails { Error } {
+    if config.r#region.is_empty() {
+        fail catalog_error("the Glue catalog needs a region, e.g. `us-east-1`")
+    }
+    if config.credentials.access_key.is_empty() || config.credentials.secret_key.is_empty() {
+        fail catalog_error("the Glue catalog needs AWS credentials: an access key and a secret key")
+    }
+    let endpoint = if config.endpoint.is_empty() {
+        "https://glue.${config.r#region}.amazonaws.com"
+    } else {
+        trim_trailing_slashes(config.endpoint)
+    }
+    let view = try {
+        std.url.parse_view(endpoint)?
+    } catch {
+        std.Malformed { .. } => fail catalog_error(
+            "the Glue endpoint `$endpoint` is not a valid URL; use e.g. `https://glue.us-east-1.amazonaws.com`",
+        ),
+    }
+    let is_http = std.text.eq_ignore_ascii_case(view.scheme, "http")
+    let is_https = std.text.eq_ignore_ascii_case(view.scheme, "https")
+    if !is_http && !is_https {
+        fail catalog_error("the Glue endpoint `$endpoint` must be an `http://` or `https://` URL")
+    }
+    if view.host.len == 0u64 {
+        fail catalog_error("the Glue endpoint `$endpoint` has no host; use e.g. `https://glue.us-east-1.amazonaws.com`")
+    }
+    GlueCatalog {
+        endpoint,
+        r#region: config.r#region,
+        catalog_id: config.catalog_id,
+        credentials: config.credentials,
+        headers: config.headers,
+    }
+}
+
+pub fn GlueCatalog.from_env() -> GlueCatalog needs { std.sys.Env } fails { Error } {
+    GlueCatalog.new(GlueConfig.from_env()?)?
+}
+
+/// A table loaded through the Glue catalog: its identifier, the `metadata_location` its Glue
+/// table parameters pointed at, and the opened [`Table`](table.blood) — so `current()`,
+/// `snapshot(id)`, `snapshot_at(ms)` and `Snapshot.read_file(i)` work as for a table opened
+/// from the store directly.
+pub struct GlueTable {
+    pub identifier: TableIdentifier,
+    pub metadata_location: str,
+    pub table: Table,
+}
+
+/// `GetDatabases`: the Glue databases as single-level namespaces, with the token of the next
+/// page when there is one.
+pub fn GlueCatalog.list_namespaces(mut c: GlueCatalog, move page_token: Option<str>, move max_results: Option<u32>) -> ListNamespacesResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    let request = GetDatabasesRequest {
+        catalog_id: c.catalog_id.clone(),
+        next_token: move page_token,
+        max_results: move max_results,
+    }
+    let resp = glue_call(mut c, "GetDatabases", std.json.encode(request))?
+    let wire: GetDatabasesResponse = decode_ok(resp, "GetDatabases")?
+    let namespaces: Vec<Namespace> = []
+    for db in wire.database_list {
+        namespaces.push(Namespace.single(db.name.clone()))
+    }
+    ListNamespacesResponse { namespaces, next_page_token: wire.next_token }
+}
+
+/// `GetTables`: the tables of the namespace (a Glue database), with the token of the next page.
+pub fn GlueCatalog.list_tables(mut c: GlueCatalog, move ns: Namespace, move page_token: Option<str>, move max_results: Option<u32>) -> ListTablesResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    let database = one_level(ns, "list the tables of")?
+    let request = GetTablesRequest {
+        catalog_id: c.catalog_id.clone(),
+        database_name: database.clone(),
+        next_token: move page_token,
+        max_results: move max_results,
+    }
+    let resp = glue_call(mut c, "GetTables", std.json.encode(request))?
+    let wire: GetTablesResponse = decode_ok(resp, "GetTables")?
+    let identifiers: Vec<TableIdentifier> = []
+    for t in wire.table_list {
+        identifiers.push(TableIdentifier { r#namespace: Namespace.single(database.clone()), name: t.name.clone() })
+    }
+    ListTablesResponse { identifiers, next_page_token: wire.next_token }
+}
+
+/// `GetTable`, then the metadata file its `metadata_location` parameter names: the table's
+/// `*.metadata.json` is read from the object store (the store key is the location's path without
+/// its scheme and authority, so a store rooted at the bucket reads `s3://bucket/wh/db/t/...` as
+/// `wh/db/t/...`), parsed into a [`Metadata`](metadata.blood), and opened as a
+/// [`Table`](table.blood).
+pub fn GlueCatalog.load_table(mut c: GlueCatalog, move identifier: TableIdentifier) -> GlueTable needs { http.Client, objstore.ObjectStore, std.sys.Clock } fails { Error } {
+    let database = one_level(identifier.r#namespace, "load")?
+    let what = "load table ${database}.${identifier.name}"
+    let request = GetTableRequest {
+        catalog_id: c.catalog_id.clone(),
+        database_name: database.clone(),
+        name: identifier.name.clone(),
+    }
+    let resp = glue_call(mut c, "GetTable", std.json.encode(request))?
+    let wire: GetTableResponse = decode_ok(resp, what)?
+    let params = wire.table.parameters ?? fail catalog_error(
+        "the Glue table ${database}.${identifier.name} has no parameters, so no `metadata_location`; it is not an Iceberg table"
+    )
+    let metadata_location = params.lookup("metadata_location") ?? fail catalog_error(
+        "the Glue table ${database}.${identifier.name} has no `metadata_location` parameter; it is not an Iceberg table"
+    )
+    let key = store_key_of_location(metadata_location)?
+    let data = read_object(key)?
+    let metadata = parse_metadata(data, metadata_location)?
+    let (root, metadata_file) = table_folder_of(key, metadata_location)?
+    GlueTable {
+        identifier: move identifier,
+        metadata_location: metadata_location.clone(),
+        table: Table {
+            root: root.clone(),
+            metadata,
+            place: Place { root, location: metadata.location.clone() },
+            metadata_file,
+        },
+    }
+}
+
+// A Glue database is one namespace level.
+priv fn one_level(ns: Namespace, what: str) -> str fails { Error } {
+    if ns.levels.len() != 1u64 {
+        fail catalog_error("a Glue database is one namespace level, but `${ns.wire()}` has ${ns.levels.len()}; cannot $what it")
+    }
+    ns.levels[0].clone()
+}
+
+/// One signed Glue API call: `POST {endpoint}` with `X-Amz-Target: AWSGlue.<target>` and the JSON
+/// `body`. A non-2xx answer is a catalog error naming the Glue error type and message.
+priv fn glue_call(mut c: GlueCatalog, target: str, move body: str) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
+    let base: Vec<(str, str)> = [
+        ("Content-Type", "application/x-amz-json-1.1"),
+        ("X-Amz-Target", "AWSGlue.$target"),
+    ]
+    let extra = c.headers.clone()
+    for i in 0..extra.len() {
+        base.push((extra[i].0.clone(), extra[i].1.clone()))
+    }
+    let signed = sign_v4(
+        AwsCredentials {
+            access_key: c.credentials.access_key.clone(),
+            secret_key: c.credentials.secret_key.clone(),
+            session_token: c.credentials.session_token.clone(),
+        },
+        SignTarget { r#region: c.r#region.clone(), service: "glue", method: "POST", url: c.endpoint.clone() },
+        base.clone(),
+        std.bytes.of_str(body),
+        std.sys.Clock.wall(),
+    )?
+    let send = base
+    let signed_headers = signed.to_header_vec()
+    for i in 0..signed_headers.len() {
+        send.push((signed_headers[i].0.clone(), signed_headers[i].1.clone()))
+    }
+    let options = http.RequestOptions { headers: send }
+    let resp = post(c.endpoint, http.ClientBody.Json { data: body }, options)?
+    if !resp.is_ok() { fail glue_error(resp, target) }
+    resp
+}
+
+/// A Glue error answer: the `x-amzn-ErrorType` header when there is one, else the `__type` and
+/// `message` of the JSON body.
+priv fn glue_error(resp: http.ClientResponse, target: str) -> Error {
+    let header_type = resp.header("x-amzn-ErrorType")
+    let body = try std.json.decode_bytes<GlueErrorBody>(resp.body)
+    let (body_type, body_message) = match body {
+        .Ok(b) => (b.error_type, b.message),
+        .Err(_) => (Option<str>.None, Option<str>.None),
+    }
+    let error_type = match header_type {
+        .Some(t) => t,
+        .None => match body_type {
+            .Some(t) => t,
+            .None => "",
+        },
+    }
+    // `com.amazonaws.glue#EntityNotFoundException` and `EntityNotFoundException: msg` name the short type
+    let short_type = split_type(error_type)
+    let message = match body_message {
+        .Some(m) if !m.is_empty() => m,
+        .None | .Some(_) => {
+            // an `x-amzn-ErrorType` of `Type: message` carries the message after the colon
+            match header_type {
+                .Some(t) => after_colon(t),
+                .None => "",
+            }
+        },
+    }
+    let what = if short_type.is_empty() { "the Glue API $target answered HTTP ${resp.status}" } else { "the Glue API $target answered HTTP ${resp.status} ($short_type)" }
+    if message.is_empty() {
+        catalog_error("$what with a body that is not a Glue error: ${std.text.from_utf8_lossy(resp.body[..std.num.min(resp.body.len(), 200u64)])}")
+    } else {
+        catalog_error("$what: $message")
+    }
+}
+
+/// The store key of a table path such as the `metadata_location`: for a URL, its path without the
+/// scheme, authority and leading slash (`s3://bucket/wh/db/t/metadata/m.json` is `wh/db/t/metadata/m.json`
+/// in a store rooted at the bucket); a plain path is taken as it is.
+priv fn store_key_of_location(location: str) -> str fails { Error } {
+    let path = if location.contains("://") {
+        let view = std.url.parse_view(location) catch {
+            std.Malformed { .. } => fail catalog_error("the metadata location `$location` is not a valid URL"),
+        }
+        view.path.to_owned()
+    } else {
+        location.clone()
+    }
+    let cut = path.find("?") catch { std.NotFound { .. } => path.len() }
+    let cut2 = path[..cut].find("#") catch { std.NotFound { .. } => cut }
+    let p = path[..cut2]
+    let p = if p.starts_with("/") { p[1..].clone() } else { p.clone() }
+    if p.is_empty() { fail catalog_error("the metadata location `$location` names no object") }
+    p
+}
+
+/// Splits the store key of a metadata file into the table folder and the file name:
+/// `wh/db/t/metadata/00001-x.metadata.json` is (`wh/db/t`, `00001-x.metadata.json`).
+priv fn table_folder_of(key: str, location: str) -> (str, str) fails { Error } {
+    let at: Option<u64> = try { .Some(key.find("/metadata/")?) } catch { std.NotFound { .. } => .None }
+    match at {
+        .Some(i) => (key[..i].clone(), key[i + "/metadata/".len()..].clone()),
+        .None => {
+            let slash = last_slash(key)
+            match slash {
+                .Some(i) => (key[..i].clone(), key[i + 1u64..].clone()),
+                .None => fail catalog_error("the metadata location `$location` names no metadata file"),
+            }
+        },
+    }
+}
+
+priv fn last_slash(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    let i = bytes.len
+    while i > 0u64 {
+        i -= 1u64
+        if bytes[i] == '/' { return .Some(i) }
+    }
+    .None
+}
+
+/// The short name of a Glue error type: `com.amazonaws.glue#EntityNotFoundException` is
+/// `EntityNotFoundException`, and `EntityNotFoundException: msg` is `EntityNotFoundException`.
+priv fn split_type(error_type: str) -> str {
+    let hash = try { error_type.find("#")? } catch { std.NotFound { .. } => return before_colon(error_type) }
+    before_colon(error_type[hash + 1u64..].clone())
+}
+
+/// The part before the first `:` of `s`, or all of `s`.
+priv fn before_colon(s: str) -> str {
+    let at = try { s.find(":")? } catch { std.NotFound { .. } => return s.clone() }
+    s[..at].clone()
+}
+
+/// The part after `": "` of `s`, or `""`.
+priv fn after_colon(s: str) -> str {
+    let at = try { s.find(": ")? } catch { std.NotFound { .. } => return "" }
+    s[at + 2u64..].clone()
+}
+
+// --- wire shapes of the Glue JSON 1.1 protocol ---
+
+@derive(Eq, Show, std.Json)
+priv struct GetDatabasesRequest {
+    @std.Json(rename: "CatalogId", omit_empty) catalog_id: str,
+    @std.Json(rename: "NextToken", omit_empty) next_token: Option<str>,
+    @std.Json(rename: "MaxResults", omit_empty) max_results: Option<u32>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GetDatabasesResponse {
+    @std.Json(rename: "DatabaseList", omit_empty) database_list: Vec<GlueDatabase>,
+    @std.Json(rename: "NextToken", omit_empty) next_token: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GlueDatabase {
+    @std.Json(rename: "Name") name: str,
+    @std.Json(rename: "LocationUri", omit_empty) location_uri: Option<str>,
+    @std.Json(rename: "Description", omit_empty) description: Option<str>,
+    @std.Json(rename: "Parameters", omit_empty) parameters: Option<std.Map<str, str>>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GetTablesRequest {
+    @std.Json(rename: "CatalogId", omit_empty) catalog_id: str,
+    @std.Json(rename: "DatabaseName") database_name: str,
+    @std.Json(rename: "NextToken", omit_empty) next_token: Option<str>,
+    @std.Json(rename: "MaxResults", omit_empty) max_results: Option<u32>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GetTablesResponse {
+    @std.Json(rename: "TableList", omit_empty) table_list: Vec<GlueTableSummary>,
+    @std.Json(rename: "NextToken", omit_empty) next_token: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GlueTableSummary {
+    @std.Json(rename: "Name") name: str,
+    @std.Json(rename: "DatabaseName", omit_empty) database_name: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GetTableRequest {
+    @std.Json(rename: "CatalogId", omit_empty) catalog_id: str,
+    @std.Json(rename: "DatabaseName") database_name: str,
+    @std.Json(rename: "Name") name: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GetTableResponse {
+    @std.Json(rename: "Table") table: GlueTableWire,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GlueTableWire {
+    @std.Json(rename: "Name") name: str,
+    @std.Json(rename: "DatabaseName", omit_empty) database_name: Option<str>,
+    @std.Json(rename: "StorageDescriptor", omit_empty) storage_descriptor: Option<GlueStorageDescriptor>,
+    @std.Json(rename: "Parameters", omit_empty) parameters: Option<std.Map<str, str>>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GlueStorageDescriptor {
+    @std.Json(rename: "Location", omit_empty) location: Option<str>,
+}
+
+/// A non-2xx Glue answer: `{"__type": "...", "message": "..."}`.
+@derive(Eq, Show, std.Json)
+priv struct GlueErrorBody {
+    @std.Json(rename: "__type", omit_empty) error_type: Option<str>,
+    @std.Json(rename: "message", alias: "Message", omit_empty) message: Option<str>,
+}
