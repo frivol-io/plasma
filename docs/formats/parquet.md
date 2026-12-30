@@ -156,9 +156,11 @@ let r = plasma.formats.parquet.Reader.new(file, metadata, options)?
 ```
 
 A condition compares a column with a value (`Compare`), or with several (`In`), or asks for nulls
-(`IsNull`, `IsNotNull`). `Member` asks for the values of an integer column that a `plasma.kernels.KeyFilter`
-holds, as a hash join hands the keys of its table to the scan of the other side; it skips no data, and only
-filters rows with `filter_rows`. `All` and `Any` combine conditions. A column in a condition does not have to be
+(`IsNull`, `IsNotNull`). `Member { column, filter }` asks for the values of an integer column that key filter
+number `filter` holds, as a hash join hands the keys of its table to the scan of the other side. The filters are
+`plasma.kernels.KeyFilter`s that you lend to the reader with `Reader.with_key_filters(file, metadata, options,
+filters)`, so the readers of many row groups share one copy; with no filter at that position the condition keeps
+every row. It skips no data, and only filters rows with `filter_rows`. `All` and `Any` combine conditions. A column in a condition does not have to be
 one of the columns you read.
 
 **Filter the batches as well.** The reader only leaves out data in which no row can meet the condition.

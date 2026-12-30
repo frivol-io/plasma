@@ -196,6 +196,8 @@ priv struct ParquetPlan {
     options: plasma.formats.parquet.ReadOptions,
     table: Vec<plasma.plan.Field>,
     columns: Vec<u64>,
+    // The filters that `Condition.Member` in `options` names by position; every reader of the scan borrows them.
+    key_filters: Vec<plasma.kernels.KeyFilter>,
 }
 
 // A table whose row groups the workers decode while the pipeline runs, one row group per unit. The driver reads
@@ -290,18 +292,21 @@ priv const GROUPS_PER_WORKER: u64 = 2
 // A source that streams the row groups of `t`, or `None` if they are too few to keep every worker
 // busy, or the scan reads no columns.
 priv fn group_source(t: view ParquetTable, table: [plasma.plan.Field], columns: [u64], filter: ScanFilter, settings: plasma.exec.scheduler.Settings) -> Option<GroupSource> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
-    if columns.is_empty() {
-        return .None
-    }
-    let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
-    let count = t.metadata.row_groups.len()
-    let set = plasma.exec.scheduler.explicit_memory_limit(settings) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
-    let limited = set > 0
-    if !streams(count, workers, limited) {
+    if !streams_table(t, columns, settings)? {
         return .None
     }
     let plan = parquet_plan(t, table, columns, filter, settings)?
-    .Some(GroupSource { file: t, plan, groups: [g for g in 0..count] })
+    .Some(GroupSource { file: t, plan, groups: [g for g in 0..t.metadata.row_groups.len()] })
+}
+
+// Whether `group_source` streams the row groups of `t`.
+priv fn streams_table(t: ParquetTable, columns: [u64], settings: plasma.exec.scheduler.Settings) -> bool needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if columns.is_empty() {
+        return false
+    }
+    let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    let set = plasma.exec.scheduler.explicit_memory_limit(settings) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    streams(t.metadata.row_groups.len(), workers, set > 0)
 }
 
 // The bytes of the arrays decoded from row group `g`: the rows times each column's width, and for a column without
@@ -350,7 +355,7 @@ priv fn parquet_plan(t: ParquetTable, table: [plasma.plan.Field], columns: [u64]
     let options = plasma.formats.parquet.ReadOptions { batch_rows: settings.morsel_rows, filter_rows: true }
     if !t.repeats { options.columns = .Some([t.columns[i].name.clone() for i in chosen]) }
     options.condition = scan_condition(filter, t.columns)
-    ParquetPlan { options, table: [table[i].clone() for i in chosen], columns: places }
+    ParquetPlan { options, table: [table[i].clone() for i in chosen], columns: places, key_filters: [m.filter.clone() for m in filter.members] }
 }
 
 // Reads `columns` of every file of `t` on all workers, as one source. Leaves out some of the rows that
@@ -362,12 +367,12 @@ priv fn scan_parquet(t: ParquetTable, table: [plasma.plan.Field], columns: [u64]
         }
         return ParquetScan { batches: [bare_rows(t)?], table: [], columns: [], counts: plasma.formats.parquet.ReadCounts {} }
     }
-    let ParquetPlan { options, table: fields, columns: places } = parquet_plan(t, table, columns, filter, settings)?
+    let ParquetPlan { options, table: fields, columns: places, key_filters } = parquet_plan(t, table, columns, filter, settings)?
     let batches: Vec<plasma.columnar.RecordBatch> = []
     let counts = plasma.formats.parquet.ReadCounts {}
     for f in t.files.view_of() {
         let file = std.sys.Fs.read(f.path) catch { e => fail Error { message: "${f.path}: cannot read the file again to scan it: $e" } }
-        let read = read_row_groups(file, f.metadata, options, settings) catch {
+        let read = read_keyed_row_groups(file, f.metadata, options, key_filters.view_of(), settings) catch {
             plasma.formats.parquet.Error { message, .. } => fail Error { message: "${f.path}: $message" },
             plasma.exec.scheduler.SettingsError { message } => fail Error { message },
         }
