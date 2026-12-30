@@ -97,10 +97,10 @@ test "the columns of one large row group are decoded on several workers" {
         let want = sequential(file, metadata, options) catch { _ => return assert false }
         provide { std.tasks.PoolTasks, std.sys.Host } {
             for workers in [1u64, 4] {
-                let got = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers, morsel_rows: 1 }, 4) catch { _ => return assert false }
+                let got = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers, morsel_rows: 1 }, 4, RANGE_ROWS) catch { _ => return assert false }
                 assert batch_sizes(got.batches) == batch_sizes(want)
                 assert driver_text(got.batches) == driver_text(want)
-                let whole = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers, morsel_rows: 1 }, 1) catch { _ => return assert false }
+                let whole = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers, morsel_rows: 1 }, 1, RANGE_ROWS) catch { _ => return assert false }
                 assert counts_text(got.counts) == counts_text(whole.counts)
                 assert got.counts.row_groups_read + got.counts.row_groups_skipped_by_statistics == 1
             }
@@ -118,4 +118,72 @@ test "only flat columns with names of their own are split" {
     let twice = both.schema().to_owned()
     twice.fields[1].name = "k"
     assert !splits_by_column(metadata, twice)
+}
+
+priv fn shape_of(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, workers: u64, range_rows: u64) -> str fails { plasma.formats.parquet.Error } {
+    let r = plasma.formats.parquet.Reader.new(file, metadata, options)?
+    let groups = options.row_groups ?? [g for g in 0..metadata.row_groups.len()]
+    let plan = plan_tasks(file, metadata, options, r.schema().to_owned(), groups, workers, range_rows)
+    std.text.join(["$n" for n in plan.shape], ",")
+}
+
+priv fn k_from(at: i64) -> plasma.formats.parquet.Condition {
+    plasma.formats.parquet.Condition.Compare { column: "k", comparison: .GreaterOrEqual, value: .Exact { unscaled: plasma.columnar.Int128.from_i64(at), scale: 0 } }
+}
+
+test "one large row group of one column is decoded in ranges of rows on several workers" {
+    let file = one_group_file() catch { _ => return assert false }
+    let metadata = plasma.formats.parquet.read_metadata(file, 1 << 30) catch { _ => return assert false }
+    let cases: Vec<plasma.formats.parquet.ReadOptions> = [
+        plasma.formats.parquet.ReadOptions { columns: .Some(["k"]), batch_rows: 999 },
+        plasma.formats.parquet.ReadOptions { columns: .Some(["s"]), batch_rows: 256 },
+        plasma.formats.parquet.ReadOptions { columns: .Some(["v"]), batch_rows: 4096 },
+        plasma.formats.parquet.ReadOptions { columns: .Some(["v"]), batch_rows: 700, condition: .Some(k_from(2500)) },
+        plasma.formats.parquet.ReadOptions { columns: .Some(["s"]), condition: .Some(k_from(20000)) },
+        plasma.formats.parquet.ReadOptions { columns: .Some(["k"]), batch_rows: 700, condition: .Some(k_from(7000)), filter_rows: true },
+    ]
+    assert (shape_of(file, metadata, cases[0], 4, 1500) catch { _ => return assert false }) == "7"
+    assert (shape_of(file, metadata, cases[2], 4, 1500) catch { _ => return assert false }) == "3"
+    assert (shape_of(file, metadata, cases[5], 4, 1500) catch { _ => return assert false }) == "1"
+    assert (shape_of(file, metadata, cases[0], 1, 1500) catch { _ => return assert false }) == "1"
+    for options in cases {
+        let want = sequential(file, metadata, options) catch { _ => return assert false }
+        provide { std.tasks.PoolTasks, std.sys.Host } {
+            let whole = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 1 }, 1, 1500) catch { _ => return assert false }
+            for workers in [1u64, 4] {
+                let got = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers, morsel_rows: 1 }, 4, 1500) catch { _ => return assert false }
+                assert batch_sizes(got.batches) == batch_sizes(want)
+                assert driver_text(got.batches) == driver_text(want)
+                assert counts_text(got.counts) == counts_text(whole.counts)
+                assert got.counts.values_read == whole.counts.values_read
+            }
+        }
+    }
+}
+
+test "ranges of rows start at pages when the file has an offset index" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let file = std.sys.Fs.read("pkg/formats/parquet/testdata/page_index.parquet") catch { _ => return assert false }
+        let metadata = plasma.formats.parquet.read_metadata(file, 1 << 30) catch { _ => return assert false }
+        let id_from = plasma.formats.parquet.Condition.Compare { column: "id", comparison: .GreaterOrEqual, value: .Exact { unscaled: plasma.columnar.Int128.from_i64(120), scale: 0 } }
+        let id_below = plasma.formats.parquet.Condition.Compare { column: "id", comparison: .Less, value: .Exact { unscaled: plasma.columnar.Int128.from_i64(30), scale: 0 } }
+        let conditions: Vec<Option<plasma.formats.parquet.Condition>> = [.None, .Some(id_from), .Some(id_below)]
+        let selections: Vec<Vec<str>> = [["id"], ["text"], ["big", "text", "id"]]
+        for columns in selections {
+            for condition in conditions {
+                for batch_rows in [7u64, 64, 2_048] {
+                    let options = plasma.formats.parquet.ReadOptions { columns: .Some(columns.clone()), batch_rows, condition: condition.clone() }
+                    let shape = shape_of(file, metadata, options, 16, 60) catch { _ => return assert false }
+                    assert shape.starts_with("4,") || shape.starts_with("5,")
+                    let want = sequential(file, metadata, options) catch { _ => return assert false }
+                    let whole = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 1 }, 1, 60) catch { _ => return assert false }
+                    let got = read_tasks(file, metadata, options, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 1 }, 16, 60) catch { _ => return assert false }
+                    assert batch_sizes(got.batches) == batch_sizes(want)
+                    assert driver_text(got.batches) == driver_text(want)
+                    assert counts_text(got.counts) == counts_text(whole.counts)
+                    assert got.counts.values_read == whole.counts.values_read
+                }
+            }
+        }
+    }
 }

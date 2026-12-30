@@ -20,6 +20,11 @@ pub struct ReadOptions {
     /// of it depend on first, and the other columns only for the rows that meet those parts, unless
     /// most rows do.
     pub filter_rows: bool = false,
+    /// Only these rows of each row group, counted from its first row. Batches are cut where a reader of the
+    /// whole row group cuts them, so the first and the last can be shorter. With an offset index the reader
+    /// does not read the pages before the rows; without one it reads their headers and decodes the page the
+    /// rows start in from its first value. It needs flat columns.
+    pub group_rows: Option<RowRange> = .None,
 }
 
 priv struct Selected {
@@ -43,6 +48,9 @@ pub struct Reader {
     /// Rows of the open row group that the reader wants, and how many of these ranges it has read.
     priv ranges: Vec<RowRange>,
     priv ranges_done: u64,
+    priv group_rows: Option<RowRange>,
+    /// Rows that a reader of the whole row group puts in the batch before the first one of `group_rows`.
+    priv lead: u64,
     priv skipper: Option<Skipper>,
     priv counts: ReadCounts,
     priv filters: Vec<FilterColumn>,
@@ -100,6 +108,12 @@ pub fn Reader.over(file: FileBytes, metadata: FileMetadata, options: ReadOptions
             .Unreadable { reason } => fail Error { kind: reason.kind, message: reason.message.clone() },
         }
     }
+    if options.group_rows is .Some(only) {
+        if only.start > only.end { fail invalid_request("group_rows starts at row ${only.start}, after its end at row ${only.end}") }
+        if selected.find_index({ s => s.nested }) is .Some(i) {
+            fail invalid_request("group_rows needs flat columns, and `${fields[i].name}` is nested; read it without group_rows")
+        }
+    }
     let filters: Vec<FilterColumn> = []
     if options.filter_rows && options.condition is .Some(c) && selected.all({ s => !s.nested }) {
         filters = filter_columns(c, metadata, selected)
@@ -115,6 +129,8 @@ pub fn Reader.over(file: FileBytes, metadata: FileMetadata, options: ReadOptions
         next_group: 0,
         ranges: [],
         ranges_done: 0,
+        group_rows: options.group_rows,
+        lead: 0,
         skipper: if options.condition is .Some(c) { .Some(skipper_of(c, metadata)) } else { .None },
         counts: ReadCounts {},
         filters,
@@ -299,6 +315,7 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
     r.memory.used = 0
     r.filtered = 0
     r.filter_kept = 0
+    r.lead = 0
     for k in 0..r.filters.len() {
         r.filters[k].seen = 0
         r.filters[k].kept = 0
@@ -310,8 +327,16 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
         kept = keep_rows(skipper, r.file, r.metadata.row_groups[g], flat, r.memory.limit, mut r.counts)
         if kept.len() == 0 { return }
     }
-    let partial = kept.len() > 1 || kept[0].end - kept[0].start < rows
     r.counts.row_groups_read += 1
+    let from: u64 = 0
+    if r.group_rows is .Some(only) {
+        from = std.num.min(only.start, rows)
+        r.lead = row_count(intersect(kept, [RowRange { start: 0, end: from }])) % r.batch_rows
+        let end = std.num.min(only.end, rows)
+        if from == end { return }
+        kept = intersect(kept, [RowRange { start: from, end }])
+    }
+    let partial = kept.len() != 1 || kept[0].end - kept[0].start < rows
     let at = 0u64
     for i in 0..r.selected.len() {
         let first_chunk = r.selected[i].first_chunk
@@ -324,6 +349,7 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
             let cursor = open_chunk(r.file, spec.leaf, r.metadata.row_groups[g].chunks[first_chunk + k], spec.max_def, spec.max_rep, check, r.verify) catch {
                 Error { kind, message } => fail Error { kind, message: "${r.place(i)}: $message" }
             }
+            cursor.count_from = from
             if partial || !r.filters.is_empty() {
                 cursor.pages = read_offset_index(r.file, r.metadata.row_groups[g].chunks[first_chunk + k], rows, r.memory.limit - r.memory.used)
                 r.memory.used += index_memory(cursor)
@@ -334,6 +360,7 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
     }
     r.ranges = move kept
     r.ranges_done = 0
+    if r.ranges.is_empty() { r.count_pages() }
 }
 
 /// Returns the read buffers of the row group that just ended to the pool, so that the next row
@@ -353,9 +380,10 @@ priv fn Reader.return_buffers(mut r: Reader) {
 priv fn Reader.count_pages(mut r: Reader) {
     let done = r.ranges_done == r.ranges.len()
     let rows = r.metadata.row_groups[r.row_groups[r.next_group - 1]].rows
+    let end = if r.group_rows is .Some(only) { std.num.min(only.end, rows) } else { rows }
     for i in 0..r.cursors.len() {
-        r.counts.pages_skipped += if done && next_row(r.cursors[i]) < rows {
-            skip_rest(r.file, mut r.cursors[i], rows, mut r.memory)
+        r.counts.pages_skipped += if done && next_row(r.cursors[i]) < end {
+            if end < rows { r.cursors[i].pages_skipped + pages_before(r.cursors[i], end) } else { skip_rest(r.file, mut r.cursors[i], rows, mut r.memory) }
         } else {
             r.cursors[i].pages_skipped
         }
@@ -371,10 +399,21 @@ priv fn skip_rest(file: FileBytes, mut c: Cursor, rows: u64, mut memory: Memory)
     c.pages_skipped
 }
 
+/// The pages of `c` that the page index puts before `end` and that are not counted yet.
+priv fn pages_before(c: Cursor, end: u64) -> u64 {
+    let next = next_row(c)
+    let n: u64 = 0
+    for p in c.pages {
+        if p.row >= next && p.row >= c.count_from && p.row < end { n += 1 }
+    }
+    n
+}
+
 /// Takes the rows of the next batch off the open row group.
 priv fn Reader.take_rows(mut r: Reader) -> Vec<RowRange> {
     let out: Vec<RowRange> = []
-    let left = r.batch_rows
+    let left = r.batch_rows - r.lead
+    r.lead = 0
     while left > 0 && r.ranges_done < r.ranges.len() {
         let range = r.ranges[r.ranges_done]
         let end = range.start + std.num.min(left, range.end - range.start)

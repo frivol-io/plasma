@@ -501,6 +501,17 @@ group, as they check the same condition, so their batches line up and are put ba
 columns are not split, because the reader skips pages only in flat ones and their readers could keep different rows;
 nor are columns that share a name, which a reader of one column cannot pick out.
 
+When there are still more workers than such column tasks, a column chunk of a row group with more than 2^20 rows
+is split into ranges of about 2^20 rows (`split_rows`), and a task reads one range with `ReadOptions.group_rows`.
+With an offset index each range starts at a page of its column, so no page is decoded twice and the pages before
+the range are not read; without one, a range starts at a multiple of `batch_rows`, and its reader walks the page
+headers before it and decodes the page it starts in. Each reader keeps the rows of the whole row group that the
+condition and the page index keep, then only those in its range, and cuts its batches where a reader of the whole
+row group would, starting from the rows kept before the range. So the pieces of all ranges line up with the
+batches of one reader: `join_ranges` concatenates the two pieces of the batch in which a range starts and passes
+the others on unchanged. A page is counted by the reader of the range in which it starts, and a reader whose range
+the condition rules out still counts the pages of its range as skipped, so the summed counts match one reader's.
+
 The Parquet reader itself reuses its read buffers across row groups: when a row group ends, the reader returns the
 decompression buffers of its column cursors (the decompressed page, the decoded values and the unpacked definition
 levels) to a pool keyed by buffer size, and the next row group takes the smallest buffer that fits from that pool instead

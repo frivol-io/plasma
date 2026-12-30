@@ -1,0 +1,115 @@
+namespace plasma.formats.parquet
+
+priv fn range_options(columns: [str], condition: Option<Condition>, batch_rows: u64, rows: Option<RowRange>) -> ReadOptions {
+    ReadOptions { columns: .Some(columns.to_vec()), row_groups: .Some([0u64]), batch_rows, condition: condition.clone(), group_rows: rows }
+}
+
+/// The rows, the batch sizes and the counts of reading `ranges` one after another. A batch that a reader of the
+/// whole row group would cut in two at the start of a range comes back as one size; any other short batch is `!`.
+priv fn read_in_ranges(file: [u8], metadata: FileMetadata, columns: [str], condition: Option<Condition>, batch_rows: u64, ranges: Vec<Option<RowRange>>) -> (str, str, ReadCounts) fails { Error } {
+    let text = ""
+    let sizes: Vec<str> = []
+    let pending: u64 = 0
+    let counts = ReadCounts {}
+    for range in ranges {
+        let r = Reader.new(file, metadata, range_options(columns, condition, batch_rows, range))?
+        let first = true
+        while r.next_batch()? is .Some(b) {
+            if !first && pending > 0 { sizes.push("!") }
+            first = false
+            for i in 0..b.rows() {
+                for c in 0..b.column_count() {
+                    text.push(cell(b.column(c), i))
+                    text.push(if c + 1 < b.column_count() { "," } else { ";" })
+                }
+            }
+            pending += b.rows()
+            if pending >= batch_rows {
+                sizes.push(if pending == batch_rows { "$pending" } else { "!" })
+                pending = 0
+            }
+        }
+        let c = r.counts()
+        counts.pages_read += c.pages_read
+        counts.pages_skipped += c.pages_skipped
+        counts.values_read += c.values_read
+        counts.row_groups_read = std.num.max(counts.row_groups_read, c.row_groups_read)
+    }
+    if pending > 0 { sizes.push("$pending") }
+    (text, std.text.join(sizes, ","), counts)
+}
+
+priv fn some_ranges(ranges: Vec<RowRange>) -> Vec<Option<RowRange>> {
+    [.Some(r) for r in ranges]
+}
+
+test "ranges of a row group read the rows and batches of the whole row group" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let middle: Condition = .All { parts: [is("id", .GreaterOrEqual, whole_number(100)), is("id", .Less, whole_number(200))] }
+        let conditions: Vec<Option<Condition>> = [.None, .Some(middle), .Some(is("id", .Less, whole_number(30)))]
+        let selections: Vec<Vec<str>> = [["id"], ["text"], ["big", "text", "id"]]
+        for indexed in [true, false] {
+            if !indexed {
+                for c in 0..metadata.row_groups[0].chunks.len() {
+                    metadata.row_groups[0].chunks[c].offset_index = Stored {}
+                }
+            }
+            for columns in selections {
+                let ranges = split_rows(file, metadata, 0, columns[0], 3, 1)
+                assert ranges.len() == 3
+                for condition in conditions {
+                    for batch_rows in [7u64, 64, 2_048] {
+                        let (want, want_sizes, want_counts) = read_in_ranges(file, metadata, columns, condition, batch_rows, [.None])?
+                        let (got, sizes, counts) = read_in_ranges(file, metadata, columns, condition, batch_rows, some_ranges(ranges))?
+                        assert got == want
+                        assert sizes == want_sizes
+                        assert counts == want_counts
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "rows are split at the pages of a column when the file has an offset index" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let pages = read_offset_index(FileBytes.whole(file), metadata.row_groups[0].chunks[0], 250, DEFAULT_MAX_MEMORY)
+        assert pages.len() > 4
+        let ranges = split_rows(file, metadata, 0, "id", 4, 1)
+        assert ranges.len() == 4 && ranges[0].start == 0 && ranges[3].end == 250
+        for i in 1..ranges.len() {
+            assert ranges[i].start == ranges[i - 1].end
+            assert pages.any({ p => p.row == ranges[i].start })
+        }
+        assert split_rows(file, metadata, 0, "id", 1_000, 1).len() == pages.len()
+        metadata.row_groups[0].chunks[0].offset_index = Stored {}
+        let cuts = [r.start for r in split_rows(file, metadata, 0, "id", 4, 16)]
+        assert cuts == [0u64, 48, 112, 176]
+        assert split_rows(file, metadata, 0, "tags", 2, 100).len() == 2
+    }
+}
+
+test "rows of a row group past its end are none, and a range must not end before it starts" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let (none, _, _) = read_in_ranges(file, metadata, ["id"], .None, 64, [.Some(RowRange { start: 300, end: 400 })])?
+        assert none == ""
+        let (tail, _, _) = read_in_ranges(file, metadata, ["id"], .None, 64, [.Some(RowRange { start: 248, end: 1_000 })])?
+        assert tail == "248;249;"
+        let backwards = try {
+            Reader.new(file, metadata, range_options(["id"], .None, 64, .Some(RowRange { start: 5, end: 4 })))?
+            ""
+        } catch { Error { message, .. } => message }
+        assert backwards.starts_with("group_rows starts at row 5")
+        let nested = try {
+            Reader.new(file, metadata, range_options(["id", "tags"], .None, 64, .Some(RowRange { start: 0, end: 4 })))?
+            ""
+        } catch { Error { message, .. } => message }
+        assert nested.starts_with("group_rows needs flat columns, and `tags` is nested")
+    }
+}
