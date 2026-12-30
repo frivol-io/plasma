@@ -26,14 +26,11 @@ priv fn join_types(types: [plasma.columnar.DataType]) -> Vec<plasma.columnar.Dat
     out
 }
 
-priv fn join_build(keys: [plasma.columnar.Array], cuts: [u64], partitions: u64) -> Vec<JoinTable> fails { JoinError, plasma.columnar.InvalidArray } requires partitions > 0 && partitions <= 0xffffffff && cuts.len() > 1 {
-    let types = Vec.new<plasma.columnar.DataType>()
-    for k in keys {
-        types.push(k.data_type())
-    }
+priv fn join_builders(keys: [plasma.columnar.Array], cuts: [u64], nulls_equal: bool) -> Vec<JoinBuilder> fails { JoinError, plasma.columnar.InvalidArray } requires cuts.len() > 1 {
+    let types = [k.data_type() for k in keys]
     let builders = Vec.new<JoinBuilder>()
     for i in 0..cuts.len() - 1 {
-        let b = JoinBuilder.new(join_types(types.view_of()), Vec.filled<bool>(types.len(), false), partitions)?
+        let b = JoinBuilder.new(join_types(types.view_of()), Vec.filled<bool>(types.len(), nulls_equal), cuts[cuts.len() - 1])?
         let chunk = Vec.new<plasma.columnar.Array>()
         for k in keys {
             chunk.push(slice(k, cuts[i], cuts[i + 1] - cuts[i])?)
@@ -41,52 +38,61 @@ priv fn join_build(keys: [plasma.columnar.Array], cuts: [u64], partitions: u64) 
         b.insert(plasma.columnar.Array.views_of(chunk.view_of()), cuts[i])?
         builders.push(move b)
     }
-    let parts = Vec.new<JoinTable>()
-    for p in 0..partitions {
-        parts.push(JoinTable.build(builders.view_of(), p, partitions)?)
+    builders
+}
+
+priv fn join_build(keys: [plasma.columnar.Array], cuts: [u64]) -> JoinIndex fails { JoinError, plasma.columnar.InvalidArray } requires cuts.len() > 1 {
+    JoinIndex.build(join_builders(keys, cuts, false)?.view_of())?
+}
+
+priv fn inner_text(ix: JoinIndex, probe_keys: [plasma.columnar.Array]) -> str fails { JoinError } {
+    let m = JoinMatches.new()
+    ix.seek(plasma.columnar.Array.views_of(probe_keys), mut m)?
+    ix.pairs(mut m)
+    join_text(m)
+}
+
+priv fn placing_name(ix: JoinIndex) -> str {
+    let name = match ix.layout.placing {
+        .Direct => "direct",
+        .Hashed => "hashed",
+        .Packed => "packed",
+        .Bytes => if ix.layout.shape == .Strings { "strings" } else { "rows" },
     }
-    parts
+    if ix.layout.fused { "fused $name" } else { name }
 }
 
 test "probe finds every build row with an equal key and skips nulls" {
     let out = try {
         let build: Vec<plasma.columnar.Array> = [nested_longs([.Some(1), .Some(2), .Some(2), .None, .Some(3)])?]
         let probe_keys: Vec<plasma.columnar.Array> = [nested_longs([.Some(2), .Some(5), .None, .Some(1), .Some(2)])?]
-        let cuts: Vec<u64> = [0, 5]
-        let parts = join_build(build.view_of(), cuts.view_of(), 1)?
-        let m = JoinMatches.new()
-        probe(parts.view_of(), plasma.columnar.Array.views_of(probe_keys.view_of()), mut m)?
-        "${parts[0].row_count()} | ${join_text(m)}"
+        let ix = join_build(build.view_of(), [0, 5])?
+        "${ix.row_count()} ${placing_name(ix)} ${ix.is_unique()} | ${inner_text(ix, probe_keys.view_of())?}"
     } catch {
         JoinError { message } => message,
         plasma.columnar.InvalidArray { message } => message,
     }
-    assert out == "4 | 0-1 0-2 3-0 4-1 4-2"
+    assert out == "4 direct false | 0-1 0-2 3-0 4-1 4-2"
 }
 
 test "multi-column keys must match on every column" {
     let out = try {
         let build: Vec<plasma.columnar.Array> = [nested_longs([.Some(1), .Some(1), .Some(2)])?, text_column([.Some("a"), .Some("b"), .Some("a")])?]
         let probe_keys: Vec<plasma.columnar.Array> = [nested_longs([.Some(1), .Some(2), .Some(1)])?, text_column([.Some("b"), .Some("b"), .None])?]
-        let cuts: Vec<u64> = [0, 3]
-        let m = JoinMatches.new()
-        probe(join_build(build.view_of(), cuts.view_of(), 1)?, plasma.columnar.Array.views_of(probe_keys.view_of()), mut m)?
-        join_text(m)
+        let ix = join_build(build.view_of(), [0, 3])?
+        "${placing_name(ix)} | ${inner_text(ix, probe_keys.view_of())?}"
     } catch {
         JoinError { message } => message,
         plasma.columnar.InvalidArray { message } => message,
     }
-    assert out == "0-1"
+    assert out == "rows | 0-1"
 }
 
 test "probe keys of another type are refused" {
     let out = try {
         let build: Vec<plasma.columnar.Array> = [nested_longs([.Some(1)])?]
         let probe_keys: Vec<plasma.columnar.Array> = [text_column([.Some("1")])?]
-        let cuts: Vec<u64> = [0, 1]
-        let m = JoinMatches.new()
-        probe(join_build(build.view_of(), cuts.view_of(), 1)?, plasma.columnar.Array.views_of(probe_keys.view_of()), mut m)?
-        "<no error>"
+        inner_text(join_build(build.view_of(), [0, 1])?, probe_keys.view_of())?
     } catch {
         JoinError { message } => message,
         plasma.columnar.InvalidArray { message } => message,
@@ -94,31 +100,163 @@ test "probe keys of another type are refused" {
     assert out == "join key column 0 is Utf8, but the build side is Int64; cast one side first"
 }
 
-test "partitioned builds from many workers probe like one table" {
+test "close integers index a table directly, others by their hash, and both find the same rows" {
     let out = try {
-        let build: Vec<plasma.columnar.Array> = [par_keys(PAR_ROWS)?]
-        let probe_keys: Vec<plasma.columnar.Array> = [par_column(300, { i => if i % 41 == 0 { .None } else { .Some((i % 45).to_i64()) } })?]
-        let whole: Vec<u64> = [0, PAR_ROWS]
-        let m1 = JoinMatches.new()
-        probe(join_build(build.view_of(), whole.view_of(), 1)?, plasma.columnar.Array.views_of(probe_keys.view_of()), mut m1)?
-        let m4 = JoinMatches.new()
-        probe(join_build(build.view_of(), par_cuts().view_of(), 4)?, plasma.columnar.Array.views_of(probe_keys.view_of()), mut m4)?
-        let empty: Vec<u64> = [0, 0]
-        let m0 = JoinMatches.new()
-        let none: Vec<plasma.columnar.Array> = [slice(build[0], 0, 0)?]
-        probe(join_build(none.view_of(), empty.view_of(), 2)?, plasma.columnar.Array.views_of(probe_keys.view_of()), mut m0)?
-        "${m1.probe_rows.len() > 0} ${join_pairs(m4) == join_pairs(m1)} ${m0.probe_rows.len()}"
+        let close = Vec.new<Option<i64>>()
+        let far = Vec.new<Option<i64>>()
+        for i in 0..3000u64 {
+            close.push(if i % 13 == 0 { .None } else { .Some((i % 1500).to_i64() - 700) })
+            far.push(if i % 13 == 0 { .None } else { .Some((i % 1500).to_i64() * 1000003 - 700) })
+        }
+        let probe_close = Vec.new<Option<i64>>()
+        let probe_far = Vec.new<Option<i64>>()
+        for i in 0..2000u64 {
+            let v = (i * 7 % 1700).to_i64()
+            probe_close.push(if i % 17 == 0 { .None } else { .Some(v - 700) })
+            probe_far.push(if i % 17 == 0 { .None } else { .Some(v * 1000003 - 700) })
+        }
+        let a = join_build([nested_longs(close.view_of())?], [0, 1000, 3000])?
+        let b = join_build([nested_longs(far.view_of())?], [0, 1000, 3000])?
+        let ta = inner_text(a, [nested_longs(probe_close.view_of())?])?
+        let tb = inner_text(b, [nested_longs(probe_far.view_of())?])?
+        "${placing_name(a)} ${placing_name(b)} ${ta == tb} ${ta.split(" ").len() > 1000}"
     } catch {
         JoinError { message } => message,
         plasma.columnar.InvalidArray { message } => message,
     }
-    assert out == "true true 0"
+    assert out == "direct hashed true true"
+}
+
+test "several integer keys make one word when their ranges fit, and bytes when they don't" {
+    let out = try {
+        let a = Vec.new<Option<i64>>()
+        let b = Vec.new<Option<i64>>()
+        let wide = Vec.new<Option<i64>>()
+        for i in 0..400u64 {
+            a.push(.Some((i % 20).to_i64() - 5))
+            b.push(if i % 31 == 0 { .None } else { .Some((i / 20).to_i64() * 3) })
+            wide.push(.Some(if i % 2 == 0 { std.i64.MIN + i.to_i64() } else { std.i64.MAX - i.to_i64() }))
+        }
+        let pa = Vec.new<Option<i64>>()
+        let pb = Vec.new<Option<i64>>()
+        let pw = Vec.new<Option<i64>>()
+        for i in 0..600u64 {
+            pa.push(.Some((i % 23).to_i64() - 6))
+            pb.push(.Some((i % 25).to_i64() * 3))
+            pw.push(.Some(if i % 2 == 0 { std.i64.MIN + (i % 450).to_i64() } else { std.i64.MAX - (i % 450).to_i64() }))
+        }
+        let want = Vec.new<str>()
+        let want_wide = Vec.new<str>()
+        for p in 0..600u64 {
+            for r in 0..400u64 {
+                if pa[p] == a[r] && b[r] is .Some(x) && pb[p] == .Some(x) { want.push("$p-$r") }
+                if pa[p] == a[r] && pw[p] == wide[r] { want_wide.push("$p-$r") }
+            }
+        }
+        std.slice.sort(mut want)
+        std.slice.sort(mut want_wide)
+        let fused = join_build([nested_longs(a.view_of())?, nested_longs(b.view_of())?], [0, 150, 400])?
+        let packed = join_build([nested_longs(a.view_of())?, nested_longs(wide.view_of())?], [0, 150, 400])?
+        let m = JoinMatches.new()
+        fused.seek(plasma.columnar.Array.views_of([nested_longs(pa.view_of())?, nested_longs(pb.view_of())?]), mut m)?
+        fused.pairs(mut m)
+        let f_ok = join_pairs(m) == want
+        packed.seek(plasma.columnar.Array.views_of([nested_longs(pa.view_of())?, nested_longs(pw.view_of())?]), mut m)?
+        packed.pairs(mut m)
+        "${placing_name(fused)} ${placing_name(packed)} $f_ok ${join_pairs(m) == want_wide} ${want.len() > 100} ${want_wide.len() > 0}"
+    } catch {
+        JoinError { message } => message,
+        plasma.columnar.InvalidArray { message } => message,
+    }
+    assert out == "fused direct packed true true true true"
+}
+
+test "unique keys pair each probe row with its row directly" {
+    let out = try {
+        let build: Vec<plasma.columnar.Array> = [nested_longs([.Some(10), .Some(20), .Some(30), .None])?]
+        let probe_keys: Vec<plasma.columnar.Array> = [nested_longs([.Some(30), .Some(11), .None, .Some(10), .Some(30)])?]
+        let ix = join_build(build.view_of(), [0, 2, 4])?
+        let m = JoinMatches.new()
+        ix.seek(plasma.columnar.Array.views_of(probe_keys.view_of()), mut m)?
+        ix.pairs(mut m)
+        let inner = join_text(m)
+        ix.outer(mut m)
+        let outer = ""
+        for i in 0..m.probe_rows.len() { outer.push(" ${m.probe_rows[i]}:${if m.build_rows[i] == NO_ROW { "-" } else { "${m.build_rows[i]}" }}") }
+        m.found_rows(true)
+        let semi = [r.to_u64() for r in m.probe_rows]
+        m.found_rows(false)
+        let anti = [r.to_u64() for r in m.probe_rows]
+        "${ix.is_unique()} ${ix.most_found(m)} | $inner |$outer | $semi $anti"
+    } catch {
+        JoinError { message } => message,
+        plasma.columnar.InvalidArray { message } => message,
+    }
+    assert out == "true 1 | 0-2 3-0 4-2 | 0:2 1:- 2:- 3:0 4:2 | [0, 3, 4] [1, 2]"
+}
+
+test "repeated keys list their rows for inner and outer pairs" {
+    let out = try {
+        let build: Vec<plasma.columnar.Array> = [text_column([.Some("x"), .Some("y"), .Some("x"), .Some("x")])?]
+        let probe_keys: Vec<plasma.columnar.Array> = [text_column([.Some("z"), .Some("x"), .Some("y")])?]
+        let ix = join_build(build.view_of(), [0, 1, 4])?
+        let m = JoinMatches.new()
+        ix.seek(plasma.columnar.Array.views_of(probe_keys.view_of()), mut m)?
+        ix.outer(mut m)
+        let outer = ""
+        for i in 0..m.probe_rows.len() { outer.push(" ${m.probe_rows[i]}:${if m.build_rows[i] == NO_ROW { "-" } else { "${m.build_rows[i]}" }}") }
+        "${placing_name(ix)} ${ix.is_unique()} ${ix.most_found(m)} ${ix.distinct_keys()} |$outer"
+    } catch {
+        JoinError { message } => message,
+        plasma.columnar.InvalidArray { message } => message,
+    }
+    assert out == "strings false 3 2 | 0:- 1:0 1:2 1:3 2:1"
+}
+
+test "builds from many workers probe like one builder" {
+    let out = try {
+        let build: Vec<plasma.columnar.Array> = [par_keys(PAR_ROWS)?]
+        let probe_keys: Vec<plasma.columnar.Array> = [par_column(300, { i => if i % 41 == 0 { .None } else { .Some((i % 45).to_i64()) } })?]
+        let one = inner_text(join_build(build.view_of(), [0, PAR_ROWS])?, probe_keys.view_of())?
+        let many = inner_text(join_build(build.view_of(), par_cuts().view_of())?, probe_keys.view_of())?
+        let none: Vec<plasma.columnar.Array> = [slice(build[0], 0, 0)?]
+        let empty = inner_text(join_build(none.view_of(), [0, 0])?, probe_keys.view_of())?
+        "${one.len() > 0} ${many == one} '$empty'"
+    } catch {
+        JoinError { message } => message,
+        plasma.columnar.InvalidArray { message } => message,
+    }
+    assert out == "true true ''"
+}
+
+test "an index of many keys is cut into shards that are built apart" {
+    let out = try {
+        let rows: u64 = 200000
+        let hashed = par_column(rows, { i => .Some((i * 2654435761 % 4000000007).to_i64()) })?
+        let direct = par_column(rows, { i => .Some((i % 150000).to_i64()) })?
+        let cuts: Vec<u64> = [0, 70000, 140000, rows]
+        let h = join_build([hashed.clone()], cuts.view_of())?
+        let d = join_build([direct.clone()], cuts.view_of())?
+        let probe_h = par_column(5000, { i => .Some((i * 40 * 2654435761 % 4000000007).to_i64()) })?
+        let probe_d = par_column(5000, { i => .Some((i * 37).to_i64()) })?
+        let m = JoinMatches.new()
+        h.seek(plasma.columnar.Array.views_of([probe_h]), mut m)?
+        h.pairs(mut m)
+        let found_h = m.probe_rows.len()
+        d.seek(plasma.columnar.Array.views_of([probe_d]), mut m)?
+        d.pairs(mut m)
+        "${placing_name(h)} ${h.shards.len() > 1} ${found_h >= 5000} ${placing_name(d)} ${d.shards.len() > 1} ${m.probe_rows.len()}"
+    } catch {
+        JoinError { message } => message,
+        plasma.columnar.InvalidArray { message } => message,
+    }
+    assert out == "hashed true true direct true 5407"
 }
 
 priv fn join_try_builder(offset: u64, len: u64) -> Option<JoinBuilder> {
     let b = try {
         let types: Vec<plasma.columnar.DataType> = [.Int64]
-        let b = JoinBuilder.new(move types, [false], 4)?
+        let b = JoinBuilder.new(move types, [false], PAR_ROWS)?
         let chunk: Vec<plasma.columnar.Array> = [slice(par_keys(PAR_ROWS)?, offset, len)?]
         b.insert(plasma.columnar.Array.views_of(chunk.view_of()), offset)?
         b
@@ -129,19 +267,10 @@ priv fn join_try_builder(offset: u64, len: u64) -> Option<JoinBuilder> {
     .Some(b)
 }
 
-priv fn join_try_table(builders: [JoinBuilder], p: u64) -> Option<JoinTable> {
-    let t = JoinTable.build(builders, p, 4) catch { JoinError { .. } => return .None }
-    .Some(t)
-}
-
-test "hash tables built on worker threads probe like one table" {
+test "indexes built on worker threads probe like one built on the caller" {
     let want = try {
         let build: Vec<plasma.columnar.Array> = [par_keys(PAR_ROWS)?]
-        let probe_keys: Vec<plasma.columnar.Array> = [par_keys(200)?]
-        let whole: Vec<u64> = [0, PAR_ROWS]
-        let m = JoinMatches.new()
-        probe(join_build(build.view_of(), whole.view_of(), 1)?, plasma.columnar.Array.views_of(probe_keys.view_of()), mut m)?
-        join_pairs(m)
+        inner_text(join_build(build.view_of(), [0, PAR_ROWS])?, [par_keys(200)?])?
     } catch {
         JoinError { .. } => return assert false,
         plasma.columnar.InvalidArray { .. } => return assert false,
@@ -156,19 +285,11 @@ test "hash tables built on worker threads probe like one table" {
             if std.mem.take(mut results[i]) is .Some(b) { builders.push(b) }
         }
         assert builders.len() == cuts.len() - 1
-        let tables = scope {
-            std.tasks.for_n_bounded(4, 4, { p => join_try_table(builders.view_of(), p) })
-        }
-        let parts = Vec.new<JoinTable>()
-        for i in 0..tables.len() {
-            if std.mem.take(mut tables[i]) is .Some(t) { parts.push(t) }
-        }
-        assert parts.len() == 4
         let got = try {
-            let probe_keys: Vec<plasma.columnar.Array> = [par_keys(200)?]
-            let m = JoinMatches.new()
-            probe(parts.view_of(), plasma.columnar.Array.views_of(probe_keys.view_of()), mut m)?
-            join_pairs(m)
+            let layout = JoinLayout.of(builders.view_of())?
+            let deals = scope { std.tasks.for_n_bounded(builders.len(), 4, { i => builders[i].deal(layout) }) }
+            let shards = scope { std.tasks.for_n_bounded(layout.shard_count(), 4, { p => JoinShard.build(layout, builders.view_of(), deals.view_of(), p) }) }
+            inner_text(JoinIndex.new(builders.view_of(), move layout, move shards)?, [par_keys(200)?])?
         } catch {
             JoinError { .. } => return assert false,
             plasma.columnar.InvalidArray { .. } => return assert false,
@@ -188,14 +309,15 @@ pub fn bench_join_probe_i64(mut b: std.perf.Bencher) -> u64 {
     }
     let build_keys = [plasma.columnar.Array.I64(build.finish(.Int64) catch { plasma.columnar.InvalidArray { .. } => return 0 })]
     let probe_keys = [plasma.columnar.Array.I64(probe_side.finish(.Int64) catch { plasma.columnar.InvalidArray { .. } => return 0 })]
-    let builder = JoinBuilder.new([.Int64], [false], 1) catch { JoinError { .. } => return 0 }
+    let builder = JoinBuilder.new([.Int64], [false], 1024) catch { JoinError { .. } => return 0 }
     builder.insert(plasma.columnar.Array.views_of(build_keys), 0) catch { JoinError { .. } => return 0 }
     let builders = [builder]
-    let parts = [JoinTable.build(builders, 0, 1) catch { JoinError { .. } => return 0 }]
+    let ix = JoinIndex.build(builders) catch { JoinError { .. } => return 0 }
     let m = JoinMatches.new()
     let acc: u64 = 0
     while b.step() {
-        probe(parts, plasma.columnar.Array.views_of(probe_keys), mut m) catch { JoinError { .. } => return 0 }
+        ix.seek(plasma.columnar.Array.views_of(probe_keys), mut m) catch { JoinError { .. } => return 0 }
+        ix.pairs(mut m)
         acc = acc.wrapping_add(m.build_rows.len())
     }
     acc
@@ -205,18 +327,16 @@ test "a nulls_equal key matches null to null" {
     let out = try {
         let build: Vec<plasma.columnar.Array> = [nested_longs([.Some(1), .None, .Some(2)])?, nested_longs([.None, .Some(7), .None])?]
         let probe_keys: Vec<plasma.columnar.Array> = [nested_longs([.None, .Some(1), .Some(2)])?, nested_longs([.Some(7), .None, .Some(7)])?]
-        let b = JoinBuilder.new([.Int64, .Int64], [true, false], 1)?
+        let b = JoinBuilder.new([.Int64, .Int64], [true, false], 3)?
         b.insert(plasma.columnar.Array.views_of(build.view_of()), 0)?
         let builders: Vec<JoinBuilder> = [move b]
-        let parts: Vec<JoinTable> = [JoinTable.build(builders.view_of(), 0, 1)?]
-        let m = JoinMatches.new()
-        probe(parts.view_of(), plasma.columnar.Array.views_of(probe_keys.view_of()), mut m)?
-        "${parts[0].row_count()} | ${join_text(m)}"
+        let ix = JoinIndex.build(builders.view_of())?
+        "${ix.row_count()} ${placing_name(ix)} | ${inner_text(ix, probe_keys.view_of())?}"
     } catch {
         JoinError { message } => message,
         plasma.columnar.InvalidArray { message } => message,
     }
-    assert out == "1 | 0-1"
+    assert out == "1 rows | 0-1"
 }
 
 test "nulls_equal needs one flag per key" {
@@ -229,45 +349,15 @@ test "nulls_equal needs one flag per key" {
     assert out == "expected 1 nulls_equal flags, got 2"
 }
 
-test "each build row lands in exactly one partition" {
+test "an index refuses builders of other keys" {
     let out = try {
-        let build: Vec<plasma.columnar.Array> = [par_keys(PAR_ROWS)?]
-        let whole = join_build(build.view_of(), [0, PAR_ROWS], 1)?
-        let parts = join_build(build.view_of(), par_cuts().view_of(), 7)?
-        let rows: u64 = 0
-        let busy: u64 = 0
-        for p in parts {
-            rows += p.row_count()
-            if p.row_count() > 0 { busy += 1 }
-        }
-        "${parts.len()} ${rows == whole[0].row_count()} ${busy > 1}"
-    } catch {
-        JoinError { message } => message,
-        plasma.columnar.InvalidArray { message } => message,
-    }
-    assert out == "7 true true"
-}
-
-test "a table refuses builders filed into another number of partitions" {
-    let out = try {
-        let b = JoinBuilder.new([.Int64], [false], 3)?
-        let builders: Vec<JoinBuilder> = [move b]
-        let _ = JoinTable.build(builders.view_of(), 0, 2)?
+        let builders: Vec<JoinBuilder> = [JoinBuilder.new([.Int64], [false], 3)?, JoinBuilder.new([.Int32], [false], 3)?]
+        let _ = JoinIndex.build(builders.view_of())?
         "built"
     } catch {
         JoinError { message } => message,
     }
-    assert out == "a builder filed its rows into 3 partitions, but the table is built from 2"
-}
-
-test "a builder needs at least one partition" {
-    let out = try {
-        let _ = JoinBuilder.new([.Int64], [false], 0)?
-        "built"
-    } catch {
-        JoinError { message } => message,
-    }
-    assert out == "a hash table needs between 1 and 4294967295 partitions, got 0"
+    assert out == "the builders of one join index have different keys"
 }
 
 test "a builder refuses key types it cannot hash" {
@@ -309,32 +399,18 @@ test "equal keys fall in the same spill partition, and the next level splits a p
     assert r
 }
 
-priv fn shape_text(build: [plasma.columnar.Array], probe_keys: [plasma.columnar.Array], nulls_equal: bool, partitions: u64) -> str fails { JoinError } requires partitions > 0 && partitions <= 0xffffffff {
-    let types = join_types([k.data_type() for k in build])
-    let b = JoinBuilder.new(move types, Vec.filled<bool>(build.len(), nulls_equal), partitions)?
-    b.insert(plasma.columnar.Array.views_of(build), 0)?
-    let builders: Vec<JoinBuilder> = [move b]
-    let parts = Vec.new<JoinTable>()
-    for p in 0..partitions {
-        parts.push(JoinTable.build(builders.view_of(), p, partitions)?)
-    }
-    let m = JoinMatches.new()
-    probe(parts.view_of(), plasma.columnar.Array.views_of(probe_keys), mut m)?
-    "${parts[0].bytes} | ${join_text(m)}"
-}
-
 test "one string key joins by its own bytes like the encoded path" {
     let out = try {
         let build: Vec<plasma.columnar.Array> = [text_column([.Some("a"), .Some(""), .Some("long enough to hash"), .None, .Some("a"), .Some("b")])?]
         let probe_keys: Vec<plasma.columnar.Array> = [text_column([.Some("a"), .None, .Some(""), .Some("long enough to hash"), .Some("c"), .Some("b")])?]
-        let raw = shape_text(build.view_of(), probe_keys.view_of(), false, 3)?
-        let encoded = shape_text(build.view_of(), probe_keys.view_of(), true, 3)?
-        "$raw / $encoded"
+        let raw = JoinIndex.build(join_builders(build.view_of(), [0, 6], false)?.view_of())?
+        let encoded = JoinIndex.build(join_builders(build.view_of(), [0, 6], true)?.view_of())?
+        "${placing_name(raw)} | ${inner_text(raw, probe_keys.view_of())?} / ${placing_name(encoded)} | ${inner_text(encoded, probe_keys.view_of())?}"
     } catch {
         JoinError { message } => message,
         plasma.columnar.InvalidArray { message } => message,
     }
-    assert out == "true | 0-0 0-4 2-1 3-2 5-5 / false | 0-0 0-4 1-3 2-1 3-2 5-5"
+    assert out == "strings | 0-0 0-4 2-1 3-2 5-5 / rows | 0-0 0-4 1-3 2-1 3-2 5-5"
 }
 
 test "a probe of more rows than one block finds every match of every key shape" {
@@ -342,14 +418,14 @@ test "a probe of more rows than one block finds every match of every key shape" 
         let build_ints = Vec.new<Option<i64>>()
         let build_texts = Vec.new<Option<str>>()
         for i in 0..700u64 {
-            build_ints.push(if i % 97 == 5 { .None } else { .Some((i % 350).to_i64()) })
+            build_ints.push(if i % 97 == 5 { .None } else { .Some((i % 350).to_i64() * 7919) })
             build_texts.push(.Some("k${i % 350}"))
         }
         let probe_ints = Vec.new<Option<i64>>()
         let probe_texts = Vec.new<Option<str>>()
         for i in 0..1000u64 {
             let v = (i * 7 % 500).to_i64()
-            probe_ints.push(if i % 101 == 3 { .None } else { .Some(v) })
+            probe_ints.push(if i % 101 == 3 { .None } else { .Some(v * 7919) })
             probe_texts.push(.Some("k$v"))
         }
         let want = Vec.new<str>()
@@ -369,23 +445,22 @@ test "a probe of more rows than one block finds every match of every key shape" 
         let probe_t: Vec<plasma.columnar.Array> = [text_column(probe_texts.view_of())?]
         let probe_b: Vec<plasma.columnar.Array> = [nested_longs(probe_ints.view_of())?, text_column(probe_texts.view_of())?]
         let results = ""
-        for partitions in [1u64, 4] {
-            for shape in 0..3u64 {
-                let (build, keys, expected) = match shape {
-                    0 => (ints.view_of(), probe_i.view_of(), want.view_of()),
-                    1 => (texts.view_of(), probe_t.view_of(), want_text.view_of()),
-                    _ => (both.view_of(), probe_b.view_of(), want.view_of()),
-                }
-                let parts = join_build(build, [0, 300, 700], partitions)?
-                let m = JoinMatches.new()
-                probe(parts.view_of(), plasma.columnar.Array.views_of(keys), mut m)?
-                results.push(if join_pairs(m) == expected { "y" } else { "n" })
+        for shape in 0..3u64 {
+            let (build, keys, expected) = match shape {
+                0 => (ints.view_of(), probe_i.view_of(), want.view_of()),
+                1 => (texts.view_of(), probe_t.view_of(), want_text.view_of()),
+                _ => (both.view_of(), probe_b.view_of(), want.view_of()),
             }
+            let ix = join_build(build, [0, 300, 700])?
+            let m = JoinMatches.new()
+            ix.seek(plasma.columnar.Array.views_of(keys), mut m)?
+            ix.pairs(mut m)
+            results.push(if join_pairs(m) == expected { "y" } else { "n" })
         }
         "${want.len() > 1000} $results"
     } catch {
         JoinError { message } => message,
         plasma.columnar.InvalidArray { message } => message,
     }
-    assert out == "true yyyyyy"
+    assert out == "true yyy"
 }

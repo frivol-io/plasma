@@ -4,95 +4,247 @@ pub struct JoinError {
     pub message: str,
 }
 
+/// The build row of an outer pair whose probe row matched nothing.
+pub const NO_ROW: u32 = 0xffffffff
+
+priv const LOST: u64 = 0xffffffffffffffff
+priv const TOP: u64 = 0x8000000000000000
+// A table that keys index directly has up to this many places for each key, or this many in all.
+priv const SPARSE: u64 = 8
+priv const NARROW: u64 = 65536
+// A shard of about this many keys keeps its table in the cache. Up to this many keys, an index is one shard.
+priv const SHARD_ROWS: u64 = 32768
+priv const MAX_SHARD_BITS: u64 = 10
+priv const PROBE_BLOCK: u64 = 256
+
+@derive(Copy, Eq)
+priv enum KeyShape {
+    // Integer and date keys that match no null, as their bits with the sign bit flipped, so that unsigned
+    // comparison orders them.
+    Words,
+    // One string key that matches no null, by its own bytes.
+    Strings,
+    // Any other keys, by the encoded row of their values.
+    Rows,
+}
+
+@derive(Copy, Eq)
+priv enum Placing {
+    // The distance of a key from `base` is its place, with no hashing.
+    Direct,
+    // One word, hashed.
+    Hashed,
+    // Several words whose ranges do not fit one word, hashed as their bytes.
+    Packed,
+    // Bytes, hashed.
+    Bytes,
+}
+
+/// Collects the keys of the build side that one worker sees. `JoinLayout.of` then decides how all builders'
+/// keys are placed, each builder deals its keys to the shards of that layout, and `JoinShard.build` builds the
+/// shards on as many workers.
 pub struct JoinBuilder {
     priv types: Vec<plasma.columnar.DataType>,
-    priv partitions: u64,
-    priv keys: Vec<KeyRows>,
-    priv rows: Vec<Vec<u64>>,
+    priv nulls_equal: Vec<bool>,
+    priv shape: KeyShape,
+    // Bits of the hash that choose the shard of a key filed as bytes.
+    priv bits: u64,
+    priv words: Vec<Vec<u64>>,
+    priv rows: Vec<u32>,
+    priv low: Vec<u64>,
+    priv high: Vec<u64>,
+    priv filed: Vec<ByteKeys>,
     priv offsets: Vec<u64>,
     priv scratch: Vec<u8>,
-    priv nulls_equal: Vec<bool>,
-    priv bits: Vec<u64>,
 }
 
-// One table per key shape: `ints` for one or two integer keys, `groups` keyed by the raw bytes of a single
-// string key when `bytes` is set, and by the encoded row of the keys otherwise.
-pub struct JoinTable {
-    priv groups: GroupTable,
-    priv ints: Option<IntGroups>,
-    priv int_w: u64,
-    priv bytes: bool,
-    priv offsets: Vec<u64>,
+priv struct ByteKeys {
+    bytes: Vec<u8>,
+    starts: Vec<u64>,
+    hashes: Vec<u64>,
+    rows: Vec<u32>,
+}
+
+/// How the keys of all builders are placed: which table, how many shards, and the ranges of integer keys.
+pub struct JoinLayout {
+    priv shape: KeyShape,
+    priv placing: Placing,
+    priv flips: Vec<u64>,
+    priv low: Vec<u64>,
+    priv high: Vec<u64>,
+    priv fused: bool,
+    priv base: u64,
+    priv places: u64,
+    // Direct: bits of a place within its shard. Hashed, packed and bytes: bits of the hash that choose the shard.
+    priv shift: u64,
+    priv shards: u64,
+    priv keys: u64,
+}
+
+/// One builder's keys, dealt to the shards of a layout.
+pub struct JoinDeal {
+    priv words: Vec<u64>,
     priv rows: Vec<u32>,
-    priv nulls_equal: Vec<bool>,
+    priv ends: Vec<u64>,
+    priv filed: Vec<ByteKeys>,
 }
 
+/// A part of the index. `heads` has one entry for each place or slot: a build row, or the number of a key whose
+/// rows are `list[starts[k]..starts[k + 1]]` when some key of the shard has several, or `NO_ROW`.
+pub struct JoinShard {
+    priv heads: Vec<u32>,
+    priv keys: Vec<u64>,
+    priv heap: Vec<u8>,
+    priv spans: Vec<u64>,
+    priv starts: Vec<u32>,
+    priv list: Vec<u32>,
+    priv distinct: u64,
+}
+
+/// The keys of the build side and the rows of each, which every probe worker reads without locks.
+pub struct JoinIndex {
+    priv types: Vec<plasma.columnar.DataType>,
+    priv nulls_equal: Vec<bool>,
+    priv layout: JoinLayout,
+    priv shards: Vec<JoinShard>,
+    priv unique: bool,
+    priv rows: u64,
+}
+
+/// What a probe found for a batch, and the pairs of rows that follow from it. Each probe worker keeps one and
+/// reuses it across batches.
 pub struct JoinMatches {
     pub probe_rows: Vec<u32>,
     pub build_rows: Vec<u32>,
+    priv hits: Vec<u64>,
+    priv words: Vec<u64>,
     priv offsets: Vec<u64>,
     priv scratch: Vec<u8>,
-    priv bits: Vec<u64>,
     priv hashes: Vec<u64>,
-    priv parts: Vec<u64>,
 }
 
-priv const PROBE_BLOCK: u64 = 256
+priv fn ByteKeys.new() -> ByteKeys {
+    ByteKeys { bytes: [], starts: [0], hashes: [], rows: [] }
+}
 
-/// A key with `nulls_equal` set matches null to null, as `IS NOT DISTINCT FROM` does. Rows are
-/// filed by hash partition as they come in, so building partition `p` reads only its own share.
-pub fn JoinBuilder.new(move types: Vec<plasma.columnar.DataType>, move nulls_equal: Vec<bool>, partitions: u64) -> JoinBuilder fails { JoinError } {
+priv fn ByteKeys.len(k: ByteKeys) -> u64 {
+    k.rows.len()
+}
+
+priv fn ByteKeys.key(k: ByteKeys, i: u64) -> [u8] from { k } {
+    k.bytes[k.starts[i]..k.starts[i + 1]]
+}
+
+priv fn ByteKeys.add(mut k: ByteKeys, key: [u8], hash: u64, row: u32) {
+    k.bytes.push_bytes(key)
+    k.starts.push(k.bytes.len())
+    k.hashes.push(hash)
+    k.rows.push(row)
+}
+
+/// A key with `nulls_equal` set matches null to null, as `IS NOT DISTINCT FROM` does. `rows` is about how many
+/// rows the build side has, which sets how many shards keys that are hashed as bytes are filed into.
+pub fn JoinBuilder.new(move types: Vec<plasma.columnar.DataType>, move nulls_equal: Vec<bool>, rows: u64) -> JoinBuilder fails { JoinError } {
     if types.len() != nulls_equal.len() {
         fail JoinError { message: "expected ${types.len()} nulls_equal flags, got ${nulls_equal.len()}" }
-    }
-    if partitions == 0 || partitions > 0xffffffff {
-        fail JoinError { message: "a hash table needs between 1 and 4294967295 partitions, got $partitions" }
     }
     for t in types {
         if !groupable(t) {
             fail JoinError { message: "cannot join on ${type_label(t)} keys yet; cast them to another type first" }
         }
     }
+    let shape = shape_of(types, nulls_equal)
+    let width = if shape == .Words { types.len() } else { 0 }
+    let bits = if shape == .Words { 0 } else { shard_bits(rows) }
+    let shards = if shape == .Words { 0 } else { 1u64 << bits }
     JoinBuilder {
         types,
-        partitions,
-        keys: [KeyRows.new() for _ in 0..partitions],
-        rows: [Vec.new<u64>() for _ in 0..partitions],
-        offsets: Vec.new<u64>(),
-        scratch: Vec.new<u8>(),
         nulls_equal,
-        bits: Vec.new<u64>(),
+        shape,
+        bits,
+        words: [Vec.new<u64>() for _ in 0..width],
+        rows: [],
+        low: Vec.filled<u64>(width, std.u64.MAX),
+        high: Vec.filled<u64>(width, 0),
+        filed: [ByteKeys.new() for _ in 0..shards],
+        offsets: [],
+        scratch: [],
     }
+}
+
+priv fn shape_of(types: [plasma.columnar.DataType], nulls_equal: [bool]) -> KeyShape {
+    let words = types.len() > 0
+    for i in 0..types.len() {
+        words = words && !nulls_equal[i] && is_word_key(types[i])
+    }
+    if words { return .Words }
+    if types.len() == 1 && !nulls_equal[0] && is_bytes(types[0]) { .Strings } else { .Rows }
+}
+
+priv fn is_word_key(t: plasma.columnar.DataType) -> bool {
+    t is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Date32 | .Date64
+}
+
+priv fn flip_of(t: plasma.columnar.DataType) -> u64 {
+    if t is .UInt8 | .UInt16 | .UInt32 | .UInt64 { 0 } else { TOP }
+}
+
+priv fn shard_bits(keys: u64) -> u64 {
+    if keys <= SHARD_ROWS { return 0 }
+    let bits: u64 = 1
+    while bits < MAX_SHARD_BITS && (keys >> bits) > SHARD_ROWS { bits += 1 }
+    bits
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shard_of(h: u64, bits: u64) -> u64 {
+    if bits == 0 { 0 } else { h >> (64 - bits) }
+}
+
+// The highest bits of a hash choose the shard, so they don't choose the slot.
+@inline(always)
+priv fn slot_of(h: u64) -> u64 {
+    h >> 12
 }
 
 pub fn JoinBuilder.insert(mut b: JoinBuilder, keys: [view plasma.columnar.Array], first_row: u64) fails { JoinError } {
     let n = check_group_keys(b.types, keys) catch { GroupError { message } => fail JoinError { message } }
-    if b.partitions == 0 || b.partitions > 0xffffffff {
-        fail JoinError { message: "a hash table needs between 1 and 4294967295 partitions" }
+    if n > 0 && first_row + n - 1 >= NO_ROW.to_u64() {
+        fail JoinError { message: "a hash table numbers its rows up to 4294967294; filter the side it is built from first" }
     }
-    let check = may_have_null_key(keys, b.nulls_equal)
-    let width = int_width(b.types, b.nulls_equal)
-    if width > 0 {
-        int_bits_n(keys, width, mut b.bits)
+    let nulls = may_have_null_key(keys, b.nulls_equal)
+    if b.shape == .Words {
+        let from = b.rows.len()
+        for k in 0..keys.len() {
+            ordered(keys[k], mut b.words[k])
+        }
         for r in 0..n {
-            if check && has_null_key(keys, b.nulls_equal, r) {
-                continue
+            b.rows.push((first_row + r).to_u32())
+        }
+        if nulls {
+            let kept = from
+            for r in 0..n {
+                if has_null_key(keys, b.nulls_equal, r) { continue }
+                for k in 0..keys.len() {
+                    b.words[k][kept] = b.words[k][from + r]
+                }
+                b.rows[kept] = b.rows[from + r]
+                kept += 1
             }
-            let h = if width == 1 { hash_value(b.bits[r]) } else { combine(hash_value(b.bits[r]), hash_value(b.bits[n + r])) }
-            let p = partition_of(h, b.partitions)
-            let at = b.keys[p].rows.len()
-            std.Vec.resize_u8(mut b.keys[p].rows, at + 8 * width, 0)
-            b.keys[p].rows.put_u64_le(at, b.bits[r])
-            if width == 2 {
-                b.keys[p].rows.put_u64_le(at + 8, b.bits[n + r])
+            for k in 0..keys.len() {
+                b.words[k].truncate(kept)
             }
-            b.keys[p].starts.push(at + 8 * width)
-            b.keys[p].hashes.push(h)
-            b.rows[p].push(first_row + r)
+            b.rows.truncate(kept)
+        }
+        for k in 0..keys.len() {
+            let (low, high) = key_spread(b.words[k].view_of()[from..b.words[k].len()])
+            b.low[k] = std.num.min(b.low[k], low)
+            b.high[k] = std.num.max(b.high[k], high)
         }
         return
     }
-    if bytes_key(b.types, b.nulls_equal) {
+    if b.shape == .Strings {
         match keys[0] {
             .Offsets32(x) => file_bytes(mut b, n, first_row) { i => x.get(i) },
             .Offsets64(x) => file_bytes(mut b, n, first_row) { i => x.get(i) },
@@ -105,106 +257,708 @@ pub fn JoinBuilder.insert(mut b: JoinBuilder, keys: [view plasma.columnar.Array]
     let scratch = std.mem.take(mut b.scratch)
     encode(keys, n, mut offsets, mut scratch)
     for r in 0..n {
-        if check && has_null_key(keys, b.nulls_equal, r) {
-            continue
-        }
-        file_key(mut b, scratch[offsets[r]..offsets[r + 1]], first_row + r)
+        if nulls && has_null_key(keys, b.nulls_equal, r) { continue }
+        let key = scratch[offsets[r]..offsets[r + 1]]
+        let h = hash_bytes(key)
+        b.filed[shard_of(h, b.bits)].add(key, h, (first_row + r).to_u32())
     }
     b.offsets = move offsets
     b.scratch = move scratch
 }
 
-// Files the value of each row that is not null under the hash of its own bytes, without encoding it.
 priv fn file_bytes(mut b: JoinBuilder, n: u64, first_row: u64, value: u64 -> Option<[u8]>) {
     for r in 0..n {
         if value(r) is .Some(key) {
-            file_key(mut b, key, first_row + r)
+            let h = hash_bytes(key)
+            b.filed[shard_of(h, b.bits)].add(key, h, (first_row + r).to_u32())
         }
     }
+}
+
+@inline(never)
+priv fn key_spread(xs: [u64]) -> (u64, u64) {
+    let low = std.u64.MAX
+    let high: u64 = 0
+    for x in xs {
+        low = std.num.min(low, x)
+        high = std.num.max(high, x)
+    }
+    (low, high)
+}
+
+// Appends the key of every row of `a`, nulls included, as its bits with the sign bit of signed types flipped.
+priv fn ordered(a: view plasma.columnar.Array, mut out: Vec<u64>) {
+    match a {
+        .I8(x) => ordered_of(x.view(), TOP, mut out),
+        .I16(x) => ordered_of(x.view(), TOP, mut out),
+        .I32(x) => ordered_of(x.view(), TOP, mut out),
+        .I64(x) => ordered_of(x.view(), TOP, mut out),
+        .U8(x) => ordered_of(x.view(), 0, mut out),
+        .U16(x) => ordered_of(x.view(), 0, mut out),
+        .U32(x) => ordered_of(x.view(), 0, mut out),
+        .U64(x) => ordered_of(x.view(), 0, mut out),
+        _ => {},
+    }
+}
+
+@inline(never)
+priv fn ordered_of<T: HashKey + Copy>(v: plasma.columnar.PrimitiveView<T>, flip: u64, mut out: Vec<u64>) {
+    out.reserve(v.len())
+    for x in v.values {
+        out.push(HashKey.key_bits<T>(x) ^ flip)
+    }
+}
+
+/// Decides how the keys of all builders are placed. One integer key, or several whose ranges multiply to less
+/// than 2^63 and so make one word, indexes a table directly when its range has at most 8 places for each key
+/// (or 65,536 in all), and is hashed as a word otherwise. Other integer keys are hashed as their bytes, and so
+/// are string and other keys.
+pub fn JoinLayout.of(builders: [JoinBuilder]) -> JoinLayout fails { JoinError } {
+    if builders.len() == 0 {
+        fail JoinError { message: "a join index needs at least one builder" }
+    }
+    let first = builders[0]
+    let keys: u64 = 0
+    for b in builders {
+        if b.types != first.types || b.nulls_equal != first.nulls_equal || b.bits != first.bits {
+            fail JoinError { message: "the builders of one join index have different keys" }
+        }
+        keys += if first.shape == .Words { b.rows.len() } else { filed_keys(b) }
+    }
+    if keys >= NO_ROW.to_u64() {
+        fail JoinError { message: "a hash table holds at most 4294967294 rows; filter the side it is built from first" }
+    }
+    let width = if first.shape == .Words { first.types.len() } else { 0 }
+    let out = JoinLayout {
+        shape: first.shape,
+        placing: .Bytes,
+        flips: [flip_of(t) for t in first.types],
+        low: Vec.filled<u64>(width, std.u64.MAX),
+        high: Vec.filled<u64>(width, 0),
+        fused: false,
+        base: 0,
+        places: 0,
+        shift: first.bits,
+        shards: 1u64 << first.bits,
+        keys,
+    }
+    if first.shape != .Words { return out }
+    for b in builders {
+        for k in 0..width {
+            out.low[k] = std.num.min(out.low[k], b.low[k])
+            out.high[k] = std.num.max(out.high[k], b.high[k])
+        }
+    }
+    out.placing = .Direct
+    out.shift = 0
+    out.shards = 1
+    if keys == 0 { return out }
+    let distance = std.u64.MAX
+    if width == 1 {
+        out.base = out.low[0]
+        distance = out.high[0] - out.low[0]
+    } else if fused_room(out.low, out.high) is .Some(room) {
+        out.fused = true
+        distance = room - 1
+    }
+    if distance == std.u64.MAX {
+        out.placing = .Packed
+    } else if distance < std.num.max(keys * SPARSE, NARROW) {
+        out.places = distance + 1
+        let want = if keys > SHARD_ROWS { std.num.min(keys / SHARD_ROWS, 1u64 << MAX_SHARD_BITS) } else { 1 }
+        while (1u64 << out.shift) * want < out.places { out.shift += 1 }
+        out.shards = ((out.places - 1) >> out.shift) + 1
+        return out
+    } else {
+        out.placing = .Hashed
+    }
+    out.shift = shard_bits(keys)
+    out.shards = 1u64 << out.shift
+    out
+}
+
+priv fn filed_keys(b: JoinBuilder) -> u64 {
+    let n: u64 = 0
+    for f in b.filed { n += f.len() }
+    n
+}
+
+// How many words the ranges of several integer keys take together, if fewer than 2^63.
+priv fn fused_room(low: [u64], high: [u64]) -> Option<u64> {
+    let room: u64 = 1
+    for k in 0..low.len() {
+        let distance = high[k] - low[k]
+        if distance >= TOP - 1 { return .None }
+        let span = distance + 1
+        if room > (TOP - 1) / span { return .None }
+        room *= span
+    }
+    .Some(room)
+}
+
+pub fn JoinLayout.shard_count(l: JoinLayout) -> u64 {
+    l.shards
+}
+
+pub fn JoinLayout.key_count(l: JoinLayout) -> u64 {
+    l.keys
+}
+
+/// Deals the keys of `b` to the shards of `l`. Keys that are hashed as bytes were filed by shard as they came in.
+pub fn JoinBuilder.deal(b: JoinBuilder, l: JoinLayout) -> JoinDeal {
+    let out = JoinDeal { words: [], rows: [], ends: [], filed: [] }
+    if l.placing == .Bytes { return out }
+    let n = b.rows.len()
+    if l.placing == .Packed {
+        out.filed = [ByteKeys.new() for _ in 0..l.shards]
+        let key = Vec.filled<u8>(8 * b.words.len(), 0)
+        for i in 0..n {
+            for k in 0..b.words.len() {
+                std.bytes.store_u64_le(mut key.items, 8 * k, b.words[k][i])
+            }
+            let h = hash_bytes(key.view_of())
+            out.filed[shard_of(h, l.shift)].add(key.view_of(), h, b.rows[i])
+        }
+        return out
+    }
+    let words = Vec.with_capacity<u64>(n)
+    if l.fused {
+        for i in 0..n {
+            words.push(fused_word(b.words, i, l.low, l.high))
+        }
+    } else {
+        for i in 0..n {
+            words.push(b.words[0][i])
+        }
+    }
+    let to = Vec.with_capacity<u64>(n)
+    for w in words {
+        to.push(if l.placing == .Direct { (w - l.base) >> l.shift } else { shard_of(hash_value(w), l.shift) })
+    }
+    let next = Vec.filled<u64>(l.shards, 0)
+    for s in to { next[s] += 1 }
+    let sum: u64 = 0
+    for s in 0..l.shards {
+        let c = next[s]
+        next[s] = sum
+        sum += c
+        out.ends.push(sum)
+    }
+    out.words = Vec.filled<u64>(n, 0)
+    out.rows = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        let j = next[to[i]]
+        next[to[i]] = j + 1
+        out.words[j] = words[i]
+        out.rows[j] = b.rows[i]
+    }
+    out
+}
+
+// Several integer keys as one word: the first one's distance from its least value times the span of the
+// second, plus the second's distance, and so on.
+@inline(always)
+priv fn fused_word(words: [Vec<u64>], i: u64, low: [u64], high: [u64]) -> u64 {
+    let acc: u64 = 0
+    for k in 0..words.len() {
+        acc = acc * (high[k] - low[k] + 1) + (words[k][i] - low[k])
+    }
+    acc
+}
+
+priv fn JoinDeal.range(d: JoinDeal, p: u64) -> (u64, u64) {
+    (if p == 0 { 0 } else { d.ends[p - 1] }, d.ends[p])
+}
+
+/// Builds shard `p` from the keys that every builder dealt to it.
+pub fn JoinShard.build(l: JoinLayout, builders: [JoinBuilder], deals: [JoinDeal], p: u64) -> JoinShard {
+    match l.placing {
+        .Direct => direct_shard(l, deals, p),
+        .Hashed => hashed_shard(deals, p),
+        .Packed => bytes_shard(builders, deals, true, p),
+        .Bytes => bytes_shard(builders, deals, false, p),
+    }
+}
+
+priv fn JoinShard.empty() -> JoinShard {
+    JoinShard { heads: [], keys: [], heap: [], spans: [], starts: [], list: [], distinct: 0 }
+}
+
+@overflow(wrap)
+priv fn direct_shard(l: JoinLayout, deals: [JoinDeal], p: u64) -> JoinShard {
+    let t = JoinShard.empty()
+    let first = p << l.shift
+    t.heads = Vec.filled<u32>(std.num.min(1u64 << l.shift, l.places - first), NO_ROW)
+    let low = l.base + first
+    let rows: u64 = 0
+    for d in deals {
+        let (a, b) = d.range(p)
+        rows += b - a
+    }
+    let spots = Vec.with_capacity<u32>(rows)
+    let order = Vec.with_capacity<u32>(rows)
+    let twice = false
+    for d in deals {
+        let (a, b) = d.range(p)
+        for i in a..b {
+            let place = d.words[i] - low
+            spots.push(place.to_u32())
+            order.push(d.rows[i])
+            if t.heads[place] == NO_ROW { t.heads[place] = d.rows[i] } else { twice = true }
+        }
+    }
+    if !twice {
+        t.distinct = rows
+        return t
+    }
+    for h in mut t.heads { h = NO_ROW }
+    let counts: Vec<u32> = []
+    for s in mut spots {
+        let place = s.to_u64()
+        if t.heads[place] == NO_ROW {
+            t.heads[place] = counts.len().to_u32()
+            counts.push(0)
+        }
+        s = t.heads[place]
+    }
+    list_rows(mut t, spots.view_of(), mut counts, order.view_of())
+    t
+}
+
+@overflow(wrap)
+priv fn hashed_shard(deals: [JoinDeal], p: u64) -> JoinShard {
+    let t = JoinShard.empty()
+    let rows: u64 = 0
+    for d in deals {
+        let (a, b) = d.range(p)
+        rows += b - a
+    }
+    let size: u64 = 16
+    while size < 2 * rows { size *= 2 }
+    t.heads = Vec.filled<u32>(size, NO_ROW)
+    t.keys = Vec.filled<u64>(size, 0)
+    let mask = size - 1
+    let spots = Vec.with_capacity<u32>(rows)
+    let order = Vec.with_capacity<u32>(rows)
+    let first: Vec<u32> = []
+    for d in deals {
+        let (a, b) = d.range(p)
+        for i in a..b {
+            let w = d.words[i]
+            let s = slot_of(hash_value(w)) & mask
+            while t.heads[s] != NO_ROW && t.keys[s] != w { s = (s + 1) & mask }
+            if t.heads[s] == NO_ROW {
+                t.heads[s] = first.len().to_u32()
+                t.keys[s] = w
+                first.push(d.rows[i])
+            }
+            spots.push(t.heads[s])
+            order.push(d.rows[i])
+        }
+    }
+    finish_hashed(mut t, spots.view_of(), first.view_of(), order.view_of())
+    t
+}
+
+@overflow(wrap)
+// The keys of a shard that are hashed as bytes: those the builders dealt, or with `!dealt` those they filed.
+priv fn bytes_shard(builders: [JoinBuilder], deals: [JoinDeal], dealt: bool, p: u64) -> JoinShard {
+    let t = JoinShard.empty()
+    let rows: u64 = 0
+    if dealt { for d in deals { rows += d.filed[p].len() } } else { for b in builders { rows += b.filed[p].len() } }
+    let size: u64 = 16
+    while size < 2 * rows { size *= 2 }
+    t.heads = Vec.filled<u32>(size, NO_ROW)
+    t.keys = Vec.filled<u64>(size, 0)
+    t.spans = Vec.filled<u64>(2 * size, 0)
+    let found = Found { spots: Vec.with_capacity<u32>(rows), order: Vec.with_capacity<u32>(rows), first: [] }
+    if dealt { for d in deals { add_bytes(mut t, d.filed[p], mut found) } } else { for b in builders { add_bytes(mut t, b.filed[p], mut found) } }
+    finish_hashed(mut t, found.spots.view_of(), found.first.view_of(), found.order.view_of())
+    t
+}
+
+// For each key added to a hashed shard: its number, and its row; and the first row of each number.
+priv struct Found {
+    spots: Vec<u32>,
+    order: Vec<u32>,
+    first: Vec<u32>,
+}
+
+@overflow(wrap)
+priv fn add_bytes(mut t: JoinShard, k: ByteKeys, mut f: Found) {
+    let mask = t.heads.len() - 1
+    for i in 0..k.len() {
+        let h = k.hashes[i]
+        let key = k.key(i)
+        let s = slot_of(h) & mask
+        while t.heads[s] != NO_ROW && !(t.keys[s] == h && t.heap[t.spans[2 * s]..t.spans[2 * s + 1]] == key) { s = (s + 1) & mask }
+        if t.heads[s] == NO_ROW {
+            t.heads[s] = f.first.len().to_u32()
+            t.keys[s] = h
+            t.spans[2 * s] = t.heap.len()
+            t.heap.push_bytes(key)
+            t.spans[2 * s + 1] = t.heap.len()
+            f.first.push(k.rows[i])
+        }
+        f.spots.push(t.heads[s])
+        f.order.push(k.rows[i])
+    }
+}
+
+// A hashed shard holds the number of each key in its slot so far. If no key has two rows, the slot holds the row
+// instead; otherwise the rows of each key are listed.
+priv fn finish_hashed(mut t: JoinShard, spots: [u32], first: [u32], order: [u32]) {
+    t.distinct = first.len()
+    if first.len() == spots.len() {
+        for h in mut t.heads {
+            if h != NO_ROW { h = first[h.to_u64()] }
+        }
+        return
+    }
+    let counts = Vec.filled<u32>(first.len(), 0)
+    list_rows(mut t, spots, mut counts, order)
+}
+
+// Lists the rows of each key number in `spots`, which `order` has in the same order.
+priv fn list_rows(mut t: JoinShard, spots: [u32], mut counts: Vec<u32>, order: [u32]) {
+    t.distinct = counts.len()
+    for s in spots { counts[s.to_u64()] += 1 }
+    t.starts = Vec.with_capacity<u32>(counts.len() + 1)
+    let sum: u32 = 0
+    for c in mut counts {
+        t.starts.push(sum)
+        let k = c
+        c = sum
+        sum += k
+    }
+    t.starts.push(sum)
+    t.list = Vec.filled<u32>(spots.len(), 0)
+    for i in 0..spots.len() {
+        let s = spots[i].to_u64()
+        t.list[counts[s].to_u64()] = order[i]
+        counts[s] += 1
+    }
+}
+
+pub fn JoinIndex.new(builders: [JoinBuilder], move layout: JoinLayout, move shards: Vec<JoinShard>) -> JoinIndex fails { JoinError } {
+    if builders.len() == 0 {
+        fail JoinError { message: "a join index needs at least one builder" }
+    }
+    if shards.len() != layout.shards {
+        fail JoinError { message: "a join index of ${layout.shards} shards got ${shards.len()}" }
+    }
+    let unique = true
+    for s in shards { unique = unique && s.starts.len() == 0 }
+    JoinIndex { types: builders[0].types.clone(), nulls_equal: builders[0].nulls_equal.clone(), rows: layout.keys, layout, shards, unique }
+}
+
+/// Builds the index on the calling thread.
+pub fn JoinIndex.build(builders: [JoinBuilder]) -> JoinIndex fails { JoinError } {
+    let layout = JoinLayout.of(builders)?
+    let deals = [b.deal(layout) for b in builders]
+    let shards = [JoinShard.build(layout, builders, deals.view_of(), p) for p in 0..layout.shards]
+    JoinIndex.new(builders, move layout, move shards)?
+}
+
+/// Build rows that have a key that can match.
+pub fn JoinIndex.row_count(ix: JoinIndex) -> u64 {
+    ix.rows
+}
+
+pub fn JoinIndex.distinct_keys(ix: JoinIndex) -> u64 {
+    let n: u64 = 0
+    for s in ix.shards { n += s.distinct }
+    n
+}
+
+/// Whether no key has two build rows, so that a probe row finds one at most.
+pub fn JoinIndex.is_unique(ix: JoinIndex) -> bool {
+    ix.unique
+}
+
+/// Whether integer keys index the table directly, without hashing.
+pub fn JoinIndex.is_direct(ix: JoinIndex) -> bool {
+    ix.layout.placing == .Direct
+}
+
+/// Whether several integer keys are compared as one word.
+pub fn JoinIndex.is_fused(ix: JoinIndex) -> bool {
+    ix.layout.fused
+}
+
+pub fn JoinMatches.new() -> JoinMatches {
+    JoinMatches { probe_rows: [], build_rows: [], hits: [], words: [], offsets: [], scratch: [], hashes: Vec.filled<u64>(PROBE_BLOCK, 0) }
 }
 
 @inline(always)
-priv fn file_key(mut b: JoinBuilder, key: [u8], row: u64) {
-    let h = hash_bytes(key)
-    let p = partition_of(h, b.partitions)
-    b.keys[p].rows.push_bytes(key)
-    b.keys[p].starts.push(b.keys[p].rows.len())
-    b.keys[p].hashes.push(h)
-    b.rows[p].push(row)
+priv fn found(shard: u64, head: u32) -> u64 {
+    if head == NO_ROW { LOST } else { (shard << 32) | head.to_u64() }
 }
 
-pub fn JoinTable.build(builders: [JoinBuilder], partition: u64, partitions: u64) -> JoinTable fails { JoinError } requires builders.len() > 0 && partition < partitions && partitions <= 0xffffffff {
-    let types = Vec.with_capacity<plasma.columnar.DataType>(builders[0].types.len())
-    for t in builders[0].types {
-        types.push(t.clone())
+/// Looks up the keys of a batch. What each row found stays in `m` for `pairs`, `outer` and `found_rows`.
+pub fn JoinIndex.seek(ix: JoinIndex, keys: [view plasma.columnar.Array], mut m: JoinMatches) fails { JoinError } {
+    if keys.len() != ix.types.len() {
+        fail JoinError { message: "expected ${ix.types.len()} join key columns, got ${keys.len()}" }
     }
-    let int_w = int_width(types, builders[0].nulls_equal)
-    let ints: Option<IntGroups> = if int_w > 0 { .Some(new_int_groups(int_w)) } else { .None }
-    let groups = GroupTable.new(move types) catch { GroupError { message } => fail JoinError { message } }
-    let ids = Vec.new<u64>()
-    let row_count: u64 = 0
-    for b in builders {
-        if b.partitions != partitions {
-            fail JoinError { message: "a builder filed its rows into ${b.partitions} partitions, but the table is built from $partitions" }
+    let n = if keys.len() == 0 { 0 } else { keys[0].len() }
+    for c in 0..keys.len() {
+        if keys[c].len() != n {
+            fail JoinError { message: "join key column ${c} has ${keys[c].len()} rows, expected ${n}" }
         }
-        row_count += b.rows[partition].len()
+        if keys[c].data_type() != ix.types[c] {
+            fail JoinError { message: "join key column ${c} is ${type_label(keys[c].data_type())}, but the build side is ${type_label(ix.types[c])}; cast one side first" }
+        }
     }
-    let pair_groups = Vec.with_capacity<u64>(row_count)
-    let pair_rows = Vec.with_capacity<u64>(row_count)
-    for b in builders {
-        if b.rows[partition].len() > 0 && b.rows[partition][b.rows[partition].len() - 1] > 0xffffffff {
-            fail JoinError { message: "a hash table numbers its rows up to 4294967295; filter the side it is built from first" }
+    if n >= NO_ROW.to_u64() {
+        fail JoinError { message: "the probe batch has $n rows, more than one batch can hold; split it first" }
+    }
+    m.hits.clear()
+    for _ in 0..n { m.hits.push(LOST) }
+    if n == 0 { return }
+    match ix.layout.shape {
+        .Words => seek_words(ix, keys, n, mut m),
+        .Strings => match keys[0] {
+            .Offsets32(x) => seek_bytes(ix, n, mut m) { i => x.get(i) },
+            .Offsets64(x) => seek_bytes(ix, n, mut m) { i => x.get(i) },
+            .Views(x) => seek_bytes(ix, n, mut m) { i => x.get(i) },
+            _ => {},
+        },
+        .Rows => {
+            let offsets = std.mem.take(mut m.offsets)
+            let scratch = std.mem.take(mut m.scratch)
+            encode(keys, n, mut offsets, mut scratch)
+            seek_bytes(ix, n, mut m) { i => .Some(scratch[offsets[i]..offsets[i + 1]]) }
+            m.offsets = move offsets
+            m.scratch = move scratch
+        },
+    }
+    if may_have_null_key(keys, ix.nulls_equal) {
+        for r in 0..n {
+            if has_null_key(keys, ix.nulls_equal, r) { m.hits[r] = LOST }
         }
-        let k = b.keys[partition]
-        if std.mem.take(mut ints) is .Some(t) {
-            ids.clear()
-            ids.reserve(k.len())
-            for i in 0..k.len() {
-                let at = k.starts[i]
-                let key: [u64] = if int_w == 1 {
-                    [std.bytes.load_u64_le(k.rows.view_of(), at)]
-                } else {
-                    [std.bytes.load_u64_le(k.rows.view_of(), at), std.bytes.load_u64_le(k.rows.view_of(), at + 8)]
-                }
-                ids.push(int_group_or_add(mut t, key, k.hashes[i]))
+    }
+}
+
+priv fn seek_words(ix: JoinIndex, keys: [view plasma.columnar.Array], n: u64, mut m: JoinMatches) {
+    let l = ix.layout
+    let words = std.mem.take(mut m.words)
+    words.clear()
+    for k in keys { ordered(k, mut words) }
+    if l.placing == .Packed {
+        let scratch = std.mem.take(mut m.scratch)
+        scratch.clear()
+        std.Vec.resize_u8(mut scratch, 8 * keys.len() * n, 0)
+        for r in 0..n {
+            for k in 0..keys.len() {
+                std.bytes.store_u64_le(mut scratch.items, 8 * (r * keys.len() + k), words[k * n + r])
             }
-            ints = .Some(move t)
+        }
+        let w = 8 * keys.len()
+        seek_bytes(ix, n, mut m) { i => .Some(scratch[w * i..w * (i + 1)]) }
+        m.scratch = move scratch
+        m.words = move words
+        return
+    }
+    if l.fused { fuse_words(mut words, keys.len(), n, l.low, l.high) }
+    let ws = words.view_of()[0..n]
+    if l.placing == .Direct {
+        if ix.shards.len() == 1 { seek_near(ws, l.base, ix.shards[0].heads, mut m.hits) } else { seek_direct(ix, ws, mut m.hits) }
+    } else {
+        seek_hashed(ix, ws, l.fused, mut m.hashes, mut m.hits)
+    }
+    m.words = move words
+}
+
+// Turns the words of several keys, column after column, into one word for each row in the first `n`, or `LOST`
+// for a row outside the ranges of the build side, which no key there has.
+@overflow(wrap)
+priv fn fuse_words(mut words: Vec<u64>, width: u64, n: u64, low: [u64], high: [u64]) {
+    for r in 0..n {
+        let acc: u64 = 0
+        let inside = true
+        for k in 0..width {
+            let d = words[k * n + r] - low[k]
+            let span = high[k] - low[k] + 1
+            inside = inside && d < span
+            acc = acc * span + d
+        }
+        words[r] = if inside { acc } else { LOST }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn seek_near(words: [u64], low: u64, heads: [u32], mut out: Vec<u64>) {
+    for i in 0..words.len() {
+        let place = words[i] - low
+        out[i] = if place < heads.len() { found(0, heads[place]) } else { LOST }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn seek_direct(ix: JoinIndex, words: [u64], mut out: Vec<u64>) {
+    let l = ix.layout
+    let shift = l.shift & 63
+    let mask = (1u64 << shift) - 1
+    for i in 0..words.len() {
+        let place = words[i] - l.base
+        out[i] = if place < l.places { found(place >> shift, ix.shards[place >> shift].heads[place & mask]) } else { LOST }
+    }
+}
+
+// Hashes a block of keys before it looks any of them up, so the lookups of a block don't wait on the hashing.
+@inline(never)
+@overflow(wrap)
+priv fn seek_hashed(ix: JoinIndex, words: [u64], fused: bool, mut hashes: Vec<u64>, mut out: Vec<u64>) {
+    let bits = ix.layout.shift
+    let start: u64 = 0
+    while start < words.len() {
+        let end = std.num.min(start + PROBE_BLOCK, words.len())
+        for i in start..end { hashes[i - start] = hash_value(words[i]) }
+        for i in start..end {
+            let w = words[i]
+            if fused && w == LOST { continue }
+            let h = hashes[i - start]
+            let p = shard_of(h, bits)
+            let t = ix.shards[p]
+            let mask = t.heads.len() - 1
+            let s = slot_of(h) & mask
+            while t.heads[s] != NO_ROW && t.keys[s] != w { s = (s + 1) & mask }
+            out[i] = found(p, t.heads[s])
+        }
+        start = end
+    }
+}
+
+@overflow(wrap)
+priv fn seek_bytes(ix: JoinIndex, n: u64, mut m: JoinMatches, value: u64 -> Option<[u8]>) {
+    let bits = ix.layout.shift
+    let start: u64 = 0
+    while start < n {
+        let end = std.num.min(start + PROBE_BLOCK, n)
+        for i in start..end { m.hashes[i - start] = if value(i) is .Some(key) { hash_bytes(key) } else { 0 } }
+        for i in start..end {
+            let .Some(key) = value(i) else { continue }
+            let h = m.hashes[i - start]
+            let p = shard_of(h, bits)
+            let t = ix.shards[p]
+            let mask = t.heads.len() - 1
+            let s = slot_of(h) & mask
+            while t.heads[s] != NO_ROW && !(t.keys[s] == h && t.heap[t.spans[2 * s]..t.spans[2 * s + 1]] == key) { s = (s + 1) & mask }
+            m.hits[i] = found(p, t.heads[s])
+        }
+        start = end
+    }
+}
+
+// How many build rows a probe row found.
+@inline(always)
+priv fn JoinIndex.count(ix: JoinIndex, hit: u64) -> u64 {
+    if hit == LOST { return 0 }
+    let t = ix.shards[hit >> 32]
+    if t.starts.len() == 0 { return 1 }
+    let k = hit & 0xffffffff
+    (t.starts[k + 1] - t.starts[k]).to_u64()
+}
+
+// Appends the build rows a probe row found.
+@inline(always)
+priv fn JoinIndex.rows_of(ix: JoinIndex, hit: u64, probe_row: u32, mut m: JoinMatches) {
+    let t = ix.shards[hit >> 32]
+    if t.starts.len() == 0 {
+        m.probe_rows.push(probe_row)
+        m.build_rows.push((hit & 0xffffffff).to_u32())
+        return
+    }
+    let k = hit & 0xffffffff
+    for i in t.starts[k].to_u64()..t.starts[k + 1].to_u64() {
+        m.probe_rows.push(probe_row)
+        m.build_rows.push(t.list[i])
+    }
+}
+
+priv fn room(mut v: Vec<u32>, n: u64) {
+    if v.len() >= n { return }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(0) }
+}
+
+/// Every pair of a probe row and a build row with the same key, in probe row order.
+pub fn JoinIndex.pairs(ix: JoinIndex, mut m: JoinMatches) {
+    let n = m.hits.len()
+    if ix.unique {
+        room(mut m.probe_rows, n)
+        room(mut m.build_rows, n)
+        let kept = sift(m.hits.view_of(), false, mut m.probe_rows.items.slice_mut(0, n), mut m.build_rows.items.slice_mut(0, n))
+        m.probe_rows.truncate(kept)
+        m.build_rows.truncate(kept)
+        return
+    }
+    m.probe_rows.clear()
+    m.build_rows.clear()
+    for i in 0..n {
+        let h = m.hits[i]
+        if h != LOST { ix.rows_of(h, i.to_u32(), mut m) }
+    }
+}
+
+/// Like `pairs`, with each probe row that found nothing once, paired with `NO_ROW`.
+pub fn JoinIndex.outer(ix: JoinIndex, mut m: JoinMatches) {
+    let n = m.hits.len()
+    m.probe_rows.clear()
+    m.build_rows.clear()
+    if ix.unique {
+        for i in 0..n {
+            m.probe_rows.push(i.to_u32())
+            m.build_rows.push((m.hits[i] & 0xffffffff).to_u32())
+        }
+        return
+    }
+    for i in 0..n {
+        let h = m.hits[i]
+        if h == LOST {
+            m.probe_rows.push(i.to_u32())
+            m.build_rows.push(NO_ROW)
         } else {
-            groups.insert_rows(k, mut ids)
-        }
-        let rows = b.rows[partition]
-        for i in 0..rows.len() {
-            pair_groups.push(ids[i])
-            pair_rows.push(rows[i])
+            ix.rows_of(h, i.to_u32(), mut m)
         }
     }
-    let count = if ints is .Some(t) { t.count } else { groups.len() }
-    if count > 0xffffffff {
-        fail JoinError { message: "a hash table holds at most 4294967295 distinct keys" }
+}
+
+/// The probe rows that found a build row, or with `found` false those that found none, in `m.probe_rows`.
+pub fn JoinMatches.found_rows(mut m: JoinMatches, found: bool) {
+    let n = m.hits.len()
+    room(mut m.probe_rows, n)
+    room(mut m.build_rows, n)
+    let kept = sift(m.hits.view_of(), !found, mut m.probe_rows.items.slice_mut(0, n), mut m.build_rows.items.slice_mut(0, n))
+    m.probe_rows.truncate(kept)
+    m.build_rows.clear()
+}
+
+/// The most build rows that one probe row of the batch found.
+pub fn JoinIndex.most_found(ix: JoinIndex, m: JoinMatches) -> u64 {
+    let most: u64 = 0
+    for h in m.hits { most = std.num.max(most, ix.count(h)) }
+    most
+}
+
+// The rows that found something, or with `lost` those that found nothing, and what they found. Answers how many.
+@inline(never)
+@overflow(wrap)
+priv fn sift(hits: [u64], lost: bool, mut rows: [u32], mut others: [u32]) -> u64 requires rows.len() == hits.len() && others.len() == hits.len() {
+    let j: u64 = 0
+    for i in 0..hits.len() {
+        rows[j] = i.to_u32()
+        others[j] = (hits[i] & 0xffffffff).to_u32()
+        j += if (hits[i] == LOST) == lost { 1 } else { 0 }
     }
-    let offsets = Vec.filled<u64>(count + 1, 0)
-    for g in pair_groups {
-        offsets[g + 1] = offsets[g + 1] + 1
-    }
-    for g in 0..count {
-        offsets[g + 1] = offsets[g + 1] + offsets[g]
-    }
-    let fill = Vec.with_capacity<u64>(count)
-    for g in 0..count {
-        fill.push(offsets[g])
-    }
-    let rows = Vec.filled<u32>(pair_rows.len(), 0)
-    for i in 0..pair_rows.len() {
-        let g = pair_groups[i]
-        rows[fill[g]] = pair_rows[i].to_u32()
-        fill[g] = fill[g] + 1
-    }
-    JoinTable { groups, ints, int_w, bytes: bytes_key(builders[0].types, builders[0].nulls_equal), offsets, rows, nulls_equal: builders[0].nulls_equal.clone() }
+    j
 }
 
 // Which of `parts` partitions the key of each row falls in when a join spills: the same for equal keys on either
-// side, and independent of the partitions of a hash table. Each `level` mixes the hash differently, so it splits
-// the rows of one partition of the level before.
+// side, and independent of the shards of an index. Each `level` mixes the hash differently, so it splits the rows
+// of one partition of the level before.
 pub fn spill_partitions(keys: [view plasma.columnar.Array], parts: u64, level: u64) -> Vec<u32> fails { JoinError } requires parts > 0 && parts <= 0xffffffff {
     let types = [k.data_type() for k in keys]
     let n = check_group_keys(types, keys) catch { GroupError { message } => fail JoinError { message } }
@@ -218,138 +972,6 @@ pub fn spill_partitions(keys: [view plasma.columnar.Array], parts: u64, level: u
         out.push(partition_of(h, parts).to_u32())
     }
     out
-}
-
-pub fn JoinTable.row_count(t: JoinTable) -> u64 {
-    t.rows.len()
-}
-
-pub fn JoinMatches.new() -> JoinMatches {
-    JoinMatches {
-        probe_rows: Vec.new<u32>(),
-        build_rows: Vec.new<u32>(),
-        offsets: Vec.new<u64>(),
-        scratch: Vec.new<u8>(),
-        bits: Vec.new<u64>(),
-        hashes: Vec.filled<u64>(PROBE_BLOCK, 0),
-        parts: Vec.filled<u64>(PROBE_BLOCK, 0),
-    }
-}
-
-/// Looks the keys up a block of rows at a time: the hashes and partitions of the whole block first, then each key in
-/// its partition, so the lookups of one block run without waiting on the hashing of the next key.
-pub fn probe(parts: [JoinTable], keys: [view plasma.columnar.Array], mut out: JoinMatches) fails { JoinError } requires parts.len() > 0 && parts.len() <= 0xffffffff {
-    let types = parts[0].groups.types
-    if keys.len() != types.len() {
-        fail JoinError { message: "expected ${types.len()} join key columns, got ${keys.len()}" }
-    }
-    let n = if keys.len() == 0 { 0 } else { keys[0].len() }
-    for c in 0..keys.len() {
-        if keys[c].len() != n {
-            fail JoinError { message: "join key column ${c} has ${keys[c].len()} rows, expected ${n}" }
-        }
-        if keys[c].data_type() != types[c] {
-            fail JoinError { message: "join key column ${c} is ${type_label(keys[c].data_type())}, but the build side is ${type_label(types[c])}; cast one side first" }
-        }
-    }
-    if n > 0xffffffff {
-        fail JoinError { message: "the probe batch has $n rows, more than one batch can hold; split it first" }
-    }
-    out.probe_rows.clear()
-    out.build_rows.clear()
-    let check = may_have_null_key(keys, parts[0].nulls_equal)
-    if parts[0].ints is .Some(_) {
-        let width = parts[0].int_w
-        int_bits_n(keys, width, mut out.bits)
-        let start: u64 = 0
-        while start < n {
-            let end = std.num.min(start + PROBE_BLOCK, n)
-            for r in start..end {
-                let h = if width == 1 { hash_value(out.bits[r]) } else { combine(hash_value(out.bits[r]), hash_value(out.bits[n + r])) }
-                out.hashes[r - start] = h
-                out.parts[r - start] = partition_of(h, parts.len())
-            }
-            for r in start..end {
-                if check && has_null_key(keys, parts[0].nulls_equal, r) {
-                    continue
-                }
-                let part = parts[out.parts[r - start]]
-                let .Some(t) = part.ints else { continue }
-                let key: [u64] = if width == 1 { [out.bits[r]] } else { [out.bits[r], out.bits[n + r]] }
-                if int_group(t, key, out.hashes[r - start]) is .Some(g) {
-                    emit(mut out, part, g, r)
-                }
-            }
-            start = end
-        }
-        return
-    }
-    if parts[0].bytes {
-        match keys[0] {
-            .Offsets32(x) => probe_bytes(parts, n, mut out) { i => x.get(i) },
-            .Offsets64(x) => probe_bytes(parts, n, mut out) { i => x.get(i) },
-            .Views(x) => probe_bytes(parts, n, mut out) { i => x.get(i) },
-            _ => {},
-        }
-        return
-    }
-    let offsets = std.mem.take(mut out.offsets)
-    let scratch = std.mem.take(mut out.scratch)
-    encode(keys, n, mut offsets, mut scratch)
-    let start: u64 = 0
-    while start < n {
-        let end = std.num.min(start + PROBE_BLOCK, n)
-        for r in start..end {
-            let h = hash_bytes(scratch[offsets[r]..offsets[r + 1]])
-            out.hashes[r - start] = h
-            out.parts[r - start] = partition_of(h, parts.len())
-        }
-        for r in start..end {
-            if check && has_null_key(keys, parts[0].nulls_equal, r) {
-                continue
-            }
-            let part = parts[out.parts[r - start]]
-            if find_group(part.groups, scratch[offsets[r]..offsets[r + 1]], out.hashes[r - start]) is .Some(g) {
-                emit(mut out, part, g, r)
-            }
-        }
-        start = end
-    }
-    out.offsets = move offsets
-    out.scratch = move scratch
-}
-
-// Like the encoded path of `probe`, for a single string key looked up by its own bytes. A null finds nothing.
-priv fn probe_bytes(parts: [JoinTable], n: u64, mut out: JoinMatches, value: u64 -> Option<[u8]>) {
-    let start: u64 = 0
-    while start < n {
-        let end = std.num.min(start + PROBE_BLOCK, n)
-        for r in start..end {
-            let h = if value(r) is .Some(key) { hash_bytes(key) } else { 0 }
-            out.hashes[r - start] = h
-            out.parts[r - start] = partition_of(h, parts.len())
-        }
-        for r in start..end {
-            let .Some(key) = value(r) else { continue }
-            let part = parts[out.parts[r - start]]
-            if find_group(part.groups, key, out.hashes[r - start]) is .Some(g) {
-                emit(mut out, part, g, r)
-            }
-        }
-        start = end
-    }
-}
-
-@inline(always)
-priv fn emit(mut out: JoinMatches, part: JoinTable, g: u64, r: u64) {
-    for i in part.offsets[g]..part.offsets[g + 1] {
-        out.probe_rows.push(r.to_u32())
-        out.build_rows.push(part.rows[i])
-    }
-}
-
-priv fn bytes_key(types: [plasma.columnar.DataType], nulls_equal: [bool]) -> bool {
-    types.len() == 1 && !nulls_equal[0] && is_bytes(types[0])
 }
 
 priv fn may_have_null_key(keys: [view plasma.columnar.Array], nulls_equal: [bool]) -> bool {
