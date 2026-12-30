@@ -193,9 +193,10 @@ core stays observable; see [spilling a grouped aggregate](execution.md#spilling-
 (design-distributed)=
 ## Distributed execution later
 
-Multi-node execution is out of scope for now, but nothing blocks it: physical plans split into
-serializable fragments, and the executor has an Exchange (repartition) operator. Batches would cross the
-network as Arrow IPC.
+Multi-node execution is out of scope for now, but nothing blocks it: logical plans and their
+expression trees serialize to versioned JSON ([plan JSON](plan-json.md)), so a fragment can be sent
+to another process and rebuilt there, and physical plans split into serializable fragments, and
+the executor has an Exchange (repartition) operator. Batches would cross the network as Arrow IPC.
 
 (design-ai)=
 ## Agents

@@ -15,7 +15,7 @@ one piece of the executor.
 2. [Columnar layout](columnar.md) and [Compute kernels](kernels.md). The arrays everything is made
    of, and the vectorized functions that run on them.
 3. The plan, front to back: [Expressions](expressions.md), [Binder](binder.md),
-   [Lowering SQL](sql-lowering.md), [Logical plan](logical-plan.md), [Optimizer](optimizer.md). SQL
+   [Lowering SQL](sql-lowering.md), [Logical plan](logical-plan.md), [Plan JSON](plan-json.md), [Optimizer](optimizer.md). SQL
    text or DataFrame calls become a bound, optimized logical plan.
 4. Running it: [Execution](execution.md), then the focused chapters — the [morsel executor](morsels.md),
    [memory and spilling](memory.md), [hash joins](hash-joins.md), [grouped aggregation](group-by.md)
@@ -34,6 +34,7 @@ expressions
 binder
 sql-lowering
 logical-plan
+plan-json
 optimizer
 execution
 morsels

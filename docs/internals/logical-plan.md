@@ -112,3 +112,9 @@ columns therefore has to replace the parent and the child together.
 [optimizer](optimizer.md) is built on it. `rewrite_exprs` changes the expressions of one node.
 
 `outline` prints a plan or an expression down to a given depth.
+
+## JSON
+
+`Plan.to_json` serializes a plan, and every expression in it, to versioned JSON, and `Plan.from_json`
+reads it back; `BoundExpr.to_json` and `BoundExpr.from_json` do the same for one expression. See
+[Plan JSON](plan-json.md).

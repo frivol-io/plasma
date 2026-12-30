@@ -23,7 +23,7 @@ path a query takes through the engine.
 
 | Folder | Package | What it holds |
 |---|---|---|
-| `plan/` | `plasma.plan` | logical plan, expressions, binder (names and types) |
+| `plan/` | `plasma.plan` | logical plan, expressions, binder (names and types), plan JSON |
 | `optimizer/` | `plasma.optimizer` | rewrites: pushdowns, folding, decorrelation, join order |
 
 **`pkg/exec/`**: how to compute it
@@ -72,7 +72,7 @@ pkg/
 │   ├── sql/         plasma.sql           lexer, parser, lowering of SQL to the logical plan
 │   └── dataframe/   plasma.dataframe     expression API core used by the Python package
 ├── planner/         what to compute
-│   ├── plan/        plasma.plan          logical plan, expressions, binder (names and types)
+│   ├── plan/        plasma.plan          logical plan, expressions, binder, plan JSON
 │   └── optimizer/   plasma.optimizer     rewrites: pushdowns, folding, decorrelation, join order
 ├── exec/            how to compute it
 │   ├── operators/   plasma.exec.operators  physical planner, pipelines, operators, metrics
