@@ -1,0 +1,578 @@
+namespace objstore
+
+// Tests for the S3 backend against a fake `Transport` handler: every request the backend sends is
+// recorded, so the tests verify both the SigV4 signatures (against independently computed
+// reference signatures) and the exact request line, URL, headers and body. The clock is
+// fixed at 2015-08-30T12:36:00Z, so every signature below is deterministic.
+
+priv const EMPTY_HASH: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+priv const HELLO_HASH: str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+priv const S3_BASE: str = "http://minio.local:9000"
+
+/// The fixed signing time 2015-08-30T12:36:00Z as nanoseconds since the epoch.
+priv const T_2015_08_30: u64 = 1440938160000000000u64
+
+priv fn at_reference_time() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.nanos(T_2015_08_30))
+}
+
+priv fn test_config() -> S3Config {
+    S3Config {
+        endpoint: S3_BASE,
+        bucket: "bucket",
+        r#region: "eu-west-1",
+        credentials: Credentials {
+            access_key: "AKIDEXAMPLE",
+            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            session_token: .None,
+        },
+        address: .Path,
+        prefix: "",
+    }
+}
+
+priv fn cfg_with(endpoint: str, bucket: str) -> S3Config {
+    let c = test_config()
+    S3Config {
+        endpoint: endpoint.clone(),
+        bucket: bucket.clone(),
+        r#region: c.r#region,
+        credentials: c.credentials,
+        address: c.address,
+        prefix: c.prefix,
+    }
+}
+
+/// One scripted answer of the fake `Transport`: matched when method, URL and every `expect` header
+/// of the request agree.
+priv struct FakeRoute {
+    method: str,
+    url: str,
+    expect: Vec<(str, str)>,
+    status: u16,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+}
+
+priv fn route(move method: str, move url: str, status: u16, body: str) -> FakeRoute {
+    FakeRoute { method, url, expect: [], status, headers: [], body: std.bytes.of_str(body) }
+}
+
+priv fn route_h(move method: str, move url: str, status: u16, move headers: Vec<(str, str)>, body: str) -> FakeRoute {
+    FakeRoute { method, url, expect: [], status, headers, body: std.bytes.of_str(body) }
+}
+
+/// Like [`route`], but only matches when the request also carries every `expect` header.
+priv fn route_expect(
+    move method: str,
+    move url: str,
+    move expect: Vec<(str, str)>,
+    status: u16,
+    move headers: Vec<(str, str)>,
+    body: str,
+) -> FakeRoute {
+    FakeRoute { method, url, expect, status, headers, body: std.bytes.of_str(body) }
+}
+
+priv shareable service FakeHttpCtl {
+    fn requests() -> Vec<TransportRequest>;
+    fn clear_requests();
+}
+
+/// The fake `Transport` transport: records every request and answers from the scripted routes.
+priv layer FakeHttp(move routes: Vec<FakeRoute>): Transport, FakeHttpCtl {
+    let recorded: std.sync.Shared<std.sync.Mutex<Vec<TransportRequest>>> = std.sync.Shared.new_mutex([])
+
+    fn request(req: TransportRequest) -> TransportResponse fails { TransportError } {
+        std.sync.Shared.with_mutex(recorded, |mut v: Vec<TransportRequest>| -> () {
+            v.push(TransportRequest {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                headers: req.headers.clone(),
+                body: req.body.clone(),
+            })
+        })
+        for i in 0..routes.len() {
+            let r = routes[i]
+            if r.method != req.method || r.url != req.url { continue }
+            let ok = true
+            for j in 0..r.expect.len() {
+                if req_header(req, r.expect[j].0) != .Some(r.expect[j].1.clone()) { ok = false }
+            }
+            if !ok { continue }
+            return TransportResponse { status: r.status, headers: r.headers.clone(), body: r.body.clone() }
+        }
+        fail .MalformedResponse {
+            url: req.url.clone(),
+            reason: "the fake has no route for ${req.method} ${req.url}",
+        }
+    }
+
+    fn requests() -> Vec<TransportRequest> {
+        std.sync.Shared.with_mutex(recorded, |mut v: Vec<TransportRequest>| -> Vec<TransportRequest> { v.clone() })
+    }
+
+    fn clear_requests() {
+        std.sync.Shared.with_mutex(recorded, |mut v: Vec<TransportRequest>| -> () { v.clear() })
+    }
+}
+
+priv fn req_header(req: TransportRequest, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    for i in 0..req.headers.len() {
+        if std.text.ascii_lower_str(req.headers[i].0) == lower { return .Some(req.headers[i].1.clone()) }
+    }
+    .None
+}
+
+/// The `Authorization` header value for `sig` at the reference time and config.
+priv fn auth_of(signed_headers: str, sig: str) -> str {
+    "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/eu-west-1/s3/aws4_request, SignedHeaders=${signed_headers}, Signature=${sig}"
+}
+
+priv const SH: str = "host;x-amz-content-sha256;x-amz-date"
+
+test "config from the AWS_* environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "secret")
+        std.sys.Env.Test.set("AWS_SESSION_TOKEN", "tok")
+        std.sys.Env.Test.set("AWS_ENDPOINT_URL_S3", "http://minio.local:9000")
+        std.sys.Env.Test.set("AWS_S3_BUCKET", "warehouse")
+        std.sys.Env.Test.set("AWS_S3_PREFIX", "lake")
+        std.sys.Env.Test.set("AWS_DEFAULT_REGION", "eu-central-1")
+        let c = S3Config.from_env()?
+        assert c.endpoint == "http://minio.local:9000"
+        assert c.bucket == "warehouse"
+        assert c.r#region == "eu-central-1"
+        assert c.prefix == "lake/"
+        assert c.credentials.access_key == "AKIDEXAMPLE"
+        assert c.credentials.session_token == .Some("tok")
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "x")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "y")
+        std.sys.Env.Test.set("AWS_REGION", "us-west-2")
+        std.sys.Env.Test.set("AWS_S3_BUCKET", "warehouse")
+        let c = S3Config.from_env()?
+        assert c.endpoint == "https://s3.us-west-2.amazonaws.com"
+        assert c.r#region == "us-west-2"
+        assert c.prefix == ""
+        assert c.credentials.session_token == .None
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AWS_ACCESS_KEY_ID", "x")
+        std.sys.Env.Test.set("AWS_SECRET_ACCESS_KEY", "y")
+        assert match (try S3Config.from_env()).err() {
+            .Some(.Failed { key, .. }) => key == "AWS_S3_BUCKET",
+            _ => false,
+        }
+    }
+}
+
+test "invalid configs are rejected" {
+    assert match (try S3Config.new(cfg_with("ftp://x", "bucket"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert match (try S3Config.new(cfg_with("http://", "bucket"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert match (try S3Config.new(cfg_with(S3_BASE, "Bad_Bucket"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert match (try S3Config.new(cfg_with(S3_BASE, "ab"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    let c = test_config()
+    let no_key = S3Config {
+        endpoint: c.endpoint,
+        bucket: c.bucket,
+        r#region: c.r#region,
+        credentials: Credentials { access_key: "", secret_key: "s", session_token: .None },
+        address: c.address,
+        prefix: c.prefix,
+    }
+    assert match (try S3Config.new(no_key)).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert S3Config.new(cfg_with("http://minio.local:9000/", "bucket"))?.endpoint == "http://minio.local:9000/"
+}
+
+test "get does a signed HEAD then a signed GET" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route_h("HEAD", "${S3_BASE}/bucket/k", 200u16, [("Content-Length", "5")], ""),
+            route("GET", "${S3_BASE}/bucket/k", 200u16, "hello"),
+        ]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get("k", 100)? == b"hello"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == "HEAD"
+        assert reqs[0u64].url == "${S3_BASE}/bucket/k"
+        assert req_header(reqs[0u64], "x-amz-date") == .Some("20150830T123600Z")
+        assert req_header(reqs[0u64], "x-amz-content-sha256") == .Some(EMPTY_HASH)
+        assert req_header(reqs[0u64], "Authorization") == .Some(auth_of(SH, "e86dcb9e574284bb4d1e50b1931ce0560c1be78e07738a91ea65efbb940fa3ec"))
+        assert reqs[1u64].method == "GET"
+        assert req_header(reqs[1u64], "Authorization") == .Some(auth_of(SH, "fe86e38430f9526716ded0001f9c4d46747354f075f9a80df30b7fdff0442eae"))
+    }
+}
+
+test "get over the limit fails from the HEAD size without a GET" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_h("HEAD", "${S3_BASE}/bucket/k", 200u16, [("Content-Length", "10")], "")]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.get("k", 9)).err() == .Some(.TooLarge { key: "k", size: 10, limit: 9 })
+        assert FakeHttpCtl.requests().len() == 1u64
+    }
+}
+
+test "get_range sends a signed Range header and returns the slice" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("GET", "${S3_BASE}/bucket/k", 206u16, "3456")]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 3, 4)? == b"3456"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 1u64
+        assert req_header(reqs[0u64], "Range") == .Some("bytes=3-6")
+        assert req_header(reqs[0u64], "Authorization")
+            == .Some(auth_of("host;range;x-amz-content-sha256;x-amz-date", "f3a86ee9f509a18250cf4fb13ce9797980cd28aa7862dd83ec38c636401d861c"))
+    }
+}
+
+test "a 416 answer maps to InvalidRange with the object size" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_h("GET", "${S3_BASE}/bucket/k", 416u16, [("Content-Range", "bytes */10")], "<Error><Code>InvalidRange</Code><Message>bad range</Message></Error>")]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.get_range("k", 9, 5)).err() == .Some(.InvalidRange { key: "k", offset: 9, len: 5, size: 10 })
+    }
+}
+
+test "head returns size and Last-Modified" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_h(
+            "HEAD", "${S3_BASE}/bucket/k", 200u16,
+            [("Content-Length", "10"), ("Last-Modified", "Sun, 30 Aug 2015 12:36:00 GMT")],
+            "",
+        )]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        let meta = ObjectStore.head("k")?
+        assert meta.key == "k"
+        assert meta.size == 10u64
+        assert meta.modified == .Some(std.time.parse_rfc3339("2015-08-30T12:36:00Z")?)
+    }
+}
+
+test "missing objects are NotFound on every read path" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("HEAD", "${S3_BASE}/bucket/nope", 404u16, "<Error><Code>NoSuchKey</Code><Message>no</Message></Error>"),
+            route("GET", "${S3_BASE}/bucket/nope", 404u16, "<Error><Code>NoSuchKey</Code><Message>no</Message></Error>"),
+        ]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        let want: Option<Error> = .Some(.NotFound { key: "nope" })
+        assert (try ObjectStore.head("nope")).err() == want
+        assert (try ObjectStore.get("nope", 10)).err() == want
+        assert (try ObjectStore.get_range("nope", 0, 1)).err() == want
+    }
+}
+
+test "put uploads the body with its payload hash signed" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("PUT", "${S3_BASE}/bucket/k", 200u16, "")]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        ObjectStore.put("k", b"hello", .Overwrite)?
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].method == "PUT"
+        assert reqs[0u64].body == b"hello"
+        assert req_header(reqs[0u64], "Content-Type") == .Some("application/octet-stream")
+        assert req_header(reqs[0u64], "x-amz-content-sha256") == .Some(HELLO_HASH)
+        assert req_header(reqs[0u64], "Authorization") == .Some(auth_of(SH, "fefd95e060bfd1b5de098e2318b74f0dbfe054132acd660105a96eac99cc0ba3"))
+    }
+}
+
+test "put in create mode sends If-None-Match and maps 412 to AlreadyExists" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("PUT", "${S3_BASE}/bucket/k", 412u16, "<Error><Code>PreconditionFailed</Code><Message>exists</Message></Error>")]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.put("k", b"x", .Create)).err() == .Some(.AlreadyExists { key: "k" })
+        let reqs = FakeHttpCtl.requests()
+        assert req_header(reqs[0u64], "If-None-Match") == .Some("*")
+        // If-None-Match is not signed, so the signature is the plain PUT one for body "x".
+        assert (req_header(reqs[0u64], "Authorization") ?? "").contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date")
+    }
+}
+
+test "delete sends a signed DELETE" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("DELETE", "${S3_BASE}/bucket/k", 204u16, "")]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        ObjectStore.delete("k")?
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].method == "DELETE"
+        assert req_header(reqs[0u64], "Authorization") == .Some(auth_of(SH, "fc35e29a54b662fc95c606045f1e0d1bc9df6bf4411eff9c6269e78d8f1f4461"))
+    }
+}
+
+test "list v2 parses objects, prefixes and the continuation token" {
+    let page1 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok/abc</NextContinuationToken><Contents><Key>dir/a.txt</Key><Size>3</Size><LastModified>2015-08-30T12:36:00.000Z</LastModified></Contents><Contents><Key>dir/b&amp;c.txt</Key><Size>4</Size><LastModified>2015-08-30T12:36:00.000Z</LastModified></Contents><CommonPrefixes><Prefix>dir/sub/</Prefix></CommonPrefixes></ListBucketResult>"
+    let page2 = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>dir/d.txt</Key><Size>1</Size><LastModified>2015-08-30T12:36:00.000Z</LastModified></Contents></ListBucketResult>"
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("GET", "${S3_BASE}/bucket?list-type=2&max-keys=100&prefix=dir%2F", 200u16, page1),
+            route("GET", "${S3_BASE}/bucket?continuation-token=tok%2Fabc&list-type=2&max-keys=2&prefix=", 200u16, page2),
+        ]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        let p1 = ObjectStore.list("dir/", .Recursive, .None, 100)?
+        assert p1.objects.len() == 2u64
+        assert p1.objects[0u64].key == "dir/a.txt"
+        assert p1.objects[0u64].size == 3u64
+        assert p1.objects[0u64].modified == .Some(std.time.parse_rfc3339("2015-08-30T12:36:00Z")?)
+        assert p1.objects[1u64].key == "dir/b&c.txt"
+        assert p1.prefixes.len() == 1u64
+        assert p1.prefixes[0u64] == "dir/sub/"
+        assert p1.next == .Some("tok/abc")
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${S3_BASE}/bucket?list-type=2&max-keys=100&prefix=dir%2F"
+        assert req_header(reqs[0u64], "Authorization") == .Some(auth_of(SH, "49e4b245cd14b33ce6974f4785b8ffabd435c707894bbd105be4d6f0e12ed7d7"))
+        let p2 = ObjectStore.list("", .Recursive, p1.next, 2)?
+        assert p2.objects.len() == 1u64
+        assert p2.objects[0u64].key == "dir/d.txt"
+        assert p2.next == .None
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[1u64].url == "${S3_BASE}/bucket?continuation-token=tok%2Fabc&list-type=2&max-keys=2&prefix="
+        assert req_header(reqs[1u64], "Authorization") == .Some(auth_of(SH, "ab2766b5a344a86d8967ee16d39875c9b682d9968248ddb39a4a9765b0234a88"))
+    }
+}
+
+test "shallow listing sends the delimiter" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route(
+            "GET",
+            "${S3_BASE}/bucket?continuation-token=tok%2Fabc&delimiter=%2F&list-type=2&max-keys=2&prefix=",
+            200u16,
+            "<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>x/</Prefix></CommonPrefixes></ListBucketResult>",
+        )]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        let p = ObjectStore.list("", .Shallow, .Some("tok/abc"), 2)?
+        assert p.prefixes.len() == 1u64
+        assert p.prefixes[0u64] == "x/"
+        assert p.objects.is_empty()
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${S3_BASE}/bucket?continuation-token=tok%2Fabc&delimiter=%2F&list-type=2&max-keys=2&prefix="
+        assert req_header(reqs[0u64], "Authorization") == .Some(auth_of(SH, "61585cdf33eb1218ae5832d67fb0ad6b2427e1cdc802c2f142416017cbf55820"))
+    }
+}
+
+test "the store prefix is prepended to keys and stripped from listings" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("GET", "${S3_BASE}/bucket/warehouse/k", 200u16, "v"),
+            route("GET", "${S3_BASE}/bucket?list-type=2&max-keys=1000&prefix=warehouse%2F", 200u16, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>warehouse/k</Key><Size>1</Size><LastModified>2015-08-30T12:36:00.000Z</LastModified></Contents></ListBucketResult>"),
+        ]),
+        S3(cfg_prefix()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 0, 1)? == b"v"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${S3_BASE}/bucket/warehouse/k"
+        assert req_header(reqs[0u64], "Range") == .Some("bytes=0-0")
+        assert req_header(reqs[0u64], "Authorization") == .Some(auth_of("host;range;x-amz-content-sha256;x-amz-date", "5c5429f1407608677baf92f0eddadfa47180f7f4c4b7eb21d05d709a80c43823"))
+        let p = ObjectStore.list("", .Recursive, .None, 1000)?
+        assert p.objects[0u64].key == "k"
+    }
+}
+
+test "virtual-hosted addressing puts the bucket in the host" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("GET", "http://bucket.minio.local:9000/k", 206u16, "v")]),
+        S3(virtual_config()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 0, 1)? == b"v"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "http://bucket.minio.local:9000/k"
+        assert req_header(reqs[0u64], "Authorization") == .Some(auth_of("host;range;x-amz-content-sha256;x-amz-date", "40e3b4efd67edefb9e678aa2e993ad9bc9f97412ad52334de860262b47be7645"))
+    }
+}
+
+test "multipart upload: create, part, complete, abort" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("POST", "${S3_BASE}/bucket/k?uploads=", 200u16, "<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>k</Key><UploadId>abc</UploadId></InitiateMultipartUploadResult>"),
+            route_h("PUT", "${S3_BASE}/bucket/k?partNumber=1&uploadId=abc", 200u16, [("ETag", "\"abc\"")], ""),
+            route("POST", "${S3_BASE}/bucket/k?uploadId=abc", 200u16, "<CompleteMultipartUploadResult><Bucket>bucket</Bucket></CompleteMultipartUploadResult>"),
+            route("DELETE", "${S3_BASE}/bucket/k?uploadId=abc", 204u16, ""),
+        ]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        let up = ObjectStore.create_multipart("k")?
+        assert Upload.key(up) == "k"
+        let part = ObjectStore.put_part(up, 1, b"AAAA")?
+        assert Part.number(part) == 1u32
+        ObjectStore.complete_multipart(up, [part], .Overwrite)?
+        ObjectStore.abort_multipart(up)?
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[0u64].method == "POST" && reqs[0u64].url == "${S3_BASE}/bucket/k?uploads="
+        assert req_header(reqs[0u64], "Authorization") == .Some(auth_of(SH, "1195546890621362ed9906c88119328e8e96eed0355d8368b610b3458024f328"))
+        assert reqs[1u64].method == "PUT" && reqs[1u64].url == "${S3_BASE}/bucket/k?partNumber=1&uploadId=abc"
+        assert reqs[1u64].body == b"AAAA"
+        assert req_header(reqs[1u64], "Authorization") == .Some(auth_of(SH, "694988175c65aef6cb2621dbc7dcd10ce2bf27deeee5b64a5eba56f6f49ab6ae"))
+        assert reqs[2u64].method == "POST" && reqs[2u64].url == "${S3_BASE}/bucket/k?uploadId=abc"
+        assert std.text.from_utf8(reqs[2u64].body.clone())? == "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"abc\"</ETag></Part></CompleteMultipartUpload>"
+        assert req_header(reqs[2u64], "Authorization") == .Some(auth_of(SH, "a203b6584fb3308aa302ee657a8c0cb5b307a51404a5dd849b49bdf7d023797e"))
+        assert reqs[3u64].method == "DELETE"
+        assert req_header(reqs[3u64], "Authorization") == .Some(auth_of(SH, "01c4f46c0c37da2124a4ad21426ec9a93a6390f8b24bb990cde30bca373800f3"))
+    }
+}
+
+test "invalid multipart calls fail before any request" {
+    provide { std.sys.Clock.Test, FakeHttp([]), S3(test_config()) } {
+        at_reference_time()
+        let up = Upload { key: "k", id: "abc" }
+        assert match (try ObjectStore.put_part(up, 0, b"x")).err() {
+            .Some(.InvalidUpload { .. }) => true,
+            _ => false,
+        }
+        assert match (try ObjectStore.complete_multipart(up, [], .Overwrite)).err() {
+            .Some(.InvalidUpload { .. }) => true,
+            _ => false,
+        }
+        assert FakeHttpCtl.requests().is_empty()
+    }
+}
+
+test "S3 error codes map to store errors" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("HEAD", "${S3_BASE}/bucket/k", 403u16, "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>"),
+            route("HEAD", "${S3_BASE}/bucket/j", 500u16, "<Error><Code>InternalError</Code><Message>boom</Message></Error>"),
+        ]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.head("k")).err() == .Some(.PermissionDenied { key: "k" })
+        match (try ObjectStore.head("j")).err() {
+            .Some(.Failed { key, reason }) => {
+                assert key == "j"
+                assert reason.contains("HTTP 500")
+                assert reason.contains("InternalError")
+                assert reason.contains("boom")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "invalid keys are rejected before any request" {
+    provide { std.sys.Clock.Test, FakeHttp([]), S3(test_config()) } {
+        at_reference_time()
+        let long_key = ""
+        for _ in 0..1025u64 { long_key.push("a") }
+        for key in ["", "/abs", "a//b", "a/../b", "a/./b", "x\0y", long_key] {
+            assert match (try ObjectStore.head(key)).err() {
+                .Some(.InvalidKey { .. }) => true,
+                _ => false,
+            }
+        }
+        assert match (try ObjectStore.list("/abs", .Recursive, .None, 10)).err() {
+            .Some(.InvalidKey { .. }) => true,
+            _ => false,
+        }
+        assert FakeHttpCtl.requests().is_empty()
+    }
+}
+
+test "get_ranges reads an object through the coalescing range reader" {
+    // The fake answers range requests by their Range header.
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Test,
+        FakeHttp([
+            route_expect("GET", "${S3_BASE}/bucket/k", [("Range", "bytes=10-13")], 206u16, [], "0123"),
+            route_expect("GET", "${S3_BASE}/bucket/k", [("Range", "bytes=20-21")], 206u16, [], "01"),
+        ]),
+        S3(test_config()),
+    } {
+        at_reference_time()
+        let limiter = RangeLimiter.new(REMOTE_IN_FLIGHT)
+        let opts = RangeOptions { chunk: 8, gap: 0, depth: 0, concurrency: 1 }
+        let got = get_ranges("k", [(10, 4), (20, 2)], opts, limiter)?
+        assert got.len() == 2u64
+        assert got[0u64] == b"0123"
+        assert got[1u64] == b"01"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 2u64
+        assert req_header(reqs[0u64], "Range") == .Some("bytes=10-13")
+        assert req_header(reqs[1u64], "Range") == .Some("bytes=20-21")
+    }
+}
+
+priv fn virtual_config() -> S3Config {
+    let c = test_config()
+    S3Config {
+        endpoint: c.endpoint,
+        bucket: c.bucket,
+        r#region: c.r#region,
+        credentials: c.credentials,
+        address: .VirtualHosted,
+        prefix: c.prefix,
+    }
+}
+
+priv fn cfg_prefix() -> S3Config {
+    let c = test_config()
+    S3Config {
+        endpoint: c.endpoint,
+        bucket: c.bucket,
+        r#region: c.r#region,
+        credentials: c.credentials,
+        address: c.address,
+        prefix: "warehouse",
+    }
+}
