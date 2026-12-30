@@ -104,27 +104,6 @@ returns a microsecond `timestamp`. The stride must be greater than zero. Null in
 {'v': ['2024-02-29 10:22:30']}
 ```
 
-## AGE
-
-`age(x, y)` is `x - y`, with dates read as timestamps first, and the result is an `interval`.
-Null in, null out.
-
-| Expression | Result |
-|---|---|
-| `age(TIMESTAMP '2024-03-01 10:30:00', TIMESTAMP '2024-02-29 10:30:00')` | `1 day` |
-| `age(DATE '2024-02-29', DATE '2024-01-31')` | `29 days` |
-| `age(TIMESTAMP '2024-01-01', TIMESTAMP '2024-03-01')` | `-60 days` |
-
-```{doctest}
->>> pm.sql("""
-...     SELECT
-...         CAST(age(TIMESTAMP '2024-03-01 10:30:00',
-...             TIMESTAMP '2024-02-29 10:30:00') AS text) AS a,
-...         CAST(age(DATE '2024-02-29', DATE '2024-01-31') AS text) AS b
-... """).to_arrow().to_pydict()
-{'a': ['1 day'], 'b': ['29 days']}
-```
-
 ## make_date
 
 `make_date(year, month, day)` is the `date` with these integers. It is null if one of them is. A negative year is
@@ -208,8 +187,6 @@ The values are those of PostgreSQL 16. The differences are:
   `interval` casts to `text` the way PostgreSQL prints it, and text casts back to an `interval`;
   neither do the fields `timezone`, `timezone_hour` and `timezone_minute`.
 - `date_trunc` of a `date` returns a microsecond `timestamp`. PostgreSQL returns a `timestamp with time zone`.
-- `age` prints its interval as one duration, so two months print as `60 days` where PostgreSQL prints `2 mons`;
-  an interval here is one duration, not separate months and days.
 - `to_date`/`to_timestamp` support the tokens listed above, not the full PostgreSQL set (no month names, `FX`,
   `TM`, `BC`/`AD`, ...). Fields the pattern does not mention default to 1970-01-01 and 00:00:00; PostgreSQL uses
   the current date for the missing fields.
