@@ -44,6 +44,8 @@ becomes a key. Its operands may be expressions, but one must use only left colum
 only right columns. With `=` a row with a null key matches nothing; with `IS NOT DISTINCT FROM` nulls match
 each other (`nulls_equal`).
 
+Where the join code lives — key splitting, the build and probe runs, spilling: [hash joins](hash-joins.md).
+
 The other parts of the condition become `leftover`. It decides whether a pair of rows with equal keys
 matches, so it must run inside the join: an outer join still returns a row whose pairs all fail it.
 
@@ -128,7 +130,9 @@ Pipeline 3, after 2
 
 ## Morsel scheduler
 
-`pkg/exec/scheduler` runs work on many cores with one code path for 1 to N workers.
+`pkg/exec/scheduler` runs work on many cores with one code path for 1 to N workers. The scheduler
+and the operator files it runs are mapped in [the morsel executor](morsels.md); the budget it reserves
+from is in [memory and spilling](memory.md).
 
 `run(job, settings, rows)` splits `rows` into morsels of `settings.morsel_rows` rows (65,536 by
 default). It starts `settings.workers` workers on `std.tasks`. `0`, the default, means one worker
@@ -487,7 +491,8 @@ after the data to the end, and keeps only those in memory. It decodes no data. E
 groups from disk again, decodes its own columns, and hands the reader its filter as a condition. A query that scans
 a file twice reads it twice. A scan without columns, as in `count(*)`, takes the number of rows from the footer.
 An aggregate without groups over such a scan goes further: the [optimizer](../internals/optimizer.md#answering-aggregates-from-statistics)
-answers `min`, `max` and `count` from the footer's row-group statistics and reads no page at all.
+answers `min`, `max` and `count` from the footer's row-group statistics and reads no page at all. The
+reader packages behind these scans are mapped in [format readers](format-readers.md).
 
 A file with at least two row groups per worker streams, and under a memory limit so does any file with more than
 one row group: a unit of the scan's pipeline is one row group, and the
@@ -550,7 +555,7 @@ memory, and the rows they count are the table's statistics. A scan streams like 
 unit joins up to eight chunks, so that each worker gets at least two units, and before each round the driver
 reads the bytes of the next units from disk. The workers parse them with `Reader.chunk` and push the batches
 through the pipeline. A round reads no more than half the memory that `memory_limit` leaves free, but at least
-one unit.
+one unit. The CSV reader itself is mapped in [format readers](format-readers.md).
 
 The arrays a worker decodes from a unit are not reserved, so under a limit `run_units` runs fewer workers: as
 many as twice the largest unit's decoded size fits in half the free memory, and at least one. For a Parquet
@@ -641,7 +646,9 @@ own state while the morsels stream through, and the states are merged at the end
   between ranges, so they keep their input order, as with one worker. `ORDER BY ... LIMIT` keeps
   only the top rows of each run with `top_n_run` and merges them on one worker.
 
-These kernels are described on the [kernels page](kernels.md). Tests run them on real worker
+These kernels are described on the [kernels page](kernels.md). The hash table of a join is mapped in
+[hash joins](hash-joins.md), the group table and accumulators in [grouped aggregation](group-by.md).
+Tests run them on real worker
 threads and check that the result matches one worker.
 
 Blood benchmarks can't use threads yet (anomalyco/blood#9150), so scaling is measured end to end by

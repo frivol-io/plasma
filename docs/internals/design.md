@@ -93,6 +93,7 @@ fails with an error instead.
 Blood traits are pure, so the morsel workers can't write files. A worker that runs out of budget finishes its
 morsel and stops the round; the driver thread spills, then resumes with the next morsel. See
 [execution](execution.md#spilling-a-grouped-aggregate) and [spilling a sort](execution.md#spilling-a-sort).
+The manager, the spill files and the reservation protocol are mapped in [memory and spilling](memory.md).
 
 (design-python)=
 ## Python through a stable C API
