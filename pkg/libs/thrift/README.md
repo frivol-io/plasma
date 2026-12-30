@@ -5,7 +5,14 @@ the encoding of Parquet metadata. There is no code generator: you write one smal
 struct. The package depends only on Blood's standard library.
 
 It covers structs, unions, lists, sets, maps, booleans, `i8` to `i64`, doubles, strings, binary and
-UUIDs. It does not cover the binary protocol, RPC message headers or `.thrift` files.
+UUIDs. It does not cover the binary protocol or `.thrift` files.
+
+`message.blood` adds the RPC layer on top of the codec: the compact protocol message header
+(`write_message_begin`/`read_message_begin`), `TApplicationException` bodies, and the
+TFramedTransport framing (`frame_of`/`split_frame`). `transport.blood` defines the
+`Transport` service — one `call` sends one framed message and returns the framed reply — with
+`Transport.Stub`, a deterministic in-memory provider (plus its `TransportStubCtrl` inspection
+service) for tests, and any package can write its own layer (a socket, an HTTP endpoint).
 
 ## Example
 
@@ -93,4 +100,6 @@ Malformed input gives an `Error` with a kind, a byte offset and a message.
 
 `parquet_tests.blood` holds the footers of four files from
 [apache/parquet-testing](https://github.com/apache/parquet-testing) (Apache License 2.0) and the
-start of an encrypted one.
+start of an encrypted one. `message_tests.blood` checks the message header and framing against
+the byte sequences of the [compact protocol spec](https://github.com/apache/thrift/blob/master/doc/specs/thrift-compact-protocol.md);
+`transport_tests.blood` exercises the stub.
