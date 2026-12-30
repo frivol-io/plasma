@@ -5,6 +5,7 @@
 '0.0.0'
 """
 
+from plasma._delta import DeltaTable
 from plasma._sql import Result, SqlError, sql
 from plasma.frame import (
     DataFrame,
@@ -20,8 +21,10 @@ from plasma.frame import (
     max,
     min,
     read_csv,
+    read_delta,
     read_parquet,
     scan_csv,
+    scan_delta,
     scan_parquet,
     sum,
     write_csv,
@@ -30,6 +33,7 @@ from plasma.frame import (
 
 __all__ = [
     "DataFrame",
+    "DeltaTable",
     "Expr",
     "Grouped",
     "LazyFrame",
@@ -45,8 +49,10 @@ __all__ = [
     "max",
     "min",
     "read_csv",
+    "read_delta",
     "read_parquet",
     "scan_csv",
+    "scan_delta",
     "scan_parquet",
     "sql",
     "sum",

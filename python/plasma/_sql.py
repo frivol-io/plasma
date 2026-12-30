@@ -5,6 +5,7 @@ import re
 import sys
 
 from plasma import _native
+from plasma._delta import DeltaTable, is_delta_path
 
 _SCHEMA_SLOTS = 9
 _ARRAY_SLOTS = 10
@@ -197,8 +198,9 @@ def sql(query: str, /, **tables) -> Result:
     Tables are found by name: first the keyword arguments, then the caller's local variables, then
     its global variables. A table is a ``pyarrow.Table`` or ``RecordBatch``, a ``pandas.DataFrame``,
     a :class:`Result`, or any object with ``__arrow_c_stream__``. A keyword argument may also be the
-    path of a Parquet file (``.parquet``) or a CSV file. Unquoted names in SQL are lower case, so a
-    variable with capitals needs double quotes: ``FROM "Orders"``.
+    path of a Parquet file (``.parquet``), a CSV file, or the folder of a Delta Lake table (the one with
+    a ``_delta_log`` folder); use :class:`plasma.DeltaTable` for an older version or a time. Unquoted
+    names in SQL are lower case, so a variable with capitals needs double quotes: ``FROM "Orders"``.
 
     Raises :class:`SqlError` if the query is refused or fails.
 
@@ -240,7 +242,7 @@ def _names(query: str) -> list[str]:
 
 
 def _is_table(value) -> bool:
-    if isinstance(value, Result):
+    if isinstance(value, (Result, DeltaTable)):
         return True
     kind = type(value)
     if (kind.__module__, kind.__name__) in {("pyarrow.lib", "Table"), ("pyarrow.lib", "RecordBatch"), ("pandas.core.frame", "DataFrame")}:
@@ -250,13 +252,20 @@ def _is_table(value) -> bool:
 
 def _run(query: str, tables: dict) -> Result:
     files = []
+    delta = []
     names = []
     results = []
     exported = []
     try:
         for name, value in tables.items():
-            if isinstance(value, (str, os.PathLike)):
-                files.append({"name": name, "path": os.fspath(value)})
+            if isinstance(value, DeltaTable):
+                delta.append(value._source(name))
+            elif isinstance(value, (str, os.PathLike)):
+                path = os.fspath(value)
+                if is_delta_path(path):
+                    delta.append({"name": name, "path": path})
+                else:
+                    files.append({"name": name, "path": path})
             elif isinstance(value, Result) and value._table is None:
                 results.append({"name": name, "handle": value._handle})
             elif _is_table(value):
@@ -266,9 +275,10 @@ def _run(query: str, tables: dict) -> Result:
             else:
                 raise TypeError(
                     f"table `{name}` is a {type(value).__name__}; pass a pyarrow Table or RecordBatch, a pandas "
-                    "DataFrame, a plasma Result, an object with __arrow_c_stream__, or a file path"
+                    "DataFrame, a plasma Result, an object with __arrow_c_stream__, a file path, or a "
+                    "plasma.DeltaTable"
                 )
-        return _call(query, files, names, results, exported)
+        return _call(query, files, delta, names, results, exported)
     finally:
         for schema, array, owned in exported:
             if owned:
@@ -276,8 +286,8 @@ def _run(query: str, tables: dict) -> Result:
                 _release(schema, _SCHEMA_RELEASE)
 
 
-def _call(query, files, names, results, exported) -> Result:
-    request = json.dumps({"query": query, "files": files, "tables": names, "results": results}).encode()
+def _call(query, files, delta, names, results, exported) -> Result:
+    request = json.dumps({"query": query, "files": files, "delta": delta, "tables": names, "results": results}).encode()
     count = len(exported)
     schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _, _ in exported])
     arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a, _ in exported])
