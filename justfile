@@ -84,6 +84,12 @@ bench-scaling *args:
 bench-clickbench *args:
     uv run --script bench/clickbench/run.py {{args}}
 
+[group('perf')]
+[doc('Make the H2O db-benchmark data if missing, then run its group-by and join questions; see bench/README.md')]
+bench-h2o size="0.5GB" *args:
+    uv run --script bench/h2o/prepare.py --size {{size}}
+    bench/h2o/run.py --size {{size}} {{args}}
+
 [group('docs')]
 [doc('Build the docs with warnings as errors, then run the doc examples')]
 docs:
