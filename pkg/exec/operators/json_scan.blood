@@ -1,0 +1,86 @@
+namespace plasma.exec.operators
+
+// Where an NDJSON buffer is cut before the workers parse it. A scan joins chunks into morsels of one
+// chunk each, so every worker parses whole lines.
+priv const NDJSON_READ_CHUNK_BYTES: u64 = 1 << 20
+
+priv struct NdjsonPiece {
+    index: u64,
+    batches: Vec<plasma.columnar.RecordBatch>,
+}
+
+priv struct NdjsonJob {
+    source: str,
+    data: [u8],
+    layout: plasma.formats.json.Layout,
+    batch_rows: u64,
+}
+
+priv struct NdjsonState {
+    pieces: Vec<NdjsonPiece>,
+    error: Option<str>,
+}
+
+impl plasma.exec.scheduler.MorselWork<NdjsonState> for NdjsonJob {
+    fn start(job: NdjsonJob, worker: u64) -> NdjsonState {
+        NdjsonState { pieces: Vec.new<NdjsonPiece>(), error: .None }
+    }
+
+    fn step(job: NdjsonJob, mut state: NdjsonState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let batches: Vec<plasma.columnar.RecordBatch> = []
+        try {
+            let chunk = job.layout.chunks[m.index]
+            let r = plasma.formats.json.ChunkReader.new(job.source.clone(), job.data, job.layout, chunk, job.batch_rows)
+            while r.next_batch()? is .Some(b) {
+                batches.push(b)
+            }
+        } catch {
+            plasma.formats.json.Error { source, line, message } => {
+                state.error = .Some("$source:$line: $message")
+                return .Stop
+            },
+        }
+        state.pieces.push(NdjsonPiece { index: m.index, batches })
+        .Continue
+    }
+}
+
+/// Reads an NDJSON buffer with one chunk per morsel, so every worker parses, with all workers by default.
+/// The batches come back in chunk order, as one `plasma.formats.json.Reader` over the whole buffer
+/// would return them. A top-level JSON array is one chunk and stays on one worker.
+pub fn read_ndjson(move source: str, move data: Vec<u8>, move options: plasma.formats.json.ReadOptions, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let layout = plasma.formats.json.Layout.of(source.clone(), data.view_of(), options, NDJSON_READ_CHUNK_BYTES) catch {
+        plasma.formats.json.Error { source: json_source, line, message } => fail Error { message: "$json_source:$line: $message" },
+    }
+    let count = layout.chunks.len()
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    if count == 0 {
+        return out
+    }
+    if settings.morsel_rows == 0 {
+        fail Error { message: "morsel_rows must be above 0" }
+    }
+    let batch_rows = settings.morsel_rows
+    let job = NdjsonJob { source, data: data.view_of(), layout, batch_rows }
+    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(count)
+    for _ in 0..count {
+        slots.push(Vec.new<plasma.columnar.RecordBatch>())
+    }
+    for s in 0..states.len() {
+        if std.mem.take(mut states[s].error) is .Some(message) {
+            fail Error { message }
+        }
+        let pieces = std.mem.take(mut states[s].pieces)
+        for piece in move pieces {
+            let NdjsonPiece { index, batches } = move piece
+            slots[index] = move batches
+        }
+    }
+    for batches in move slots {
+        out.append_move(move batches)
+    }
+    out
+}

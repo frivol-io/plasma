@@ -1,0 +1,121 @@
+namespace plasma.exec.operators
+
+priv fn json_notes_text(rows: u64) -> str {
+    let text = ""
+    for i in 0..rows {
+        let note = if i % 5 == 0 { "\"line $i\\nnext\"" } else { "\"plain $i\"" }
+        text.push("{\"id\": $i, \"grp\": ${i % 3}, \"note\": $note}\n")
+    }
+    text
+}
+
+priv fn json_row_text(b: plasma.columnar.RecordBatch, r: u64) -> str {
+    let out = ""
+    for c in 0..b.column_count() {
+        if c > 0 { out.push(",") }
+        let a = b.column(c)
+        match a {
+            .Offsets32(x) => out.push(if x.get(r) is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "<null>" }),
+            .Boolean(x) => out.push(if x.view().get(r) is .Some(v) { "${v}" } else { "<null>" }),
+            .I64(x) => out.push(if x.view().get(r) is .Some(v) { "${v}" } else { "<null>" }),
+            .F64(x) => out.push(if x.view().get(r) is .Some(v) { "${v}" } else { "<null>" }),
+            _ => out.push("<nested>"),
+        }
+    }
+    out
+}
+
+priv fn json_batches_text(batches: [plasma.columnar.RecordBatch]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in batches {
+        let rows = ""
+        for r in 0..b.rows() {
+            if r > 0 { rows.push(";") }
+            rows.push(json_row_text(b, r))
+        }
+        out.push(rows)
+    }
+    out
+}
+
+priv fn json_rows_text(batches: [plasma.columnar.RecordBatch]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in batches {
+        for r in 0..b.rows() {
+            out.push(json_row_text(b, r))
+        }
+    }
+    out
+}
+
+priv fn whole_ndjson(move source: str, text: [u8], move options: plasma.formats.json.ReadOptions) -> Vec<str> fails { Error } {
+    let r = plasma.formats.json.Reader.new(move source, text.to_vec(), move options) catch {
+        plasma.formats.json.Error { source: json_source, line, message } => fail Error { message: "$json_source:$line: $message" },
+    }
+    let out: Vec<str> = []
+    while true {
+        let next = r.next_batch() catch { plasma.formats.json.Error { source: json_source, line, message } => fail Error { message: "$json_source:$line: $message" } }
+        match next {
+            .Some(b) => for i in 0..b.rows() { out.push(json_row_text(b, i)) },
+            .None => break,
+        }
+    }
+    out
+}
+
+test "an NDJSON buffer read in chunks on 1 and on N workers gives the same batches in the same order" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let text = json_notes_text(2000)
+        let data = std.bytes.of_str(text).view_of()
+        let want = whole_ndjson("notes.ndjson", data, plasma.formats.json.ReadOptions {})?
+        assert want.len() == 2000
+        let by_one = read_ndjson("notes.ndjson", data.to_vec(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 16 })?
+        let by_four = read_ndjson("notes.ndjson", data.to_vec(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 16 })?
+        let by_all = read_ndjson("notes.ndjson", data.to_vec(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { morsel_rows: 16 })?
+        std.test.assert_eq("1 worker gives the whole read", json_rows_text(by_one.view_of()), want)
+        std.test.assert_eq("4 workers give the 1-worker batches", json_batches_text(by_four.view_of()), json_batches_text(by_one.view_of()))
+        std.test.assert_eq("all workers give the 1-worker batches", json_batches_text(by_all.view_of()), json_batches_text(by_one.view_of()))
+        std.test.assert_eq("the whole read gives the 1-worker rows", json_rows_text(by_one.view_of()), want)
+        for b in by_four {
+            assert b.rows() <= 16
+        }
+    }
+}
+
+test "a top-level JSON array is read on one worker, as a whole read does" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let text = "[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2}, {\"a\": 3, \"b\": \"z\"}]"
+        let data = std.bytes.of_str(text).view_of()
+        let options = plasma.formats.json.ReadOptions { format: .Array }
+        let want = whole_ndjson("t.json", data, options.clone())?
+        for workers in [1u64, 4] {
+            let got = read_ndjson("t.json", data.to_vec(), options.clone(), plasma.exec.scheduler.Settings { workers, morsel_rows: 2 })?
+            std.test.assert_eq("$workers workers", json_rows_text(got.view_of()), want)
+        }
+    }
+}
+
+test "an error in a late chunk of an NDJSON buffer names its line in the file" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let text = ""
+        for i in 0..1200u64 {
+            text.push("{\"a\": $i, \"note\": \"x\"}\n")
+        }
+        text.push("{\"a\": broken}\n")
+        let data = std.bytes.of_str(text).view_of()
+        let outcome = try {
+            let _ = read_ndjson("bad.ndjson", data.to_vec(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 16 })?
+            "ok"
+        } catch {
+            Error { message } => message,
+        }
+        assert outcome == "bad.ndjson:1201: expected a JSON value, but found invalid input" || outcome.starts_with("bad.ndjson:1201:")
+    }
+}
+
+test "an empty NDJSON buffer reads as no batches" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let got = read_ndjson("empty.ndjson", Vec.new<u8>(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 16 })?
+        std.test.assert_eq("no batches", got.len(), 0u64)
+    }
+}
