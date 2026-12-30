@@ -165,6 +165,10 @@ scope stops the run the same way.
 result batches. A table is either in-memory batches (`Tables.add`) or a file (`Tables.add_file`).
 `file_table` builds the catalog entry of a file from its schema. A CSV file is
 [parsed per scan](#scans-of-csv-files), and so is a Parquet file ([per scan](#scans-of-parquet-files)).
+A Delta table is registered by the C API (`plasma.capi`): it opens the snapshot, prunes its files with the
+filters the optimized plan hands the scan, reads the files that are left one per morsel on all workers, and
+registers their rows with `Tables.add`, so the scan itself runs like any in-memory table. What the read
+skipped is in its `DeltaScanReport`.
 
 `execute` runs the pipelines in list order. For each one it cuts the source into units of at most
 `settings.morsel_rows` rows, and the scheduler hands one unit to a worker at a time. The worker pushes

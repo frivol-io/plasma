@@ -9,7 +9,7 @@ Status: design only, except for the formats with a page of their own below.
 | CSV | [Blood API only](csv.md) | [Blood API only](csv.md#writing) |
 | Parquet | [Blood API only](parquet.md) | [Blood API only](parquet.md#writing-a-file) |
 | JSON / NDJSON | [NDJSON read, Blood API only](json.md) | [NDJSON and array write, Blood API only](json.md#writing) |
-| Delta Lake | [Blood API only](delta.md) | [append and overwrite, Blood API only](delta.md#write-to-a-table) |
+| Delta Lake | [SQL, Python and Blood API](delta.md#query-a-table-from-sql-and-python) | [append and overwrite, Blood API only](delta.md#write-to-a-table) |
 | Apache Iceberg | planned (M8) | planned (M8) |
 
 | Storage | Status |

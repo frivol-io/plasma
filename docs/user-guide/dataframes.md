@@ -21,7 +21,10 @@ query, held in the engine's buffers. Arrow and pandas are interop edges only: bu
 - `pm.from_arrow(table)` takes a `pyarrow.Table` or `RecordBatch`, or any object with
   `__arrow_c_stream__`; `pm.from_pandas(df)` takes a `pandas.DataFrame`;
 - `pm.scan_csv(path)` and `pm.scan_parquet(path)` scan a file lazily; `pm.read_csv(path)` and
-  `pm.read_parquet(path)` read one into a `DataFrame` right away.
+  `pm.read_parquet(path)` read one into a `DataFrame` right away;
+- `pm.scan_delta(path)` scans a Delta Lake table lazily and `pm.read_delta(path)` reads one right away,
+  both also with `version=` or `at=` for an older commit or a time; see
+  [the Delta page](../formats/delta.md#query-a-table-from-sql-and-python).
 
 ```{doctest}
 >>> import plasma as pm
