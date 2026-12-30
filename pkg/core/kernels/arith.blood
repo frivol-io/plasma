@@ -31,17 +31,7 @@ pub fn arith<T: plasma.columnar.Native + Numeric + Copy>(op: ArithOp, a: plasma.
             return finish(move fast, move validity, move data_type)?
         }
     }
-    let out = Vec.with_capacity<T>(a.len())
-    if validity is .Some(bits) {
-        let valid = bits.view()
-        for i in 0..a.len() {
-            if valid.get(i) { out.push(apply(op, a.values[i], b.values[i])?) } else { out.push(plasma.columnar.Native.zero<T>()) }
-        }
-    } else {
-        for i in 0..a.len() {
-            out.push(apply(op, a.values[i], b.values[i])?)
-        }
-    }
+    let out = apply_rows(op, a.values, 1, b.values, 1, a.len(), nulls_in(if validity is .Some(bits) { .Some(bits.view()) } else { .None }))?
     finish(move out, move validity, move data_type)?
 }
 
@@ -54,10 +44,8 @@ pub fn arith_scalar<T: plasma.columnar.Native + Numeric + Copy>(op: ArithOp, a: 
             return finish(move fast, move validity, move data_type)?
         }
     }
-    let out = Vec.with_capacity<T>(a.len())
-    for i in 0..a.len() {
-        if a.is_valid(i) { out.push(apply(op, a.values[i], b)?) } else { out.push(plasma.columnar.Native.zero<T>()) }
-    }
+    let constant: [T; 1] = [b]
+    let out = apply_rows(op, a.values, 1, constant, 0, a.len(), nulls_in(a.validity))?
     finish(move out, move validity, move data_type)?
 }
 
@@ -70,10 +58,8 @@ pub fn scalar_arith<T: plasma.columnar.Native + Numeric + Copy>(op: ArithOp, a: 
             return finish(move fast, move validity, move data_type)?
         }
     }
-    let out = Vec.with_capacity<T>(b.len())
-    for i in 0..b.len() {
-        if b.is_valid(i) { out.push(apply(op, a, b.values[i])?) } else { out.push(plasma.columnar.Native.zero<T>()) }
-    }
+    let constant: [T; 1] = [a]
+    let out = apply_rows(op, constant, 0, b.values, 1, b.len(), nulls_in(b.validity))?
     finish(move out, move validity, move data_type)?
 }
 
@@ -81,47 +67,57 @@ pub fn scalar_arith<T: plasma.columnar.Native + Numeric + Copy>(op: ArithOp, a: 
 /// scales the stored value and the result rounds to the nearest whole unit, like PostgreSQL.
 pub fn interval_scale(op: ArithOp, a: plasma.columnar.PrimitiveView<i64>, b: plasma.columnar.PrimitiveView<f64>, move data_type: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<i64> fails { ArithmeticError } requires a.len() == b.len() {
     let validity = combine_validity(a.validity, b.validity)
-    let out = Vec.with_capacity<i64>(a.len())
-    if validity is .Some(bits) {
-        let valid = bits.view()
-        for i in 0..a.len() {
-            if valid.get(i) { out.push(scaled(op, a.values[i], b.values[i])?) } else { out.push(0) }
-        }
-    } else {
-        for i in 0..a.len() {
-            out.push(scaled(op, a.values[i], b.values[i])?)
-        }
-    }
+    let out = scale_rows(op, a.values, 1, b.values, 1, a.len(), nulls_in(if validity is .Some(bits) { .Some(bits.view()) } else { .None }))?
     finish(move out, move validity, move data_type)?
 }
 
 pub fn interval_scale_scalar(op: ArithOp, a: plasma.columnar.PrimitiveView<i64>, b: f64, move data_type: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<i64> fails { ArithmeticError } {
     let validity: Option<plasma.columnar.Bitmap> = if a.validity is .Some(bits) { .Some(bits.to_bitmap()) } else { .None }
-    let out = Vec.with_capacity<i64>(a.len())
-    for i in 0..a.len() {
-        if a.is_valid(i) { out.push(scaled(op, a.values[i], b)?) } else { out.push(0) }
-    }
+    let factor: [f64; 1] = [b]
+    let out = scale_rows(op, a.values, 1, factor, 0, a.len(), nulls_in(a.validity))?
     finish(move out, move validity, move data_type)?
 }
 
 pub fn interval_scalar_scale(op: ArithOp, a: i64, b: plasma.columnar.PrimitiveView<f64>, move data_type: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<i64> fails { ArithmeticError } {
     let validity: Option<plasma.columnar.Bitmap> = if b.validity is .Some(bits) { .Some(bits.to_bitmap()) } else { .None }
-    let out = Vec.with_capacity<i64>(b.len())
-    for i in 0..b.len() {
-        if b.is_valid(i) { out.push(scaled(op, a, b.values[i])?) } else { out.push(0) }
-    }
+    let interval: [i64; 1] = [a]
+    let out = scale_rows(op, interval, 0, b.values, 1, b.len(), nulls_in(b.validity))?
     finish(move out, move validity, move data_type)?
 }
 
-priv fn scaled(op: ArithOp, value: i64, by: f64) -> i64 fails { ArithmeticError } {
-    if op == .Div && by == 0.0 { fail ArithmeticError { message: "division by zero" } }
+priv fn scale_rows(op: ArithOp, a: [i64], a_step: u64, b: [f64], b_step: u64, len: u64, nulls: Option<plasma.columnar.BitmapView>) -> Vec<i64> fails { ArithmeticError } {
+    let out = Vec.filled<i64>(len, 0)
+    let failed: Option<u64> = .None
+    let at: u64 = 0
+    while at < len && failed is .None {
+        let (from, to) = next_run(nulls, at, len)
+        for i in from..to {
+            let r = scaled(op, a[i * a_step], b[i * b_step])
+            if r is .Some(v) {
+                out[i] = v
+            } else {
+                failed = .Some(i)
+                break
+            }
+        }
+        at = to
+    }
+    if failed is .Some(i) {
+        if op == .Div && b[i * b_step] == 0.0 { fail ArithmeticError { message: "division by zero" } }
+        fail ArithmeticError { message: "interval out of range in `${op.symbol()}`; use a smaller interval or a smaller factor" }
+    }
+    out
+}
+
+priv fn scaled(op: ArithOp, value: i64, by: f64) -> Option<i64> {
+    if op == .Div && by == 0.0 { return .None }
     let r = if op == .Mul { value.to_f64() * by } else { value.to_f64() / by }
-    if !std.f64.is_finite(r) { fail ArithmeticError { message: "interval out of range in `${op.symbol()}`; use a smaller interval or a smaller factor" } }
+    if !std.f64.is_finite(r) { return .None }
     let rounded = std.f64.round(r)
     if rounded >= std.i64.MIN.to_f64() && rounded < std.i64.MAX.to_f64() + 1.0 {
-        return rounded.to_i64()
+        return .Some(rounded.to_i64())
     }
-    fail ArithmeticError { message: "interval out of range in `${op.symbol()}`; use a smaller interval or a smaller factor" }
+    .None
 }
 
 priv fn has_fast_path<T: Numeric>(op: ArithOp) -> bool {
@@ -178,21 +174,49 @@ priv fn div_all<T: Numeric + Copy>(a: [T], b: [T], mut out: Vec<T>) -> bool {
     failed >= 0
 }
 
-priv fn apply<T: plasma.columnar.Native + Numeric + Copy>(op: ArithOp, a: T, b: T) -> T fails { ArithmeticError } {
-    if (op == .Div || op == .Rem) && Numeric.is_zero<T>(b) {
-        fail ArithmeticError { message: "division by zero" }
+priv fn apply_rows<T: plasma.columnar.Native + Numeric + Copy>(op: ArithOp, a: [T], a_step: u64, b: [T], b_step: u64, len: u64, nulls: Option<plasma.columnar.BitmapView>) -> Vec<T> fails { ArithmeticError } {
+    let out = Vec.filled<T>(len, plasma.columnar.Native.zero<T>())
+    let failed: Option<u64> = .None
+    let at: u64 = 0
+    while at < len && failed is .None {
+        let (from, to) = next_run(nulls, at, len)
+        for i in from..to {
+            let r = checked(op, a[i * a_step], b[i * b_step])
+            if r is .Some(v) {
+                out[i] = v.clone()
+            } else {
+                failed = .Some(i)
+                break
+            }
+        }
+        at = to
     }
-    let r = match op {
+    if failed is .Some(i) {
+        fail arith_failure<T>(op, b[i * b_step])
+    }
+    out
+}
+
+@inline(always)
+priv fn checked<T: plasma.columnar.Native + Numeric + Copy>(op: ArithOp, a: T, b: T) -> Option<T> {
+    if (op == .Div || op == .Rem) && Numeric.is_zero<T>(b) {
+        return .None
+    }
+    match op {
         .Add => Numeric.add<T>(a, b),
         .Sub => Numeric.sub<T>(a, b),
         .Mul => Numeric.mul<T>(a, b),
         .Div => Numeric.div<T>(a, b),
         .Rem => Numeric.rem<T>(a, b),
     }
-    if r is .Some(v) {
-        return v.clone()
+}
+
+@cold
+priv fn arith_failure<T: Numeric>(op: ArithOp, divisor: T) -> ArithmeticError {
+    if (op == .Div || op == .Rem) && Numeric.is_zero<T>(divisor) {
+        return ArithmeticError { message: "division by zero" }
     }
-    fail ArithmeticError { message: "${Numeric.type_name<T>()} out of range in `${op.symbol()}`; cast to a wider type first" }
+    ArithmeticError { message: "${Numeric.type_name<T>()} out of range in `${op.symbol()}`; cast to a wider type first" }
 }
 
 priv fn combine_validity(a: Option<plasma.columnar.BitmapView>, b: Option<plasma.columnar.BitmapView>) -> Option<plasma.columnar.Bitmap> {
