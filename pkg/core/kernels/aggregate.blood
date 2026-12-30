@@ -36,13 +36,12 @@ pub struct Accumulator {
     priv floats: Vec<f64>,
     priv texts: Vec<Vec<u8>>,
     priv decimals: Vec<plasma.columnar.Int128>,
-    priv sums: Vec<DecimalSum>,
-    priv fast_sums: Vec<i64>,
-    priv wide: Vec<bool>,
+    priv dsums: Vec<plasma.columnar.Int128>,
     priv lane_counts: Vec<i64>,
     priv lane_ints: Vec<i64>,
     priv lane_uints: Vec<u64>,
     priv lane_floats: Vec<f64>,
+    priv lane_decimals: Vec<plasma.columnar.Int128>,
     priv distinct: Option<GroupTable>,
     priv pair_ids: Vec<u64>,
     priv text_bytes: u64,
@@ -90,13 +89,12 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
         floats: Vec.new<f64>(),
         texts: Vec.new<Vec<u8>>(),
         decimals: Vec.new<plasma.columnar.Int128>(),
-        sums: Vec.new<DecimalSum>(),
-        fast_sums: Vec.new<i64>(),
-        wide: Vec.new<bool>(),
+        dsums: Vec.new<plasma.columnar.Int128>(),
         lane_counts: Vec.new<i64>(),
         lane_ints: Vec.new<i64>(),
         lane_uints: Vec.new<u64>(),
         lane_floats: Vec.new<f64>(),
+        lane_decimals: Vec.new<plasma.columnar.Int128>(),
         distinct,
         pair_ids: Vec.new<u64>(),
         text_bytes: 0,
@@ -109,20 +107,20 @@ pub fn Accumulator.growth(acc: Accumulator, groups: u64) -> u64 {
     let add = groups - len
     let n = vec_growth(len, acc.counts.cap(), add, 8) + vec_growth(len, acc.ints.cap(), add, 8) + vec_growth(len, acc.uints.cap(), add, 8) + vec_growth(len, acc.floats.cap(), add, 8)
     if acc.kind == .Bytes { n += vec_growth(len, acc.texts.cap(), add, 24) }
-    if acc.kind == .Decimal { n += vec_growth(len, acc.decimals.cap(), add, 16) + vec_growth(len, acc.sums.cap(), add, 24) + vec_growth(len, acc.fast_sums.cap(), add, 8) + vec_growth(len, acc.wide.cap(), add, 1) }
+    if acc.kind == .Decimal { n += vec_growth(len, acc.decimals.cap(), add, 16) + vec_growth(len, acc.dsums.cap(), add, 16) }
     if groups >= 2 && 2 * groups <= LANE_SLOTS {
-        if acc.lane_counts.cap() == 0 && acc.kind != .Decimal { n += 8 * LANE_SLOTS }
-        let state = (acc.func == .Sum || acc.func == .Avg) && acc.kind != .Decimal && acc.lane_ints.cap() + acc.lane_uints.cap() + acc.lane_floats.cap() == 0
-        if state { n += 8 * LANE_SLOTS }
+        if acc.lane_counts.cap() == 0 { n += 8 * LANE_SLOTS }
+        let state = if acc.func == .Sum || acc.func == .Avg { if acc.kind == .Decimal { acc.lane_decimals.cap() == 0 } else { acc.lane_ints.cap() + acc.lane_uints.cap() + acc.lane_floats.cap() == 0 } } else { false }
+        if state { n += if acc.kind == .Decimal { 16 * LANE_SLOTS } else { 8 * LANE_SLOTS } }
     }
     n
 }
 
 pub fn Accumulator.byte_size(acc: Accumulator) -> u64 {
     let values = 8 * (acc.counts.cap() + acc.ints.cap() + acc.uints.cap() + acc.floats.cap() + acc.pair_ids.cap())
-    let lanes = 8 * (acc.lane_counts.cap() + acc.lane_ints.cap() + acc.lane_uints.cap() + acc.lane_floats.cap())
+    let lanes = 8 * (acc.lane_counts.cap() + acc.lane_ints.cap() + acc.lane_uints.cap() + acc.lane_floats.cap()) + 16 * acc.lane_decimals.cap()
     let texts = 24 * acc.texts.cap() + acc.text_bytes + lanes
-    let decimals = 16 * acc.decimals.cap() + 24 * acc.sums.cap() + 8 * acc.fast_sums.cap() + acc.wide.cap()
+    let decimals = 16 * (acc.decimals.cap() + acc.dsums.cap())
     let distinct = if acc.distinct is .Some(t) { t.byte_size() } else { 0 }
     values + texts + decimals + distinct
 }
@@ -180,7 +178,7 @@ pub fn Accumulator.update_view(mut acc: Accumulator, groups: [u64], group_count:
         .U64(x) => update_numbers(mut acc, groups, x.view(), spread)?,
         .F32(x) => update_numbers(mut acc, groups, x.view(), spread)?,
         .F64(x) => update_numbers(mut acc, groups, x.view(), spread)?,
-        .I128(x) => update_decimals(mut acc, groups, x.view()),
+        .I128(x) => update_decimals(mut acc, groups, x.view(), spread),
         .Offsets32(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
         .Offsets64(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
         .Views(x) => update_texts(mut acc, groups, x.len()) { i => x.get(i) },
@@ -199,7 +197,7 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
             }
             .I64(primitive_out(move b, .Int64)?)
         },
-        .Sum | .Avg if acc.kind == .Decimal => .I128(finish_sums(acc.func, acc.sums, acc.fast_sums, acc.wide.view_of(), acc.counts, n, acc.input, acc.output)?),
+        .Sum | .Avg if acc.kind == .Decimal => .I128(finish_sums(acc.func, acc.dsums, acc.counts, n, acc.input, acc.output)?),
         .Min | .Max if acc.kind == .Decimal => {
             let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
             for g in 0..n {
@@ -395,6 +393,16 @@ priv fn update_numbers<T: CastNative + plasma.columnar.Native + Copy>(mut acc: A
     }
 }
 
+priv fn update_decimals(mut acc: Accumulator, groups: [u64], v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, spread: Spread) {
+    add_counts(mut acc.counts, mut acc.lane_counts, groups, present(v.validity()), spread)
+    match acc.func {
+        .Sum | .Avg => add_decimals(mut acc.dsums, mut acc.lane_decimals, groups, v, spread),
+        .Min => extreme_decimals(mut acc.decimals, groups, v, true),
+        .Max => extreme_decimals(mut acc.decimals, groups, v, false),
+        _ => {},
+    }
+}
+
 priv fn update_single_i64(mut acc: Accumulator, xs: [i64]) fails { AggregateError } {
     if xs.len() == 0 {
         return
@@ -501,6 +509,7 @@ priv fn ensure_groups(mut acc: Accumulator, n: u64) {
         .Sum => (0, 0, -0.0),
         _ => (0, 0, 0.0),
     }
+    let decimal = decimal_identity(acc.func)
     while acc.counts.len() < n {
         acc.counts.push(0)
         acc.ints.push(int)
@@ -509,10 +518,8 @@ priv fn ensure_groups(mut acc: Accumulator, n: u64) {
         if acc.kind == .Bytes {
             acc.texts.push(Vec.new<u8>())
         } else if acc.kind == .Decimal {
-            acc.decimals.push(plasma.columnar.Int128 { lo: 0, hi: 0 })
-            acc.sums.push(DecimalSum { lo: 0, mid: 0, hi: 0 })
-            acc.fast_sums.push(0)
-            acc.wide.push(false)
+            acc.decimals.push(decimal)
+            acc.dsums.push(plasma.columnar.Int128 { lo: 0, hi: 0 })
         }
     }
 }
