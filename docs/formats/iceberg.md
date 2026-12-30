@@ -2,9 +2,9 @@
 
 :::{note}
 Status: `pkg/formats/iceberg` reads v1 and v2 tables written by other engines: the metadata JSON, the
-Avro manifest lists and manifests, and it prunes data files with their partition values and column
-statistics. Tables are found through a [REST catalog](#rest-catalog). It cannot write tables, read
-delete files, or scan from SQL and Python yet.
+Avro manifest lists and manifests, position/equality/deletion-vector deletes, and it prunes data files
+with their partition values and column statistics. Tables are found through a [REST catalog](#rest-catalog).
+It cannot write tables or scan from SQL and Python yet.
 :::
 
 ## REST catalog
@@ -78,6 +78,12 @@ expected JSON.
 :::{warning}
 `https://` endpoints go over Blood's unaudited TLS and are **not for production** until Blood's TLS
 is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)).
+=======
+Status: `pkg/formats/iceberg` reads v1, v2 and v3 tables written by other engines: the metadata JSON,
+the Avro manifest lists and manifests, row-level deletes (position deletes, equality deletes and
+deletion vectors), and it prunes data files with their partition values and column statistics. It
+cannot write tables or scan from SQL and Python yet.
+>>>>>>> a299253 (docs(iceberg): document deletes on the formats page)
 :::
 
 ## Open a table
@@ -112,9 +118,9 @@ let s = table.current()?                                 // the current snapshot
 
 A `Snapshot` has its id, sequence number and timestamp, the schema of its `schema-id` (the current one
 if it names none), the default partition spec, the summary, the `manifests` its manifest list names,
-and the `files` those manifests add or keep. Reading a snapshot reads its manifest list, then every
-data manifest of the list: entries that record a deletion (`status` 2) and delete-file entries are left
-out, and so are delete manifests. A manifest is read with the partition spec its list entry names, and
+the `files` the data manifests of the list add or keep, and the `deletes` the delete manifests add.
+Reading a snapshot reads its manifest list, then every manifest of the list: entries that record a
+deletion (`status` 2) are left out. A manifest is read with the partition spec its list entry names, and
 its statistics are keyed by field id, so a column that was renamed still matches; statistics of fields
 the schema no longer has are left out.
 
@@ -122,6 +128,53 @@ Each `DataFile` has its `path` as the manifest writes it, its `format`, `record_
 `partition` values keyed by the partition field id, the per-column counts, and the `lower_bounds`
 and `upper_bounds` decoded with the type of the field they belong to. `file_key(i)` gives the store
 key of `files[i]`.
+
+## Deletes
+
+Row-level deletes of format versions 2 and 3 come in three kinds, all listed in a snapshot's `deletes`:
+
+- **Position deletes** (`.Position`) are Parquet files with the columns `file_path` (field id 2147483546)
+  and `pos` (field id 2147483545); each row deletes one position of one data file.
+- **Equality deletes** (`.Equality`) are Parquet files that hold the `equality_ids` columns of the
+  manifest entry; a data row is deleted when its values in those columns equal a row of the delete file
+  (a null matches only a null).
+- **Deletion vectors** (`.Vector`, format version 3) are Puffin files; the manifest entry names the one
+  data file it applies to (`referenced_data_file`) and where its blob starts in the file
+  (`content_offset`, `content_size_in_bytes`). The blob is a big-endian length, the Roaring bitmap magic
+  and the deleted positions as a Roaring bitmap, and a big-endian CRC-32 of the magic and bitmap.
+
+A delete applies to the data files whose sequence number is not above the delete file's. `delete_key(i)`
+gives the store key of `deletes[i]`; `target_path()` gives the one data file a delete applies to when
+the manifest says so (a vector by its `referenced_data_file`, a position delete file by equal
+`file_path` bounds).
+
+```text
+let deletes = snapshot.load_deletes()?                       // reads every delete file of the snapshot
+let gone = plasma.formats.iceberg.Deletes.deleted_positions(deletes, "data/events-0.parquet", 1, 0, 1000)?
+let kept = plasma.formats.iceberg.Deletes.kept_rows(deletes, "data/events-0.parquet", 1, columns, 0, 1000)?
+plasma.formats.iceberg.Deletes.is_fully_deleted(deletes, "data/events-0.parquet", 1, 1000)
+```
+
+`load_deletes()` reads every delete file from the store: position delete files into their `(data file,
+positions)` rows, deletion vector blobs into their bitmaps (checking the Puffin magic, the length, the
+vector magic and the checksum), equality delete files into their rows of values. `deleted_positions`
+gives the positions of a window of rows that position deletes and vectors delete; `kept_rows` gives the
+rows of a window that no delete leaves out, where `columns` pairs the field id of each equality column
+with its array; `is_fully_deleted` says whether the distinct deleted positions cover a file's `record_count`.
+
+`read_file(i)` reads the data file `i` of the snapshot and applies its deletes row by row, so the
+batches it gives back hold only the live rows:
+
+```text
+let batches = snapshot.read_file(0)?      // a Vec<RecordBatch> of the snapshot's schema, without the deleted rows
+```
+
+A column the file does not have comes back as null when the schema allows it; a file whose format is not
+Parquet, or whose deletion vector names a row past its end, is an error.
+
+`prune(filter)` also skips a file that the delete manifests show to be fully covered: the deletion
+vectors and position delete files that name a file delete at least its `record_count` rows. Equality
+deletes never cover a file by count, because one of their rows can delete many rows of a data file.
 
 ## Skipping files
 
@@ -181,5 +234,7 @@ Texts compare byte by byte. A value that cannot be ordered, such as NaN, never p
 
 The unit tests read the tables in `pkg/formats/iceberg/testdata/tables`: `events_v1` and `events_v2`
 are written by pyiceberg (v1 and v2, the latter with a schema change), and `handmade_v2` is built by
-hand with exactly known manifest entries. `pkg/formats/iceberg/testdata/generate.py` regenerates
-them.
+hand with exactly known manifest entries. `deleted_v2` and `deleted_v3` are built by hand too, with
+real Parquet data files and delete files — position deletes, an equality delete, and a Puffin file
+with two deletion vectors — so the delete tests know exactly which rows live.
+`pkg/formats/iceberg/testdata/generate.py` regenerates them.
