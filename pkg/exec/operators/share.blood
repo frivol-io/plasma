@@ -1,0 +1,101 @@
+namespace plasma.exec.operators
+
+// Holding more values than this of a filtered table could take more memory than the rest of the query, so the
+// table is read again instead.
+priv const MOST_SHARED_VALUES: f64 = 4000000.0
+
+// The parts of a plan that run once for all places that have them: a part that comes up more often than the
+// node above it, and that joins, groups, sorts or combines rows, or that filters a table whose rows and columns
+// come to at most `MOST_SHARED_VALUES` by the estimate. A plain scan is read again. Nothing within a recursion
+// is shared, because its rounds read their inputs again, and neither is a part that holds one.
+priv fn repeated_parts(plan: plasma.plan.Plan, statistics: plasma.optimizer.Statistics) -> Vec<plasma.plan.Plan> {
+    let nodes: Vec<view plasma.plan.Plan> = []
+    let parents: Vec<Option<u64>> = []
+    let alone: Vec<bool> = []
+    let stack: Vec<(view plasma.plan.Plan, Option<u64>, bool)> = [(plan, .None, false)]
+    while !stack.is_empty() {
+        let (n, parent, inside) = stack.pop() catch { NotFound => break }
+        let at = nodes.len()
+        nodes.push(n)
+        parents.push(parent)
+        alone.push(inside)
+        let below = inside || n.op() is .Recursive { .. }
+        let inputs = n.inputs()
+        for i in 0..inputs.len() {
+            let input: view plasma.plan.Plan = inputs[inputs.len() - 1 - i]
+            stack.push((input, .Some(at), below))
+        }
+    }
+    let sizes: Vec<u64> = Vec.filled(nodes.len(), 1)
+    let i = nodes.len()
+    while i > 0 {
+        i -= 1
+        if parents[i] is .Some(p) { sizes[p] += sizes[i] }
+    }
+    let hits: Vec<u64> = Vec.filled(nodes.len(), 0)
+    for a in 0..nodes.len() {
+        if alone[a] || sizes[a] == 1 || hits[a] > 0 { continue }
+        let same: Vec<u64> = [a]
+        for b in a + 1..nodes.len() {
+            if !alone[b] && sizes[b] == sizes[a] && nodes[b] == nodes[a] { same.push(b) }
+        }
+        for s in same { hits[s] = same.len() }
+    }
+    let estimates: Vec<Option<plasma.optimizer.RowEstimate>> = if statistics.is_empty() { [] } else { plasma.optimizer.estimate(plan, statistics) }
+    let out: Vec<plasma.plan.Plan> = []
+    for n in 0..nodes.len() {
+        if hits[n] < 2 { continue }
+        if parents[n] is .Some(p) && hits[p] >= hits[n] { continue }
+        let rows: Option<f64> = if n < estimates.len() && estimates[n] is .Some(e) { .Some(e.rows) } else { .None }
+        if !worth_sharing(nodes[n], rows) || out.contains(nodes[n]) { continue }
+        out.push(nodes[n].to_owned())
+    }
+    out
+}
+
+priv fn worth_sharing(p: plasma.plan.Plan, rows: Option<f64>) -> bool {
+    let (combines, rounds) = (false, false)
+    plasma.plan.walk(p) { n =>
+        match n.op() {
+            .Join { .. } | .Aggregate { .. } | .Sort { .. } | .Window { .. } | .Union | .Intersect { .. } | .Except { .. } => combines = true,
+            .Recursive { .. } | .LastRound { .. } | .Apply { .. } => rounds = true,
+            _ => {},
+        }
+        if rounds { .Stop } else { .Continue }
+    }
+    if rounds { return false }
+    if combines { return true }
+    let .Some(r) = rows else { return false }
+    filters_table(p) && r * p.schema().len().to_f64() <= MOST_SHARED_VALUES
+}
+
+priv fn filters_table(p: plasma.plan.Plan) -> bool {
+    let (filtered, other) = (false, false)
+    plasma.plan.walk(p) { n =>
+        match n.op() {
+            .Filter { .. } => filtered = true,
+            .Scan { filter, .. } => filtered = filtered || filter.is_some(),
+            .Project { .. } | .Limit { .. } => {},
+            _ => other = true,
+        }
+        if other { .Stop } else { .Continue }
+    }
+    filtered && !other
+}
+
+// Which part of `parts` a node is.
+priv fn shared_part(parts: [plasma.plan.Plan], node: plasma.plan.Plan) -> Option<u64> {
+    for i in 0..parts.len() {
+        if parts[i] == node { return .Some(i) }
+    }
+    .None
+}
+
+// The last pipeline that reads the rows kept by pipeline `of`, which can have them instead of a copy.
+priv fn last_reader(plan: PhysicalPlan, of: u64) -> u64 {
+    let last: u64 = 0
+    for j in 0..plan.pipelines.len() {
+        if plan.pipelines[j].source is .Shared { of: kept } && kept == of { last = j }
+    }
+    last
+}
