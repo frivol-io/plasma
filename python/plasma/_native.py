@@ -37,6 +37,8 @@ class EngineError(RuntimeError):
 def library() -> ctypes.CDLL:
     """Load and return the bundled ``libplasma`` CDLL, checking the ABI version.
 
+    The cache runs the load once even when several threads race for it.
+
     >>> from plasma import _native
     >>> _native.library() is _native.library()
     True
@@ -89,7 +91,11 @@ def _enter_thread(lib: ctypes.CDLL) -> None:
 def call(name: str, *args):
     """Call ``name`` in ``libplasma`` and raise :class:`EngineError` if it trapped.
 
-    ctypes releases the GIL for the duration of the call.
+    Safe to call from several Python threads at once, with or without the GIL: ctypes releases
+    the GIL for the duration of the call (a free-threaded build has none to release), and the
+    C API takes concurrent calls — every thread registers with ``blood_thread_enter`` once
+    (``_enter_thread``), ``blood_last_trap_code``/``msg`` read this thread's trap record, and a
+    result handle is claimed by one thread at a time — so no lock is needed here.
 
     >>> from plasma import _native
     >>> _native.call("plasma_abi_version") == _native.ABI_VERSION
