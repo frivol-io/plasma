@@ -10,6 +10,7 @@ import ctypes
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SUFFIX = "dylib" if sys.platform == "darwin" else "so"
@@ -116,6 +117,19 @@ STMT_NEW_FN = ctypes.CFUNCTYPE(ctypes.c_uint8, ctypes.POINTER(AdbcOpaque), ctype
 SET_QUERY_FN = ctypes.CFUNCTYPE(ctypes.c_uint8, ctypes.POINTER(AdbcOpaque), ctypes.c_char_p, ctypes.POINTER(AdbcError))
 EXECUTE_FN = ctypes.CFUNCTYPE(ctypes.c_uint8, ctypes.POINTER(AdbcOpaque), ctypes.POINTER(ArrowArrayStream), ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(AdbcError))
 DRIVER_RELEASE_FN = ctypes.CFUNCTYPE(ctypes.c_uint8, ctypes.POINTER(AdbcDriver), ctypes.POINTER(AdbcError))
+GET_INFO_FN = ctypes.CFUNCTYPE(
+    ctypes.c_uint8, ctypes.POINTER(AdbcOpaque), ctypes.POINTER(ctypes.c_uint32), ctypes.c_size_t,
+    ctypes.POINTER(ArrowArrayStream), ctypes.POINTER(AdbcError))
+GET_OBJECTS_FN = ctypes.CFUNCTYPE(
+    ctypes.c_uint8, ctypes.POINTER(AdbcOpaque), ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p), ctypes.c_char_p,
+    ctypes.POINTER(ArrowArrayStream), ctypes.POINTER(AdbcError))
+GET_TABLE_SCHEMA_FN = ctypes.CFUNCTYPE(
+    ctypes.c_uint8, ctypes.POINTER(AdbcOpaque), ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+    ctypes.POINTER(ArrowSchema), ctypes.POINTER(AdbcError))
+GET_TABLE_TYPES_FN = ctypes.CFUNCTYPE(
+    ctypes.c_uint8, ctypes.POINTER(AdbcOpaque), ctypes.POINTER(ArrowArrayStream), ctypes.POINTER(AdbcError))
+ADBC_STATUS_NOT_FOUND = 3
 
 
 def build() -> None:
@@ -140,7 +154,7 @@ def check(status: int, error: AdbcError, what: str) -> None:
         raise SystemExit(f"{what} failed with status {status}: {error_text(error)}")
 
 
-def ctypes_smoke(lib: ctypes.CDLL) -> None:
+def ctypes_smoke(lib: ctypes.CDLL, tmpdir: str) -> None:
     lib.AdbcDriverInit.restype = ctypes.c_uint8
     lib.AdbcDriverInit.argtypes = [ctypes.c_int, ctypes.POINTER(AdbcDriver), ctypes.POINTER(AdbcError)]
     lib.plasma_adbc_version.restype = ctypes.c_uint32
@@ -163,6 +177,81 @@ def ctypes_smoke(lib: ctypes.CDLL) -> None:
     check(DB_FN(driver.ConnectionNew)(ctypes.byref(connection), ctypes.byref(error)), error, "ConnectionNew")
     check(CONN_INIT_FN(driver.ConnectionInit)(ctypes.byref(connection), ctypes.byref(database), ctypes.byref(error)), error, "ConnectionInit")
     check(DB_OPT_FN(driver.ConnectionSetOption)(ctypes.byref(connection), b"adbc.connection.autocommit", b"true", ctypes.byref(error)), error, "ConnectionSetOption(autocommit)")
+
+    # Connection metadata: GetInfo, GetObjects, GetTableSchema, GetTableTypes. The uri directory holds
+    # one Parquet table, so GetObjects lists it and GetTableSchema finds it.
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError:
+        pa = None
+    if pa is not None:
+        pq.write_table(pa.table({"id": [1, 2], "tag": ["x", "y"]}), pathlib.Path(tmpdir) / "smoke_t.parquet")
+        database2 = AdbcOpaque()
+        check(DB_FN(driver.DatabaseNew)(ctypes.byref(database2), ctypes.byref(error)), error, "DatabaseNew(2)")
+        check(DB_FN(driver.DatabaseInit)(ctypes.byref(database2), ctypes.byref(error)), error, "DatabaseInit(2)")
+        check(DB_OPT_FN(driver.DatabaseSetOption)(ctypes.byref(database2), b"uri", tmpdir.encode(), ctypes.byref(error)), error, "DatabaseSetOption(uri=tmpdir)")
+        connection2 = AdbcOpaque()
+        check(DB_FN(driver.ConnectionNew)(ctypes.byref(connection2), ctypes.byref(error)), error, "ConnectionNew(2)")
+        check(CONN_INIT_FN(driver.ConnectionInit)(ctypes.byref(connection2), ctypes.byref(database2), ctypes.byref(error)), error, "ConnectionInit(2)")
+
+        stream = ArrowArrayStream()
+        check(GET_INFO_FN(driver.ConnectionGetInfo)(ctypes.byref(connection2), None, 0, ctypes.byref(stream), ctypes.byref(error)), error, "ConnectionGetInfo")
+        schema = ArrowSchema()
+        rc = stream.get_schema(ctypes.byref(stream), ctypes.byref(schema))
+        assert rc == 0 and schema.format == b"+s" and schema.n_children == 2, "GetInfo schema is a struct of info_name and info_value"
+        name_col = ctypes.cast(schema.children[0], ctypes.POINTER(ArrowSchema)).contents
+        value_col = ctypes.cast(schema.children[1], ctypes.POINTER(ArrowSchema)).contents
+        assert name_col.format == b"I" and value_col.format == b"+ud:0,1,2,3,4,5", "GetInfo columns"
+        array = ArrowArray()
+        rc = stream.get_next(ctypes.byref(stream), ctypes.byref(array))
+        assert rc == 0 and array.release and array.length == 7 and array.n_children == 2, "GetInfo batch"
+        union = ctypes.cast(array.children[1], ctypes.POINTER(ArrowArray)).contents
+        assert union.n_buffers == 2 and union.n_children == 6, "GetInfo info_value is the dense union of the ADBC INFO_SCHEMA"
+        array_release = ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowArray))(array.release)
+        array_release(ctypes.byref(array))
+        schema_release = ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowSchema))(schema.release)
+        schema_release(ctypes.byref(schema))
+        stream.release(ctypes.byref(stream))
+
+        codes = (ctypes.c_uint32 * 2)(100, 101)
+        stream = ArrowArrayStream()
+        check(GET_INFO_FN(driver.ConnectionGetInfo)(ctypes.byref(connection2), codes, 2, ctypes.byref(stream), ctypes.byref(error)), error, "ConnectionGetInfo(codes)")
+        array = ArrowArray()
+        assert stream.get_next(ctypes.byref(stream), ctypes.byref(array)) == 0 and array.length == 2, "GetInfo(codes) returns only the asked codes"
+        if array.release:
+            ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowArray))(array.release)(ctypes.byref(array))
+        stream.release(ctypes.byref(stream))
+
+        stream = ArrowArrayStream()
+        check(GET_OBJECTS_FN(driver.ConnectionGetObjects)(
+            ctypes.byref(connection2), 0, None, None, None, None, None, ctypes.byref(stream), ctypes.byref(error)), error, "ConnectionGetObjects(all)")
+        array = ArrowArray()
+        assert stream.get_next(ctypes.byref(stream), ctypes.byref(array)) == 0 and array.release and array.length == 1, "GetObjects lists the one catalog"
+        if array.release:
+            ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowArray))(array.release)(ctypes.byref(array))
+        stream.release(ctypes.byref(stream))
+
+        stream = ArrowArrayStream()
+        check(GET_TABLE_TYPES_FN(driver.ConnectionGetTableTypes)(ctypes.byref(connection2), ctypes.byref(stream), ctypes.byref(error)), error, "ConnectionGetTableTypes")
+        array = ArrowArray()
+        assert stream.get_next(ctypes.byref(stream), ctypes.byref(array)) == 0 and array.release and array.length == 2, "GetTableTypes lists table and view"
+        if array.release:
+            ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowArray))(array.release)(ctypes.byref(array))
+        stream.release(ctypes.byref(stream))
+
+        table_schema = ArrowSchema()
+        check(GET_TABLE_SCHEMA_FN(driver.ConnectionGetTableSchema)(
+            ctypes.byref(connection2), None, None, b"smoke_t", ctypes.byref(table_schema), ctypes.byref(error)), error, "ConnectionGetTableSchema(smoke_t)")
+        assert table_schema.release and table_schema.n_children == 2, "GetTableSchema gives the columns of the table"
+        ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowSchema))(table_schema.release)(ctypes.byref(table_schema))
+        error = AdbcError()
+        status = GET_TABLE_SCHEMA_FN(driver.ConnectionGetTableSchema)(
+            ctypes.byref(connection2), None, None, b"no_such_table", ctypes.byref(ArrowSchema()), ctypes.byref(error))
+        assert status == ADBC_STATUS_NOT_FOUND, f"a missing table is NOT_FOUND, got {status}: {error_text(error)}"
+
+        check(STATUS_FN(driver.ConnectionRelease)(ctypes.byref(connection2), ctypes.byref(error)), error, "ConnectionRelease(2)")
+        check(STATUS_FN(driver.DatabaseRelease)(ctypes.byref(database2), ctypes.byref(error)), error, "DatabaseRelease(2)")
 
     statement = AdbcOpaque()
     check(STMT_NEW_FN(driver.StatementNew)(ctypes.byref(connection), ctypes.byref(statement), ctypes.byref(error)), error, "StatementNew")
@@ -229,28 +318,79 @@ def ctypes_smoke(lib: ctypes.CDLL) -> None:
 
 
 def manager_smoke() -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
     from adbc_driver_manager import dbapi
 
-    with dbapi.connect(driver=str(DRIVER.resolve()), entrypoint="AdbcDriverInit") as connection:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT 1 + 1 AS two, 'hello' AS greeting")
-            assert cursor.fetchall() == [(2, "hello")]
-            cursor.execute("SELECT x, x * 2 AS y FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3) t ORDER BY x")
-            table = cursor.fetch_record_batch().read_all()
-            assert table.num_rows == 3
-            assert table.column("y").to_pylist() == [2, 4, 6]
+    with tempfile.TemporaryDirectory() as tmp:
+        pq.write_table(pa.table({"id": [1, 2], "tag": ["x", "y"]}), pathlib.Path(tmp) / "smoke_t.parquet")
+        with dbapi.connect(driver=str(DRIVER.resolve()), entrypoint="AdbcDriverInit", db_kwargs={"uri": tmp}) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1 + 1 AS two, 'hello' AS greeting")
+                assert cursor.fetchall() == [(2, "hello")]
+                cursor.execute("SELECT x, x * 2 AS y FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3) t ORDER BY x")
+                table = cursor.fetch_record_batch().read_all()
+                assert table.num_rows == 3
+                assert table.column("y").to_pylist() == [2, 4, 6]
+                # the uri directory's Parquet file is a table: queries read it and metadata lists it
+                cursor.execute("SELECT count(*) AS n FROM smoke_t")
+                assert cursor.fetchall() == [(2,)]
+                try:
+                    cursor.execute("SELECT * FROM missing_table_xyz")
+                    raise SystemExit("a query over a missing table should fail")
+                except Exception as error:
+                    assert "missing_table_xyz" in str(error), str(error)
+
+            info = connection.adbc_get_info()
+            assert info["driver_name"] == "plasma"
+            assert info["vendor_name"] == "Plasma"
+            assert info["driver_version"] == "0.0.0"
+            assert info["driver_adbc_version"] == "1.1.0"
+            assert info.get("vendor_sql", info.get(3)) is True
+            assert info.get("vendor_substrait", info.get(4)) is False
+
+            objects = connection.adbc_get_objects(depth="all").read_all().to_pylist()
+            catalogs = [obj["catalog_name"] for obj in objects]
+            assert catalogs == ["plasma"], catalogs
+            tables = [
+                (schema["db_schema_name"], t["table_name"], t["table_type"])
+                for obj in objects for schema in obj["catalog_db_schemas"] for t in schema["db_schema_tables"]
+            ]
+            assert tables == [("public", "smoke_t", "table")], tables
+            columns = [
+                (c["column_name"], c["ordinal_position"], c["xdbc_type_name"])
+                for obj in objects for schema in obj["catalog_db_schemas"]
+                for t in schema["db_schema_tables"] for c in t["table_columns"]
+            ]
+            assert columns == [("id", 1, "bigint"), ("tag", 2, "text")], columns
+
+            assert connection.adbc_get_objects(depth="catalogs").read_all().to_pylist()[0]["catalog_db_schemas"] is None
+            filtered = connection.adbc_get_objects(depth="tables", table_name_filter="smoke_%").read_all().to_pylist()
+            names = [t["table_name"] for obj in filtered for s in obj["catalog_db_schemas"] for t in s["db_schema_tables"]]
+            assert names == ["smoke_t"], names
+
+            schema = connection.adbc_get_table_schema("smoke_t")
+            assert schema.names == ["id", "tag"], schema.names
+            assert str(schema.field("id").type) == "int64"
             try:
-                cursor.execute("SELECT * FROM missing_table_xyz")
-                raise SystemExit("a query over a missing table should fail")
+                connection.adbc_get_table_schema("no_such_table")
+                raise SystemExit("GetTableSchema of a missing table should fail")
             except Exception as error:
-                assert "missing_table_xyz" in str(error), str(error)
-    print(f"{DRIVER}: SELECT via adbc_driver_manager OK")
+                assert getattr(error, "status_code", None) is not None
+                assert "NOT_FOUND" in str(error), str(error)
+
+            types = connection.adbc_get_table_types()
+            types = types.read_all().to_pylist() if hasattr(types, "read_all") else types
+            flat = [row["table_type"] if isinstance(row, dict) else row for row in types]
+            assert flat == ["table", "view"], types
+    print(f"{DRIVER}: SELECT + connection metadata via adbc_driver_manager OK")
 
 
 def main() -> None:
     build()
     lib = ctypes.CDLL(str(DRIVER.resolve()))
-    ctypes_smoke(lib)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ctypes_smoke(lib, tmpdir)
     try:
         import adbc_driver_manager  # noqa: F401
     except ImportError:
