@@ -250,12 +250,14 @@ Strings compare byte by byte. Two choices differ from PostgreSQL, which uses exa
 results: integer `AVG` is a `Float64`, and `SUM` of `Int64` raises on overflow.
 `COUNT(DISTINCT)` keeps a `GroupTable` of (group, value) pairs.
 
-Decimal sums are kept in 192 bits, which cannot overflow. Only the final sum has to fit 38 digits: a sum
-that leaves the range and comes back is correct, and one that ends outside it is an error. `AVG` divides
-the exact sum by the count and rounds once, half away from zero, so it can succeed where `SUM` of the same
-rows is an error. A merge adds the 192-bit sums, so the number of workers changes neither.
+A decimal sum is one i128 per group, added without a check per row: an addition that overflows leaves
+i128::MIN, which lies outside every decimal type and which every later addition keeps. The overflow is
+reported when the sums finish, with the same out-of-range error as a final sum that doesn't fit 38 digits.
+So a sum may leave 38 digits on the way and come back, but not 128 bits. `AVG` divides the exact sum by
+the count and rounds once, half away from zero, so it can succeed where `SUM` of the same rows is an
+error, as long as the sum fits 128 bits. A merge adds the sums and keeps an overflow.
 
-`update` runs one loop per aggregate and kind of state (signed, unsigned, float) over the
+`update` runs one loop per aggregate and kind of state (signed, unsigned, float, decimal) over the
 group ids, chosen once per batch, with a variant for columns without nulls; counts have a loop of
 their own. Minimums and maximums start at the value that loses every comparison, so a row needs no
 check whether its group has a value yet: the count says whether it has. Integer sums wrap and collect

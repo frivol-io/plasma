@@ -1,28 +1,5 @@
 namespace plasma.kernels
 
-/// A sum in 192 bits, which holds 2^63 values of any size, so it cannot overflow on the way.
-@derive(Copy)
-priv struct DecimalSum {
-    lo: u64,
-    mid: u64,
-    hi: i64,
-}
-
-@inline(always)
-priv fn add_to_sum(mut sum: DecimalSum, x: plasma.columnar.Int128) {
-    add_sum(mut sum, DecimalSum { lo: x.lo, mid: x.hi.to_u64(), hi: x.hi >> 63 })
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn add_sum(mut sum: DecimalSum, x: DecimalSum) {
-    let (lo, carry) = std.u64.carrying_add(sum.lo, x.lo, false)
-    let (mid, over) = std.u64.carrying_add(sum.mid, x.mid, carry)
-    sum.lo = lo
-    sum.mid = mid
-    sum.hi = sum.hi + x.hi + if over { 1 } else { 0 }
-}
-
 /// The types that the binder gives: for `sum(x)` the widest decimal of the same scale, and for `avg(x)`
 /// the type of `sum(x) / count(x)`.
 priv fn decimal_output(func: AggFunc, input: plasma.columnar.DataType) -> plasma.columnar.DataType fails { AggregateError } {
@@ -35,89 +12,119 @@ priv fn decimal_output(func: AggFunc, input: plasma.columnar.DataType) -> plasma
     }
 }
 
-priv fn update_decimals(mut acc: Accumulator, groups: [u64], v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>) {
-    let func = acc.func
-    for r in 0..v.len() {
-        if !v.is_valid(r) { continue }
-        let g = groups[r]
-        let x = v.values[r]
-        let first = acc.counts[g] == 0
-        acc.counts[g] = acc.counts[g] + 1
-        match func {
-            .Sum | .Avg => fast_sum(mut acc, g, x),
-            .Min => if first || SqlOrd.sql_lt(x, acc.decimals[g]) { acc.decimals[g] = x },
-            .Max => if first || SqlOrd.sql_lt(acc.decimals[g], x) { acc.decimals[g] = x },
-            _ => {},
-        }
-    }
-}
-
-// Sums in one i64 per group while the values and the sum fit in one; a value that does not fit, or a
-// sum that overflows, moves the group to the 192-bit `sums` and stays there. `ints` holds the fast sum
-// and `uints` the "wide now" flag; for decimal aggregates no other field uses them.
-priv fn fast_sum(mut acc: Accumulator, g: u64, x: plasma.columnar.Int128) {
-    if acc.wide[g] || !fits_i64(x) {
-        if !acc.wide[g] {
-            add_to_sum(mut acc.sums[g], wide_of_i64(acc.fast_sums[g]))
-            acc.wide[g] = true
-        }
-        add_to_sum(mut acc.sums[g], x)
-        return
-    }
-    let next = try { std.i64.checked_add(acc.fast_sums[g], x.lo.to_i64())? } catch {
-        std.Overflow => {
-            acc.wide[g] = true
-            add_to_sum(mut acc.sums[g], wide_of_i64(acc.fast_sums[g]))
-            add_to_sum(mut acc.sums[g], x)
-            return
-        }
-    }
-    acc.fast_sums[g] = next
+// A decimal sum is one i128 per group. An addition that overflows leaves i128::MIN, which lies outside every
+// decimal type, and every later addition keeps it, so the overflow is found once, when the sums finish.
+@inline(always)
+priv fn sum_overflowed() -> plasma.columnar.Int128 {
+    plasma.columnar.Int128 { lo: 0, hi: std.i64.MIN }
 }
 
 @inline(always)
-priv fn wide_of_i64(x: i64) -> plasma.columnar.Int128 {
-    plasma.columnar.Int128 { lo: std.i64.to_u64(x), hi: if x < 0 { -1 } else { 0 } }
+priv fn is_overflowed(x: plasma.columnar.Int128) -> bool {
+    x.hi == std.i64.MIN && x.lo == 0
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn sum_add(a: plasma.columnar.Int128, x: plasma.columnar.Int128) -> plasma.columnar.Int128 {
+    let (lo, carry) = std.u64.carrying_add(a.lo, x.lo, false)
+    let hi = a.hi + x.hi + if carry { 1 } else { 0 }
+    let over = ((a.hi ^ hi) & (x.hi ^ hi)) < 0
+    if over || is_overflowed(a) { sum_overflowed() } else { plasma.columnar.Int128 { lo, hi } }
+}
+
+@inline(always)
+priv fn sum_merge(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> plasma.columnar.Int128 {
+    if is_overflowed(b) { b } else { sum_add(a, b) }
+}
+
+priv fn add_decimals(mut sums: Vec<plasma.columnar.Int128>, mut lanes: Vec<plasma.columnar.Int128>, groups: [u64], v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, spread: Spread) {
+    let validity = present(v.validity())
+    if spread.runs {
+        run_decimals(mut sums, groups, v.values(), validity)
+        return
+    }
+    if !spread.lanes {
+        spread_decimals(mut sums, groups, v.values(), validity, LANE_SLOTS)
+        return
+    }
+    reset(mut lanes, plasma.columnar.Int128 { lo: 0, hi: 0 })
+    spread_decimals(mut lanes, groups, v.values(), validity, spread.stride)
+    for g in 0..std.num.min(spread.stride, sums.len()) {
+        let l = g
+        while l < LANE_SLOTS {
+            sums[g] = sum_merge(sums[g], lanes[l])
+            l += spread.stride
+        }
+    }
+}
+
+priv fn spread_decimals(mut slots: Vec<plasma.columnar.Int128>, groups: [u64], xs: [plasma.columnar.Int128], validity: Option<plasma.columnar.BitmapView>, stride: u64) {
+    let at: u64 = 0
+    if validity is .Some(bits) {
+        for r in 0..groups.len() {
+            let s = groups[r] + (at & (LANE_SLOTS - 1))
+            let x = if bits.get(r) { xs[r] } else { plasma.columnar.Int128 { lo: 0, hi: 0 } }
+            slots[s] = sum_add(slots[s], x)
+            at += stride
+        }
+    } else {
+        for r in 0..groups.len() {
+            let s = groups[r] + (at & (LANE_SLOTS - 1))
+            slots[s] = sum_add(slots[s], xs[r])
+            at += stride
+        }
+    }
+}
+
+priv fn run_decimals(mut sums: Vec<plasma.columnar.Int128>, groups: [u64], xs: [plasma.columnar.Int128], validity: Option<plasma.columnar.BitmapView>) {
+    if groups.is_empty() { return }
+    let g = groups[0]
+    let run = plasma.columnar.Int128 { lo: 0, hi: 0 }
+    for r in 0..groups.len() {
+        let h = groups[r]
+        if h != g {
+            sums[g] = sum_merge(sums[g], run)
+            g = h
+            run = plasma.columnar.Int128 { lo: 0, hi: 0 }
+        }
+        let valid = if validity is .Some(bits) { bits.get(r) } else { true }
+        run = sum_add(run, if valid { xs[r] } else { plasma.columnar.Int128 { lo: 0, hi: 0 } })
+    }
+    sums[g] = sum_merge(sums[g], run)
+}
+
+priv fn extreme_decimals(mut best: Vec<plasma.columnar.Int128>, groups: [u64], v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, min: bool) {
+    let xs = v.values()
+    let validity = present(v.validity())
+    for r in 0..groups.len() {
+        let g = groups[r]
+        let x = xs[r]
+        let cur = best[g]
+        let wins = if min { SqlOrd.sql_lt(x, cur) } else { SqlOrd.sql_lt(cur, x) }
+        let valid = if validity is .Some(bits) { bits.get(r) } else { true }
+        best[g] = if wins && valid { x } else { cur }
+    }
+}
+
+priv fn decimal_identity(func: AggFunc) -> plasma.columnar.Int128 {
+    match func {
+        .Min => plasma.columnar.Int128 { lo: std.u64.MAX, hi: std.i64.MAX },
+        .Max => plasma.columnar.Int128 { lo: 0, hi: std.i64.MIN },
+        _ => plasma.columnar.Int128 { lo: 0, hi: 0 },
+    }
+}
 
 priv fn merge_decimal(mut acc: Accumulator, other: Accumulator, from: u64, to: u64, first: bool) {
     match acc.func {
-        .Sum | .Avg => {
-            if acc.wide[to] || other.wide[from] {
-                if !acc.wide[to] {
-                    add_sum(mut acc.sums[to], wide_sum_of(acc.fast_sums[to]))
-                    acc.wide[to] = true
-                }
-                if other.wide[from] {
-                    add_sum(mut acc.sums[to], other.sums[from])
-                } else {
-                    add_to_sum(mut acc.sums[to], wide_of_i64(other.fast_sums[from]))
-                }
-            } else {
-                let next = try { std.i64.checked_add(acc.fast_sums[to], other.fast_sums[from])? } catch {
-                    std.Overflow => {
-                        acc.wide[to] = true
-                        add_sum(mut acc.sums[to], wide_sum_of(acc.fast_sums[to]))
-                        add_to_sum(mut acc.sums[to], wide_of_i64(other.fast_sums[from]))
-                        0
-                    }
-                }
-                if !acc.wide[to] { acc.fast_sums[to] = next }
-            }
-        }
+        .Sum | .Avg => acc.dsums[to] = sum_merge(acc.dsums[to], other.dsums[from]),
         .Min => if first || SqlOrd.sql_lt(other.decimals[from], acc.decimals[to]) { acc.decimals[to] = other.decimals[from] },
         .Max => if first || SqlOrd.sql_lt(acc.decimals[to], other.decimals[from]) { acc.decimals[to] = other.decimals[from] },
         _ => {},
     }
 }
 
-@inline(always)
-priv fn wide_sum_of(x: i64) -> DecimalSum {
-    DecimalSum { lo: std.i64.to_u64(x), mid: if x < 0 { std.u64.MAX } else { 0 }, hi: if x < 0 { -1 } else { 0 } }
-}
-
-priv fn finish_sums(func: AggFunc, sums: [DecimalSum], fast: [i64], wide: [bool], counts: [i64], n: u64, input: plasma.columnar.DataType, output: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { AggregateError } {
+priv fn finish_sums(func: AggFunc, sums: [plasma.columnar.Int128], counts: [i64], n: u64, input: plasma.columnar.DataType, output: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { AggregateError } {
     let (from, to) = try { (decimal_type_of(input)?, decimal_type_of(output)?) } catch { CastError { message } => fail AggregateError { message } }
     let plan = plan_for(to)
     let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
@@ -127,8 +134,7 @@ priv fn finish_sums(func: AggFunc, sums: [DecimalSum], fast: [i64], wide: [bool]
             continue
         }
         let count: u64 = if func == .Avg { counts[g].to_u64() } else { 1 }
-        let total = if wide[g] { sums[g] } else { wide_sum_of(fast[g]) }
-        b.push(quotient_of(plan, total, to.scale() - from.scale(), count) ?? fail AggregateError {
+        b.push(quotient_of(plan, sums[g], to.scale() - from.scale(), count) ?? fail AggregateError {
             message: "${type_label(output)} out of range in ${func.name()}; cast the input to a smaller scale, or to double precision for an approximate result"
         })
     }
@@ -136,18 +142,11 @@ priv fn finish_sums(func: AggFunc, sums: [DecimalSum], fast: [i64], wide: [bool]
 }
 
 /// `sum * 10^digits / count`, rounded half away from zero.
-priv fn quotient_of(p: DecimalPlan, sum: DecimalSum, digits: u64, count: u64) -> Option<plasma.columnar.Int128> requires count > 0 {
-    let negative = sum.hi < 0
-    let limbs = scaled_limbs(sum_magnitude(sum), digits)?
+priv fn quotient_of(p: DecimalPlan, sum: plasma.columnar.Int128, digits: u64, count: u64) -> Option<plasma.columnar.Int128> requires count > 0 {
+    if is_overflowed(sum) { return .None }
+    let m = magnitude(sum)
+    let limbs = scaled_limbs([m.lo, m.hi, 0, 0], digits)?
     let d = divide(limbs, .{ hi: 0, lo: count })
     if d.quotient[3] != 0 || d.quotient[2] != 0 { return .None }
-    rounded(p, .{ hi: d.quotient[1], lo: d.quotient[0] }, d.remainder.lo >= count - d.remainder.lo, negative)
-}
-
-@overflow(wrap)
-priv fn sum_magnitude(sum: DecimalSum) -> [u64; 4] {
-    if sum.hi >= 0 { return [sum.lo, sum.mid, sum.hi.to_u64(), 0] }
-    let lo = 0 - sum.lo
-    let mid = (sum.mid ^ std.u64.MAX) + if lo == 0 { 1 } else { 0 }
-    [lo, mid, (sum.hi.to_u64() ^ std.u64.MAX) + if lo == 0 && mid == 0 { 1 } else { 0 }, 0]
+    rounded(p, .{ hi: d.quotient[1], lo: d.quotient[0] }, d.remainder.lo >= count - d.remainder.lo, sum.hi < 0)
 }
