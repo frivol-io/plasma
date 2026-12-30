@@ -7,10 +7,19 @@ span it is about. `lower` does the same for a parsed statement. The code is in
 
 ## Statements and views
 
-`parse_statement` accepts the DDL statements besides a query: `CREATE VIEW`, `DROP VIEW` and
-`CREATE TABLE AS`. `plan_statement(source, catalog, views)` lowers any of them to a `StatementPlan`
-(`pkg/frontend/sql/statement.blood`): a query's plan, the view to store, the names to drop, or the plan of a
-`CREATE TABLE AS`. `EXPLAIN` is refused there, because it shows plans instead of running them.
+`parse_statement` accepts the DDL and DML statements besides a query: `CREATE VIEW`, `DROP VIEW`,
+`CREATE TABLE AS`, `INSERT INTO` and `COPY`. `plan_statement(source, catalog, views)` lowers any of them
+to a `StatementPlan` (`pkg/frontend/sql/statement.blood`): a query's plan, the view to store, the names to
+drop, the plan of a `CREATE TABLE AS`, the plan whose rows an `INSERT` appends, or the plan and file of a
+`COPY`. `EXPLAIN` is refused there, because it shows plans instead of running them.
+
+`INSERT INTO name [(columns)] source` lowers its `VALUES` or query, then `append_plan` projects it onto
+the table's columns in their order — the listed columns by position, the rest as NULL — converting each value
+to its column's type with an assignment cast. `COPY table [(columns)] TO 'file'` lowers to a scan of those
+columns; `COPY (query) TO 'file'` to the query's plan; `COPY table FROM 'file'` keeps the path and options
+and lets the session read the file and append it like an `INSERT`. The session (`pkg/bindings/capi/session.blood`)
+runs all of them: appending to a table extends its batches in memory or rewrites its file, and `COPY` reads or
+writes a local CSV or Parquet file.
 
 `with_targets` in `with.blood` treats a table name that ends with the name of a stored view as a reference to
 that view, unless a `WITH` entry of the same name shadows it. Like a `WITH` entry, each reference gets a copy

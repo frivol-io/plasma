@@ -52,11 +52,12 @@ plasma._sql.SqlError: syntax error: EXPLAIN shows the plans of a query and has n
 
 ## DDL and DML
 
-`CREATE VIEW`, `DROP VIEW` and `CREATE TABLE AS` are parsed and planned, but they return no rows and
-change a session's catalog or data directory, and `pm.sql` has no session, so from Python they are
-refused and the statements live on the [views](views.md) and
-[create-table-as](create-table-as.md) pages. Everything else — `INSERT`, `UPDATE`, `DELETE`,
-`CREATE TABLE` with a column list, `ALTER`, `GRANT`, transactions — is a syntax error that says so:
+`CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `INSERT INTO` and `COPY` are parsed and planned, but they
+return no rows and change a session's catalog, data directory or files, and `pm.sql` has no session, so
+from Python they are refused; the statements live on the [views](views.md),
+[create-table-as](create-table-as.md), [INSERT](insert.md) and [COPY](copy.md) pages. Everything else —
+`UPDATE`, `DELETE`, `CREATE TABLE` with a column list, `ALTER`, `GRANT`, transactions — is a syntax error
+that says so:
 
 ```{doctest}
 >>> pm.sql("CREATE TABLE t (a INTEGER)")
@@ -70,11 +71,15 @@ plasma._sql.SqlError: syntax error: CREATE TABLE AS writes a file and returns no
 >>> pm.sql("INSERT INTO t VALUES (1)")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: expected SELECT, but found `INSERT`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW and CREATE TABLE AS are supported so far
+plasma._sql.SqlError: syntax error: INSERT INTO adds rows to a table and returns no rows; run it as a statement on a session, not as a query
+>>> pm.sql("COPY t TO 'out.csv'")
+Traceback (most recent call last):
+  ...
+plasma._sql.SqlError: syntax error: COPY moves rows between a table and a file and returns no rows; run it as a statement on a session, not as a query
 >>> pm.sql("DELETE FROM t")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW and CREATE TABLE AS are supported so far
+plasma._sql.SqlError: syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW, CREATE TABLE AS, INSERT and COPY are supported so far
 ```
 
 Tables come from Python instead: pass them to `pm.sql` as keyword arguments or name them as
@@ -96,8 +101,8 @@ plasma._sql.SqlError: parameter $1 has no value, because parameters are not supp
 
 ## Differences from PostgreSQL
 
-- One statement per call. `CREATE VIEW`, `DROP VIEW` and `CREATE TABLE AS` need a session to run in
-  (see [views](views.md) and [create-table-as](create-table-as.md)); `pm.sql` refuses them because it
-  has none. No other DDL, DML or transaction statements; PostgreSQL accepts all of them. Tables are
-  registered from the host language, not created in SQL.
+- One statement per call. `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `INSERT INTO` and `COPY` need a
+  session to run in (see [views](views.md), [create-table-as](create-table-as.md), [INSERT](insert.md) and
+  [COPY](copy.md)); `pm.sql` refuses them because it has none. No other DDL, DML or transaction statements;
+  PostgreSQL accepts all of them. Tables are registered from the host language, not created in SQL.
 - No positional parameters yet.
