@@ -30,7 +30,8 @@ A validity bitmap has one bit per value, least significant bit first: value `i` 
 type `T` sets the width: integers, floats, the temporal types (`Date32` and `Time32` use `i32`;
 `Date64`, `Time64`, `Timestamp` and `Duration` use `i64`) and `Decimal128`, which uses `Int128`
 (16 bytes, little endian) because Blood has no 128-bit integer yet
-([anomalyco/blood#9092](https://github.com/anomalyco/blood/issues/9092)).
+([anomalyco/blood#9092](https://github.com/anomalyco/blood/issues/9092)); `Decimal256` uses
+`Int256` (32 bytes) the same way, see below.
 Null slots hold zero. `BooleanArray` packs values into a bitmap, one bit each.
 
 Build arrays with `PrimitiveBuilder` or `BooleanBuilder`. An array without nulls has no validity
@@ -66,6 +67,39 @@ map keys are not null. Values under a null list or struct are not checked.
 
 `take`, `filter` and `slice` in `plasma.kernels` handle nested arrays by taking the matching child
 rows, so a slice of a list array copies only the values its lists use.
+
+## Decimal256 arrays
+
+`Int256` is a 256-bit signed integer held as four 64-bit limbs, `w0` least significant, in two's
+complement. With `@repr(C)` that is exactly how Arrow lays out a Decimal256 value: 32 little-endian
+bytes per row, so `Int256.store_le`/`load_le` read and write the values buffer byte for byte.
+`Int256` implements `Native` (32 bytes), with signed `cmp`, the nearest `to_f64`, and
+`magnitude`/`from_magnitude` for kernels that work on limbs.
+
+`Decimal256Array` pairs a `precision` (1..=76) and `scale` with a `Buffer<Int256>` and a validity
+bitmap, in Arrow buffer order: validity first, then the values, no children. The C Data Interface
+format string is `d:<precision>,<scale>,256` (`cdata_format`). `Decimal256Builder` builds one,
+`Decimal256View` is the zero-copy window of a slice, and null slots hold zero.
+`plasma.kernels` casts between `Decimal256` and the existing types: `cast_to_decimal256` takes
+integer and Decimal128 columns (dictionaries decode first) and `cast_from_decimal256` produces
+integers, Decimal128, floats and text, rescaling by powers of ten with the same round-half-away
+rules as the Decimal128 casts.
+
+## Run-end encoded arrays
+
+`RunEndEncodedArray<O>` is Arrow's `+r` layout: a validity bitmap of logical length, a `run_ends`
+buffer of `O` (`i32` or `i64`) with one entry per run, and a `values` child with one row per run.
+Logical row `i` belongs to the first run whose end is greater than `i` (`run_of`) and takes that
+run's row from `values`. The buffer order for C is validity, run ends, then the child. `new`
+checks that run ends are positive, strictly increasing, and counted exactly like the child rows;
+the last run end is the array length. An empty array has no runs and an empty child.
+
+`RunEndEncodedBuilder` records runs (`push_run`/`push_null_run`) and takes the `values` child at
+`finish`. `RunEndEncodedArray.slice` returns an `REEView`: run ends keep their absolute values and
+the view records the first run's index and start row, so slicing never copies and `run_of` and
+`run_range` answer for any window. In `plasma.kernels`, `encode_ree` groups the rows and emits
+one run per stretch of equal rows (nulls form their own runs), and `decode_ree` gathers the child
+by run index.
 
 ## Dictionary arrays
 
