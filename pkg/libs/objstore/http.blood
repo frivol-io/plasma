@@ -1,0 +1,351 @@
+namespace objstore
+
+/// Configuration of an HTTP(S) object store: the base URL all keys are appended to, plus the
+/// headers and bearer token sent with every request.
+///
+/// `base_url` is the store root as an `http://` or `https://` URL, for example
+/// `https://data.example.com/warehouse` or `http://localhost:8000`; every key becomes the URL
+/// path below it, percent-encoded per segment. HTTPS endpoints go over Blood's unaudited TLS:
+/// **not for production** until it is audited or replaced.
+@derive(Eq, Show)
+pub struct HttpConfig {
+    pub base_url: str,
+    pub headers: Vec<(str, str)> = [],
+    pub bearer: Option<str> = .None,
+}
+
+/// An HTTP(S) object store: objects are plain HTTP resources under a base URL, read with GET —
+/// with a `Range` header for [`ObjectStore.get_range`] — and HEAD. Like every remote backend in
+/// this package, it is **not for production** until Blood's TLS is audited or replaced.
+///
+/// The layer needs an `http.Client`, any stack over a transport, so the caller picks retries,
+/// redirects and connection reuse — `http.Client.Retry` over `http.Client.Live` (whose pool
+/// reuses connections) for example:
+///
+/// ```blood
+/// provide { http.Client.Live, http.Client.Retry(http.RetryConfig.backoff(http.BackoffOptions {})), Http(HttpRoot.open(HttpConfig { base_url: "https://data.example.com/wh" })?) } {
+///     let limiter = objstore.RangeLimiter.new(objstore.REMOTE_IN_FLIGHT)
+///     let parts = objstore.get_ranges("fact.parquet", [(0, 4096), (1048576, 512)], objstore.RangeOptions.remote(), limiter)?
+/// }
+/// ```
+///
+/// The backend is read-only: `put`, `delete`, `list` and the multipart operations fail. Multi-range
+/// reads go through [`get_ranges`], which coalesces the ranges of one object into few big
+/// `Range` requests and prefetches them.
+pub struct HttpRoot {
+    priv base: str,
+    priv headers: Vec<(str, str)>,
+    priv bearer: Option<str>,
+}
+
+/// Opens a store rooted at `config.base_url`, after checking it is an `http://` or `https://`
+/// URL with a host and no query or fragment.
+pub fn HttpRoot.open(move config: HttpConfig) -> HttpRoot fails { Error } {
+    let view = try {
+        std.url.parse_view(config.base_url)?
+    } catch {
+        std.Malformed { .. } => fail .Failed {
+            key: config.base_url.clone(),
+            reason: "the base URL `${config.base_url}` is not a valid URL; use e.g. `https://data.example.com/warehouse`",
+        },
+    }
+    let is_http = std.text.eq_ignore_ascii_case(view.scheme, "http")
+    let is_https = std.text.eq_ignore_ascii_case(view.scheme, "https")
+    if !is_http && !is_https {
+        fail .Failed {
+            key: config.base_url.clone(),
+            reason: "the base URL `${config.base_url}` must be an `http://` or `https://` URL",
+        }
+    }
+    if view.host.len == 0u64 {
+        fail .Failed {
+            key: config.base_url.clone(),
+            reason: "the base URL `${config.base_url}` has no host; use e.g. `https://data.example.com/warehouse`",
+        }
+    }
+    if config.base_url.contains("?") || config.base_url.contains("#") {
+        fail .Failed {
+            key: config.base_url.clone(),
+            reason: "the base URL `${config.base_url}` must not have a query or fragment; keys are appended as path segments below it",
+        }
+    }
+    HttpRoot { base: trim_trailing_slashes(config.base_url), headers: config.headers, bearer: config.bearer }
+}
+
+/// The normalized base URL of the store, without a trailing slash.
+pub fn HttpRoot.base_url(r: HttpRoot) -> view str {
+    r.base
+}
+
+/// The read-only HTTP(S) [`ObjectStore`] over the `http.Client` provided next to it. `get` reads
+/// the whole object (HEAD for its size, then one GET), `get_range` sends
+/// `Range: bytes=<offset>-<offset+len-1>` and slices the 206 (or 200) body, `head` maps
+/// `Content-Length` and `Last-Modified` to [`ObjectMeta`]. A 404 fails `.NotFound`, a 403
+/// `.PermissionDenied`, a 416 `.InvalidRange`, and anything else or a transport failure
+/// `.Failed`. HTTPS goes over Blood's unaudited TLS: **not for production** until it is audited
+/// or replaced.
+pub layer Http(move root: HttpRoot): ObjectStore needs { http.Client } {
+    fn get(key: str, limit: u64) -> Vec<u8> fails { Error } {
+        check_key(key)?
+        let meta = head_meta(root, key)?
+        if meta.size > limit {
+            fail .TooLarge { key: key.clone(), size: meta.size, limit }
+        }
+        if meta.size == 0u64 { return [] }
+        do_get_range(root, key, 0u64, meta.size)?
+    }
+
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        check_key(key)?
+        do_get_range(root, key, offset, len)?
+    }
+
+    fn head(key: str) -> ObjectMeta fails { Error } {
+        check_key(key)?
+        head_meta(root, key)?
+    }
+
+    fn put(key: str, bytes: [u8], mode: PutMode) fails { Error } {
+        check_key(key)?
+        fail read_only(key, "writes")
+    }
+
+    fn delete(key: str) fails { Error } {
+        check_key(key)?
+        fail read_only(key, "deletes")
+    }
+
+    fn list(prefix: str, depth: Depth, cursor: Option<str>, limit: u64) -> ListPage fails { Error } {
+        fail read_only(prefix, "listings")
+    }
+
+    fn create_multipart(key: str) -> Upload fails { Error } {
+        check_key(key)?
+        fail read_only(key, "multipart uploads")
+    }
+
+    fn put_part(upload: Upload, number: u32, bytes: [u8]) -> Part fails { Error } {
+        fail read_only(upload.key().to_owned(), "multipart uploads")
+    }
+
+    fn complete_multipart(upload: Upload, parts: [Part], mode: PutMode) fails { Error } {
+        fail read_only(upload.key().to_owned(), "multipart uploads")
+    }
+
+    fn abort_multipart(upload: Upload) fails { Error } {
+        fail read_only(upload.key().to_owned(), "multipart uploads")
+    }
+}
+
+priv fn do_get_range(root: HttpRoot, key: str, offset: u64, len: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    if len == 0u64 {
+        let meta = head_meta(root, key)?
+        if offset > meta.size {
+            fail .InvalidRange { key: key.clone(), offset, len, size: meta.size }
+        }
+        return []
+    }
+    let req = range_request(root, key, offset, len)?
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        e => fail transport_fail(e, key),
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status == 200u16 || status == 206u16 {
+        let start = body_start(status, headers, offset)
+        if start > offset {
+            fail .Failed {
+                key: key.clone(),
+                reason: "the server answered the range request with a body starting at byte $start, after the requested offset $offset",
+            }
+        }
+        let need = std.u64.saturating_sub(std.u64.saturating_add(offset, len), start)
+        let data = try {
+            read_up_to(mut body, need)?
+        } catch {
+            e => fail transport_fail(e, key),
+        }
+        if data.len() < need {
+            fail .InvalidRange { key: key.clone(), offset, len, size: std.u64.saturating_add(start, data.len()) }
+        }
+        let from = offset - start
+        data[from .. std.u64.saturating_add(from, len)].to_vec()
+    } else if status == 404u16 {
+        fail .NotFound { key: key.clone() }
+    } else if status == 403u16 {
+        fail .PermissionDenied { key: key.clone() }
+    } else if status == 416u16 {
+        let size = match parse_unsatisfied(headers.get("Content-Range")) {
+            .Some(total) => total,
+            .None => (head_meta(root, key)?).size,
+        }
+        fail .InvalidRange { key: key.clone(), offset, len, size }
+    } else {
+        fail status_fail(status, mut body, key)
+    }
+}
+
+priv fn head_meta(root: HttpRoot, key: str) -> ObjectMeta needs { http.Client } fails { Error } {
+    let url = object_url(root.base, key)
+    let req = new_request(root, http.Method.Head, url, key)?
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        e => fail transport_fail(e, key),
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status >= 200u16 && status < 300u16 {
+        let size = match headers.get("Content-Length") {
+            .Some(v) => match parse_u64_opt(v) {
+                .Some(n) => n,
+                .None => fail .Failed { key: key.clone(), reason: "the server sent an invalid `Content-Length` (`$v`) for HEAD" },
+            },
+            .None => fail .Failed { key: key.clone(), reason: "the server sent no `Content-Length` for HEAD" },
+        }
+        let modified: Option<std.time.Timestamp> = match headers.get("Last-Modified") {
+            .Some(v) => http.parse_date(v),
+            .None => .None,
+        }
+        ObjectMeta { key: key.clone(), size, modified }
+    } else if status == 404u16 {
+        fail .NotFound { key: key.clone() }
+    } else if status == 403u16 {
+        fail .PermissionDenied { key: key.clone() }
+    } else {
+        fail status_fail(status, mut body, key)
+    }
+}
+
+priv fn new_request(root: HttpRoot, method: http.Method, url: str, key: str) -> http.ClientRequest fails { Error } {
+    let req = http.ClientRequest.new(method, url)
+    try {
+        req.with_options(http.RequestOptions { bearer: root.bearer.clone(), headers: root.headers.clone() })?
+    } catch {
+        e => fail .Failed { key: key.clone(), reason: "a configured header or bearer token is not a valid HTTP header value: ${e}" },
+    }
+}
+
+priv fn range_request(root: HttpRoot, key: str, offset: u64, len: u64) -> http.ClientRequest fails { Error } {
+    let url = object_url(root.base, key)
+    let last = std.u64.saturating_add(offset, len - 1u64)
+    let req = new_request(root, http.Method.Get, url, key)?
+    let req = try {
+        req.with_header("Range", "bytes=${offset}-${last}")?
+    } catch {
+        e => fail .Failed { key: key.clone(), reason: "the range `bytes=${offset}-${last}` is not a valid `Range` header: ${e}" },
+    }
+    req.with_max_response_bytes(std.u64.saturating_add(offset, len))
+}
+
+priv fn read_up_to(mut handle: http.BodyHandle, cap: u64) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
+    let out: Vec<u8> = []
+    while out.len() < cap {
+        let ask = std.num.min(cap - out.len(), http.CLIENT_READ_CHUNK_BYTES)
+        let chunk = http.Client.read_body(mut handle, ask)?
+        let http.ClientBodyChunk { data, done } = move chunk
+        let n = data.len()
+        if n > 0u64 { out.push_bytes(data.view_of()) }
+        if done || n == 0u64 { break }
+    }
+    out
+}
+
+/// Where the body of a 200/206 response starts: `Content-Range` when the server sends it,
+/// otherwise the whole object (200) or the requested offset (206).
+priv fn body_start(status: u16, headers: http.ClientHeaders, offset: u64) -> u64 {
+    let fallback = if status == 200u16 { 0u64 } else { offset }
+    match headers.get("Content-Range") {
+        .Some(v) => match parse_content_range(v) {
+            .Some((start, _end, _total)) => start,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn status_fail(status: u16, mut handle: http.BodyHandle, key: str) -> Error needs { http.Client } {
+    let data = read_up_to(mut handle, 200u64) ?? Vec.new<u8>()
+    let snippet = std.text.from_utf8_lossy(data.view_of())
+    let reason = if snippet.is_empty() {
+        "the server answered HTTP $status"
+    } else {
+        "the server answered HTTP $status: $snippet"
+    }
+    .Failed { key: key.clone(), reason }
+}
+
+priv fn transport_fail(e: http.ClientError, key: str) -> Error {
+    .Failed {
+        key: key.clone(),
+        reason: "the HTTP request for `$key` failed before a complete response arrived: ${http.ClientError.describe(e)}",
+    }
+}
+
+priv fn read_only(key: str, what: str) -> Error {
+    .Failed {
+        key: key.clone(),
+        reason: "the HTTP(S) backend is read-only, so $what over plain HTTP are not supported; use a writable backend such as `Local`",
+    }
+}
+
+priv fn object_url(base: str, key: str) -> str {
+    let out = base.clone()
+    out.push("/")
+    let first = true
+    for seg in std.text.split_views(key, "/") {
+        if !first { out.push("/") }
+        first = false
+        std.url.encode_component(mut out, seg)
+    }
+    out
+}
+
+priv fn check_key(key: str) fails { Error } {
+    if key.starts_with("/") {
+        fail .InvalidKey { key: key.clone(), reason: "keys are relative to the store root and cannot start with `/`" }
+    }
+    for name in std.text.split_views(key, "/") {
+        if name.is_empty() {
+            fail .InvalidKey { key: key.clone(), reason: "keys cannot be empty, end with `/` or contain `//`" }
+        }
+        if name == "." || name == ".." {
+            fail .InvalidKey { key: key.clone(), reason: "keys cannot contain `.` or `..` segments" }
+        }
+    }
+    if key.contains("\0") {
+        fail .InvalidKey { key: key.clone(), reason: "keys cannot contain NUL characters" }
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len
+    while end > 0u64 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[..end].clone()
+}
+
+/// Parses `bytes <start>-<end>/<total>` of a `Content-Range` header.
+priv fn parse_content_range(v: str) -> Option<(u64, u64, u64)> {
+    if !v.starts_with("bytes ") { return .None }
+    let rest = v[6..].clone()
+    let slash = rest.find("/") catch { std.NotFound { .. } => return .None }
+    let range = rest[..slash].clone()
+    let total = parse_u64_opt(rest[slash + 1u64..].clone())?
+    let dash = range.find("-") catch { std.NotFound { .. } => return .None }
+    let start = parse_u64_opt(range[..dash].clone())?
+    let end = parse_u64_opt(range[dash + 1u64..].clone())?
+    .Some((start, end, total))
+}
+
+/// Parses the `<total>` of `bytes */<total>`, the `Content-Range` of a 416 response.
+priv fn parse_unsatisfied(v: Option<str>) -> Option<u64> {
+    let header = v?
+    if !header.starts_with("bytes */") { return .None }
+    parse_u64_opt(header[8..].clone())
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    .Some(std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
