@@ -5,6 +5,19 @@
 span it is about. `lower` does the same for a parsed statement. The code is in
 `pkg/frontend/sql/lower.blood`.
 
+## Statements and views
+
+`parse_statement` accepts the DDL statements besides a query: `CREATE VIEW`, `DROP VIEW` and
+`CREATE TABLE AS`. `plan_statement(source, catalog, views)` lowers any of them to a `StatementPlan`
+(`pkg/frontend/sql/statement.blood`): a query's plan, the view to store, the names to drop, or the plan of a
+`CREATE TABLE AS`. `EXPLAIN` is refused there, because it shows plans instead of running them.
+
+`with_targets` in `with.blood` treats a table name that ends with the name of a stored view as a reference to
+that view, unless a `WITH` entry of the same name shadows it. Like a `WITH` entry, each reference gets a copy
+of the view's plan, which `CREATE VIEW` renamed to the view's columns when it stored it. A view stores its plan,
+not its SQL text, so a view cannot be recursive, and a view that reads another view keeps its own copy of the
+other one's plan.
+
 ## From clauses to nodes
 
 A full query becomes these nodes, from the input up. Clauses that are not there add no node.
@@ -114,7 +127,7 @@ Short text can ask for a large plan, so these are errors:
 | 2,000,000 nodes in those expressions | a column merged by many `FULL JOIN`s is a long expression |
 | 2,000,000 columns in all joins together, and the same for subqueries | each `Join` and `Apply` holds a description of all its columns |
 | 2,000,000 nodes in the conditions of subqueries | each repeats the expressions before it |
-| 200,000 nodes in the copies of common table expressions | each may use the one before it twice |
+| 200,000 nodes in the copies of common table expressions and views | each may use the one before it twice |
 
 ## TPC-H
 
