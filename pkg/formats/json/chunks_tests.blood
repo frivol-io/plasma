@@ -1,0 +1,235 @@
+namespace plasma.formats.json
+
+priv fn whole_read(text: [u8], options: ReadOptions) -> Vec<str> {
+    try {
+        let r = Reader.new("/t.ndjson", text.to_vec(), options.clone())?
+        let rows: Vec<str> = []
+        while r.next_batch()? is .Some(b) {
+            for i in 0..b.rows() {
+                rows.push(chunk_row_text(b, i))
+            }
+        }
+        rows
+    } catch {
+        Error { source, line, message } => ["$source:$line: $message"],
+    }
+}
+
+priv fn chunked_read(text: [u8], options: ReadOptions, chunk_bytes: u64, batch_rows: u64) -> Vec<str> {
+    try {
+        let layout = Layout.of("/t.ndjson", text, options.clone(), chunk_bytes)?
+        let rows: Vec<str> = []
+        for c in layout.chunks {
+            let r = ChunkReader.new("/t.ndjson", text, layout, c, batch_rows)
+            while r.next_batch()? is .Some(b) {
+                for i in 0..b.rows() {
+                    rows.push(chunk_row_text(b, i))
+                }
+            }
+        }
+        rows
+    } catch {
+        Error { source, line, message } => ["$source:$line: $message"],
+    }
+}
+
+priv fn chunk_row_text(b: plasma.columnar.RecordBatch, r: u64) -> str {
+    let out = ""
+    for c in 0..b.column_count() {
+        if c > 0 { out.push(",") }
+        out.push(chunk_cell_text(b, c, r))
+    }
+    out
+}
+
+priv fn chunk_cell_text(batch: plasma.columnar.RecordBatch, col: u64, row: u64) -> str {
+    let a = batch.column(col)
+    match a {
+        .Offsets32(x) => if x.get(row) is .Some(bytes) { std.text.from_utf8_lossy(bytes) } else { "<null>" },
+        .Boolean(x) => if x.view().get(row) is .Some(v) { "${v}" } else { "<null>" },
+        .I64(x) => if x.view().get(row) is .Some(v) { "${v}" } else { "<null>" },
+        .F64(x) => if x.view().get(row) is .Some(v) { "${v}" } else { "<null>" },
+        _ => "<nested>",
+    }
+}
+
+// Reads the buffer chunk by chunk on `workers` workers, the way the executor does, and keeps the rows
+// in chunk order.
+priv fn parallel_read(text: [u8], chunk_bytes: u64, batch_rows: u64, workers: u64) -> Vec<str> needs { std.tasks.Tasks } {
+    try {
+        let layout = Layout.of("/t.ndjson", text, ReadOptions {}, chunk_bytes)?
+        let count = layout.chunks.len()
+        let next = std.sync.Atomic.new(0u64)
+        let total = count
+        let per_worker = scope {
+            std.tasks.for_n_bounded(workers, workers, { _ =>
+                let done: Vec<(u64, Vec<str>)> = []
+                loop {
+                    let i = next.fetch_add(1, .Relaxed)
+                    if i >= total { break }
+                    let c = layout.chunks[i]
+                    let made = try {
+                        let r = ChunkReader.new("/t.ndjson", text, layout, c, batch_rows)
+                        let rows: Vec<str> = []
+                        while r.next_batch()? is .Some(b) {
+                            for j in 0..b.rows() {
+                                rows.push(chunk_row_text(b, j))
+                            }
+                        }
+                        rows
+                    } catch {
+                        Error { source, line, message } => {
+                            let e = Vec.new<str>()
+                            e.push("$source:$line: $message")
+                            e
+                        },
+                    }
+                    done.push((i, made))
+                }
+                done
+            })
+        }
+        let slots = Vec.with_capacity<Option<Vec<str>>>(count)
+        for _ in 0..count { slots.push(.None) }
+        for worker in move per_worker {
+            for (i, rows) in move worker {
+                slots[i] = .Some(move rows)
+            }
+        }
+        let out: Vec<str> = []
+        for slot in move slots {
+            out.append_move(move slot ?? ["a chunk was not read"])
+        }
+        out
+    } catch {
+        Error { source, line, message } => ["$source:$line: $message"],
+    }
+}
+
+priv fn same_as_whole(name: str, text: [u8], options: ReadOptions) needs { std.test.Asserts } {
+    let want = whole_read(text, options)
+    for size in 1..text.len() + 2 {
+        let got = chunked_read(text, options, size, 2)
+        if got != want {
+            std.r#test.fail_msg("$name, chunks of $size bytes: got ${std.text.join(got, " | ")}, want ${std.text.join(want, " | ")}")
+        }
+    }
+}
+
+priv fn line_ends(data: [u8]) -> u64 {
+    let count = 0u64
+    for i in 0..data.len() {
+        if data[i] == 10 { count += 1 }
+    }
+    count
+}
+
+test "chunks end where lines end" {
+    let inputs: [str] = [
+        "{\"a\": 1}\n{\"a\": 2}\n{\"a\": 3}\n",
+        "{\"a\": 1}\n\n{\"a\": 2}\r\n{\"text\": \"a\\nb\"}\n{\"a\": 3}",
+        "\n\n{\"a\": 1}\n",
+        "{\"a\": 1}",
+        "",
+        "{\"a\": \"ü\n\"}\n{\"a\": 2}\n",
+    ]
+    for text in inputs {
+        let data = std.bytes.of_str(text).view_of()
+        for size in 1..data.len() + 2 {
+            let chunks = cut(data, size, 0, 1)
+            let at = 0u64
+            for c in chunks {
+                std.test.assert_eq("chunks of $size bytes start where the last ended", c.start, at)
+                assert c.end > c.start
+                assert c.end == data.len() || data[c.end - 1] == 10
+                std.test.assert_eq("chunk starts on its line", c.line, 1 + line_ends(data[0..c.start]))
+                at = c.end
+            }
+            std.test.assert_eq("chunks of $size bytes cover the buffer", at, data.len())
+        }
+        std.test.assert_eq("line count", line_count(data), line_ends(data) + if data.len() > 0 && data[data.len() - 1] != 10 { 1u64 } else { 0u64 })
+    }
+}
+
+test "a chunked read gives the same rows as a whole read" {
+    same_as_whole("flat", std.bytes.of_str("{\"name\": \"alice\", \"age\": 30, \"score\": 9.5, \"active\": true}\n{\"name\": \"bob\", \"age\": 25, \"score\": 7.0, \"active\": false}\n{\"name\": \"cy\"}\n").view_of(), .{})
+    same_as_whole("blank lines", std.bytes.of_str("\n\n{\"a\": 1}\n\n{\"a\": 2}\n\n").view_of(), .{})
+    same_as_whole("crlf", std.bytes.of_str("{\"a\": 1}\r\n{\"a\": 2}\r\n").view_of(), .{})
+    same_as_whole("no last line end", std.bytes.of_str("{\"a\": 1}\n{\"a\": 2}").view_of(), .{})
+    same_as_whole("escaped line end in a string", std.bytes.of_str("{\"t\": \"one\\ntwo\"}\n{\"t\": \"three\"}\n").view_of(), .{})
+    same_as_whole("nulls and missing fields", std.bytes.of_str("{\"a\": 1, \"b\": \"x\"}\n{\"a\": null, \"b\": \"y\"}\n{\"a\": 3}\n").view_of(), .{})
+    same_as_whole("mixed int and float", std.bytes.of_str("{\"v\": 1}\n{\"v\": 2.5}\n{\"v\": 3}\n").view_of(), .{})
+    same_as_whole("unicode", std.bytes.of_str("{\"city\": \"Amsterdam\"}\n{\"city\": \"São Paulo\"}\n{\"city\": \"東京\"}\n").view_of(), .{})
+    same_as_whole("nested values", std.bytes.of_str("{\"obj\": {\"x\": 1}, \"arr\": [1, 2]}\n{\"obj\": null, \"arr\": []}\n{\"obj\": {\"x\": 2}, \"arr\": [3]}\n").view_of(), .{})
+    same_as_whole("given schema", std.bytes.of_str("{\"a\": \"2024-01-31\", \"b\": 1}\n{\"a\": \"2024-02-01\", \"b\": 2}\n").view_of(), ReadOptions { schema: .Some(plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "a", data_type: .Date32, nullable: true }, plasma.columnar.Field { name: "b", data_type: .Int64, nullable: true }], metadata: [] }) })
+    same_as_whole("empty", std.bytes.of_str("").view_of(), .{})
+}
+
+test "a top-level JSON array is one chunk and reads as a whole" {
+    let text = std.bytes.of_str("[{\"a\": 1, \"b\": \"x\"},\n {\"a\": 2},\n {\"a\": 3, \"b\": \"z\"}]").view_of()
+    let options = ReadOptions { format: .Array }
+    for size in 1..text.len() + 2 {
+        let layout = Layout.of("/t.json", text, options.clone(), size)?
+        std.test.assert_eq("chunks of $size bytes", layout.chunks.len(), 1u64)
+        std.test.assert_eq("chunk starts after the '['", layout.chunks[0].start, 1u64)
+    }
+    std.test.assert_eq("chunked array read", chunked_read(text, options, 4, 2), whole_read(text, options))
+    let bad = std.bytes.of_str("{\"a\": 1}").view_of()
+    let outcome = try { Layout.of("/t.json", bad, options, 4)?; "ok" } catch { Error { message, .. } => message }
+    assert outcome.contains("expected a JSON array")
+}
+
+test "an error in a later chunk names its line in the file" {
+    let text = ""
+    for i in 0..50u64 {
+        text.push("{\"a\": $i}\n")
+    }
+    text.push("{\"a\": broken}\n")
+    let data = std.bytes.of_str(text).view_of()
+    let want = whole_read(data, .{})
+    std.test.assert_eq(std.text.join(want, " | "), want.len(), 1u64)
+    assert want[0].starts_with("/t.ndjson:51:")
+    for size in 1..data.len() {
+        let got = chunked_read(data, .{}, size, 2)
+        if got != want {
+            std.r#test.fail_msg("chunks of $size bytes: got ${std.text.join(got, " | ")}")
+        }
+    }
+}
+
+test "chunks read on 1 and on N workers give the same rows in the same order" {
+    let text = ""
+    for i in 0..500u64 {
+        let name = if i % 7 == 0 { "\"quoted \\\"name\\\" $i\"" } else { "\"n$i\"" }
+        text.push("{\"id\": $i, \"name\": $name, \"score\": ${i}.5, \"ok\": ${if i % 2 == 0 { true } else { false }}, \"note\": ${if i % 11 == 0 { "null" } else { "\"x\"" }}}\n")
+    }
+    let data = std.bytes.of_str(text).view_of()
+    provide { std.tasks.PoolTasks } {
+        let want = whole_read(data, .{})
+        assert want.len() == 500
+        for workers in [1u64, 2, 4, 8] {
+            for size in [1u64, 7, 64, 1000, 1 << 20] {
+                let got = parallel_read(data, size, 3, workers)
+                std.test.assert_eq("$workers workers, chunks of $size bytes", got, want)
+            }
+        }
+    }
+}
+
+test "a parallel read of a damaged buffer reports the damaged line" {
+    let text = ""
+    for i in 0..300u64 {
+        text.push("{\"a\": $i}\n")
+    }
+    text.push("[1, 2]\n")
+    let data = std.bytes.of_str(text).view_of()
+    provide { std.tasks.PoolTasks } {
+        let want = whole_read(data, .{})
+        assert want.len() == 1 && want[0].starts_with("/t.ndjson:301:")
+        for workers in [1u64, 4] {
+            let got = parallel_read(data, 32, 8, workers)
+            assert got.len() > 1
+            std.test.assert_eq("$workers workers", got[got.len() - 1], want[0])
+        }
+    }
+}
