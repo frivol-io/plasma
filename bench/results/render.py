@@ -133,7 +133,7 @@ def parse_plasma_run(text: str) -> dict:
         unit = runs[0][1].split("(")[1].rstrip(")")
         at_median = None
     else:
-        raise ValueError("the results table has neither a Median nor Run columns")
+        raise ValueError("the results table has neither a Median nor a Run column")
     factor = 1e9 if unit == "s" else 1e6
     queries: dict[int, dict] = {}
     for cells in rows:
