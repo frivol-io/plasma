@@ -4,6 +4,7 @@
 #   "fastavro==1.14.0",
 #   "pyarrow",
 #   "pyiceberg[pyiceberg-core,sql-sqlite]==0.12.0",
+#   "pyroaring",
 # ]
 # ///
 """Regenerates the fixture tables in `tables/`, run from the repo root:
@@ -12,15 +13,19 @@
 
 `events_v1` and `events_v2` are written by pyiceberg (another engine) so the reader is tested
 against real v1 and v2 tables. `handmade_v2` is built here by hand (JSON metadata, fastavro
-manifests) with exactly known entries for the pruning tests. All paths inside the fixtures are
-made relative to the table folder, so the tables read the same from any checkout.
+manifests) with exactly known entries for the pruning tests. `deleted_v2` and `deleted_v3` are
+built by hand too: real Parquet data and delete files (position deletes, equality deletes) plus a
+Puffin file with deletion vectors, with exactly known rows. All paths inside the fixtures are made
+relative to the table folder, so the tables read the same from any checkout.
 """
 
+import copy
 import datetime
 import itertools
 import json
 import shutil
 import struct
+import zlib
 import uuid
 from pathlib import Path
 
@@ -36,6 +41,7 @@ uuid.uuid4 = _fake_uuid4
 
 import fastavro
 import pyarrow as pa
+import pyarrow.parquet as pq
 from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
@@ -212,6 +218,17 @@ MANIFEST_ENTRY_V2 = {
         },
     ],
 }
+
+# The manifest entry schema of the delete fixtures: an unpartitioned table (an empty partition
+# record) that also carries the v3 deletion-vector fields 143-145.
+MANIFEST_ENTRY_V2_UNPARTITIONED = copy.deepcopy(MANIFEST_ENTRY_V2)
+MANIFEST_ENTRY_V2_UNPARTITIONED["fields"][-1]["type"]["fields"][3]["type"]["fields"] = []
+_data_file_fields = MANIFEST_ENTRY_V2_UNPARTITIONED["fields"][-1]["type"]["fields"]
+_data_file_fields += [
+    {"name": "referenced_data_file", "type": ["null", "string"], "default": None, "field-id": 143},
+    {"name": "content_offset", "type": ["null", "long"], "default": None, "field-id": 144},
+    {"name": "content_size_in_bytes", "type": ["null", "long"], "default": None, "field-id": 145},
+]
 
 MANIFEST_LIST_V2 = {
     "type": "record",
@@ -415,10 +432,343 @@ def handmade_v2() -> None:
     (meta / "version-hint.text").write_text("0\n")
 
 
+# The field ids of the columns of a position delete file.
+PATH_FIELD_ID = 2147483546
+POS_FIELD_ID = 2147483545
+
+# The magic bytes at the start of a serialized deletion vector (little-endian).
+DV_MAGIC = 1681511377
+
+
+def iceberg_field(name: str, kind: pa.DataType, field_id: int) -> pa.Field:
+    return pa.field(name, kind, metadata={"PARQUET:field_id": str(field_id)})
+
+
+def write_parquet(path: Path, columns: list[tuple[str, pa.DataType, int, list]]) -> int:
+    """Writes a Parquet file whose columns carry Iceberg field ids; returns its size."""
+    schema = pa.schema([iceberg_field(name, kind, fid) for name, kind, fid, _ in columns])
+    table = pa.table({name: pa.array(values, type=kind) for name, kind, _, values in columns}, schema=schema)
+    pq.write_table(table, path)
+    return path.stat().st_size
+
+
+def data_file_entry(status: int, snapshot_id: int, seq: int, file_seq: int, path: str, records: int, size: int) -> dict:
+    return {
+        "status": status,
+        "snapshot_id": snapshot_id,
+        "sequence_number": seq,
+        "file_sequence_number": file_seq,
+        "data_file": {
+            "content": 0,
+            "file_path": path,
+            "file_format": "PARQUET",
+            "partition": {},
+            "record_count": records,
+            "file_size_in_bytes": size,
+            "column_sizes": None,
+            "value_counts": None,
+            "null_value_counts": None,
+            "nan_value_counts": None,
+            "lower_bounds": None,
+            "upper_bounds": None,
+            "key_metadata": None,
+            "split_offsets": None,
+            "equality_ids": None,
+            "sort_order_id": None,
+            "referenced_data_file": None,
+            "content_offset": None,
+            "content_size_in_bytes": None,
+        },
+    }
+
+
+def delete_file_entry(
+    status: int,
+    snapshot_id: int,
+    seq: int,
+    file_seq: int,
+    path: str,
+    file_format: str,
+    content: int,
+    records: int,
+    size: int,
+    equality_ids: list[int] | None = None,
+    lower: dict | None = None,
+    upper: dict | None = None,
+    referenced: str | None = None,
+    offset: int | None = None,
+    blob_size: int | None = None,
+) -> dict:
+    return {
+        "status": status,
+        "snapshot_id": snapshot_id,
+        "sequence_number": seq,
+        "file_sequence_number": file_seq,
+        "data_file": {
+            "content": content,
+            "file_path": path,
+            "file_format": file_format,
+            "partition": {},
+            "record_count": records,
+            "file_size_in_bytes": size,
+            "column_sizes": None,
+            "value_counts": None,
+            "null_value_counts": None,
+            "nan_value_counts": None,
+            "lower_bounds": lower,
+            "upper_bounds": upper,
+            "key_metadata": None,
+            "split_offsets": None,
+            "equality_ids": equality_ids,
+            "sort_order_id": None,
+            "referenced_data_file": referenced,
+            "content_offset": offset,
+            "content_size_in_bytes": blob_size,
+        },
+    }
+
+
+def write_manifest(meta: Path, name: str, rows: list[dict], content: str) -> int:
+    with open(meta / name, "wb") as f:
+        fastavro.writer(f, MANIFEST_ENTRY_V2_UNPARTITIONED, rows, codec="null", metadata={"format-version": "2", "content": content})
+    return (meta / name).stat().st_size
+
+
+def write_manifest_list(meta: Path, name: str, rows: list[dict]) -> None:
+    with open(meta / name, "wb") as f:
+        fastavro.writer(f, MANIFEST_LIST_V2, rows, codec="null", metadata={"snapshot-id": str(rows[0]["added_snapshot_id"])})
+
+
+def unpartitioned_mfile(manifest: str, length: int, content: int, snap: int, seq: int, added: int, existing: int, rows_added: int, rows_existing: int) -> dict:
+    return {
+        "manifest_path": f"metadata/{manifest}",
+        "manifest_length": length,
+        "partition_spec_id": 0,
+        "content": content,
+        "sequence_number": seq,
+        "min_sequence_number": seq,
+        "added_snapshot_id": snap,
+        "added_files_count": added,
+        "existing_files_count": existing,
+        "deleted_files_count": 0,
+        "added_rows_count": rows_added,
+        "existing_rows_count": rows_existing,
+        "deleted_rows_count": 0,
+        "partitions": None,
+        "key_metadata": None,
+    }
+
+
+def unpartitioned_metadata_doc(table: str, format_version: int, last_seq: int, snapshots: list[dict]) -> dict:
+    return {
+        "format-version": format_version,
+        "table-uuid": str(uuid.UUID("9c2f0b6a-2222-4a2b-8c3d-0123456789ab")),
+        "location": table,
+        "last-updated-ms": 1700000200000,
+        "last-column-id": 3,
+        "last-sequence-number": last_seq,
+        "schemas": [
+            {
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [
+                    {"id": 1, "name": "id", "required": False, "type": "long"},
+                    {"id": 2, "name": "name", "required": False, "type": "string"},
+                    {"id": 3, "name": "qty", "required": False, "type": "int"},
+                ],
+            }
+        ],
+        "current-schema-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "default-spec-id": 0,
+        "last-partition-id": 1000,
+        "properties": {"owner": "plasma-tests"},
+        "current-snapshot-id": snapshots[-1]["snapshot-id"],
+        "snapshots": snapshots,
+        "refs": {"main": {"snapshot-id": snapshots[-1]["snapshot-id"], "type": "branch"}},
+    }
+
+
+def deleted_v2() -> None:
+    """A format-version 2 table with position deletes and an equality delete file.
+
+    Snapshot 1 adds three data files; snapshot 2 adds a position delete file that deletes rows 1 and 3
+    of d1 and row 0 of d2, an equality delete file that deletes the rows with id 2 and 7, and a second
+    position delete file that deletes every row of d3 and names d3 in its `file_path` bounds.
+    """
+    table = OUT / "deleted_v2"
+    shutil.rmtree(table, ignore_errors=True)
+    meta = table / "metadata"
+    data = table / "data"
+    data.mkdir(parents=True)
+    meta.mkdir(parents=True)
+
+    import pyarrow.parquet as pq
+
+    sizes = {}
+    sizes["d1"] = write_parquet(
+        data / "d1.parquet",
+        [("id", pa.int64(), 1, [1, 2, 3, 4, 5]), ("name", pa.string(), 2, ["a", "b", "c", "d", "e"]), ("qty", pa.int32(), 3, [10, 20, 30, 40, 50])],
+    )
+    sizes["d2"] = write_parquet(
+        data / "d2.parquet",
+        [("id", pa.int64(), 1, [6, 7, 8]), ("name", pa.string(), 2, ["f", "g", "h"]), ("qty", pa.int32(), 3, [60, 70, 80])],
+    )
+    sizes["d3"] = write_parquet(
+        data / "d3.parquet",
+        [("id", pa.int64(), 1, [9, 10, 11, 12]), ("name", pa.string(), 2, ["i", "j", "k", "l"]), ("qty", pa.int32(), 3, [90, 100, 110, 120])],
+    )
+    sizes["pd1"] = write_parquet(
+        data / "pd1.parquet",
+        [
+            ("file_path", pa.string(), PATH_FIELD_ID, ["data/d1.parquet", "data/d1.parquet", "data/d2.parquet"]),
+            ("pos", pa.int64(), POS_FIELD_ID, [1, 3, 0]),
+        ],
+    )
+    sizes["pd2"] = write_parquet(
+        data / "pd2.parquet",
+        [
+            ("file_path", pa.string(), PATH_FIELD_ID, ["data/d3.parquet"] * 4),
+            ("pos", pa.int64(), POS_FIELD_ID, [0, 1, 2, 3]),
+        ],
+    )
+    sizes["ed1"] = write_parquet(data / "ed1.parquet", [("id", pa.int64(), 1, [2, 7])])
+
+    m0 = [
+        data_file_entry(1, 1, 1, 1, "data/d1.parquet", 5, sizes["d1"]),
+        data_file_entry(1, 1, 1, 2, "data/d2.parquet", 3, sizes["d2"]),
+        data_file_entry(1, 1, 1, 3, "data/d3.parquet", 4, sizes["d3"]),
+    ]
+    md0 = [
+        delete_file_entry(1, 2, 2, 4, "data/pd1.parquet", "PARQUET", 1, 3, sizes["pd1"]),
+        delete_file_entry(1, 2, 2, 5, "data/ed1.parquet", "PARQUET", 2, 2, sizes["ed1"], equality_ids=[1]),
+        delete_file_entry(
+            1, 2, 2, 6, "data/pd2.parquet", "PARQUET", 1, 4, sizes["pd2"],
+            lower={str(PATH_FIELD_ID): b"data/d3.parquet"}, upper={str(PATH_FIELD_ID): b"data/d3.parquet"},
+        ),
+    ]
+    m0_len = write_manifest(meta, "m0.avro", m0, "data")
+    md0_len = write_manifest(meta, "md0.avro", md0, "deletes")
+    write_manifest_list(meta, "snap-1.avro", [unpartitioned_mfile("m0.avro", m0_len, 0, 1, 1, 3, 0, 12, 0)])
+    write_manifest_list(
+        meta,
+        "snap-2.avro",
+        [unpartitioned_mfile("m0.avro", m0_len, 0, 1, 1, 0, 3, 0, 12), unpartitioned_mfile("md0.avro", md0_len, 1, 2, 2, 3, 0, 9, 0)],
+    )
+
+    doc = unpartitioned_metadata_doc(
+        "deleted_v2",
+        2,
+        2,
+        [
+            {"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 1700000000000, "manifest-list": "metadata/snap-1.avro", "summary": {"operation": "append", "added-data-files": "3"}},
+            {"snapshot-id": 2, "sequence-number": 2, "timestamp-ms": 1700000100000, "manifest-list": "metadata/snap-2.avro", "summary": {"operation": "delete", "added-delete-files": "3", "total-delete-files": "3"}},
+        ],
+    )
+    (meta / "00000-deleted.metadata.json").write_text(json.dumps(doc, indent=2) + "\n")
+    (meta / "version-hint.text").write_text("0\n")
+
+
+def dv_blob(positions: list[int]) -> bytes:
+    """A deletion-vector-v1 blob: big-endian length, magic and Roaring bitmap, big-endian CRC-32."""
+    import pyroaring
+
+    bitmap = pyroaring.BitMap(positions)
+    payload = struct.pack("<Q", 1) + struct.pack("<I", 0) + bitmap.serialize()
+    body = struct.pack("<I", DV_MAGIC) + payload
+    return struct.pack(">I", len(body)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+
+def puffin_file(blobs: list[tuple[str, bytes]]) -> bytes:
+    """A Puffin file holding one deletion-vector-v1 blob per `(referenced data file, blob)`."""
+    out = bytearray(b"PFA1")
+    entries = []
+    for referenced, blob in blobs:
+        entries.append(
+            {
+                "type": "iceberg.deletion-vector.v1",
+                "fields": [POS_FIELD_ID],
+                "snapshot-id": -1,
+                "sequence-number": -1,
+                "offset": len(out),
+                "length": len(blob),
+                "properties": {"referenced-data-file": referenced},
+            }
+        )
+        out += blob
+    footer = json.dumps({"blobs": entries, "properties": {}}).encode()
+    out += footer + struct.pack("<i", len(footer)) + b"\x00\x00\x00\x00" + b"PFA1"
+    return bytes(out)
+
+
+def deleted_v3() -> None:
+    """A format-version 3 table with deletion vectors in one Puffin file.
+
+    Snapshot 1 adds two data files; snapshot 2 adds a Puffin file whose first vector deletes rows 1
+    and 4 of v1 and whose second vector deletes every row of v2.
+    """
+    table = OUT / "deleted_v3"
+    shutil.rmtree(table, ignore_errors=True)
+    meta = table / "metadata"
+    data = table / "data"
+    data.mkdir(parents=True)
+    meta.mkdir(parents=True)
+
+    import pyarrow.parquet as pq
+
+    sizes = {}
+    sizes["v1"] = write_parquet(
+        data / "v1.parquet",
+        [("id", pa.int64(), 1, [1, 2, 3, 4, 5, 6]), ("name", pa.string(), 2, ["a", "b", "c", "d", "e", "f"]), ("qty", pa.int32(), 3, [10, 20, 30, 40, 50, 60])],
+    )
+    sizes["v2"] = write_parquet(
+        data / "v2.parquet",
+        [("id", pa.int64(), 1, [10, 11, 12]), ("name", pa.string(), 2, ["x", "y", "z"]), ("qty", pa.int32(), 3, [100, 110, 120])],
+    )
+    blob_v1 = dv_blob([1, 4])
+    blob_v2 = dv_blob([0, 1, 2])
+    puffin = puffin_file([("data/v1.parquet", blob_v1), ("data/v2.parquet", blob_v2)])
+    (data / "dv.puffin").write_bytes(puffin)
+    sizes["dv"] = len(puffin)
+    offset_v1 = 4
+    offset_v2 = 4 + len(blob_v1)
+
+    m0 = [
+        data_file_entry(1, 1, 1, 1, "data/v1.parquet", 6, sizes["v1"]),
+        data_file_entry(1, 1, 1, 2, "data/v2.parquet", 3, sizes["v2"]),
+    ]
+    md0 = [
+        delete_file_entry(1, 2, 2, 3, "data/dv.puffin", "PUFFIN", 1, 2, sizes["dv"], referenced="data/v1.parquet", offset=offset_v1, blob_size=len(blob_v1)),
+        delete_file_entry(1, 2, 2, 3, "data/dv.puffin", "PUFFIN", 1, 3, sizes["dv"], referenced="data/v2.parquet", offset=offset_v2, blob_size=len(blob_v2)),
+    ]
+    m0_len = write_manifest(meta, "m0.avro", m0, "data")
+    md0_len = write_manifest(meta, "md0.avro", md0, "deletes")
+    write_manifest_list(meta, "snap-1.avro", [unpartitioned_mfile("m0.avro", m0_len, 0, 1, 1, 2, 0, 9, 0)])
+    write_manifest_list(
+        meta,
+        "snap-2.avro",
+        [unpartitioned_mfile("m0.avro", m0_len, 0, 1, 1, 0, 2, 0, 9), unpartitioned_mfile("md0.avro", md0_len, 1, 2, 2, 2, 0, 5, 0)],
+    )
+
+    doc = unpartitioned_metadata_doc(
+        "deleted_v3",
+        3,
+        2,
+        [
+            {"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 1700000000000, "manifest-list": "metadata/snap-1.avro", "summary": {"operation": "append", "added-data-files": "2"}},
+            {"snapshot-id": 2, "sequence-number": 2, "timestamp-ms": 1700000100000, "manifest-list": "metadata/snap-2.avro", "summary": {"operation": "delete", "added-delete-files": "2", "total-delete-files": "2"}},
+        ],
+    )
+    (meta / "00000-deleted.metadata.json").write_text(json.dumps(doc, indent=2) + "\n")
+    (meta / "version-hint.text").write_text("0\n")
+
+
 shutil.rmtree(OUT, ignore_errors=True)
 OUT.mkdir(parents=True)
 pyiceberg_tables()
 handmade_v2()
+deleted_v2()
+deleted_v3()
 
 for table in sorted(OUT.iterdir()):
     print(f"== {table.name}")
