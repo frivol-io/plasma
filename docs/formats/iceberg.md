@@ -3,7 +3,81 @@
 :::{note}
 Status: `pkg/formats/iceberg` reads v1 and v2 tables written by other engines: the metadata JSON, the
 Avro manifest lists and manifests, and it prunes data files with their partition values and column
-statistics. It cannot write tables, read delete files, or scan from SQL and Python yet.
+statistics. Tables are found through a [REST catalog](#rest-catalog). It cannot write tables, read
+delete files, or scan from SQL and Python yet.
+:::
+
+## REST catalog
+
+`RestCatalog` in `pkg/formats/iceberg/rest.blood` is a client for the
+[Iceberg REST catalog](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml):
+it lists and creates namespaces, lists tables, and loads, creates and commits tables, speaking the
+catalog's JSON over an `http.Client` (any layer stack over a transport; in tests `http.Client.Stub`,
+an in-process fake, stands in for the network):
+
+```text
+provide { http.Client.Stub(...) /* or a live transport */ } {
+    let catalog = plasma.formats.iceberg.RestCatalog.new(.{
+        endpoint: "http://localhost:8181",
+        auth: .Bearer { token: "..." },
+    })?
+    let namespaces = catalog.list_namespaces(.None, .None, .None)?
+    let ns = plasma.formats.iceberg.Namespace.single("db")
+    catalog.create_namespace(ns, properties)?
+    let tables = catalog.list_tables(ns, .None, .None)?
+    let loaded = catalog.load_table(.{ r#namespace: ns, name: "events" })?
+    // loaded.metadata is the parsed Metadata of the table
+}
+```
+
+`RestConfig` names the catalog: `endpoint` (for example `http://localhost:8181`; the API paths are
+`{endpoint}/v1/...`), the optional `prefix` path segment a server advertises through
+`GET /v1/config`, a `warehouse` sent as the `warehouse` query parameter of `/v1/config`, `auth`,
+and extra `headers` sent with every request. `RestConfig.from_env()` reads the same from the
+environment:
+
+| Variable | Meaning |
+|---|---|
+| `ICEBERG_REST_URI` | catalog endpoint, required |
+| `ICEBERG_REST_PREFIX` | optional `{prefix}` path segment |
+| `ICEBERG_WAREHOUSE` | warehouse identifier for `/v1/config` |
+| `ICEBERG_TOKEN` | static bearer token |
+| `ICEBERG_CLIENT_ID`, `ICEBERG_CLIENT_SECRET` | OAuth2 client credentials (used when no `ICEBERG_TOKEN`) |
+| `ICEBERG_SCOPE` | optional OAuth2 scope |
+| `ICEBERG_OAUTH2_TOKEN_ENDPOINT` | token endpoint override, default `{uri}/v1/oauth/tokens` |
+
+`auth` is one of `.None`, `.Bearer { token }` (sent as `Authorization: Bearer <token>`), or `.OAuth2 {
+client_id, client_secret, token_endpoint, scope }`: the client then exchanges the credentials for an
+access token at the token endpoint (`grant_type=client_credentials`, form-encoded), sends the
+token as a bearer token, caches it, and fetches a new one after a `401`.
+
+The calls and their endpoints:
+
+| Call | Endpoint |
+|---|---|
+| `server_config()` | `GET /v1/config?warehouse=...` |
+| `list_namespaces(parent, page_token, page_size)` | `GET /v1/{prefix}/namespaces?parent=...&pageToken=...&pageSize=...` |
+| `create_namespace(ns, properties)` | `POST /v1/{prefix}/namespaces` |
+| `list_tables(ns, page_token, page_size)` | `GET /v1/{prefix}/namespaces/{namespace}/tables` |
+| `load_table(identifier)` | `GET /v1/{prefix}/namespaces/{namespace}/tables/{table}` |
+| `create_table(ns, request)` | `POST /v1/{prefix}/namespaces/{namespace}/tables` |
+| `commit_table(identifier, request)` | `POST /v1/{prefix}/namespaces/{namespace}/tables/{table}` |
+
+In a URL path, a namespace is its levels percent-encoded and joined with `%1F` (the unit
+separator), and a table name is one percent-encoded segment. `create_table` takes a
+`CreateTableRequest` (`name`, `schema` and, optionally, `location`, `partition-spec`, `write-order`,
+`stage-create`, `properties`); `commit_table` takes a `CommitTableRequest` (`requirements` and
+`updates` as Iceberg JSON documents). Both return, like `load_table`, a `LoadTableResponse` with
+the `metadata-location`, the `metadata` parsed into a `Metadata`, and the table `config`.
+
+Every failure is an `Error` of kind `.Catalog` whose message says what happened: an invalid
+endpoint, a request that failed before a response arrived, the catalog's own
+`{"error": {"message", "type", "code"}}` with its HTTP status, or a response that is not the
+expected JSON.
+
+:::{warning}
+`https://` endpoints go over Blood's unaudited TLS and are **not for production** until Blood's TLS
+is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)).
 :::
 
 ## Open a table
