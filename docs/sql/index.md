@@ -16,6 +16,8 @@ select
 common-table-expressions
 views
 create-table-as
+insert
+copy
 joins
 set-operations
 subqueries
