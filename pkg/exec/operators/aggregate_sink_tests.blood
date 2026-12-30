@@ -379,3 +379,89 @@ test "worker_counts counts the flushed groups and bytes of a worker" {
         assert c.rows == DRIVER_ROWS
     }
 }
+
+// Rows `0..rows` of the driver table's columns, with `k` given by `key`, cut into units of `unit` rows.
+priv fn unit_batches(rows: u64, unit: u64, key: u64 -> i64) -> Vec<plasma.columnar.RecordBatch> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    let start: u64 = 0
+    while start < rows {
+        let end = std.num.min(start + unit, rows)
+        let k = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - start)
+        let v = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - start)
+        let s = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(end - start)
+        for i in start..end {
+            k.push(key(i))
+            if i % 11 == 0 { v.push_null() } else { v.push((i % 7).to_i64()) }
+            s.push(std.bytes.of_str("s${i % 5}").view_of())?
+        }
+        let fields: Vec<plasma.columnar.Field> = [
+            plasma.columnar.Field { name: "k", data_type: .Int64 },
+            plasma.columnar.Field { name: "v", data_type: .Int64 },
+            plasma.columnar.Field { name: "s", data_type: .Utf8 },
+        ]
+        let columns: Vec<plasma.columnar.Array> = [.I64(k.finish(.Int64)?), .I64(v.finish(.Int64)?), .Offsets32(s.finish(.Utf8)?)]
+        out.push(plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?)
+        start = end
+    }
+    out
+}
+
+priv fn halves_plan() -> AggPlan fails { plasma.types.TypeError, Error } {
+    let t = driver_scan("t")?
+    let groups: Vec<plasma.plan.BoundExpr> = [bin(.Arithmetic(.Div), col(t, 0)?, big(2)?)?]
+    let calls: Vec<plasma.plan.BoundExpr> = [
+        agg_call("count", [], false)?,
+        agg_call("sum", [col(t, 1)?], false)?,
+        agg_call("max", [col(t, 0)?], false)?,
+        agg_call("avg", [col(t, 1)?], false)?,
+    ]
+    let p = plasma.plan.Plan.aggregate(move t, move groups, move calls)?
+    let .Aggregate { groups, aggregates } = p.op() else { fail Error { message: "not an aggregate" } }
+    agg_plan(groups, aggregates, [])?
+}
+
+// Units go to two workers in turns, as the scheduler hands them out.
+priv fn unit_workers(plan: AggPlan, units: [plasma.columnar.RecordBatch], order: [u64]) -> Vec<WorkerAgg> fails { Error } {
+    let workers: Vec<WorkerAgg> = [hot_worker(plan, 64)?, hot_worker(plan, 64)?]
+    for i in 0..order.len() {
+        let u = order[i]
+        start_unit(mut workers[i % 2], plan, u)?
+        aggregate_into(mut workers[i % 2], plan, units[u])?
+        flush_hot(mut workers[i % 2], plan, plasma.memory.Manager.new(std.u64.MAX))?
+    }
+    workers
+}
+
+test "units whose keys ascend keep their groups apart, and only the keys at their edges are combined" {
+    let units = unit_batches(30000, 999) { i => i.to_i64() }?
+    let plan = halves_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b)? }
+        let want = hot_merged([move alone], plan)
+        assert want.split(";").len() == 15000
+        for order in [[u for u in 0..units.len()], [(u * 7) % units.len() for u in 0..units.len()]] {
+            let workers = unit_workers(plan, units.view_of(), order.view_of())?
+            for w in workers { assert w.sealed.len() > 0 && w.flushed.is_empty() && w.scattered.is_empty() }
+            let parts = apart_units(move workers)
+            assert parts.len() == units.len()
+            let links = borders(parts.view_of()) ?? return std.test.fail_msg("units of their own have borders")
+            assert links.len() > 0
+            for l in links { assert l.units.len() == 2 }
+            std.test.assert_eq("order $order", hot_merged(move parts, plan), want)
+        }
+    }
+}
+
+test "units whose keys overlap are combined the usual way" {
+    let units = unit_batches(30000, 999) { i => if i < 15000 { i.to_i64() } else { ((i * 7919) % 30000).to_i64() } }?
+    let plan = halves_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b)? }
+        let want = hot_merged([move alone], plan)
+        let workers = unit_workers(plan, units.view_of(), [u for u in 0..units.len()].view_of())?
+        assert workers[0].sealed.len() > 0
+        std.test.assert_eq("merged", hot_merged(move workers, plan), want)
+    }
+}

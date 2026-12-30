@@ -44,6 +44,15 @@ priv struct WorkerAgg {
     key_progs: Vec<Compiled>,
     arg_progs: Vec<Option<Compiled>>,
     arg2_progs: Vec<Option<Compiled>>,
+    // The groups of earlier units whose keys ascended, each kept apart with its accumulators, and the unit that
+    // the table has rows of.
+    sealed: Vec<Groups>,
+    unit: u64,
+}
+
+priv struct Groups {
+    table: Option<plasma.kernels.GroupTable>,
+    accs: Vec<plasma.kernels.Accumulator>,
 }
 
 priv struct Scattered {
@@ -156,6 +165,11 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
         arg_progs.push(if s.arg is .Some(arg) { .Some(compile_expr(arg)?) } else { .None })
         arg2_progs.push(if s.arg2 is .Some(arg2) { .Some(compile_expr(arg2)?) } else { .None })
     }
+    let Groups { table, accs } = new_groups(plan)?
+    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs, arg_progs, arg2_progs, sealed: [], unit: std.u64.MAX }
+}
+
+priv fn new_groups(plan: AggPlan) -> Groups fails { Error } {
     let accs = Vec.with_capacity<plasma.kernels.Accumulator>(plan.specs.len())
     for s in plan.specs {
         accs.push(plasma.kernels.Accumulator.new(s.func, s.input.clone()) catch {
@@ -169,7 +183,23 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
         }
         .Some(plasma.kernels.GroupTable.with_ranges(move types, plan.ranges) catch { plasma.kernels.GroupError { message } => fail Error { message } })
     }
-    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs, arg_progs, arg2_progs }
+    Groups { table, accs }
+}
+
+// A unit whose keys ascended keeps its groups apart from the next one's. Units of a sorted input then have keys of
+// their own, and only those where one unit ends and the next begins are combined.
+priv fn start_unit(mut w: WorkerAgg, plan: AggPlan, unit: u64) fails { Error } {
+    if unit == w.unit { return }
+    w.unit = unit
+    if w.limited || !w.scattered.is_empty() { return }
+    let rising = if w.table is .Some(t) { t.is_rising() && t.len() > 0 } else { false }
+    if !rising { return }
+    let fresh = new_groups(plan)?
+    let table = std.mem.take(mut w.table)
+    let accs = std.mem.take(mut w.accs)
+    w.sealed.push(Groups { table, accs })
+    w.table = std.mem.take(mut fresh.table)
+    w.accs = std.mem.take(mut fresh.accs)
 }
 
 priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.RecordBatch) fails { Error } {
@@ -193,7 +223,7 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
         t.insert(keys.view_of(), mut w.ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
         group_count = t.len()
         w.seen = w.seen + n
-        if w.partitions > 1 && w.seen >= w.scatter_after && 2 * (w.grouped + group_count) > w.seen {
+        if w.partitions > 1 && w.seen >= w.scatter_after && 2 * (w.grouped + group_count) > w.seen && !t.is_rising() {
             start_scatter(mut w)
         }
         w.table = .Some(t)
@@ -299,7 +329,7 @@ priv fn hot_groups(plan: AggPlan, partitions: u64, morsel_rows: u64) -> u64 {
 priv fn flush_hot(mut w: WorkerAgg, plan: AggPlan, memory: plasma.memory.Manager) fails { Error } {
     if w.hot_groups == 0 || !w.scattered.is_empty() { return }
     let t = std.mem.take(mut w.table) ?? return
-    if t.len() <= w.hot_groups {
+    if t.len() <= w.hot_groups || t.is_rising() {
         w.table = .Some(t)
         return
     }
@@ -333,7 +363,7 @@ priv fn flush_hot(mut w: WorkerAgg, plan: AggPlan, memory: plasma.memory.Manager
         if part.keys.len() > 0 { w.flushed[p].push(move part) }
         p += 1
     }
-    let fresh = new_worker_agg(plan)?
+    let fresh = new_groups(plan)?
     w.table = std.mem.take(mut fresh.table)
     w.accs = std.mem.take(mut fresh.accs)
 }
@@ -740,6 +770,16 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
         let out: Vec<plasma.columnar.RecordBatch> = [merge_totals(workers.view_of(), plan)?]
         return out
     }
+    workers = apart_units(move workers)
+    let only_tables = files.is_empty()
+    for w in workers {
+        only_tables = only_tables && w.scattered.is_empty() && w.flushed.is_empty()
+    }
+    if only_tables && workers.len() > 1 {
+        if borders(workers.view_of()) is .Some(links) {
+            return finish_apart(move workers, links.view_of(), plan)?
+        }
+    }
     if workers.len() == 1 && workers[0].scattered.len() == 0 && workers[0].flushed.len() == 0 && files.is_empty() {
         let group_count = if workers[0].table is .Some(t) { t.len() } else { 0 }
         let batch = finish_groups(mut workers[0], plan, group_count)?
@@ -764,6 +804,123 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
         for r in partials { if r is .Some(run) { let _ = run.remove() } }
         fail Error { message }
     } }
+}
+
+// The groups of the units that were kept apart, each as a worker of its own that holds nothing but them.
+priv fn apart_units(move workers: Vec<WorkerAgg>) -> Vec<WorkerAgg> {
+    let any = false
+    for w in workers { any = any || !w.sealed.is_empty() }
+    if !any { return workers }
+    let out = Vec.with_capacity<WorkerAgg>(workers.len())
+    for w in move workers {
+        for g in move std.mem.take(mut w.sealed) {
+            let Groups { table, accs } = move g
+            out.push(WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: w.partitions, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs: [], arg_progs: [], arg2_progs: [], sealed: [], unit: std.u64.MAX })
+        }
+        out.push(move w)
+    }
+    out
+}
+
+// A key that the tables of several workers have, in the order of the workers, and its group in each.
+priv struct Link {
+    units: Vec<u64>,
+    groups: Vec<u64>,
+}
+
+// The keys that the workers' tables share, if each has one key of one word without nulls and the ranges of their keys
+// overlap at most where one ends and the next begins. Units of a sorted input are such tables.
+priv fn borders(workers: [WorkerAgg]) -> Option<Vec<Link>> {
+    let all: Vec<(u64, u64, u64)> = []
+    for u in 0..workers.len() {
+        if workers[u].table is .Some(t) && t.len() > 0 {
+            let r = t.reach() ?? return .None
+            all.push((r.low, r.high, u))
+        }
+    }
+    all.sort()
+    let out: Vec<Link> = []
+    let i: u64 = 0
+    while i + 1 < all.len() {
+        let key = all[i].1
+        if all[i + 1].0 < key { return .None }
+        let j = i + 1
+        while j < all.len() && all[j].0 == key {
+            j += 1
+            // Another table may share the key only if this one has no other.
+            if all[j - 1].1 != key { break }
+        }
+        if j > i + 1 {
+            let units = [all[k].2 for k in i..j]
+            units.sort()
+            let groups = Vec.with_capacity<u64>(units.len())
+            for u in units {
+                if workers[u].table is .Some(t) && t.reach() is .Some(r) { groups.push(if r.high == key { r.high_group } else { r.low_group }) }
+            }
+            out.push(Link { units, groups })
+        }
+        i = if j > i + 1 { j - 1 } else { i + 1 }
+    }
+    .Some(out)
+}
+
+priv struct Apart {
+    worker: WorkerAgg,
+    without: Vec<u64>,
+    out: Option<plasma.columnar.RecordBatch>,
+    error: Option<str>,
+}
+
+// Gives the first table of each link the states of the others, then every table writes its own groups, without
+// those, on all cores.
+priv fn finish_apart(move workers: Vec<WorkerAgg>, links: [Link], plan: AggPlan) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks } fails { Error } {
+    let without = Vec.with_capacity<Vec<u64>>(workers.len())
+    for _ in 0..workers.len() { without.push(Vec.new<u64>()) }
+    for l in links {
+        let first = l.units[0]
+        let count = if workers[first].table is .Some(t) { t.len() } else { 0 }
+        let accs = std.mem.take(mut workers[first].accs)
+        for i in 1..l.units.len() {
+            let u = l.units[i]
+            for k in 0..accs.len() {
+                accs[k].merge_groups(workers[u].accs[k], [l.groups[i]], [l.groups[0]], count) catch {
+                    plasma.kernels.AggregateError { message } => fail Error { message },
+                }
+            }
+            without[u].push(l.groups[i])
+        }
+        workers[first].accs = accs
+    }
+    let jobs = Vec.with_capacity<Apart>(workers.len())
+    let u: u64 = 0
+    for w in move workers {
+        jobs.push(Apart { worker: w, without: std.mem.take(mut without[u]), out: .None, error: .None })
+        u += 1
+    }
+    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut one =>
+        let job = std.mem.take(mut one[0].without)
+        one[0].out = try { .Some(finish_without(mut one[0].worker, job.view_of(), plan)?) } catch { Error { message } => {
+            one[0].error = .Some(message)
+            .None
+        } }
+    })
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(jobs.len())
+    for j in move jobs {
+        if j.error is .Some(message) { fail Error { message: message.clone() } }
+        if move j.out is .Some(b) && b.rows() > 0 { out.push(b) }
+    }
+    out
+}
+
+priv fn finish_without(mut w: WorkerAgg, without: [u64], plan: AggPlan) -> plasma.columnar.RecordBatch fails { Error } {
+    let count = if w.table is .Some(t) { t.len() } else { 0 }
+    let batch = finish_groups(mut w, plan, count)?
+    if without.is_empty() { return batch }
+    let dropped = Vec.filled<bool>(count, false)
+    for g in without { dropped[g] = true }
+    let kept = Vec.with_capacity<u32>(count - without.len())
+    for g in 0..count { if !dropped[g] { kept.push(g.to_u32()) } }
+    take_rows(batch, kept.view_of())?
 }
 
 priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut partials: Vec<Option<plasma.memory.SpillRun>>, partitions: u64, round: u64, memory: plasma.memory.Manager, mut runs: Vec<plasma.memory.SpillRun>, reserved: u64, limited: bool) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
@@ -1144,6 +1301,14 @@ priv fn worker_counts(workers: [WorkerAgg]) -> Vec<AggWorkerCounts> {
     let out = Vec.with_capacity<AggWorkerCounts>(workers.len())
     for w in workers {
         let (groups, keys_bytes): (u64, u64) = if w.table is .Some(t) { (t.len(), t.byte_size()) } else { (0, 0) }
+        let acc_bytes = accumulator_bytes(w.accs)
+        for g in w.sealed {
+            if g.table is .Some(t) {
+                groups += t.len()
+                keys_bytes += t.byte_size()
+            }
+            acc_bytes += accumulator_bytes(g.accs)
+        }
         let chunks: u64 = 0
         for part in w.scattered { chunks += part.len() }
         out.push(AggWorkerCounts {
@@ -1153,7 +1318,7 @@ priv fn worker_counts(workers: [WorkerAgg]) -> Vec<AggWorkerCounts> {
             chunks,
             chunk_rows: w.chunk_rows,
             keys_bytes,
-            acc_bytes: accumulator_bytes(w.accs),
+            acc_bytes,
             chunk_bytes: w.chunk_bytes,
             flushed_bytes: w.flushed_bytes,
             ids_bytes: 8 * w.ids.cap(),
