@@ -1,6 +1,6 @@
 # `plasma.formats.iceberg`
 
-Apache Iceberg tables: metadata, manifests (Avro), catalogs, deletes, commits.
+Apache Iceberg tables, read: metadata JSON, manifest lists and manifests (Avro), snapshots and time travel, partition and statistics pruning, schema evolution by field id. Catalogs, deletes and writes are still to come.
 
 - Tracking epic: Format: Apache Iceberg
 - Root rules apply: see [`/AGENTS.md`](../../../AGENTS.md), including the Definition of Done.
