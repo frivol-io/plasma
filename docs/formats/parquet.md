@@ -35,6 +35,12 @@ with one u32 code per row instead of the string; the dictionary values are the `
 A batch that mixes dictionary and plain pages, or that has fewer rows per value, decodes to plain
 strings. Other column types always decode.
 
+With `string_views: true` the UTF-8 string columns of flat fields come back as `Utf8View` arrays under
+`Utf8View` fields, and a column that stays a dictionary as `Dictionary(UInt32, Utf8View)`. The strings of a
+dictionary page then turn into views once per column chunk, with their UTF-8 checked once, and each row takes
+the 16-byte view of its code instead of a copy of its bytes. A dictionary value that is not valid UTF-8 is an
+error only in a batch that has a row with that value.
+
 | `ReadOptions` | Default | Meaning |
 |---|---|---|
 | `columns` | all | Names of top-level columns, in the order you want them |
@@ -47,6 +53,7 @@ strings. Other column types always decode.
 | `condition` | none | Skip data in which no row can meet this. See [Skipping data](#skipping-data) |
 | `filter_rows` | false | Leave out rows that do not meet `condition` too. See [Filtering rows](#filtering-rows) |
 | `group_rows` | all | Only these rows of each row group. See [Rows of a row group](#rows-of-a-row-group) |
+| `string_views` | false | Read the UTF-8 strings of flat columns as `Utf8View` arrays, as described above |
 
 Nested columns read as Arrow `List`, `Map` and `Struct` arrays: groups become structs, `LIST`-annotated
 groups become lists (the standard 3-level encoding and two-level repeated fields), `MAP`-annotated groups

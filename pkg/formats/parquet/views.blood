@@ -1,0 +1,141 @@
+namespace plasma.formats.parquet
+
+/// The strings of a dictionary as 16-byte views, made once per column chunk, the first time a batch reads the
+/// column as views. Strings longer than 12 bytes point into `long`, which holds only those.
+priv struct DictionaryViews {
+    views: Vec<u8> = [],
+    long: Vec<u8> = [],
+    /// Which entries are not valid UTF-8; empty when all of them are.
+    invalid: Vec<bool> = [],
+    ready: bool = false,
+}
+
+priv fn not_utf8() -> Error {
+    malformed("a string value is not valid UTF-8")
+}
+
+priv fn make_views(dictionary: Values, len: u64, mut memory: Memory, mut out: DictionaryViews) fails { Error } {
+    grow(mut memory, 16 * len + dictionary.bytes.len())?
+    out.views.reserve_u8(16 * len)
+    let bytes = dictionary.bytes.view_of()
+    for i in 0..len {
+        let (from, to) = string_span(dictionary, i)
+        let text = bytes[from..to]
+        if !std.bytes.is_valid_utf8(text) {
+            if out.invalid.is_empty() { out.invalid = Vec.filled(len, false) }
+            out.invalid[i] = true
+        }
+        push_view(text, 0, mut out.long, mut out.views)
+    }
+    out.ready = true
+}
+
+/// Appends the view of `text` to `views`. A string longer than 12 bytes also goes to `long`, which is buffer
+/// `buffer` of the array the views end up in.
+@inline
+priv fn push_view(text: [u8], buffer: u32, mut long: Vec<u8>, mut views: Vec<u8>) {
+    let n = text.len()
+    views.push_u32_le(n.to_u32())
+    if n <= plasma.columnar.MAX_INLINE {
+        let zeros: [u8; 12] = [0; 12]
+        views.push_bytes(text)
+        views.push_bytes(zeros[0..12 - n])
+        return
+    }
+    views.push_bytes(text[0..4])
+    views.push_u32_le(buffer)
+    views.push_u32_le(long.len().to_u32())
+    long.push_bytes(text)
+}
+
+/// Appends the view of the dictionary entry of each code, which must be below the size of the dictionary. The
+/// long strings of the dictionary come along as a whole when they are at most twice the long strings that the
+/// rows use; otherwise only those that the rows use are copied.
+priv fn gather_views(d: DictionaryViews, codes: [u32], mut memory: Memory, mut out: Values) fails { Error } {
+    if !d.invalid.is_empty() {
+        for k in codes {
+            if d.invalid[k.to_u64()] { fail not_utf8() }
+        }
+    }
+    let views = d.views.view_of()
+    let long: u64 = 0
+    if !out.has_shared {
+        for k in codes {
+            let n = std.bytes.load_u32_le(views, 16 * k.to_u64()).to_u64()
+            if n > plasma.columnar.MAX_INLINE { long += n }
+        }
+        if long > 0 && d.long.len() <= 2 * long {
+            grow(mut memory, d.long.len())?
+            out.shared.push_bytes(d.long)
+            out.has_shared = true
+        }
+    }
+    out.views.reserve_u8(16 * codes.len())
+    if out.has_shared || long == 0 {
+        for k in codes {
+            let at = 16 * k.to_u64()
+            out.views.push_u64_le(std.bytes.load_u64_le(views, at))
+            out.views.push_u64_le(std.bytes.load_u64_le(views, at + 8))
+        }
+        return
+    }
+    grow(mut memory, long)?
+    if out.bytes.len() + long > std.i32.MAX.to_u64() { fail too_much_text() }
+    let strings = d.long.view_of()
+    for k in codes {
+        let at = 16 * k.to_u64()
+        let n = std.bytes.load_u32_le(views, at).to_u64()
+        if n <= plasma.columnar.MAX_INLINE {
+            out.views.push_u64_le(std.bytes.load_u64_le(views, at))
+            out.views.push_u64_le(std.bytes.load_u64_le(views, at + 8))
+        } else {
+            let from = std.bytes.load_u32_le(views, at + 12).to_u64()
+            push_view(strings[from..from + n], 1, mut out.bytes, mut out.views)
+        }
+    }
+}
+
+/// Makes the views of the dictionary of `c` if they are not made yet, and counts them with the dictionary.
+priv fn ensure_views(mut c: Cursor, mut memory: Memory) fails { Error } {
+    if c.views.ready { return }
+    let len = c.dictionary_len ?? fail malformed("the page uses a dictionary but the column chunk has none")
+    let before = memory.used
+    make_views(c.dictionary, len, mut memory, mut c.views)?
+    c.dictionary_memory += memory.used - before
+}
+
+/// Moves the views of `v` into a view array. Buffer 0 holds the long strings of the dictionary, if the rows took
+/// them as a whole, and buffer 1 those that the rows copied.
+priv fn view_strings(c: Conversion, mut v: Values) -> plasma.columnar.ViewArray {
+    let views = std.mem.take(mut v.views)
+    if c.nulls { spread_views(mut views, c.valid, c.rows) }
+    let buffers: Vec<plasma.columnar.Buffer<u8>> = [plasma.columnar.Buffer.from_vec(std.mem.take(mut v.shared)), plasma.columnar.Buffer.from_vec(std.mem.take(mut v.bytes))]
+    plasma.columnar.ViewArray.new_unchecked(c.data_type.to_owned(), plasma.columnar.Buffer.from_vec(move views), move buffers, validity(c))
+}
+
+/// Like `spread`, for views of 16 bytes: null rows get an empty view.
+priv fn spread_views(mut views: Vec<u8>, valid: Bits, rows: u64) {
+    let next = views.len() / 16
+    views.resize_u8(16 * rows, 0)
+    let bits = valid.bytes.view_of()
+    let row = rows
+    while row > next {
+        row -= 1
+        if (bits[row / 8] >> (row % 8).to_u8()) & 1 == 1 {
+            next -= 1
+            views.copy_within(16 * row, 16 * next, 16)
+        } else {
+            for k in 16 * row..16 * row + 16 {
+                views[k] = 0
+            }
+        }
+    }
+}
+
+/// The values of a dictionary array whose rows are views.
+priv fn dictionary_views(data_type: plasma.columnar.DataType, d: DictionaryViews, mut memory: Memory) -> plasma.columnar.Array fails { Error } {
+    if !d.invalid.is_empty() { fail not_utf8() }
+    grow(mut memory, d.views.len() + d.long.len())?
+    let buffers: Vec<plasma.columnar.Buffer<u8>> = [plasma.columnar.Buffer.from_vec(d.long.clone())]
+    .Views(plasma.columnar.ViewArray.new_unchecked(data_type.clone(), plasma.columnar.Buffer.from_vec(d.views.clone()), move buffers, .None))
+}

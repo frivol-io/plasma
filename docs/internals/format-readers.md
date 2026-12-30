@@ -70,6 +70,13 @@ damaged input: [Fuzzing](fuzzing.md).
 - A PLAIN page of INT32, INT64, FLOAT or DOUBLE values gets room for all its values at once, and they are
   written in place. Blood has no copy of little-endian bytes into a typed buffer, so this loop is the
   closest to a single copy; INT96 and FIXED_LEN_BYTE_ARRAY pages are one byte copy.
+- With `string_views`, the strings of a dictionary become a `DictionaryViews` (`views.blood`) the first time a
+  batch needs them: one 16-byte view per value, the values longer than 12 bytes back to back in one buffer,
+  and the values that are not valid UTF-8 marked, so only rows that use those fail. A data page then appends
+  one view per code. Array buffers are owned vectors rather than shared ones, so a batch either copies the
+  dictionary's long strings whole into its buffer 0, when they are at most twice the long strings its rows
+  use, or copies only the long strings of its rows into buffer 1, where plain pages put theirs too.
+  `ViewArray.new_unchecked` builds the array without checking the views and the text again.
 
 ## Tests
 
