@@ -143,3 +143,173 @@ priv fn sorted_texts(rows: [Row]) -> Vec<str> {
     out.sort()
     out
 }
+
+priv fn column_key(index: u64) -> plasma.plan.BoundExpr {
+    plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index, name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: true })
+}
+
+priv fn two_column_schema() -> plasma.plan.Schema {
+    plasma.plan.Schema {
+        fields: [
+            plasma.plan.Field { name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: true },
+            plasma.plan.Field { name: plasma.plan.ColumnName.new("v"), data_type: .BigInt, nullable: true },
+        ],
+    }
+}
+
+test "swapping join sides turns each swappable kind into its mirror" {
+    assert swappable(.Inner) && swappable(.Semi) && swappable(.Anti) && swappable(.RightSemi) && swappable(.RightAnti)
+    assert !swappable(.Left) && !swappable(.Right) && !swappable(.Full) && !swappable(.Single)
+    std.test.assert_eq("inner swaps with itself", swapped_kind(.Inner), .Inner)
+    std.test.assert_eq("semi swaps with right semi", swapped_kind(.Semi), .RightSemi)
+    std.test.assert_eq("anti swaps with right anti", swapped_kind(.Anti), .RightAnti)
+    std.test.assert_eq("right semi swaps with semi", swapped_kind(.RightSemi), .Semi)
+    std.test.assert_eq("right anti swaps with anti", swapped_kind(.RightAnti), .Anti)
+    std.test.assert_eq("an outer join keeps its sides", swapped_kind(.Left), .Left)
+}
+
+priv fn spill_numbers(from: i64, count: i64) -> plasma.memory.SpillRun needs { std.sys.Env, std.sys.Fs } fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.memory.SpillError } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(count.to_u64())
+    for i in from..from + count { b.push(i) }
+    let columns: Vec<plasma.columnar.Array> = [.I64(b.finish(.Int64)?)]
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "k", data_type: .Int64 }] }, move columns)?
+    let f = plasma.memory.SpillFile.create(batch.schema())?
+    let wrote = try { f.write(batch)?; true } catch { plasma.memory.SpillError { .. } => false }
+    assert wrote
+    f.keep()?
+}
+
+priv fn probe_job(kind: plasma.plan.JoinKind, memory: view plasma.memory.Manager) -> PhaseJob {
+    let operators: Vec<Operator> = [.HashProbe(Probe { build: 0, kind, keys: [JoinKey { expr: column_key(1), nulls_equal: false }], leftover: .None, output: two_column_schema() })]
+    let joins = Vec.new<Option<BuiltJoin>>()
+    joins.push(.None)
+    PhaseJob {
+        units: Vec.new<plasma.columnar.RecordBatch>(),
+        scan: .None,
+        groups: .None,
+        chunks: .None,
+        merge: .None,
+        spilled: .None,
+        first_operator: 0,
+        first_index: 0,
+        operators,
+        morsel_rows: 2,
+        needed: std.u64.MAX,
+        emitted: std.sync.Atomic.new(0u64),
+        sink: .Collect,
+        joins,
+        agg_partitions: 1,
+        memory,
+        advice: "",
+        start_at: 0,
+        loaded: LoadedGroups { parts: [], offsets: [] },
+        range_from: 0,
+        range_to: std.u64.MAX,
+        read_ahead: false,
+        top: .None,
+        bound: std.sync.Atomic.new(NO_BOUND),
+    }
+}
+
+priv fn partitioned_probe_of(move build: Vec<plasma.memory.SpillRun>, move probe: Vec<plasma.memory.SpillRun>) -> PartitionedProbe {
+    let keys: Vec<JoinKey> = [JoinKey { expr: column_key(0), nulls_equal: false }]
+    let probe_keys: Vec<JoinKey> = [JoinKey { expr: column_key(1), nulls_equal: false }]
+    let types: Vec<plasma.columnar.DataType> = [.Int64]
+    let stack: Vec<PartitionWork> = [PartitionWork { build: move build, probe: move probe, level: 0 }]
+    PartitionedProbe { build: 0, keys, probe_keys, types, schema: two_column_schema(), parts: 16, stack }
+}
+
+priv fn drop_runs(pp: PartitionedProbe) needs { std.sys.Fs } {
+    for w in pp.stack {
+        for r in w.build { let _ = r.remove() }
+        for r in w.probe { let _ = r.remove() }
+    }
+}
+
+test "a spilled join whose build side is larger swaps its sides before any hash table is built" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let job = probe_job(.Semi, memory)
+        let pp = partitioned_probe_of([spill_numbers(0, 100)?], [spill_numbers(0, 5)?])
+        swap_sides(mut job, mut pp)?
+        assert pp.flipped
+        let .Column(table_key) = pp.keys[0].expr.op() else { return assert false }
+        assert table_key.index == 1
+        let .Column(probe_key) = pp.probe_keys[0].expr.op() else { return assert false }
+        assert probe_key.index == 0
+        assert pp.stack[0].build.len() == 1 && pp.stack[0].build[0].rows() == 5
+        assert pp.stack[0].probe.len() == 1 && pp.stack[0].probe[0].rows() == 100
+        let .HashProbe(probe) = job.operators[0] else { return assert false }
+        assert probe.kind == .RightSemi
+        let .Column(op_key) = probe.keys[0].expr.op() else { return assert false }
+        assert op_key.index == 0
+        drop_runs(pp)
+    }
+}
+
+test "a spilled join keeps its sides when the probe side is the larger or empty one, or the kind cannot swap" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let kinds: [plasma.plan.JoinKind; 7] = [.Inner, .Semi, .Anti, .RightSemi, .RightAnti, .Left, .Full]
+        for kind in kinds {
+            let job = probe_job(kind, memory)
+            let pp = partitioned_probe_of([spill_numbers(0, 5)?], [spill_numbers(0, 100)?])
+            swap_sides(mut job, mut pp)?
+            assert !pp.flipped
+            let .Column(key) = pp.keys[0].expr.op() else { return assert false }
+            assert key.index == 0
+            let .HashProbe(probe) = job.operators[0] else { return assert false }
+            assert probe.kind == kind
+            drop_runs(pp)
+        }
+        let job = probe_job(.Inner, memory)
+        let pp = partitioned_probe_of([spill_numbers(0, 100)?], [])
+        swap_sides(mut job, mut pp)?
+        assert !pp.flipped
+        drop_runs(pp)
+        let job = probe_job(.Left, memory)
+        let pp = partitioned_probe_of([spill_numbers(0, 100)?], [spill_numbers(0, 5)?])
+        swap_sides(mut job, mut pp)?
+        assert !pp.flipped
+        drop_runs(pp)
+    }
+}
+
+test "a join of joins under a memory limit swaps its larger build side and returns the same rows on one and many workers" {
+    let tables = model_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // The inner join keeps one row, so at runtime the outer join's build side (b, five rows) is the larger
+        // one and its hash table is built on the join of joins instead.
+        let c = join_columns()?
+        let inner_on = both_hold(same_key()?, compare(.Lt, c[3].clone(), c[1].clone())?)?
+        let outer_ons: Vec<plasma.plan.BoundExpr> = []
+        for equal in [plasma.plan.Comparison.Eq, plasma.plan.Comparison.IsNotDistinctFrom] {
+            let inner_schema = plasma.plan.Plan.join(both("a")?, both("b")?, .Inner, .None)?
+            let outer = plasma.plan.Plan.join(inner_schema, both("b")?, .Inner, .None)?
+            let width = outer.schema().len() - 2
+            let key = compare(equal, outer.schema().column(0)?, outer.schema().column(width)?)?
+            let rest = compare(.Lt, outer.schema().column(width + 1)?, number(100)?)?
+            outer_ons.push(both_hold(key, rest)?)
+        }
+        for on in outer_ons {
+            for kind in KEYED_KINDS {
+                let inner = plasma.plan.Plan.join(both("a")?, both("b")?, .Inner, .Some(inner_on.clone()))?
+                let joined = plasma.plan.Plan.join(move inner, both("b")?, kind, .Some(on.clone()))?
+                let counted = plasma.plan.Plan.aggregate(move joined, [], [count_rows()?])?
+                let want = texts(logical_rows(counted))
+                let free = execute(plan_pipelines(counted.clone())?, tables, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 2 })?
+                let free_text = std.text.join(texts(batch_rows(free.view_of())), "\n")
+                for workers in [1u64, 4] {
+                    let done = execute_with_counts(plan_pipelines(counted.clone())?, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 2, memory_limit: 1024 })?
+                    assert done.spilled > 0
+                    let got = std.text.join(texts(batch_rows(done.batches.view_of())), "\n")
+                    std.test.assert_eq("$kind on $workers workers under 1024 bytes: got $got", got, free_text)
+                    std.test.assert_eq("$kind on $workers workers matches the model", got, std.text.join(want, "\n"))
+                }
+            }
+        }
+    }
+}
