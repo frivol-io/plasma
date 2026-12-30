@@ -5,6 +5,8 @@ pub struct ReadOptions {
     pub columns: Option<Vec<str>> = .None,
     /// Row groups to read, in this order. `.None` reads all of them.
     pub row_groups: Option<Vec<u64>> = .None,
+    /// Rows `start` to `end` of each row group to read, without `end`. `.None` reads all of them.
+    pub row_range: Option<RowRange> = .None,
     /// Most rows in one batch.
     pub batch_rows: u64 = 2_048,
     pub verify_checksums: bool = true,
@@ -42,6 +44,7 @@ pub struct Reader {
     priv schema: plasma.columnar.Schema,
     priv selected: Vec<Selected>,
     priv row_groups: Vec<u64>,
+    priv row_range: Option<RowRange>,
     priv batch_rows: u64,
     priv verify: bool,
     priv next_group: u64,
@@ -71,9 +74,19 @@ pub fn Reader.new(file: [u8], metadata: FileMetadata, options: ReadOptions) -> R
 /// tail with the page indexes and the footer.
 pub fn Reader.over(file: FileBytes, metadata: FileMetadata, options: ReadOptions) -> Reader fails { Error } {
     if options.batch_rows == 0 { fail invalid_request("batch_rows is 0; it must be at least 1") }
+    if options.row_range is .Some(w) && w.start > w.end {
+        fail invalid_request("the row range starts at ${w.start} but ends at ${w.end}; the start must not be after the end")
+    }
     let positions = select_columns(metadata, options)?
     if positions.len() == 0 {
         fail invalid_request("no columns are selected; use FileMetadata.rows to count rows")
+    }
+    let has_nested = false
+    for i in 0..positions.len() {
+        if metadata.columns[positions[i]].shape is .Nested { .. } { has_nested = true }
+    }
+    if has_nested && options.row_range is .Some(w) && w.start > 0 {
+        fail unsupported("a row range that does not start at the first row of a row group needs flat columns, and this read has nested ones")
     }
     let fields = Vec.with_capacity<plasma.columnar.Field>(positions.len())
     let selected = Vec.with_capacity<Selected>(positions.len())
@@ -124,6 +137,7 @@ pub fn Reader.over(file: FileBytes, metadata: FileMetadata, options: ReadOptions
         schema: plasma.columnar.Schema { fields },
         selected,
         row_groups: select_row_groups(metadata, options)?,
+        row_range: options.row_range,
         batch_rows: options.batch_rows,
         verify: options.verify_checksums,
         next_group: 0,
@@ -153,6 +167,15 @@ priv fn select_columns(metadata: FileMetadata, options: ReadOptions) -> Vec<u64>
         out.push(i)
     }
     out
+}
+
+/// Whether every column that `options` selects is flat, so that a reader can decode any range of the rows of
+/// a row group on its own.
+pub fn FileMetadata.flat_columns(m: FileMetadata, options: ReadOptions) -> bool fails { Error } {
+    for i in select_columns(m, options)? {
+        if !(m.columns[i].shape is .Flat { .. }) { return false }
+    }
+    true
 }
 
 priv const NAMES_IN_ERROR: u64 = 20
@@ -235,7 +258,7 @@ priv fn Reader.read_whole(mut r: Reader, ranges: Vec<RowRange>, rows: u64) -> Ve
                 Error { kind, message } => fail Error { kind, message: "${r.place(i)}, page at byte $page_at: $message" }
             }
             cursors = move cs
-            if r.ranges_done == r.ranges.len() {
+            if r.row_range.is_none() && r.ranges_done == r.ranges.len() {
                 for k in at..at + r.selected[i].specs.len() {
                     if cursors[k].page_left + cursors[k].values_left > 0 {
                         fail malformed("${r.place(i)}: the column chunk has more rows than the row group")
@@ -321,12 +344,16 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
         r.filters[k].kept = 0
     }
     if rows == 0 { return }
+    if r.row_range is .Some(w) && w.end > rows {
+        fail invalid_request("the row range ends at ${w.end} but row group $g has $rows rows")
+    }
     let kept: Vec<RowRange> = [RowRange { start: 0, end: rows }]
     if r.skipper is .Some(skipper) {
         let flat = r.selected.all { s => !s.nested }
         kept = keep_rows(skipper, r.file, r.metadata.row_groups[g], flat, r.memory.limit, mut r.counts)
-        if kept.len() == 0 { return }
     }
+    if r.row_range is .Some(w) { kept = intersect(kept, [w]) }
+    if kept.len() == 0 { return }
     r.counts.row_groups_read += 1
     let from: u64 = 0
     if r.group_rows is .Some(only) {

@@ -29,6 +29,7 @@ their size and takes them back for the next, instead of allocating new ones per 
 |---|---|---|
 | `columns` | all | Names of top-level columns, in the order you want them |
 | `row_groups` | all | Positions of row groups, in the order you want them |
+| `row_range` | all rows | Rows `start` to `end` of each row group to read, without `end` |
 | `batch_rows` | 2048 | Most rows in one batch. A batch also ends at the end of a row group |
 | `verify_checksums` | true | Check the checksum of each page that has one |
 | `max_memory` | 1 GiB | Most bytes of decompressed pages, dictionaries and output to hold at once |
@@ -104,6 +105,14 @@ such readers add up to those of one reader. `group_rows` needs flat columns.
 
 `split_rows(file, metadata, g, column, count, align)` cuts row group `g` into `count` ranges of about the same size.
 Each starts at a page of `column` if the file has an offset index for it, and otherwise at a multiple of `align`.
+
+`row_range: .Some(RowRange { start, end })` reads the same rows of each row group. Where the two differ,
+`ColumnChunk.row_ranges(file, rows, target, batch_rows, max_memory)` plans ranges of about `target` rows for one
+column chunk, cut at the page boundary nearest each mark when the file has an offset index for the chunk and
+otherwise at the mark itself, with every cut a multiple of `batch_rows`, so pieces read in order cut the same
+batches as a reader of the whole row group without copying any. The reader skips to the start of the range with the
+offset index, or page header by page header without one. A range that does not start at the first row needs flat
+columns.
 
 ## Skipping data
 
