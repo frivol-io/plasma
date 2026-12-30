@@ -1,0 +1,745 @@
+namespace plasma.formats.iceberg
+
+/// Configuration of a Hive Metastore used as an Iceberg catalog (the Iceberg
+/// [Hive catalog](https://iceberg.apache.org/docs/latest/hive/)): a metastore database is one
+/// namespace, a metastore table is a table.
+///
+/// `uri` is the metastore URI, `thrift://host:9083` or the HTTP endpoint `http(s)://host:port`
+/// of a metastore in HTTP mode. `warehouse` is the folder tables live under, for example
+/// `s3://bucket/warehouse` or `/data/warehouse`; the table `db.t` is `{warehouse}/db.db/t`.
+/// `headers` are extra headers the HTTP transport sends with every call.
+pub struct HiveConfig {
+    pub uri: str,
+    pub warehouse: str = "",
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// Builds a configuration from catalog properties, as a table engine passes them: `uri` is
+/// required, `warehouse` optional.
+pub fn HiveConfig.from_properties(move properties: std.Map<str, str>) -> HiveConfig fails { Error } {
+    let uri = properties.lookup_str("uri") ?? fail catalog_error(
+        "the catalog properties have no `uri`; point it at the metastore, e.g. `thrift://localhost:9083`",
+    )
+    HiveConfig {
+        uri,
+        warehouse: properties.lookup_str("warehouse") ?? "",
+        headers: [],
+    }
+}
+
+/// Builds a configuration from the environment:
+///
+/// | Variable | Meaning |
+/// |---|---|
+/// | `HIVE_METASTORE_URI` or `ICEBERG_HIVE_URI` | the metastore URI, required, e.g. `thrift://localhost:9083` |
+/// | `HIVE_WAREHOUSE` or `ICEBERG_WAREHOUSE` | the warehouse folder, e.g. `s3://bucket/warehouse` |
+pub fn HiveConfig.from_env() -> HiveConfig needs { std.sys.Env } fails { Error } {
+    let uri = match std.sys.Env.var("HIVE_METASTORE_URI") {
+        .Some(u) => u,
+        .None => match std.sys.Env.var("ICEBERG_HIVE_URI") {
+            .Some(u) => u,
+            .None => fail catalog_error(
+                "neither HIVE_METASTORE_URI nor ICEBERG_HIVE_URI is set; point one at the metastore, e.g. `thrift://localhost:9083`",
+            ),
+        },
+    }
+    HiveConfig {
+        uri,
+        warehouse: std.sys.Env.var("HIVE_WAREHOUSE") ?? std.sys.Env.var("ICEBERG_WAREHOUSE") ?? "",
+        headers: [],
+    }
+}
+
+/// A client for a Hive Metastore as an Iceberg catalog. Every call needs a `thrift.Transport` (any
+/// layer; tests provide `thrift.Transport.Stub`, an in-process fake) and speaks the metastore's
+/// Thrift API (`ThriftHMSHandler` of `hive_metastore.thrift`) with the compact protocol over
+/// TFramedTransport framing: one framed message per call, `Content-Type: application/x-thrift`
+/// when the transport is `HiveHttpTransport`.
+///
+/// `uri` of `thrift://host:9083` is the canonical metastore URI; plasma reaches the metastore over
+/// its HTTP endpoint (`HiveCatalog.http_config` maps `thrift://` to `http://` on the same port,
+/// which is where a metastore in HTTP mode serves Thrift).
+pub struct HiveCatalog {
+    priv uri: str,
+    priv warehouse: str,
+    priv headers: Vec<(str, str)>,
+    priv seq: i32,
+}
+
+pub fn HiveCatalog.new(move config: HiveConfig) -> HiveCatalog fails { Error } {
+    let view = try {
+        std.url.parse_view(config.uri.clone())?
+    } catch {
+        std.Malformed { .. } => fail catalog_error(
+            "the metastore uri `${config.uri}` is not a valid URL; use e.g. `thrift://localhost:9083` or `http://localhost:9083`",
+        ),
+    }
+    let is_thrift = std.text.eq_ignore_ascii_case(view.scheme, "thrift")
+    let is_http = std.text.eq_ignore_ascii_case(view.scheme, "http")
+    let is_https = std.text.eq_ignore_ascii_case(view.scheme, "https")
+    if !is_thrift && !is_http && !is_https {
+        fail catalog_error("the metastore uri `${config.uri}` must start with `thrift://`, `http://` or `https://`")
+    }
+    if view.host.len == 0u64 {
+        fail catalog_error("the metastore uri `${config.uri}` has no host; use e.g. `thrift://localhost:9083`")
+    }
+    HiveCatalog {
+        uri: trim_trailing_slashes(config.uri),
+        warehouse: trim_trailing_slashes(config.warehouse),
+        headers: move config.headers,
+        seq: 0,
+    }
+}
+
+pub fn HiveCatalog.from_env() -> HiveCatalog needs { std.sys.Env } fails { Error } {
+    HiveCatalog.new(HiveConfig.from_env()?)?
+}
+
+/// The HTTP transport configuration of this catalog: `HiveHttpTransport` posts framed messages to
+/// `endpoint`. A `thrift://` uri is mapped to `http://` on the same host and port.
+pub fn HiveCatalog.http_config(c: HiveCatalog) -> HiveHttpConfig {
+    let endpoint = if std.text.eq_ignore_ascii_case(c.uri[..std.num.min(9u64, c.uri.len())], "thrift://") {
+        "http://${c.uri[9..].clone()}"
+    } else {
+        c.uri.clone()
+    }
+    HiveHttpConfig { endpoint, headers: c.headers.clone() }
+}
+
+/// Configuration of `HiveHttpTransport`: the endpoint to POST to and extra headers.
+pub struct HiveHttpConfig {
+    pub endpoint: str,
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// A `thrift.Transport` that speaks to a Hive Metastore over HTTP (the metastore's HTTP mode,
+/// which serves Thrift on its usual port): every call is one `POST` to the endpoint with
+/// `Content-Type: application/x-thrift` and the framed message as the body; the framed reply is
+/// the response body.
+///
+/// An `https://` endpoint goes over Blood's unaudited TLS: **not for production** until it is
+/// audited or replaced.
+pub layer HiveHttpTransport(move config: HiveHttpConfig): thrift.Transport needs { http.Client } {
+    fn call(frame: [u8]) -> Vec<u8> fails { thrift.TransportError } {
+        let headers: Vec<(str, str)> = [("Content-Type", "application/x-thrift")]
+        let extra = config.headers.clone()
+        for i in 0..extra.len() {
+            headers.push((extra[i].0.clone(), extra[i].1.clone()))
+        }
+        let resp = try {
+            http.Client.post(config.endpoint, http.ClientBody.Bytes { data: frame.to_vec() }, http.RequestOptions { headers })?
+        } catch {
+            e => fail thrift.TransportError.io("the POST to the metastore at ${config.endpoint} failed before a response arrived: ${http.ClientError.describe(e)}"),
+        }
+        if resp.status != 200u16 {
+            let n = std.num.min(resp.body.len(), 200u64)
+            let snippet = std.text.from_utf8_lossy(resp.body[..n])
+            fail thrift.TransportError.protocol("the metastore at ${config.endpoint} answered HTTP ${resp.status}: $snippet")
+        }
+        resp.body
+    }
+}
+
+/// A table loaded through the Hive Metastore catalog: its identifier, the `metadata_location` its
+/// metastore table parameters pointed at, and the opened [`Table`](table.blood) — so
+/// `current()`, `snapshot(id)`, `snapshot_at(ms)` and `Snapshot.read_file(i)` work as for a
+/// table opened from the store directly.
+pub struct HiveTable {
+    pub identifier: TableIdentifier,
+    pub metadata_location: str,
+    pub table: Table,
+}
+
+/// `get_all_databases`: the metastore databases as single-level namespaces. The metastore has no
+/// pagination, so `next_page_token` is always `.None`.
+pub fn HiveCatalog.list_namespaces(mut c: HiveCatalog) -> ListNamespacesResponse needs { thrift.Transport } fails { Error } {
+    let (w, seq) = hms_begin_call(mut c, "get_all_databases")?
+    let reply_body = hms_send(mut c, move w, seq, "get_all_databases")?
+    let reply = Wire { r: thrift.Reader.new(reply_body[..]), method: "get_all_databases" }
+    reply.header(seq)?
+    let namespaces: Vec<Namespace> = []
+    while reply.next()? is .Some(f) {
+        match f.id {
+            0 => {
+                let h = reply.list()?
+                for _ in 0..h.len {
+                    namespaces.push(Namespace.single(reply.string()?))
+                }
+            },
+            _ => fail catalog_error("list namespaces failed: the metastore raised ${hms_exception_name("get_all_databases", f.id)}: ${reply.exception(f.id)?}"),
+        }
+    }
+    ListNamespacesResponse { namespaces, next_page_token: .None }
+}
+
+/// `get_all_tables`: the tables of the namespace (a metastore database). A database is one
+/// namespace level, so a multi-level namespace is an error before any request is sent.
+pub fn HiveCatalog.list_tables(mut c: HiveCatalog, move ns: Namespace) -> ListTablesResponse needs { thrift.Transport } fails { Error } {
+    let db = one_level(ns, "list the tables of")?
+    let (w, seq) = hms_begin_call(mut c, "get_all_tables")?
+    try {
+        w.field(1)?
+        w.write_string(db)?
+    } catch {
+        e => fail wire_error("get_all_tables", e),
+    }
+    let reply_body = hms_send(mut c, move w, seq, "get_all_tables")?
+    let reply = Wire { r: thrift.Reader.new(reply_body[..]), method: "get_all_tables" }
+    reply.header(seq)?
+    let names: Vec<str> = []
+    while reply.next()? is .Some(f) {
+        match f.id {
+            0 => {
+                let h = reply.list()?
+                for _ in 0..h.len {
+                    names.push(reply.string()?)
+                }
+            },
+            _ => fail catalog_error("list the tables of $db failed: the metastore raised ${hms_exception_name("get_all_tables", f.id)}: ${reply.exception(f.id)?}"),
+        }
+    }
+    let identifiers: Vec<TableIdentifier> = []
+    for i in 0..names.len() {
+        identifiers.push(TableIdentifier { r#namespace: Namespace.single(db.clone()), name: names[i].clone() })
+    }
+    ListTablesResponse { identifiers, next_page_token: .None }
+}
+
+/// `table_exists`: whether the metastore has the table.
+pub fn HiveCatalog.table_exists(mut c: HiveCatalog, move identifier: TableIdentifier) -> bool needs { thrift.Transport } fails { Error } {
+    let db = one_level(identifier.r#namespace, "check")?
+    let (w, seq) = hms_begin_call(mut c, "table_exists")?
+    try {
+        w.field(1)?
+        w.write_string(db)?
+        w.field(2)?
+        w.write_string(identifier.name)?
+    } catch {
+        e => fail wire_error("table_exists", e),
+    }
+    let reply_body = hms_send(mut c, move w, seq, "table_exists")?
+    let reply = Wire { r: thrift.Reader.new(reply_body[..]), method: "table_exists" }
+    reply.header(seq)?
+    while reply.next()? is .Some(f) {
+        match f.id {
+            0 => return reply.boolean()?,
+            _ => fail catalog_error("check table ${db}.${identifier.name} failed: the metastore raised ${hms_exception_name("table_exists", f.id)}: ${reply.exception(f.id)?}"),
+        }
+    }
+    fail catalog_error("check table ${db}.${identifier.name}: the reply has no result field")
+}
+
+/// `get_table`, then the metadata file its `metadata_location` parameter names: the table's
+/// `*.metadata.json` is read from the object store (the store key is the location's path without
+/// its scheme and authority, so a store rooted at the bucket reads `s3://bucket/wh/db/t/...` as
+/// `wh/db/t/...`), parsed into a [`Metadata`](metadata.blood), and opened as a [`Table`](table.blood).
+pub fn HiveCatalog.load_table(mut c: HiveCatalog, move identifier: TableIdentifier) -> HiveTable needs { thrift.Transport, objstore.ObjectStore } fails { Error } {
+    let db = one_level(identifier.r#namespace, "load")?
+    let t = hms_get_table(mut c, db, identifier.name)?
+    let metadata_location = param_of(t.parameters, "metadata_location") ?? fail catalog_error(
+        "the Hive table ${db}.${identifier.name} has no `metadata_location` parameter; it is not an Iceberg table"
+    )
+    let key = store_key_of_location(metadata_location)?
+    let data = read_object(key)?
+    let metadata = parse_metadata(data, metadata_location)?
+    let (root, metadata_file) = table_folder_of(key, metadata_location)?
+    HiveTable {
+        identifier: move identifier,
+        metadata_location: metadata_location.clone(),
+        table: Table {
+            root: root.clone(),
+            metadata,
+            place: Place { root, location: metadata.location.clone() },
+            metadata_file,
+        },
+    }
+}
+
+/// Creates an Iceberg table: writes the initial `*.metadata.json` into `{warehouse}/{db}.db/{table}`
+/// in the object store (as [`Table.create`](write.blood) does), then registers the table in the
+/// metastore with `create_table`, its parameters carrying the `metadata_location`. It is an error
+/// if the metastore already has the table (`AlreadyExistsException`).
+pub fn HiveCatalog.create_table(mut c: HiveCatalog, move identifier: TableIdentifier, schema: Schema, spec: PartitionSpec, move options: CreateOptions) -> HiveTable needs { thrift.Transport, objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let db = one_level(identifier.r#namespace, "create")?
+    if c.warehouse.is_empty() {
+        fail catalog_error("creating a table needs the catalog's `warehouse` property, e.g. `s3://bucket/warehouse` or `/data/warehouse`")
+    }
+    let location = "${c.warehouse}/${db}.db/${identifier.name}"
+    let root = store_key_of_location(location)?
+    let table = Table.create(root, schema, spec, options)?
+    let metadata_location = "${location}/metadata/${table.metadata_file}"
+    let hms = hms_table_of(db.clone(), identifier.name.clone(), location.clone(), schema, spec, metadata_location.clone(), (now_milliseconds() / 1000).to_i32())?
+    let (w, seq) = hms_begin_call(mut c, "create_table")?
+    try {
+        w.field(1)?
+        write_hms_table(mut w, hms)?
+    } catch {
+        e => fail wire_error("create_table", e),
+    }
+    let reply_body = hms_send(mut c, move w, seq, "create_table")?
+    let reply = Wire { r: thrift.Reader.new(reply_body[..]), method: "create_table" }
+    reply.header(seq)?
+    while reply.next()? is .Some(f) {
+        match f.id {
+            0 => reply.skip()?,
+            _ => fail catalog_error("create table ${db}.${identifier.name} failed: the metastore raised ${hms_exception_name("create_table", f.id)}: ${reply.exception(f.id)?}"),
+        }
+    }
+    HiveTable { identifier: move identifier, metadata_location, table }
+}
+
+/// Commits a new metadata file to an existing table: `alter_table` with the table's
+/// `metadata_location` parameter replaced by `new_metadata_location` (and the old one kept in
+/// `previous_metadata_location`, as the Iceberg Hive catalog does), then loads the table from
+/// the new location. The caller writes the new metadata file to the store first (as
+/// `Appender.commit_local` does).
+pub fn HiveCatalog.commit_table(mut c: HiveCatalog, move identifier: TableIdentifier, move new_metadata_location: str) -> HiveTable needs { thrift.Transport, objstore.ObjectStore } fails { Error } {
+    let db = one_level(identifier.r#namespace, "commit to")?
+    let current = hms_get_table(mut c, db, identifier.name)?
+    let old = param_of(current.parameters, "metadata_location") ?? fail catalog_error(
+        "the Hive table ${db}.${identifier.name} has no `metadata_location` parameter; it is not an Iceberg table"
+    )
+    let new_table = current
+    new_table.parameters = set_param(new_table.parameters, "metadata_location", new_metadata_location)
+    new_table.parameters = set_param(new_table.parameters, "previous_metadata_location", old)
+    let (w, seq) = hms_begin_call(mut c, "alter_table")?
+    try {
+        w.field(1)?
+        w.write_string(db)?
+        w.field(2)?
+        w.write_string(identifier.name)?
+        w.field(3)?
+        write_hms_table(mut w, move new_table)?
+    } catch {
+        e => fail wire_error("alter_table", e),
+    }
+    let reply_body = hms_send(mut c, move w, seq, "alter_table")?
+    let reply = Wire { r: thrift.Reader.new(reply_body[..]), method: "alter_table" }
+    reply.header(seq)?
+    while reply.next()? is .Some(f) {
+        match f.id {
+            0 => reply.skip()?,
+            _ => fail catalog_error("commit to ${db}.${identifier.name} failed: the metastore raised ${hms_exception_name("alter_table", f.id)}: ${reply.exception(f.id)?}"),
+        }
+    }
+    c.load_table(move identifier)?
+}
+
+// --- one framed Thrift call ---
+
+priv fn wire_error(method: str, e: thrift.Error) -> Error {
+    catalog_error("the $method message is not valid Thrift compact protocol: $e")
+}
+
+/// Opens a call: writes the message header and the argument struct's opening, and returns the
+/// writer (for the argument fields) and the sequence id.
+priv fn hms_begin_call(mut c: HiveCatalog, method: str) -> (thrift.Writer, i32) fails { Error } {
+    let seq = c.seq
+    c.seq = seq + 1
+    let w = thrift.Writer.new()
+    try {
+        thrift.write_message_begin(mut w, thrift.MessageType.Call, method, seq)?
+        w.begin_struct()?
+    } catch {
+        e => fail wire_error(method, e),
+    }
+    (w, seq)
+}
+
+/// Closes the argument struct, frames the message, sends it over the `thrift.Transport`, and
+/// returns the reply message without its frame. The caller opens it with `Wire` (the reply
+/// buffer must outlive the reader, so it is returned owned) and validates the header with
+/// `Wire.header`.
+priv fn hms_send(mut c: HiveCatalog, move w: thrift.Writer, seq: i32, method: str) -> Vec<u8> needs { thrift.Transport } fails { Error } {
+    try {
+        w.end_struct()?
+    } catch {
+        e => fail wire_error(method, e),
+    }
+    let body = try { w.finish()? } catch { e => fail wire_error(method, e) }
+    let frame = thrift.frame_of(body[..])
+    let reply_frame = try {
+        thrift.Transport.call(frame[..])?
+    } catch {
+        e => fail catalog_error("the call $method to the Hive metastore failed: $e"),
+    }
+    let (body, rest) = try {
+        thrift.split_frame(reply_frame[..])?
+    } catch {
+        e => fail catalog_error("the reply to $method is not one framed Thrift message: $e"),
+    }
+    if rest.len() != 0u64 {
+        fail catalog_error("the reply to $method has ${rest.len()} bytes after the first frame")
+    }
+    body.to_vec()
+}
+
+/// `get_table` and its result: the metastore table of field 0, or a declared exception.
+priv fn hms_get_table(mut c: HiveCatalog, db: str, name: str) -> HmsTable needs { thrift.Transport } fails { Error } {
+    let (w, seq) = hms_begin_call(mut c, "get_table")?
+    try {
+        w.field(1)?
+        w.write_string(db)?
+        w.field(2)?
+        w.write_string(name)?
+    } catch {
+        e => fail wire_error("get_table", e),
+    }
+    let reply_body = hms_send(mut c, move w, seq, "get_table")?
+    let reply = Wire { r: thrift.Reader.new(reply_body[..]), method: "get_table" }
+    reply.header(seq)?
+    hms_result_table(mut reply, "get_table", "get table ${db}.${name}")?
+}
+
+priv fn hms_result_table(mut reply: Wire, method: str, what: str) -> HmsTable fails { Error } {
+    while reply.next()? is .Some(f) {
+        match f.id {
+            0 => return reply.table()?,
+            _ => fail catalog_error("$what failed: the metastore raised ${hms_exception_name(method, f.id)}: ${reply.exception(f.id)?}"),
+        }
+    }
+    fail catalog_error("$what: the reply has no result field")
+}
+
+// --- reading the reply struct: every read converts thrift.Error into the package Error ---
+
+priv struct Wire {
+    r: thrift.Reader,
+    method: str,
+}
+
+/// Reads and validates the reply message header (sequence id and method name must match the
+/// call; an `.Exception` message fails with the application exception's message), then opens the
+/// result struct, leaving the wire ready for `next`.
+priv fn Wire.header(mut w: Wire, seq: i32) fails { Error } {
+    let h = try { thrift.read_message_begin(mut w.r)? } catch { e => fail wire_error(w.method, e) }
+    if h.seq_id != seq {
+        fail catalog_error("the metastore answered ${w.method} with sequence id ${h.seq_id}, but the call sent $seq")
+    }
+    if h.name != w.method {
+        fail catalog_error("the metastore answered ${w.method} with a message for `${h.name}`")
+    }
+    match h.kind {
+        thrift.MessageType.Reply => (),
+        thrift.MessageType.Exception => {
+            let e = try { thrift.read_application_exception(mut w.r)? } catch { te => fail wire_error(w.method, te) }
+            fail catalog_error("the Hive metastore raised an application exception for ${w.method} (code ${e.code}): ${e.message}")
+        },
+        other => fail catalog_error("the metastore answered ${w.method} with a $other message, not a reply"),
+    }
+    try { w.r.begin_struct()? } catch { e => fail wire_error(w.method, e) }
+}
+
+priv fn Wire.next(mut w: Wire) -> Option<thrift.Field> fails { Error } {
+    try { w.r.next_field()? } catch { e => fail wire_error(w.method, e) }
+}
+
+priv fn Wire.string(mut w: Wire) -> str fails { Error } {
+    try { w.r.read_string()? } catch { e => fail wire_error(w.method, e) }
+}
+
+priv fn Wire.i32(mut w: Wire) -> i32 fails { Error } {
+    try { w.r.read_i32()? } catch { e => fail wire_error(w.method, e) }
+}
+
+priv fn Wire.boolean(mut w: Wire) -> bool fails { Error } {
+    try { w.r.read_bool()? } catch { e => fail wire_error(w.method, e) }
+}
+
+priv fn Wire.list(mut w: Wire) -> thrift.ListHeader fails { Error } {
+    try { w.r.begin_list()? } catch { e => fail wire_error(w.method, e) }
+}
+
+priv fn Wire.open(mut w: Wire) fails { Error } {
+    try { w.r.begin_struct()? } catch { e => fail wire_error(w.method, e) }
+}
+
+priv fn Wire.skip(mut w: Wire) fails { Error } {
+    try { w.r.skip()? } catch { e => fail wire_error(w.method, e) }
+}
+
+/// Reads a declared exception struct (field 1 is its message) and returns that message.
+priv fn Wire.exception(mut w: Wire, field_id: i16) -> str fails { Error } {
+    w.open()?
+    let msg = ""
+    while w.next()? is .Some(f) {
+        match f.id {
+            1 => msg = w.string()?,
+            _ => w.skip()?,
+        }
+    }
+    if msg.is_empty() { "exception field $field_id with no message" } else { msg }
+}
+
+priv fn Wire.field_schema(mut w: Wire) -> (str, str) fails { Error } {
+    let name = ""
+    let ty = ""
+    w.open()?
+    while w.next()? is .Some(f) {
+        match f.id {
+            1 => name = w.string()?,
+            2 => ty = w.string()?,
+            _ => w.skip()?,
+        }
+    }
+    (name, ty)
+}
+
+priv fn Wire.string_map(mut w: Wire) -> Vec<(str, str)> fails { Error } {
+    let h = try { w.r.begin_map()? } catch { e => fail wire_error(w.method, e) }
+    let out: Vec<(str, str)> = []
+    for _ in 0..h.len {
+        let k = w.string()?
+        let v = w.string()?
+        out.push((k, v))
+    }
+    out
+}
+
+/// Reads a `Table` struct into the flat wire form the catalog works with.
+priv fn Wire.table(mut w: Wire) -> HmsTable fails { Error } {
+    let t = HmsTable {
+        name: "",
+        db: "",
+        owner: "",
+        create_time: 0,
+        location: "",
+        columns: [],
+        input_format: "",
+        output_format: "",
+        serde_lib: "",
+        partition_keys: [],
+        parameters: [],
+        table_type: "",
+    }
+    w.open()?
+    while w.next()? is .Some(f) {
+        match f.id {
+            1 => t.name = w.string()?,
+            2 => t.db = w.string()?,
+            3 => t.owner = w.string()?,
+            4 => t.create_time = w.i32()?,
+            7 => t = w.storage_descriptor(move t)?,
+            8 => {
+                let h = w.list()?
+                for _ in 0..h.len {
+                    t.partition_keys.push(w.field_schema()?)
+                }
+            },
+            9 => t.parameters = w.string_map()?,
+            12 => t.table_type = w.string()?,
+            _ => w.skip()?,
+        }
+    }
+    t
+}
+
+priv fn Wire.storage_descriptor(mut w: Wire, move t: HmsTable) -> HmsTable fails { Error } {
+    w.open()?
+    while w.next()? is .Some(f) {
+        match f.id {
+            1 => {
+                let h = w.list()?
+                for _ in 0..h.len {
+                    t.columns.push(w.field_schema()?)
+                }
+            },
+            2 => t.location = w.string()?,
+            3 => t.input_format = w.string()?,
+            4 => t.output_format = w.string()?,
+            7 => {
+                w.open()?
+                while w.next()? is .Some(sf) {
+                    match sf.id {
+                        2 => t.serde_lib = w.string()?,
+                        _ => w.skip()?,
+                    }
+                }
+            },
+            _ => w.skip()?,
+        }
+    }
+    t
+}
+
+// --- the wire structs of hive_metastore.thrift (the field ids are fixed by the IDL) ---
+
+priv struct HmsTable {
+    name: str,
+    db: str,
+    owner: str,
+    create_time: i32,
+    location: str,
+    columns: Vec<(str, str)>,
+    input_format: str,
+    output_format: str,
+    serde_lib: str,
+    partition_keys: Vec<(str, str)>,
+    parameters: Vec<(str, str)>,
+    table_type: str,
+}
+
+priv fn write_hms_table(mut w: thrift.Writer, move t: HmsTable) fails { thrift.Error } {
+    w.begin_struct()?
+    w.field(1)?
+    w.write_string(t.name)?
+    w.field(2)?
+    w.write_string(t.db)?
+    w.field(3)?
+    w.write_string(t.owner)?
+    w.field(4)?
+    w.write_i32(t.create_time)?
+    w.field(7)?
+    w.begin_struct()?
+    w.field(1)?
+    w.begin_list(.Struct, t.columns.len())?
+    for (name, ty) in t.columns {
+        write_field_schema(mut w, name, ty)?
+    }
+    w.field(2)?
+    w.write_string(t.location)?
+    w.field(3)?
+    w.write_string(t.input_format)?
+    w.field(4)?
+    w.write_string(t.output_format)?
+    w.field(7)?
+    w.begin_struct()?
+    w.field(2)?
+    w.write_string(t.serde_lib)?
+    w.end_struct()?
+    w.end_struct()?
+    w.field(8)?
+    w.begin_list(.Struct, t.partition_keys.len())?
+    for (name, ty) in t.partition_keys {
+        write_field_schema(mut w, name, ty)?
+    }
+    w.field(9)?
+    write_string_map(mut w, t.parameters)?
+    w.field(12)?
+    w.write_string(t.table_type)?
+    w.end_struct()?
+}
+
+priv fn write_field_schema(mut w: thrift.Writer, name: str, ty: str) fails { thrift.Error } {
+    w.begin_struct()?
+    w.field(1)?
+    w.write_string(name)?
+    w.field(2)?
+    w.write_string(ty)?
+    w.end_struct()?
+}
+
+priv fn write_string_map(mut w: thrift.Writer, entries: Vec<(str, str)>) fails { thrift.Error } {
+    w.begin_map(.Binary, .Binary, entries.len())?
+    for (k, v) in entries {
+        w.write_string(k)?
+        w.write_string(v)?
+    }
+}
+
+/// The metastore table an Iceberg table registers as: an external Parquet table whose parameters
+/// carry the `metadata_location`.
+priv fn hms_table_of(move db: str, move name: str, move location: str, schema: Schema, spec: PartitionSpec, move metadata_location: str, create_time: i32) -> HmsTable fails { Error } {
+    let columns: Vec<(str, str)> = []
+    for f in schema.fields {
+        columns.push((f.name.clone(), hive_type(f.data_type)?))
+    }
+    let partition_keys: Vec<(str, str)> = []
+    for pf in spec.fields {
+        let ty = match schema.field_by_id(pf.source_id) {
+            .Some((_, f)) => hive_type(f.data_type)?,
+            .None => "void",
+        }
+        partition_keys.push((pf.name.clone(), ty))
+    }
+    HmsTable {
+        name,
+        db,
+        owner: "plasma",
+        create_time,
+        location,
+        columns,
+        input_format: "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+        output_format: "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+        serde_lib: "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+        partition_keys,
+        parameters: [
+            ("EXTERNAL", "TRUE"),
+            ("table_type", "ICEBERG"),
+            ("metadata_location", metadata_location),
+        ],
+        table_type: "EXTERNAL_TABLE",
+    }
+}
+
+/// The Hive type string of an Iceberg type, as the metastore's columns and partition keys write it.
+priv fn hive_type(t: Type) -> str fails { Error } {
+    match t {
+        .Boolean => "boolean",
+        .Int => "int",
+        .Long => "bigint",
+        .Float => "float",
+        .Double => "double",
+        .Decimal { precision, scale } => "decimal($precision,$scale)",
+        .Date => "date",
+        .Time | .Uuid => fail unsupported("Hive has no column type for the Iceberg type $t"),
+        .Timestamp => "timestamp",
+        .TimestampTz => "timestamp with local time zone",
+        .String => "string",
+        .Fixed(_) | .Binary => "binary",
+        .Struct { fields } => {
+            let out = "struct<"
+            for i in 0..fields.len() {
+                if i > 0u64 { out.push(",") }
+                out.push("${fields[i].name}:${hive_type(fields[i].data_type)?}")
+            }
+            out.push(">")
+            out
+        },
+        .List { element, .. } => "array<${hive_type(element.view().clone())?}>",
+        .Map { key, value, .. } => "map<${hive_type(key.view().clone())?},${hive_type(value.view().clone())?}>",
+    }
+}
+
+priv fn hms_exception_name(method: str, field_id: i16) -> str {
+    let names: [(str, i16, str)] = [
+        ("get_all_databases", 1, "MetaException"),
+        ("get_all_tables", 1, "MetaException"),
+        ("get_all_tables", 2, "UnknownDBException"),
+        ("get_table", 1, "MetaException"),
+        ("get_table", 2, "UnknownTableException"),
+        ("get_table", 3, "InvalidObjectException"),
+        ("create_table", 1, "MetaException"),
+        ("create_table", 2, "InvalidObjectException"),
+        ("create_table", 3, "AlreadyExistsException"),
+        ("create_table", 4, "NoSuchObjectException"),
+        ("alter_table", 1, "InvalidOperationException"),
+        ("alter_table", 2, "MetaException"),
+        ("table_exists", 1, "MetaException"),
+    ]
+    for (m, id, n) in names {
+        if m == method && id == field_id { return n.clone() }
+    }
+    "exception $field_id"
+}
+
+priv fn param_of(params: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..params.len() {
+        if params[i].0 == key { return .Some(params[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn set_param(params: Vec<(str, str)>, move key: str, move value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let found = false
+    for i in 0..params.len() {
+        if params[i].0 == key {
+            out.push((params[i].0.clone(), value.clone()))
+        } else {
+            out.push((params[i].0.clone(), params[i].1.clone()))
+        }
+    }
+    if !found { out.push((key, value)) }
+    out
+}
