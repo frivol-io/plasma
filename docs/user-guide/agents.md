@@ -32,6 +32,7 @@ Add the server to the settings of your MCP client:
 - `--allow` is a folder the server may read from. Leave it out to allow the working directory.
 - `orders=./data/orders.parquet` makes the file available as the table `orders`. With only a path, the table
   gets the name of the file. It can be a Parquet file, a CSV file or the folder of a Delta Lake table.
+- `./data` adds every table directly in that folder.
 
 ## Connect an agent over HTTP
 
