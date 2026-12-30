@@ -1,0 +1,880 @@
+namespace objstore
+
+/// Which Azure service the store talks to: Blob storage (`<account>.blob.core.windows.net`) or
+/// ADLS Gen2 (`<account>.dfs.core.windows.net`), whose hierarchical namespace shares the Blob
+/// REST shape for reads and writes but authenticates with an Entra ID bearer token.
+@derive(Copy, Eq, Show)
+pub enum AzureService {
+    Blob,
+    AdlsGen2,
+}
+
+/// The credentials of an Azure store: the account key (Shared Key signing), an Entra ID bearer
+/// token (ADLS Gen2; the caller acquires and refreshes the token, this layer only presents it), or
+/// a SAS token appended to every request URL.
+@derive(Eq)
+pub enum AzureAuth {
+    /// The base64 account key; every request is signed with Shared Key
+    /// ([`shared_key_authorization`]).
+    SharedKey { account_key: str },
+    /// An OAuth 2.0 bearer token for Entra ID, sent as `Authorization: Bearer <token>`; requests
+    /// are not signed.
+    Bearer { token: str },
+    /// A shared access signature (without the leading `?`), appended to every request URL;
+    /// requests are not signed.
+    Sas { token: str },
+}
+
+impl Show for AzureAuth {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .SharedKey { .. } => "SharedKey(<redacted>)",
+            .Bearer { .. } => "Bearer(<redacted>)",
+            .Sas { .. } => "Sas(<redacted>)",
+        })
+    }
+}
+
+/// Configuration of an Azure store: the account, the container (Blob) or filesystem (ADLS Gen2),
+/// the credentials, plus an optional key prefix that acts as the store root inside it.
+///
+/// Build it from the environment with [`AzureConfig.from_env`], or fill the fields directly and
+/// validate with [`AzureConfig.new`]:
+///
+/// | Variable | Meaning |
+/// |---|---|
+/// | `AZURE_STORAGE_ACCOUNT` | the storage account name, required |
+/// | `AZURE_STORAGE_CONTAINER` | the container (Blob) or filesystem (ADLS Gen2), required |
+/// | `AZURE_STORAGE_ENDPOINT` | endpoint override, e.g. Azurite `http://127.0.0.1:10000/devstoreaccount1`; default `https://<account>.blob.core.windows.net` or `…dfs.core.windows.net` |
+/// | `AZURE_STORAGE_SERVICE` | `blob` (default) or `adls` for ADLS Gen2 |
+/// | `AZURE_STORAGE_ACCOUNT_KEY` | base64 account key; Shared Key signing |
+/// | `AZURE_STORAGE_BEARER_TOKEN` | Entra ID bearer token, used when no account key is set |
+/// | `AZURE_STORAGE_SAS_TOKEN` | SAS token, used when neither key nor bearer token is set |
+/// | `AZURE_STORAGE_PREFIX` | store root inside the container, optional, e.g. `warehouse/` |
+/// | `AZURE_STORAGE_API_VERSION` | `x-ms-version`, default `2024-08-04` |
+///
+/// ```blood
+/// provide { std.sys.Env.Test } {
+///     std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT", "devstoreaccount1")
+///     std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT_KEY", "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==")
+///     std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "warehouse")
+///     std.sys.Env.Test.set("AZURE_STORAGE_ENDPOINT", "http://127.0.0.1:10000/devstoreaccount1")
+///     std.sys.Env.Test.set("AZURE_STORAGE_PREFIX", "lake")
+///     let config = objstore.AzureConfig.from_env()?
+///     assert config.account == "devstoreaccount1"
+///     assert config.container == "warehouse"
+///     assert config.endpoint == "http://127.0.0.1:10000/devstoreaccount1"
+///     assert config.service is .Blob
+///     assert config.prefix == "lake/"
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct AzureConfig {
+    /// The storage account name, e.g. `devstoreaccount1` for Azurite.
+    pub account: str,
+    /// The container (Blob service) or filesystem (ADLS Gen2).
+    pub container: str,
+    pub service: AzureService = .Blob,
+    /// The endpoint base URL; empty means the default derived from `account` and `service`.
+    pub endpoint: str = "",
+    pub auth: AzureAuth,
+    /// The store root inside the container, e.g. `warehouse/`; keys are relative to it. A
+    /// non-empty prefix without a trailing `/` gets one appended.
+    pub prefix: str = "",
+    /// The `x-ms-version` sent with every request.
+    pub api_version: str = "2024-08-04",
+}
+
+/// Validates `config` (account, container, endpoint, credentials, API version) and normalizes
+/// `prefix` to end with `/` when non-empty. The [`Azure`] layer re-checks everything on every
+/// request, so an invalid configuration fails on the first store operation even without calling
+/// this.
+pub fn AzureConfig.new(move config: AzureConfig) -> AzureConfig fails { Error } {
+    let endpoint = az_endpoint_of(config)
+    let _ = az_parse_endpoint(endpoint)?
+    check_account_name(config.account)?
+    check_container_name(config.container)?
+    if config.api_version.is_empty() {
+        fail .Failed { key: config.account.clone(), reason: "the API version cannot be empty" }
+    }
+    let auth = match config.auth {
+        .SharedKey { account_key } => {
+            let key = try {
+                std.enc.base64_decode_vec(std.bytes.of_str(account_key), .Standard)?
+            } catch {
+                std.Malformed { .. } => fail .Failed {
+                    key: config.account.clone(),
+                    reason: "the account key is not valid base64; copy AZURE_STORAGE_ACCOUNT_KEY exactly as the portal shows it",
+                },
+            }
+            if key.len() != 64u64 {
+                fail .Failed {
+                    key: config.account.clone(),
+                    reason: "the account key decodes to ${key.len()} bytes, expected 64; copy AZURE_STORAGE_ACCOUNT_KEY exactly as the portal shows it",
+                }
+            }
+            AzureAuth.SharedKey { account_key }
+        },
+        .Bearer { token } => {
+            if token.is_empty() {
+                fail .Failed { key: config.account.clone(), reason: "the bearer token is empty; set AZURE_STORAGE_BEARER_TOKEN" }
+            }
+            AzureAuth.Bearer { token }
+        },
+        .Sas { token } => {
+            let token = if token.starts_with("?") { token[1u64..].clone() } else { token }
+            if token.is_empty() {
+                fail .Failed { key: config.account.clone(), reason: "the SAS token is empty; set AZURE_STORAGE_SAS_TOKEN" }
+            }
+            AzureAuth.Sas { token }
+        },
+    }
+    let prefix = if config.prefix.is_empty() || config.prefix.ends_with("/") {
+        config.prefix
+    } else {
+        "${config.prefix}/"
+    }
+    AzureConfig {
+        account: config.account,
+        container: config.container,
+        service: config.service,
+        endpoint,
+        auth,
+        prefix,
+        api_version: config.api_version,
+    }
+}
+
+/// Builds a configuration from the `AZURE_STORAGE_*` environment variables listed on
+/// [`AzureConfig`]. Credentials are picked in the order account key, bearer token, SAS token.
+pub fn AzureConfig.from_env() -> AzureConfig needs { std.sys.Env } fails { Error } {
+    let account = az_env_required("AZURE_STORAGE_ACCOUNT")?
+    let container = az_env_required("AZURE_STORAGE_CONTAINER")?
+    let endpoint = std.sys.Env.var("AZURE_STORAGE_ENDPOINT") ?? ""
+    let service_text = std.sys.Env.var("AZURE_STORAGE_SERVICE") ?? "blob"
+    let service = if service_text == "blob" {
+        AzureService.Blob
+    } else if service_text == "adls" || service_text == "adlsgen2" || service_text == "dfs" {
+        AzureService.AdlsGen2
+    } else {
+        fail .Failed {
+            key: "AZURE_STORAGE_SERVICE",
+            reason: "`$service_text` is not a known service; use `blob` or `adls`",
+        }
+    }
+    let auth = match std.sys.Env.var("AZURE_STORAGE_ACCOUNT_KEY") {
+        .Some(k) => AzureAuth.SharedKey { account_key: k },
+        .None => match std.sys.Env.var("AZURE_STORAGE_BEARER_TOKEN") {
+            .Some(t) => AzureAuth.Bearer { token: t },
+            .None => match std.sys.Env.var("AZURE_STORAGE_SAS_TOKEN") {
+                .Some(t) => AzureAuth.Sas { token: t },
+                .None => fail .Failed {
+                    key: "AZURE_STORAGE_ACCOUNT_KEY",
+                    reason: "none of AZURE_STORAGE_ACCOUNT_KEY, AZURE_STORAGE_BEARER_TOKEN or AZURE_STORAGE_SAS_TOKEN is set; point the Azure backend at one of them in the environment or fill AzureConfig.auth directly",
+                },
+            },
+        },
+    }
+    let prefix = std.sys.Env.var("AZURE_STORAGE_PREFIX") ?? ""
+    let api_version = std.sys.Env.var("AZURE_STORAGE_API_VERSION") ?? "2024-08-04"
+    AzureConfig.new(AzureConfig {
+        account,
+        container,
+        service,
+        endpoint,
+        auth,
+        prefix,
+        api_version,
+    })?
+}
+
+/// An Azure Blob or ADLS Gen2 object store: container `config.container` at the endpoint, with
+/// every request authenticated — Shared Key signed ([`shared_key_authorization`]), bearer token
+/// or SAS — and sent through a [`Transport`]. `list` is the container listing (XML on Blob,
+/// JSON on ADLS Gen2), `get_range` sends a `Range` header, so the coalescing reader [`get_ranges`]
+/// works on it like on any remote store, and large writes go through block blobs (`Put Block` +
+/// `Put Block List`). Like every remote backend in this package it sends requests through a
+/// `Transport`; **HTTPS endpoints go over Blood's TLS, which is unaudited and not for
+/// production until audited or replaced** (see `docs/internals/design.md`, "Remote storage and
+/// TLS").
+///
+/// ```blood
+/// provide { std.sys.Env.Test } {
+///     std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT", "devstoreaccount1")
+///     std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT_KEY", "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==")
+///     std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "warehouse")
+///     let config = objstore.AzureConfig.from_env()?
+///     // provide { <an Transport transport>, std.sys.Clock.Live, objstore.Azure(config) } { … }
+///     assert config.endpoint == "https://devstoreaccount1.blob.core.windows.net"
+/// }
+/// ```
+pub layer Azure(move config: AzureConfig): ObjectStore needs { Transport, std.sys.Clock } {
+    fn get(key: str, limit: u64) -> Vec<u8> fails { Error } {
+        let ep = az_ready(config)?
+        let meta = az_head_via(ep, config, key)?
+        if meta.size > limit {
+            fail .TooLarge { key: key.clone(), size: meta.size, limit }
+        }
+        let resp = az_send(config, "GET", az_object_target(ep, config, key, [])?, [], Vec.new<u8>())?
+        if resp.status == 200u16 { return resp.body }
+        fail az_status_error(key, resp)
+    }
+
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        let ep = az_ready(config)?
+        if len == 0u64 {
+            let meta = az_head_via(ep, config, key)?
+            if offset > meta.size {
+                fail .InvalidRange { key: key.clone(), offset, len, size: meta.size }
+            }
+            return Vec.new<u8>()
+        }
+        if len - 1u64 > std.u64.MAX - offset {
+            // The range end overflows u64, so no object can hold it.
+            let meta = az_head_via(ep, config, key)?
+            fail .InvalidRange { key: key.clone(), offset, len, size: meta.size }
+        }
+        let end = offset + len - 1u64
+        let range = "bytes=${offset}-${end}"
+        let resp = az_send(
+            config, "GET", az_object_target(ep, config, key, [])?,
+            [("Range", range.clone())], Vec.new<u8>(),
+        )?
+        if resp.status == 206u16 {
+            if resp.body.len() != len {
+                fail .Failed {
+                    key: key.clone(),
+                    reason: "the store returned ${resp.body.len()} bytes for range $range, expected $len",
+                }
+            }
+            return resp.body
+        }
+        if resp.status == 200u16 {
+            // The server ignored the Range header and sent the whole object.
+            if offset + len <= resp.body.len() { return resp.body[offset..offset + len].to_vec() }
+            fail .InvalidRange { key: key.clone(), offset, len, size: resp.body.len() }
+        }
+        if resp.status == 416u16 {
+            let size = match content_range_size(resp.header("Content-Range") ?? "") {
+                .Some(s) => s,
+                .None => az_head_via(ep, config, key)?.size,
+            }
+            fail .InvalidRange { key: key.clone(), offset, len, size }
+        }
+        fail az_status_error(key, resp)
+    }
+
+    fn head(key: str) -> ObjectMeta fails { Error } {
+        let ep = az_ready(config)?
+        az_head_via(ep, config, key)?
+    }
+
+    fn put(key: str, bytes: [u8], mode: PutMode) fails { Error } {
+        let ep = az_ready(config)?
+        match config.service {
+            .Blob => {
+                let plain: Vec<(str, str)> = [
+                    ("Content-Type", "application/octet-stream"),
+                    ("x-ms-blob-type", "BlockBlob"),
+                ]
+                if mode is .Create { plain.push(("If-None-Match", "*")) }
+                let resp = az_send(config, "PUT", az_object_target(ep, config, key, [])?, plain, bytes.to_vec())?
+                if resp.status >= 200u16 && resp.status < 300u16 { return }
+                fail az_status_error(key, resp)
+            },
+            .AdlsGen2 => {
+                // Create the file empty, then append the body and flush it at its full length.
+                let overwrite = if mode is .Create { "false" } else { "true" }
+                let query: Vec<(str, str)> = [("resource", "file"), ("overwrite", overwrite)]
+                let resp = az_send(config, "PUT", az_object_target(ep, config, key, move query)?, [], Vec.new<u8>())?
+                if resp.status == 409u16 && mode is .Create {
+                    fail .AlreadyExists { key: key.clone() }
+                }
+                if !(resp.status >= 200u16 && resp.status < 300u16) { fail az_status_error(key, resp) }
+                if bytes.len() > 0u64 {
+                    let append_q: Vec<(str, str)> = [("comp", "appendblock"), ("position", "0")]
+                    let resp = az_send(config, "PUT", az_object_target(ep, config, key, move append_q)?, [], bytes.to_vec())?
+                    if !(resp.status >= 200u16 && resp.status < 300u16) { fail az_status_error(key, resp) }
+                    let flush_q: Vec<(str, str)> = [("comp", "flush"), ("position", "${bytes.len()}")]
+                    let resp = az_send(config, "PUT", az_object_target(ep, config, key, move flush_q)?, [], Vec.new<u8>())?
+                    if !(resp.status >= 200u16 && resp.status < 300u16) { fail az_status_error(key, resp) }
+                }
+            },
+        }
+    }
+
+    fn delete(key: str) fails { Error } {
+        let ep = az_ready(config)?
+        let resp = az_send(config, "DELETE", az_object_target(ep, config, key, [])?, [], Vec.new<u8>())?
+        // Deleting a missing object succeeds.
+        if (resp.status >= 200u16 && resp.status < 300u16) || resp.status == 404u16 { return }
+        fail az_status_error(key, resp)
+    }
+
+    fn list(prefix: str, depth: Depth, cursor: Option<str>, limit: u64) -> ListPage fails { Error } {
+        let ep = az_ready(config)?
+        check_prefix(prefix)?
+        let store_p = az_store_prefix(config)
+        let full = "${store_p}${prefix}"
+        let max = if limit == 0u64 || limit > 5000u64 { 5000u64 } else { limit }
+        match config.service {
+            .Blob => {
+                let query: Vec<(str, str)> = [("restype", "container"), ("comp", "list"), ("prefix", full)]
+                query.push(("maxresults", "${max}"))
+                if depth is .Shallow { query.push(("delimiter", "/")) }
+                match cursor {
+                    .Some(c) => query.push(("marker", c.clone())),
+                    .None => {},
+                }
+                let resp = az_send(config, "GET", az_container_target(ep, config, move query), [], Vec.new<u8>())?
+                if resp.status == 200u16 {
+                    let xml = utf8_or_fail(resp.body, prefix, "the listing answer")?
+                    return parse_blob_listing(xml, store_p, prefix)?
+                }
+                fail az_status_error(prefix, resp)
+            },
+            .AdlsGen2 => {
+                let recursive = if depth is .Recursive { "true" } else { "false" }
+                let query: Vec<(str, str)> = [("resource", "filesystem"), ("recursive", recursive), ("prefix", full)]
+                query.push(("maxResults", "${max}"))
+                match cursor {
+                    .Some(c) => query.push(("continuation", c.clone())),
+                    .None => {},
+                }
+                let resp = az_send(config, "GET", az_container_target(ep, config, move query), [], Vec.new<u8>())?
+                if resp.status == 200u16 {
+                    return parse_adls_listing(resp.body, store_p, prefix)?
+                }
+                fail az_status_error(prefix, resp)
+            },
+        }
+    }
+
+    fn create_multipart(key: str) -> Upload fails { Error } {
+        az_check_key(key)?
+        // Block blobs need no upload session: the part numbers become block IDs, and only the
+        // block list commits them, so there is nothing to send.
+        Upload { key: key.clone(), id: "" }
+    }
+
+    fn put_part(upload: Upload, number: u32, bytes: [u8]) -> Part fails { Error } {
+        if number == 0u32 || number > MAX_PARTS {
+            fail .InvalidUpload {
+                key: upload.key.clone(),
+                reason: "part number $number is not between 1 and $MAX_PARTS",
+            }
+        }
+        let ep = az_ready(config)?
+        let blockid = az_block_id(number)
+        let query: Vec<(str, str)> = [("comp", "block"), ("blockid", blockid.clone())]
+        let resp = az_send(config, "PUT", az_object_target(ep, config, upload.key, move query)?, [], bytes.to_vec())?
+        if resp.status == 201u16 {
+            return Part { number, tag: blockid }
+        }
+        fail az_status_error(upload.key, resp)
+    }
+
+    fn complete_multipart(upload: Upload, parts: [Part], mode: PutMode) fails { Error } {
+        if parts.len() == 0u64 {
+            fail .InvalidUpload { key: upload.key.clone(), reason: "an upload needs at least one part" }
+        }
+        let owned: Vec<Part> = parts.to_vec()
+        let seen: std.Set<u32> = std.Set.new<u32>()
+        for i in 0..owned.len() {
+            let p = owned[i]
+            if p.number == 0u32 || p.number > MAX_PARTS {
+                fail .InvalidUpload {
+                    key: upload.key.clone(),
+                    reason: "part number ${p.number} is not between 1 and $MAX_PARTS",
+                }
+            }
+            if !seen.insert(p.number) {
+                fail .InvalidUpload { key: upload.key.clone(), reason: "part ${p.number} appears twice" }
+            }
+            if p.tag.is_empty() {
+                fail .InvalidUpload { key: upload.key.clone(), reason: "part ${p.number} has an empty block ID" }
+            }
+        }
+        owned.sort_by({ a, b => u32_order(a.number, b.number) })
+        let body = block_list_xml(owned.view_of())
+        let plain: Vec<(str, str)> = [("Content-Type", "application/xml")]
+        if mode is .Create { plain.push(("If-None-Match", "*")) }
+        let ep = az_ready(config)?
+        let query: Vec<(str, str)> = [("comp", "blocklist")]
+        let resp = az_send(config, "PUT", az_object_target(ep, config, upload.key, move query)?, plain, body)?
+        if resp.status >= 200u16 && resp.status < 300u16 { return }
+        fail az_status_error(upload.key, resp)
+    }
+
+    fn abort_multipart(upload: Upload) fails { Error } {
+        // Uncommitted blocks are garbage-collected after seven days, so there is nothing to send.
+        az_check_key(upload.key)?
+    }
+}
+
+/// The parsed endpoint: the lowercased scheme, the `Host` header value (with a non-default
+/// port), the origin `scheme://host` and the URL path prefix (Azurite-style endpoints carry the
+/// account in the path, e.g. `http://127.0.0.1:10000/devstoreaccount1`).
+priv struct AzEndpoint {
+    scheme: str,
+    host: str,
+    origin: str,
+    base_path: str,
+}
+
+/// A built request target: the full URL, the percent-encoded wire path, the decoded path that
+/// Shared Key signs, and the raw query parameters.
+priv struct AzTarget {
+    url: str,
+    wire_path: str,
+    canon_path: str,
+    query: Vec<(str, str)>,
+}
+
+/// The endpoint to use: `config.endpoint` when set, else the default for the service.
+priv fn az_endpoint_of(config: AzureConfig) -> str {
+    if !config.endpoint.is_empty() { return config.endpoint.clone() }
+    match config.service {
+        .Blob => "https://${config.account}.blob.core.windows.net",
+        .AdlsGen2 => "https://${config.account}.dfs.core.windows.net",
+    }
+}
+
+priv fn az_parse_endpoint(endpoint: str) -> AzEndpoint fails { Error } {
+    if endpoint.contains("?") || endpoint.contains("#") {
+        fail .Failed {
+            key: endpoint.clone(),
+            reason: "the endpoint `$endpoint` must not have a query or fragment; keys are appended as path segments below it",
+        }
+    }
+    let v = try {
+        std.url.parse_view(endpoint)?
+    } catch {
+        std.Malformed { .. } => fail .Failed {
+            key: endpoint.clone(),
+            reason: "the endpoint `$endpoint` is not a valid URL; use e.g. `https://<account>.blob.core.windows.net` or `http://127.0.0.1:10000/devstoreaccount1`",
+        },
+    }
+    let is_http = std.text.eq_ignore_ascii_case(v.scheme, "http")
+    let is_https = std.text.eq_ignore_ascii_case(v.scheme, "https")
+    if !is_http && !is_https {
+        fail .Failed {
+            key: endpoint.clone(),
+            reason: "the endpoint `$endpoint` must be an `http://` or `https://` URL",
+        }
+    }
+    let scheme = if is_http { "http" } else { "https" }
+    if v.host.is_empty() {
+        fail .Failed { key: endpoint.clone(), reason: "the endpoint `$endpoint` has no host" }
+    }
+    let host = match v.port {
+        .Some(p) => {
+            let is_default = (scheme == "http" && p == 80u16) || (scheme == "https" && p == 443u16)
+            if is_default { v.host.to_owned() } else { "${v.host}:${p}" }
+        },
+        .None => v.host.to_owned(),
+    }
+    AzEndpoint {
+        scheme: scheme.clone(),
+        host: host.clone(),
+        origin: "${scheme}://${host}",
+        base_path: trim_trailing_slashes(v.path.to_owned()),
+    }
+}
+
+/// Validates the endpoint, account, container and credentials, returning the parsed endpoint.
+priv fn az_ready(config: AzureConfig) -> AzEndpoint fails { Error } {
+    let ep = az_parse_endpoint(az_endpoint_of(config))?
+    check_account_name(config.account)?
+    check_container_name(config.container)?
+    match config.auth {
+        .SharedKey { account_key } => {
+            let key = try {
+                std.enc.base64_decode_vec(std.bytes.of_str(account_key), .Standard)?
+            } catch {
+                std.Malformed { .. } => fail .Failed {
+                    key: config.account.clone(),
+                    reason: "the account key is not valid base64; copy AZURE_STORAGE_ACCOUNT_KEY exactly as the portal shows it",
+                },
+            }
+            if key.len() != 64u64 {
+                fail .Failed {
+                    key: config.account.clone(),
+                    reason: "the account key decodes to ${key.len()} bytes, expected 64; copy AZURE_STORAGE_ACCOUNT_KEY exactly as the portal shows it",
+                }
+            }
+        },
+        .Bearer { token } => {
+            if token.is_empty() {
+                fail .Failed { key: config.account.clone(), reason: "the bearer token is empty" }
+            }
+        },
+        .Sas { token } => {
+            if token.is_empty() {
+                fail .Failed { key: config.account.clone(), reason: "the SAS token is empty" }
+            }
+        },
+    }
+    ep
+}
+
+/// Storage account names are 3 to 63 lowercase letters and digits.
+priv fn check_account_name(account: str) fails { Error } {
+    let b: [u8] = account
+    if b.len() < 3u64 || b.len() > 63u64 {
+        fail .Failed { key: account.clone(), reason: "the account name `$account` must be 3 to 63 characters long" }
+    }
+    for i in 0..b.len() {
+        if !is_alnum_lower(b[i]) {
+            fail .Failed {
+                key: account.clone(),
+                reason: "the account name `$account` may only contain lowercase letters and digits",
+            }
+        }
+    }
+}
+
+/// Container and filesystem names are 3 to 63 characters of lowercase letters, digits and `-`,
+/// starting and ending with a letter or digit.
+priv fn check_container_name(container: str) fails { Error } {
+    let b: [u8] = container
+    if b.len() < 3u64 || b.len() > 63u64 {
+        fail .Failed { key: container.clone(), reason: "the container name `$container` must be 3 to 63 characters long" }
+    }
+    for i in 0..b.len() {
+        if !is_alnum_lower(b[i]) && b[i] != '-' {
+            fail .Failed {
+                key: container.clone(),
+                reason: "the container name `$container` may only contain lowercase letters, digits and `-`",
+            }
+        }
+    }
+    if !is_alnum_lower(b[0u64]) || !is_alnum_lower(b[b.len() - 1u64]) {
+        fail .Failed {
+            key: container.clone(),
+            reason: "the container name `$container` must start and end with a letter or digit",
+        }
+    }
+}
+
+/// The store root inside the container, with a trailing `/` when non-empty.
+priv fn az_store_prefix(config: AzureConfig) -> str {
+    if config.prefix.is_empty() || config.prefix.ends_with("/") {
+        config.prefix.clone()
+    } else {
+        "${config.prefix}/"
+    }
+}
+
+/// Keys are relative to the store root: non-empty, no leading `/`, no empty, `.` or `..`
+/// segments, no NUL, at most 1024 bytes (the blob-name limit).
+priv fn az_check_key(key: str) fails { Error } {
+    if key.is_empty() {
+        fail .InvalidKey { key: key.clone(), reason: "keys cannot be empty" }
+    }
+    if key.starts_with("/") {
+        fail .InvalidKey { key: key.clone(), reason: "keys are relative to the store root and cannot start with `/`" }
+    }
+    let b: [u8] = key
+    if b.len() > 1024u64 {
+        fail .InvalidKey { key: key.clone(), reason: "blob names are at most 1024 bytes, this key has ${b.len()}" }
+    }
+    for name in std.text.split_views(key, "/") {
+        if name.is_empty() {
+            fail .InvalidKey { key: key.clone(), reason: "keys cannot end with `/` or contain `//`" }
+        }
+        if name == "." || name == ".." {
+            fail .InvalidKey { key: key.clone(), reason: "keys cannot contain `.` or `..` segments" }
+        }
+    }
+    if key.contains("\0") {
+        fail .InvalidKey { key: key.clone(), reason: "keys cannot contain NUL characters" }
+    }
+}
+
+/// The target of an object request: `{base_path}/{container}/{prefix}{key}`.
+priv fn az_object_target(ep: AzEndpoint, config: AzureConfig, key: str, move query: Vec<(str, str)>) -> AzTarget fails { Error } {
+    az_check_key(key)?
+    let full = "${az_store_prefix(config)}${key}"
+    let wire = "${ep.base_path}/${config.container}/"
+    encode_key_into(full, mut wire)
+    let canon = "${ep.base_path}/${config.container}/${full}"
+    az_target(ep, config, move wire, move canon, move query)
+}
+
+/// The target of a container-level request (listing): `{base_path}/{container}`.
+priv fn az_container_target(ep: AzEndpoint, config: AzureConfig, move query: Vec<(str, str)>) -> AzTarget {
+    let path = "${ep.base_path}/${config.container}"
+    let canon = path.clone()
+    az_target(ep, config, move path, move canon, move query)
+}
+
+priv fn az_target(ep: AzEndpoint, config: AzureConfig, move wire_path: str, move canon_path: str, move query: Vec<(str, str)>) -> AzTarget {
+    let qs = encode_query(query.view_of())
+    let base = if qs.is_empty() { "${ep.origin}${wire_path}" } else { "${ep.origin}${wire_path}?${qs}" }
+    let url = match config.auth {
+        .Sas { token } => if qs.is_empty() { "${base}?${token}" } else { "${base}&${token}" },
+        _ => base,
+    }
+    AzTarget { url, wire_path, canon_path, query }
+}
+
+/// Authenticates and sends one request through `Transport`, stamping `x-ms-date` and
+/// `x-ms-version`, the `Authorization` header (Shared Key signature, bearer token, or nothing
+/// with SAS, which rides in the URL) and the caller's extra headers.
+priv fn az_send(
+    config: AzureConfig,
+    method: str,
+    move t: AzTarget,
+    move extra: Vec<(str, str)>,
+    move body: Vec<u8>,
+) -> TransportResponse needs { Transport, std.sys.Clock } fails { Error } {
+    let ms_date = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%a, %d %b %Y %H:%M:%S GMT")
+    let headers: Vec<(str, str)> = []
+    headers.push(("x-ms-date", ms_date))
+    headers.push(("x-ms-version", config.api_version.clone()))
+    for i in 0..extra.len() {
+        headers.push((extra[i].0.clone(), extra[i].1.clone()))
+    }
+    if body.len() > 0u64 {
+        headers.push(("Content-Length", "${body.len()}"))
+    }
+    match config.auth {
+        .SharedKey { account_key } => {
+            let auth = try {
+                shared_key_authorization(SharedKeyRequest {
+                    method: method.clone(),
+                    path: t.canon_path.clone(),
+                    query: t.query.clone(),
+                    headers: headers.clone(),
+                    content_length: body.len(),
+                    account: config.account.clone(),
+                    account_key: account_key.clone(),
+                })?
+            } catch {
+                std.Malformed { .. } => fail .Failed {
+                    key: t.canon_path.clone(),
+                    reason: "the account key is not valid base64; copy AZURE_STORAGE_ACCOUNT_KEY exactly as the portal shows it",
+                },
+            }
+            headers.push(("Authorization", auth))
+        },
+        .Bearer { token } => headers.push(("Authorization", "Bearer ${token}")),
+        .Sas { .. } => {},
+    }
+    let req = TransportRequest { method: method.clone(), url: t.url.clone(), headers, body }
+    try {
+        Transport.request(req)?
+    } catch {
+        e => fail .Failed { key: t.canon_path.clone(), reason: "the request to ${t.url} failed before a response arrived: $e" },
+    }
+}
+
+priv fn az_head_via(ep: AzEndpoint, config: AzureConfig, key: str) -> ObjectMeta needs { Transport, std.sys.Clock } fails { Error } {
+    let resp = az_send(config, "HEAD", az_object_target(ep, config, key, [])?, [], Vec.new<u8>())?
+    if resp.status == 200u16 {
+        let size = match resp.header("Content-Length") {
+            .Some(v) => try {
+                std.num.parse_u64(v.trim())?
+            } catch {
+                _ => fail .Failed { key: key.clone(), reason: "the store sent an invalid Content-Length `${v}`" },
+            },
+            .None => fail .Failed { key: key.clone(), reason: "the store's HEAD answer has no Content-Length header" },
+        }
+        let modified: Option<std.time.Timestamp> = match resp.header("Last-Modified") {
+            .Some(v) => parse_http_date(v),
+            .None => .None,
+        }
+        return ObjectMeta { key: key.clone(), size, modified }
+    }
+    fail az_status_error(key, resp)
+}
+
+/// Maps a non-2xx Azure answer to an [`Error`]: 404 is `NotFound`, 403 `PermissionDenied`, 409
+/// with `BlobAlreadyExists`/`PathAlreadyExists` `AlreadyExists`, anything else `Failed` with the
+/// status, the Azure error code and message.
+priv fn az_status_error(key: str, resp: TransportResponse) -> Error {
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    let code = xml_text(text, "Code") ?? ""
+    let message = xml_text(text, "Message") ?? ""
+    let reason = "HTTP ${resp.status}"
+    if !code.is_empty() {
+        reason.push(": $code")
+        if !message.is_empty() { reason.push(" $message") }
+    } else if !message.is_empty() {
+        reason.push(": $message")
+    }
+    match resp.status {
+        404u16 => .NotFound { key: key.clone() },
+        403u16 => .PermissionDenied { key: key.clone() },
+        409u16 => if code == "BlobAlreadyExists" || code == "PathAlreadyExists" {
+            .AlreadyExists { key: key.clone() }
+        } else {
+            .Failed { key: key.clone(), reason }
+        },
+        _ => .Failed { key: key.clone(), reason },
+    }
+}
+
+priv fn az_env_required(name: str) -> str needs { std.sys.Env } fails { Error } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => fail .Failed {
+            key: name.clone(),
+            reason: "$name is not set; point the Azure backend at it in the environment or fill AzureConfig directly",
+        },
+    }
+}
+
+/// The block ID of a part: the part number as an 8-byte big-endian integer, base64-encoded, so
+/// every block ID has the same length.
+priv fn az_block_id(number: u32) -> str {
+    let n = number.to_u64()
+    let b: Vec<u8> = []
+    for i in 0..8u64 {
+        let shift = (7u64 - i) * 8u64
+        b.push(((n >> shift) & 0xffu64).to_u8())
+    }
+    std.enc.base64_str(b.view_of(), .Standard)
+}
+
+/// The `Put Block List` request body for `parts` (sorted by part number).
+priv fn block_list_xml(parts: [Part]) -> Vec<u8> {
+    let xml = "<BlockList>"
+    for i in 0..parts.len() {
+        xml.push("<Latest>${xml_escape(parts[i].tag)}</Latest>")
+    }
+    xml.push("</BlockList>")
+    std.bytes.of_str(xml)
+}
+
+/// Parses a Blob container listing (`EnumerationResults`) into a page, stripping the store root
+/// `strip` from names.
+priv fn parse_blob_listing(xml: str, strip: str, key: str) -> ListPage fails { Error } {
+    let page = ListPage { objects: [], prefixes: [], next: .None }
+    for block in xml_all_blocks(xml, "Blob") {
+        let b = block.clone()
+        let raw = xml_text(b, "Name")
+            ?? fail .Failed { key: key.clone(), reason: "a <Blob> entry has no <Name>" }
+        if !raw.starts_with(strip) {
+            fail .Failed {
+                key: key.clone(),
+                reason: "the listing returned `$raw`, which is outside the store root `$strip`",
+            }
+        }
+        let props_blocks = xml_all_blocks(b, "Properties")
+        let props = if props_blocks.is_empty() { "" } else { props_blocks[0].clone() }
+        let size_text = xml_text(props, "Content-Length")
+            ?? fail .Failed { key: key.clone(), reason: "the object `$raw` has no <Content-Length>" }
+        let size = try {
+            std.num.parse_u64(size_text)?
+        } catch {
+            _ => fail .Failed { key: key.clone(), reason: "the object `$raw` has an invalid size `$size_text`" },
+        }
+        let modified: Option<std.time.Timestamp> = match xml_text(props, "Last-Modified") {
+            .Some(s) => parse_http_date(s),
+            .None => .None,
+        }
+        page.objects.push(ObjectMeta { key: raw[strip.len()..].clone(), size, modified })
+    }
+    for block in xml_all_blocks(xml, "BlobPrefix") {
+        let raw = xml_text(block, "Name")
+            ?? fail .Failed { key: key.clone(), reason: "a <BlobPrefix> entry has no <Name>" }
+        if !raw.starts_with(strip) {
+            fail .Failed {
+                key: key.clone(),
+                reason: "the listing returned the prefix `$raw`, which is outside the store root `$strip`",
+            }
+        }
+        page.prefixes.push(raw[strip.len()..].clone())
+    }
+    let next = xml_text(xml, "NextMarker") ?? ""
+    if !next.is_empty() { page.next = .Some(next) }
+    page
+}
+
+/// Parses an ADLS Gen2 filesystem listing (`{"paths":[…], "continuation":…}`) into a page,
+/// stripping the store root `strip` from names. Directory entries (`"isDirectory":"true"`)
+/// become prefixes with a trailing `/`.
+priv fn parse_adls_listing(body: Vec<u8>, strip: str, key: str) -> ListPage fails { Error } {
+    let page = ListPage { objects: [], prefixes: [], next: .None }
+    let root = std.json.Cursor.new(body.view_of())
+    let arr = match try root.opt_field("paths") {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => fail .Failed { key: key.clone(), reason: "the listing answer has no `paths` array" },
+        .Err(e) => fail .Failed { key: key.clone(), reason: "the listing answer is not valid JSON: ${e}" },
+    }
+    while true {
+        let next = match try arr.next_elem() {
+            .Ok(n) => n,
+            .Err(e) => fail .Failed { key: key.clone(), reason: "the listing answer is not valid JSON: ${e}" },
+        }
+        match next {
+            .Some(elem) => {
+                let name = match try elem.opt_str("name") {
+                    .Ok(.Some(s)) => s,
+                    .Ok(.None) => fail .Failed { key: key.clone(), reason: "a path entry has no `name`" },
+                    .Err(e) => fail .Failed { key: key.clone(), reason: "the listing answer is not valid JSON: ${e}" },
+                }
+                if !name.starts_with(strip) {
+                    fail .Failed {
+                        key: key.clone(),
+                        reason: "the listing returned `$name`, which is outside the store root `$strip`",
+                    }
+                }
+                if json_is_dir(elem) {
+                    page.prefixes.push("${name}/")
+                } else {
+                    let size = match json_field_u64(elem, "contentLength") {
+                        .Some(n) => n,
+                        .None => fail .Failed { key: key.clone(), reason: "the object `$name` has no contentLength" },
+                    }
+                    let modified: Option<std.time.Timestamp> = match try elem.opt_str("lastModified") {
+                        .Ok(.Some(s)) => parse_http_date(s),
+                        .Ok(.None) => .None,
+                        .Err(_) => .None,
+                    }
+                    page.objects.push(ObjectMeta { key: name[strip.len()..].clone(), size, modified })
+                }
+            },
+            .None => break,
+        }
+    }
+    match try root.opt_str("continuation") {
+        .Ok(.Some(c)) => if !c.is_empty() { page.next = .Some(c) },
+        .Ok(.None) => {},
+        .Err(_) => {},
+    }
+    page
+}
+
+/// A JSON field as u64, accepting both a number and a string (`"contentLength":"512"`).
+priv fn json_field_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    match try c.opt_u64(key) {
+        .Ok(v) => return v,
+        .Err(_) => {},
+    }
+    match try c.opt_str(key) {
+        .Ok(.Some(s)) => {
+            return .Some(std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+        },
+        .Ok(.None) => {},
+        .Err(_) => {},
+    }
+    .None
+}
+
+/// Whether a path entry is a directory, accepting `"isDirectory":"true"` and `true`.
+priv fn json_is_dir(c: std.json.Cursor) -> bool {
+    match try c.opt_str("isDirectory") {
+        .Ok(.Some(s)) => return s == "true",
+        .Ok(.None) => {},
+        .Err(_) => {},
+    }
+    match try c.opt_bool("isDirectory") {
+        .Ok(.Some(b)) => return b,
+        .Ok(.None) => {},
+        .Err(_) => {},
+    }
+    false
+}

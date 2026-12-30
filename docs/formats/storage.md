@@ -7,7 +7,8 @@
 | [Local files](#local-files) | Yes | Yes | Works |
 | [HTTP and HTTPS](#http-and-https) | Yes | No | Tested with a fake client only, not with a real server |
 | [S3](#s3) | Yes | Yes | Tested with a fake server only. Cannot connect to a real one yet |
-| Google Cloud Storage, Azure | No | No | Not there yet |
+| [Azure Blob and ADLS Gen2](#azure-blob-and-adls-gen2) | Yes | Yes | Tested with a fake transport only. Entra ID tokens are passed through, not acquired |
+| Google Cloud Storage | No | No | Not there yet |
 
 :::{note}
 Queries do not use these backends yet. In Python and SQL, Plasma reads and writes local files only. This page
@@ -168,6 +169,48 @@ tests, so it cannot reach a real server yet.
 | `AWS_REGION` or `AWS_DEFAULT_REGION` | The region. The default is `us-east-1` |
 | `AWS_ENDPOINT_URL_S3` or `AWS_ENDPOINT_URL` | The address of the server, such as `http://localhost:9000`. The default is AWS |
 | `AWS_S3_PREFIX` | A folder in the bucket. Keys are then relative to it |
+
+## Azure Blob and ADLS Gen2
+
+`Azure` reads, writes and lists the objects of one container (Blob storage) or filesystem (ADLS Gen2, whose
+hierarchical namespace uses the same REST shape). It authenticates every request with the account key
+(Shared Key: an HMAC-SHA256 over the string-to-sign, sent as `Authorization: SharedKey <account>:<signature>`),
+with an Entra ID bearer token for ADLS Gen2, or with a SAS token in the request URL.
+
+Like S3, it sends requests through a `Transport`. The only `Transport` so far is the fake one in the tests, so
+it cannot reach a real server yet.
+
+`AzureConfig.from_env()` reads the settings from environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `AZURE_STORAGE_ACCOUNT` | The storage account name. Required |
+| `AZURE_STORAGE_CONTAINER` | The container or filesystem. Required |
+| `AZURE_STORAGE_ENDPOINT` | The address, such as Azurite `http://127.0.0.1:10000/devstoreaccount1`. The default is `https://<account>.blob.core.windows.net`, or `…dfs.core.windows.net` for ADLS Gen2 |
+| `AZURE_STORAGE_SERVICE` | `blob` (the default) or `adls` for ADLS Gen2 |
+| `AZURE_STORAGE_ACCOUNT_KEY` | The base64 account key; requests are Shared Key signed |
+| `AZURE_STORAGE_BEARER_TOKEN` | An Entra ID token, used when no account key is set. The caller acquires and refreshes it |
+| `AZURE_STORAGE_SAS_TOKEN` | A SAS token, appended to every request URL, used when neither key nor token is set |
+| `AZURE_STORAGE_PREFIX` | A folder in the container. Keys are then relative to it |
+| `AZURE_STORAGE_API_VERSION` | The `x-ms-version` header. The default is `2024-08-04` |
+
+```text
+let config = objstore.AzureConfig.from_env()?
+provide { <a Transport transport>, std.sys.Clock.Live, objstore.Azure(config) } {
+    let bytes = objstore.ObjectStore.get("sales/part-0.parquet", 1 << 30)?
+}
+```
+
+Against the Azurite emulator, set `AZURE_STORAGE_ENDPOINT` to `http://127.0.0.1:10000/devstoreaccount1`,
+`AZURE_STORAGE_ACCOUNT` to `devstoreaccount1` and `AZURE_STORAGE_ACCOUNT_KEY` to the well-known development
+key the emulator accepts.
+
+On Blob, `put` is `Put Blob` and multipart uploads are block blobs (`Put Block` with the part number as the
+block ID, then `Put Block List`; aborting sends nothing, because uncommitted blocks are garbage-collected
+after seven days). On ADLS Gen2, `put` creates the file, appends the body and flushes it. `Create` mode maps
+`409 BlobAlreadyExists` / `PathAlreadyExists` to `AlreadyExists`. Listings are the container listing (XML on
+Blob, JSON on ADLS Gen2). HTTPS endpoints go over Blood's unaudited TLS: **not for production** until it is
+audited or replaced.
 
 ## Reading many ranges
 

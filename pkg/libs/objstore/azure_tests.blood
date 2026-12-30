@@ -1,0 +1,644 @@
+namespace objstore
+
+// Tests for the Azure Blob and ADLS Gen2 backends against the fake `Transport` handler from
+// s3_tests.blood: every request the backend sends is recorded, so the tests verify the Shared
+// Key signatures (against independently computed reference signatures), the exact request line,
+// URL, headers and body. The clock is fixed at 2015-08-30T12:36:00Z, so every `x-ms-date` and
+// signature below is deterministic. The account key is the well-known Azurite development key.
+
+priv const AZ_BASE: str = "http://azurite.local:10000/devstoreaccount1"
+priv const AZ_ACCOUNT: str = "devstoreaccount1"
+priv const AZ_KEY: str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+priv const AZ_DATE: str = "Sun, 30 Aug 2015 12:36:00 GMT"
+priv const AZ_VER: str = "2024-08-04"
+
+/// The `Authorization` header value for `sig` at the reference time and account.
+priv fn az_auth(sig: str) -> str {
+    "SharedKey ${AZ_ACCOUNT}:${sig}"
+}
+
+priv fn az_config() -> AzureConfig {
+    AzureConfig {
+        account: AZ_ACCOUNT,
+        container: "warehouse",
+        service: .Blob,
+        endpoint: AZ_BASE,
+        auth: AzureAuth.SharedKey { account_key: AZ_KEY },
+        prefix: "",
+        api_version: AZ_VER,
+    }
+}
+
+test "azure config from the AZURE_STORAGE_* environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT", "devstoreaccount1")
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT_KEY", AZ_KEY)
+        std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "warehouse")
+        std.sys.Env.Test.set("AZURE_STORAGE_ENDPOINT", "http://127.0.0.1:10000/devstoreaccount1")
+        std.sys.Env.Test.set("AZURE_STORAGE_PREFIX", "lake")
+        let c = AzureConfig.from_env()?
+        assert c.account == "devstoreaccount1"
+        assert c.container == "warehouse"
+        assert c.endpoint == "http://127.0.0.1:10000/devstoreaccount1"
+        assert c.service is .Blob
+        assert c.prefix == "lake/"
+        assert c.api_version == "2024-08-04"
+        assert match c.auth { .SharedKey { .. } => true, _ => false }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT", "myacct")
+        std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "filesystem")
+        std.sys.Env.Test.set("AZURE_STORAGE_SERVICE", "adls")
+        std.sys.Env.Test.set("AZURE_STORAGE_BEARER_TOKEN", "token123")
+        let c = AzureConfig.from_env()?
+        assert c.service is .AdlsGen2
+        assert c.endpoint == "https://myacct.dfs.core.windows.net"
+        assert c.prefix == ""
+        assert match c.auth { .Bearer { token } => token == "token123", _ => false }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT", "myacct")
+        std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "filesystem")
+        std.sys.Env.Test.set("AZURE_STORAGE_SAS_TOKEN", "?sig=abc&sp=r")
+        let c = AzureConfig.from_env()?
+        assert match c.auth { .Sas { token } => token == "sig=abc&sp=r", _ => false }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT", "myacct")
+        std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "filesystem")
+        assert match (try AzureConfig.from_env()).err() {
+            .Some(.Failed { key, .. }) => key == "AZURE_STORAGE_ACCOUNT_KEY",
+            _ => false,
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "filesystem")
+        assert match (try AzureConfig.from_env()).err() {
+            .Some(.Failed { key, .. }) => key == "AZURE_STORAGE_ACCOUNT",
+            _ => false,
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT", "myacct")
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT_KEY", "not base64!!")
+        std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "filesystem")
+        assert match (try AzureConfig.from_env()).err() {
+            .Some(.Failed { reason, .. }) => reason.contains("not valid base64"),
+            _ => false,
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT", "myacct")
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT_KEY", "YWJj") // decodes to 3 bytes
+        std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "filesystem")
+        assert match (try AzureConfig.from_env()).err() {
+            .Some(.Failed { reason, .. }) => reason.contains("expected 64"),
+            _ => false,
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AZURE_STORAGE_ACCOUNT", "myacct")
+        std.sys.Env.Test.set("AZURE_STORAGE_CONTAINER", "filesystem")
+        std.sys.Env.Test.set("AZURE_STORAGE_BEARER_TOKEN", "t")
+        std.sys.Env.Test.set("AZURE_STORAGE_SERVICE", "gcs")
+        assert match (try AzureConfig.from_env()).err() {
+            .Some(.Failed { key, .. }) => key == "AZURE_STORAGE_SERVICE",
+            _ => false,
+        }
+    }
+}
+
+test "azure invalid configs are rejected" {
+    assert match (try AzureConfig.new(az_set_endpoint(az_config(), "ftp://x"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert match (try AzureConfig.new(az_set_account(az_config(), "AB"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert match (try AzureConfig.new(az_set_container(az_config(), "Bad_Container"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert match (try AzureConfig.new(az_set_api_version(az_config(), ""))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    let b = az_config()
+    let ok = AzureConfig.new(AzureConfig { account: b.account, container: b.container, service: b.service, endpoint: "http://azurite.local:10000/devstoreaccount1/", auth: b.auth, prefix: "lake", api_version: b.api_version })?
+    assert ok.prefix == "lake/"
+}
+
+test "azure get does a signed HEAD then a signed GET" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route_h("HEAD", "${AZ_BASE}/warehouse/k", 200u16, [("Content-Length", "5")], ""),
+            route("GET", "${AZ_BASE}/warehouse/k", 200u16, "hello"),
+        ]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get("k", 100)? == b"hello"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == "HEAD"
+        assert reqs[0u64].url == "${AZ_BASE}/warehouse/k"
+        assert req_header(reqs[0u64], "x-ms-date") == .Some(AZ_DATE)
+        assert req_header(reqs[0u64], "x-ms-version") == .Some(AZ_VER)
+        assert req_header(reqs[0u64], "Authorization") == .Some(az_auth("rgfZOWUrPI1dVCrlG0+X4+3xWxGPuOwmb9yCcx5IY4E="))
+        assert reqs[1u64].method == "GET"
+        assert req_header(reqs[1u64], "Authorization") == .Some(az_auth("GsOGmcDzsZxoOpK6DWkuL3g2u98vdey2TDlVzMctb+E="))
+    }
+}
+
+test "azure default endpoint is derived from the account and service" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("GET", "https://myacct.blob.core.windows.net/warehouse/k", 206u16, "v")]),
+        Azure(az_set2(az_config(), "myacct", "")),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 0, 1)? == b"v"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "https://myacct.blob.core.windows.net/warehouse/k"
+    }
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("GET", "https://myacct.dfs.core.windows.net/warehouse/k", 206u16, "v")]),
+        Azure(az_set2_auth(az_config(), "myacct", "", .AdlsGen2, AzureAuth.Bearer { token: "t" })),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 0, 1)? == b"v"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "https://myacct.dfs.core.windows.net/warehouse/k"
+        assert req_header(reqs[0u64], "Authorization") == .Some("Bearer t")
+    }
+}
+
+test "azure get over the limit fails from the HEAD size without a GET" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_h("HEAD", "${AZ_BASE}/warehouse/k", 200u16, [("Content-Length", "10")], "")]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.get("k", 9)).err() == .Some(.TooLarge { key: "k", size: 10, limit: 9 })
+        assert FakeHttpCtl.requests().len() == 1u64
+    }
+}
+
+test "azure get_range sends a signed Range header and returns the slice" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("GET", "${AZ_BASE}/warehouse/k", 206u16, "3456")]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 3, 4)? == b"3456"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 1u64
+        assert req_header(reqs[0u64], "Range") == .Some("bytes=3-6")
+        assert req_header(reqs[0u64], "Content-Length") == .None
+        assert req_header(reqs[0u64], "Authorization") == .Some(az_auth("U3zqf2c9P9wYepaTRLAYdpcR5lDwYkCFTKdzXd8LYgA="))
+    }
+}
+
+test "azure 416 answer maps to InvalidRange with the object size" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_h("GET", "${AZ_BASE}/warehouse/k", 416u16, [("Content-Range", "bytes */10")], "<Error><Code>InvalidRange</Code><Message>bad range</Message></Error>")]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.get_range("k", 9, 5)).err() == .Some(.InvalidRange { key: "k", offset: 9, len: 5, size: 10 })
+    }
+}
+
+test "azure head returns size and Last-Modified" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_h(
+            "HEAD", "${AZ_BASE}/warehouse/k", 200u16,
+            [("Content-Length", "10"), ("Last-Modified", "Sun, 30 Aug 2015 12:36:00 GMT")],
+            "",
+        )]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        let meta = ObjectStore.head("k")?
+        assert meta.key == "k"
+        assert meta.size == 10u64
+        assert meta.modified == .Some(std.time.parse_rfc3339("2015-08-30T12:36:00Z")?)
+    }
+}
+
+test "azure missing objects are NotFound on every read path" {
+    let not_found = "<Error><Code>BlobNotFound</Code><Message>no</Message></Error>"
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("HEAD", "${AZ_BASE}/warehouse/nope", 404u16, not_found),
+            route("GET", "${AZ_BASE}/warehouse/nope", 404u16, not_found),
+        ]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        let want: Option<Error> = .Some(.NotFound { key: "nope" })
+        assert (try ObjectStore.head("nope")).err() == want
+        assert (try ObjectStore.get("nope", 10)).err() == want
+        assert (try ObjectStore.get_range("nope", 0, 1)).err() == want
+    }
+}
+
+test "azure put uploads a block blob with its signed headers" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("PUT", "${AZ_BASE}/warehouse/k", 201u16, "")]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        ObjectStore.put("k", b"hello", .Overwrite)?
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].method == "PUT"
+        assert reqs[0u64].body == b"hello"
+        assert req_header(reqs[0u64], "Content-Type") == .Some("application/octet-stream")
+        assert req_header(reqs[0u64], "x-ms-blob-type") == .Some("BlockBlob")
+        assert req_header(reqs[0u64], "Content-Length") == .Some("5")
+        assert req_header(reqs[0u64], "Authorization") == .Some(az_auth("Ib4WFvsF/Ct4O/NxkfjvqTgsMX3visrZu3iSU2t7m90="))
+    }
+}
+
+test "azure put in create mode sends If-None-Match and maps 409 to AlreadyExists" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("PUT", "${AZ_BASE}/warehouse/k", 409u16, "<Error><Code>BlobAlreadyExists</Code><Message>exists</Message></Error>")]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.put("k", b"x", .Create)).err() == .Some(.AlreadyExists { key: "k" })
+        let reqs = FakeHttpCtl.requests()
+        assert req_header(reqs[0u64], "If-None-Match") == .Some("*")
+        assert req_header(reqs[0u64], "Authorization") == .Some(az_auth("XLlGUUjYtt+YJ+SuO4jRKrwzS9hWdlq5LBwBFt2PWH0="))
+    }
+}
+
+test "azure delete sends a signed DELETE and tolerates a missing object" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("DELETE", "${AZ_BASE}/warehouse/k", 202u16, ""),
+            route("DELETE", "${AZ_BASE}/warehouse/gone", 404u16, "<Error><Code>BlobNotFound</Code><Message>no</Message></Error>"),
+        ]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        ObjectStore.delete("k")?
+        ObjectStore.delete("gone")?
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == "DELETE"
+        assert req_header(reqs[0u64], "Authorization") == .Some(az_auth("051cguNj9N8LVvuk5Z3shFw2XUgDcwiLDKSdc/Mkpk0="))
+    }
+}
+
+test "azure list parses objects, prefixes and the marker, signed" {
+    let page1 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><EnumerationResults ServiceEndpoint=\"${AZ_BASE}/warehouse\" ContainerName=\"warehouse\"><Prefix>dir/</Prefix><Marker>tok/abc</Marker><MaxResults>2</MaxResults><Blobs><Blob><Name>dir/a.txt</Name><Properties><Content-Length>3</Content-Length><Last-Modified>Sun, 30 Aug 2015 12:36:00 GMT</Last-Modified><BlobType>BlockBlob</BlobType></Properties></Blob><Blob><Name>dir/b&amp;c.txt</Name><Properties><Content-Length>4</Content-Length><Last-Modified>Sun, 30 Aug 2015 12:36:00 GMT</Last-Modified></Properties></Blob><BlobPrefix><Name>dir/sub/</Name></BlobPrefix></Blobs><NextMarker>tok2</NextMarker></EnumerationResults>"
+    let page2 = "<EnumerationResults><Blobs><Blob><Name>dir/d.txt</Name><Properties><Content-Length>1</Content-Length><Last-Modified>Sun, 30 Aug 2015 12:36:00 GMT</Last-Modified></Properties></Blob></Blobs><NextMarker></NextMarker></EnumerationResults>"
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("GET", "${AZ_BASE}/warehouse?comp=list&delimiter=%2F&marker=tok%2Fabc&maxresults=2&prefix=dir%2F&restype=container", 200u16, page1),
+            route("GET", "${AZ_BASE}/warehouse?comp=list&marker=tok2&maxresults=100&prefix=&restype=container", 200u16, page2),
+        ]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        let p1 = ObjectStore.list("dir/", .Shallow, .Some("tok/abc"), 2)?
+        assert p1.objects.len() == 2u64
+        assert p1.objects[0u64].key == "dir/a.txt"
+        assert p1.objects[0u64].size == 3u64
+        assert p1.objects[0u64].modified == .Some(std.time.parse_rfc3339("2015-08-30T12:36:00Z")?)
+        assert p1.objects[1u64].key == "dir/b&c.txt"
+        assert p1.prefixes.len() == 1u64
+        assert p1.prefixes[0u64] == "dir/sub/"
+        assert p1.next == .Some("tok2")
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${AZ_BASE}/warehouse?comp=list&delimiter=%2F&marker=tok%2Fabc&maxresults=2&prefix=dir%2F&restype=container"
+        assert req_header(reqs[0u64], "Authorization") == .Some(az_auth("zdaYEhhZUPCkYx72+d4mPKV3bKJcq2cHpZcAPt5I+7U="))
+        let p2 = ObjectStore.list("", .Recursive, p1.next, 100)?
+        assert p2.objects.len() == 1u64
+        assert p2.objects[0u64].key == "dir/d.txt"
+        assert p2.next == .None
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[1u64].url == "${AZ_BASE}/warehouse?comp=list&marker=tok2&maxresults=100&prefix=&restype=container"
+    }
+}
+
+test "azure store prefix is prepended to keys and stripped from listings" {
+    let cfg = az_set_prefix(az_config(), "warehouse")
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("GET", "${AZ_BASE}/warehouse/warehouse/k", 206u16, "v"),
+            route("GET", "${AZ_BASE}/warehouse?comp=list&maxresults=1000&prefix=warehouse%2F&restype=container", 200u16, "<EnumerationResults><Blobs><Blob><Name>warehouse/k</Name><Properties><Content-Length>1</Content-Length></Properties></Blob></Blobs><NextMarker></NextMarker></EnumerationResults>"),
+        ]),
+        Azure(cfg),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 0, 1)? == b"v"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${AZ_BASE}/warehouse/warehouse/k"
+        assert req_header(reqs[0u64], "Range") == .Some("bytes=0-0")
+        assert req_header(reqs[0u64], "Authorization") == .Some(az_auth("BTjF2VmfYbooJLWka/MFd2MATrdQTrtxU9bWc3Wjeqo="))
+        let p = ObjectStore.list("", .Recursive, .None, 1000)?
+        assert p.objects.len() == 1u64
+        assert p.objects[0u64].key == "k"
+    }
+}
+
+test "azure multipart upload: block, block list, abort sends nothing" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("PUT", "${AZ_BASE}/warehouse/k?blockid=AAAAAAAAAAE%3D&comp=block", 201u16, ""),
+            route("PUT", "${AZ_BASE}/warehouse/k?comp=blocklist", 200u16, ""),
+        ]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        let up = ObjectStore.create_multipart("k")?
+        assert Upload.key(up) == "k"
+        let part = ObjectStore.put_part(up, 1, b"AAAA")?
+        assert Part.number(part) == 1u32
+        ObjectStore.complete_multipart(up, [part], .Overwrite)?
+        ObjectStore.abort_multipart(up)?
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == "PUT" && reqs[0u64].url == "${AZ_BASE}/warehouse/k?blockid=AAAAAAAAAAE%3D&comp=block"
+        assert reqs[0u64].body == b"AAAA"
+        assert req_header(reqs[0u64], "Content-Length") == .Some("4")
+        assert req_header(reqs[0u64], "Authorization") == .Some(az_auth("aPzzhkK0gTtOm9yaxcUsFyirRxH+AOiq0sLKIyTzZqI="))
+        assert reqs[1u64].method == "PUT" && reqs[1u64].url == "${AZ_BASE}/warehouse/k?comp=blocklist"
+        assert std.text.from_utf8(reqs[1u64].body.clone())? == "<BlockList><Latest>AAAAAAAAAAE=</Latest></BlockList>"
+        assert req_header(reqs[1u64], "Content-Type") == .Some("application/xml")
+        assert req_header(reqs[1u64], "Authorization") == .Some(az_auth("M38IPoI/2vo7IINYwoDT0q2PhmcloZ7nykeMHcKpGxs="))
+    }
+}
+
+test "azure invalid multipart calls fail before any request" {
+    provide { std.sys.Clock.Test, FakeHttp([]), Azure(az_config()) } {
+        at_reference_time()
+        let up = Upload { key: "k", id: "" }
+        assert match (try ObjectStore.put_part(up, 0, b"x")).err() {
+            .Some(.InvalidUpload { .. }) => true,
+            _ => false,
+        }
+        assert match (try ObjectStore.complete_multipart(up, [], .Overwrite)).err() {
+            .Some(.InvalidUpload { .. }) => true,
+            _ => false,
+        }
+        assert FakeHttpCtl.requests().is_empty()
+    }
+}
+
+priv fn az_set_endpoint(move c: AzureConfig, move endpoint: str) -> AzureConfig {
+    AzureConfig { account: c.account, container: c.container, service: c.service, endpoint, auth: c.auth, prefix: c.prefix, api_version: c.api_version }
+}
+
+priv fn az_set_account(move c: AzureConfig, move account: str) -> AzureConfig {
+    AzureConfig { account, container: c.container, service: c.service, endpoint: c.endpoint, auth: c.auth, prefix: c.prefix, api_version: c.api_version }
+}
+
+priv fn az_set_container(move c: AzureConfig, move container: str) -> AzureConfig {
+    AzureConfig { account: c.account, container, service: c.service, endpoint: c.endpoint, auth: c.auth, prefix: c.prefix, api_version: c.api_version }
+}
+
+priv fn az_set_api_version(move c: AzureConfig, move api_version: str) -> AzureConfig {
+    AzureConfig { account: c.account, container: c.container, service: c.service, endpoint: c.endpoint, auth: c.auth, prefix: c.prefix, api_version }
+}
+
+priv fn az_set_prefix(move c: AzureConfig, move prefix: str) -> AzureConfig {
+    AzureConfig { account: c.account, container: c.container, service: c.service, endpoint: c.endpoint, auth: c.auth, prefix, api_version: c.api_version }
+}
+
+priv fn az_set_auth(move c: AzureConfig, move auth: AzureAuth) -> AzureConfig {
+    AzureConfig { account: c.account, container: c.container, service: c.service, endpoint: c.endpoint, auth, prefix: c.prefix, api_version: c.api_version }
+}
+
+priv fn az_set2(move c: AzureConfig, move account: str, move endpoint: str) -> AzureConfig {
+    AzureConfig { account, container: c.container, service: c.service, endpoint, auth: c.auth, prefix: c.prefix, api_version: c.api_version }
+}
+
+priv fn az_set2_auth(move c: AzureConfig, move account: str, move endpoint: str, service: AzureService, move auth: AzureAuth) -> AzureConfig {
+    AzureConfig { account, container: c.container, service, endpoint, auth, prefix: c.prefix, api_version: c.api_version }
+}
+
+priv fn adls_config() -> AzureConfig {
+    AzureConfig {
+        account: AZ_ACCOUNT,
+        container: "filesystem",
+        service: .AdlsGen2,
+        endpoint: AZ_BASE,
+        auth: AzureAuth.Bearer { token: "token123" },
+        prefix: "",
+        api_version: AZ_VER,
+    }
+}
+
+test "azure ADLS Gen2 bearer put creates, appends and flushes the file" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("PUT", "${AZ_BASE}/filesystem/k?overwrite=true&resource=file", 201u16, ""),
+            route("PUT", "${AZ_BASE}/filesystem/k?comp=appendblock&position=0", 202u16, ""),
+            route("PUT", "${AZ_BASE}/filesystem/k?comp=flush&position=4", 200u16, ""),
+        ]),
+        Azure(adls_config()),
+    } {
+        at_reference_time()
+        ObjectStore.put("k", b"AAAA", .Overwrite)?
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 3u64
+        for i in 0..3u64 {
+            assert req_header(reqs[i], "Authorization") == .Some("Bearer token123")
+            assert req_header(reqs[i], "x-ms-date") == .Some(AZ_DATE)
+        }
+        assert reqs[0u64].url == "${AZ_BASE}/filesystem/k?overwrite=true&resource=file"
+        assert reqs[0u64].body.is_empty()
+        assert reqs[1u64].url == "${AZ_BASE}/filesystem/k?comp=appendblock&position=0"
+        assert reqs[1u64].body == b"AAAA"
+        assert reqs[2u64].url == "${AZ_BASE}/filesystem/k?comp=flush&position=4"
+    }
+}
+
+test "azure ADLS Gen2 create-mode put fails AlreadyExists on 409" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("PUT", "${AZ_BASE}/filesystem/k?overwrite=false&resource=file", 409u16, "<Error><Code>PathAlreadyExists</Code><Message>exists</Message></Error>")]),
+        Azure(adls_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.put("k", b"", .Create)).err() == .Some(.AlreadyExists { key: "k" })
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${AZ_BASE}/filesystem/k?overwrite=false&resource=file"
+    }
+}
+
+test "azure ADLS Gen2 list parses the JSON paths and continuation" {
+    let body = "{\"paths\":[{\"name\":\"dir/a.txt\",\"contentLength\":\"3\",\"lastModified\":\"Sun, 30 Aug 2015 12:36:00 GMT\"},{\"name\":\"dir/sub\",\"isDirectory\":\"true\"}],\"continuation\":\"tok\"}"
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("GET", "${AZ_BASE}/filesystem?maxResults=100&prefix=dir%2F&recursive=false&resource=filesystem", 200u16, body)]),
+        Azure(adls_config()),
+    } {
+        at_reference_time()
+        let p = ObjectStore.list("dir/", .Shallow, .None, 100)?
+        assert p.objects.len() == 1u64
+        assert p.objects[0u64].key == "dir/a.txt"
+        assert p.objects[0u64].size == 3u64
+        assert p.objects[0u64].modified == .Some(std.time.parse_rfc3339("2015-08-30T12:36:00Z")?)
+        assert p.prefixes == ["dir/sub/"]
+        assert p.next == .Some("tok")
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${AZ_BASE}/filesystem?maxResults=100&prefix=dir%2F&recursive=false&resource=filesystem"
+        assert req_header(reqs[0u64], "Authorization") == .Some("Bearer token123")
+    }
+}
+
+test "azure SAS auth appends the token to the URL and signs nothing" {
+    let cfg = az_set_auth(az_config(), AzureAuth.Sas { token: "sig=abc&sp=r" })
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("GET", "${AZ_BASE}/warehouse/k?sig=abc&sp=r", 206u16, "v")]),
+        Azure(cfg),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 0, 1)? == b"v"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${AZ_BASE}/warehouse/k?sig=abc&sp=r"
+        assert req_header(reqs[0u64], "Authorization") == .None
+        assert req_header(reqs[0u64], "x-ms-version") == .Some(AZ_VER)
+    }
+}
+
+test "azure error codes map to store errors" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("HEAD", "${AZ_BASE}/warehouse/k", 403u16, "<Error><Code>AuthenticationFailed</Code><Message>denied</Message></Error>"),
+            route("HEAD", "${AZ_BASE}/warehouse/j", 500u16, "<Error><Code>InternalError</Code><Message>boom</Message></Error>"),
+        ]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.head("k")).err() == .Some(.PermissionDenied { key: "k" })
+        match (try ObjectStore.head("j")).err() {
+            .Some(.Failed { key, reason }) => {
+                assert key == "j"
+                assert reason.contains("HTTP 500")
+                assert reason.contains("InternalError")
+                assert reason.contains("boom")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "azure invalid keys are rejected before any request" {
+    provide { std.sys.Clock.Test, FakeHttp([]), Azure(az_config()) } {
+        at_reference_time()
+        let long_key = ""
+        for _ in 0..1025u64 { long_key.push("a") }
+        for key in ["", "/abs", "a//b", "a/../b", "a/./b", "x\0y", long_key] {
+            assert match (try ObjectStore.head(key)).err() {
+                .Some(.InvalidKey { .. }) => true,
+                _ => false,
+            }
+        }
+        assert match (try ObjectStore.list("/abs", .Recursive, .None, 10)).err() {
+            .Some(.InvalidKey { .. }) => true,
+            _ => false,
+        }
+        assert FakeHttpCtl.requests().is_empty()
+    }
+}
+
+test "azure get_ranges reads through the coalescing range reader" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Test,
+        FakeHttp([
+            route_expect("GET", "${AZ_BASE}/warehouse/k", [("Range", "bytes=10-13")], 206u16, [], "0123"),
+            route_expect("GET", "${AZ_BASE}/warehouse/k", [("Range", "bytes=20-21")], 206u16, [], "01"),
+        ]),
+        Azure(az_config()),
+    } {
+        at_reference_time()
+        let limiter = RangeLimiter.new(REMOTE_IN_FLIGHT)
+        let opts = RangeOptions { chunk: 8, gap: 0, depth: 0, concurrency: 1 }
+        let got = get_ranges("k", [(10, 4), (20, 2)], opts, limiter)?
+        assert got.len() == 2u64
+        assert got[0u64] == b"0123"
+        assert got[1u64] == b"01"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 2u64
+        assert req_header(reqs[0u64], "Range") == .Some("bytes=10-13")
+        assert req_header(reqs[1u64], "Range") == .Some("bytes=20-21")
+    }
+}
+
+test "shared key string-to-sign and signature match the reference" {
+    let r = SharedKeyRequest {
+        method: "HEAD",
+        path: "/devstoreaccount1/warehouse/k",
+        query: [],
+        headers: [("x-ms-date", AZ_DATE), ("x-ms-version", AZ_VER)],
+        content_length: 0u64,
+        account: AZ_ACCOUNT,
+        account_key: AZ_KEY,
+    }
+    assert shared_key_string_to_sign(r) == "HEAD\n\n\n\n\n\n\n\n\n\n\n\nx-ms-date:Sun, 30 Aug 2015 12:36:00 GMT\nx-ms-version:2024-08-04\n/devstoreaccount1/devstoreaccount1/warehouse/k"
+    assert shared_key_signature(r)? == "rgfZOWUrPI1dVCrlG0+X4+3xWxGPuOwmb9yCcx5IY4E="
+    assert shared_key_authorization(r)? == az_auth("rgfZOWUrPI1dVCrlG0+X4+3xWxGPuOwmb9yCcx5IY4E=")
+}
+
+test "shared key signs query parameters and repeated names in canonical order" {
+    let r = SharedKeyRequest {
+        method: "GET",
+        path: "/devstoreaccount1/warehouse",
+        query: [("restype", "container"), ("comp", "list"), ("prefix", "a/b"), ("marker", "z"), ("marker", "a")],
+        headers: [("x-ms-date", AZ_DATE), ("x-ms-version", AZ_VER)],
+        content_length: 0u64,
+        account: AZ_ACCOUNT,
+        account_key: AZ_KEY,
+    }
+    let res = canonicalized_resource(AZ_ACCOUNT, "/devstoreaccount1/warehouse", r.query.view_of())
+    assert res == "/devstoreaccount1/devstoreaccount1/warehouse\ncomp:list\nmarker:a,z\nprefix:a/b\nrestype:container"
+    let sts = shared_key_string_to_sign(r)
+    assert sts.contains("\ncomp:list\nmarker:a,z\nprefix:a/b\nrestype:container")
+    assert sts.starts_with("GET\n")
+}
+
+test "shared key signs the content length, content type and range of a PUT" {
+    let r = SharedKeyRequest {
+        method: "PUT",
+        path: "/devstoreaccount1/warehouse/k",
+        query: [],
+        headers: [
+            ("x-ms-date", AZ_DATE),
+            ("x-ms-version", AZ_VER),
+            ("Content-Type", "application/octet-stream"),
+            ("x-ms-blob-type", "BlockBlob"),
+            ("Range", "bytes=3-6"),
+        ],
+        content_length: 5u64,
+        account: AZ_ACCOUNT,
+        account_key: AZ_KEY,
+    }
+    let sts = shared_key_string_to_sign(r)
+    assert sts == "PUT\n\n\n5\n\napplication/octet-stream\n\n\n\n\n\nbytes=3-6\nx-ms-blob-type:BlockBlob\nx-ms-date:Sun, 30 Aug 2015 12:36:00 GMT\nx-ms-version:2024-08-04\n/devstoreaccount1/devstoreaccount1/warehouse/k"
+    assert shared_key_authorization(r)? == az_auth("jJQpieOl2RL1BpDERVUMsExuxR1zjWERjqkRrGwGnfI=")
+}
