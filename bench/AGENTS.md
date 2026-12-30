@@ -7,4 +7,5 @@ to it; `bench/compare` records the versions and settings of the other engines th
 `ci:bench`
 label runs benchmarks on a PR and compares them with `main`; regressions above 5% block merging
 unless a maintainer adds `perf:accepted` with a reason. It also smoke-runs `bench/compare` on a
-tiny data set (`tests/bench/test_compare.py`).
+tiny data set (`tests/bench/test_compare.py`), and the out-of-core and real-world suites
+(`tests/bench/test_outofcore.py` and `tests/bench/test_realworld.py`).
