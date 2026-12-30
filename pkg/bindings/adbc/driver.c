@@ -25,6 +25,14 @@ extern uint64_t plasma_adbc_result_next(uint64_t handle, uint64_t out_array, uin
 extern void plasma_adbc_result_close(uint64_t handle);
 extern void plasma_adbc_release_schema(uint64_t schema);
 extern void plasma_adbc_release_array(uint64_t array);
+extern uint64_t plasma_adbc_params_open(uint64_t schema, uint64_t array, uint64_t *handle, uint8_t *error_ptr, size_t error_len);
+extern uint64_t plasma_adbc_params_stream_open(uint64_t schema, uint64_t *handle, uint8_t *error_ptr, size_t error_len);
+extern uint64_t plasma_adbc_params_push(uint64_t handle, uint64_t schema, uint64_t array, uint8_t *error_ptr, size_t error_len);
+extern void plasma_adbc_params_close(uint64_t handle);
+extern uint64_t plasma_adbc_session_query(const uint8_t *request_ptr, size_t request_len, uint64_t out_schema, uint64_t out_array, uint64_t release_schema, uint64_t release_array, uint8_t *error_ptr, size_t error_len);
+extern uint64_t plasma_adbc_session_exec(const uint8_t *request_ptr, size_t request_len, uint64_t *rows, uint8_t *error_ptr, size_t error_len);
+extern uint64_t plasma_adbc_session_ingest(const uint8_t *request_ptr, size_t request_len, uint64_t *rows, uint8_t *error_ptr, size_t error_len);
+extern uint64_t plasma_adbc_params_schema(const uint8_t *request_ptr, size_t request_len, uint64_t out_schema, uint64_t release_schema, uint64_t release_array, uint8_t *error_ptr, size_t error_len);
 
 typedef int32_t (*plasma_adbc_rt_int_fn)(void);
 typedef const char *(*plasma_adbc_rt_msg_fn)(void);
@@ -73,6 +81,13 @@ struct PlasmaAdbcStatement {
   struct PlasmaAdbcConnection *connection;
   char *query;
   uint64_t result;
+  // The bound parameters: one batch (`bind`) or the batches of a stream (`stream`), at most one.
+  uint64_t bind;
+  uint64_t stream;
+  // The bulk-ingest options: the target table, and the mode ("create" when unset).
+  char *ingest_table;
+  char *ingest_db_schema;
+  char *ingest_mode;
 };
 
 // An ArrowArrayStream over one open plasma result: the callbacks below move its schema and batches out
@@ -194,14 +209,21 @@ static AdbcStatusCode plasma_adbc_set_error(struct AdbcError *error, AdbcStatusC
 }
 
 // A plasma call that failed: rc is its return value, err its message buffer, and a Blood trap may have
-// happened instead of a clean error return.
+// happened instead of a clean error return. Engine wordings map to ADBC statuses: "not found:" to NOT_FOUND
+// (a missing table) and "already exists" to ALREADY_EXISTS (a create over an existing table).
 static AdbcStatusCode plasma_adbc_query_error(struct AdbcError *error, uint64_t rc, const char *err) {
   int32_t trap = plasma_adbc_rt_int("blood_last_trap_code");
   if (trap != 0) {
     const char *msg = plasma_adbc_rt_msg("blood_last_trap_msg");
     return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "plasma stopped: %s", msg ? msg : "unknown trap");
   }
-  return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "plasma: %s", err[0] ? err : "query failed (rc=%llu)", (unsigned long long)rc);
+  AdbcStatusCode code = ADBC_STATUS_INTERNAL;
+  if (strncmp(err, "not found:", 10) == 0) {
+    code = ADBC_STATUS_NOT_FOUND;
+  } else if (strstr(err, "already exists")) {
+    code = ADBC_STATUS_ALREADY_EXISTS;
+  }
+  return plasma_adbc_set_error(error, code, "plasma: %s", err[0] ? err : "query failed (rc=%llu)", (unsigned long long)rc);
 }
 
 
@@ -854,9 +876,49 @@ static AdbcStatusCode PlasmaAdbcStatementSetSqlQuery(struct AdbcStatement *state
 }
 
 static AdbcStatusCode PlasmaAdbcStatementSetOption(struct AdbcStatement *statement, const char *key, const char *value, struct AdbcError *error) {
-  (void)statement;
-  (void)value;
-  return plasma_adbc_set_error(error, ADBC_STATUS_NOT_FOUND, "statement option '%s' is not supported", key ? key : "(null)");
+  plasma_adbc_thread();
+  struct PlasmaAdbcStatement *state = statement ? statement->private_data : NULL;
+  if (!state) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "statement is not initialized");
+  if (!key || !value) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "option key and value must not be NULL");
+  // The bulk-ingest options: the target table and schema, the mode, and a temporary table (accepted, the
+  // session's tables live in memory until the connection closes anyway).
+  if (strcmp(key, ADBC_INGEST_OPTION_TARGET_TABLE) == 0) {
+    char *copy = plasma_adbc_dup(value);
+    if (!copy) return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+    free(state->ingest_table);
+    state->ingest_table = copy;
+    return ADBC_STATUS_OK;
+  }
+  if (strcmp(key, ADBC_INGEST_OPTION_TARGET_DB_SCHEMA) == 0) {
+    char *copy = plasma_adbc_dup(value);
+    if (!copy) return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+    free(state->ingest_db_schema);
+    state->ingest_db_schema = copy;
+    return ADBC_STATUS_OK;
+  }
+  if (strcmp(key, ADBC_INGEST_OPTION_TARGET_CATALOG) == 0) {
+    // One catalog, "plasma"; anything else has no tables here.
+    if (strcmp(value, "plasma") != 0)
+      return plasma_adbc_set_error(error, ADBC_STATUS_NOT_FOUND, "catalog '%s' is not supported; the driver has one catalog, plasma", value);
+    return ADBC_STATUS_OK;
+  }
+  if (strcmp(key, ADBC_INGEST_OPTION_MODE) == 0) {
+    if (strcmp(value, ADBC_INGEST_OPTION_MODE_CREATE) != 0 && strcmp(value, ADBC_INGEST_OPTION_MODE_APPEND) != 0 &&
+        strcmp(value, ADBC_INGEST_OPTION_MODE_REPLACE) != 0 && strcmp(value, ADBC_INGEST_OPTION_MODE_CREATE_APPEND) != 0) {
+      return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "unknown ingest mode '%s'; use %s, %s, %s or %s", value,
+                                   ADBC_INGEST_OPTION_MODE_CREATE, ADBC_INGEST_OPTION_MODE_APPEND,
+                                   ADBC_INGEST_OPTION_MODE_REPLACE, ADBC_INGEST_OPTION_MODE_CREATE_APPEND);
+    }
+    char *copy = plasma_adbc_dup(value);
+    if (!copy) return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+    free(state->ingest_mode);
+    state->ingest_mode = copy;
+    return ADBC_STATUS_OK;
+  }
+  if (strcmp(key, ADBC_INGEST_OPTION_TEMPORARY) == 0) {
+    return ADBC_STATUS_OK;
+  }
+  return plasma_adbc_set_error(error, ADBC_STATUS_NOT_FOUND, "statement option '%s' is not supported", key);
 }
 
 // Plasma plans a query when it starts running it, so preparing only checks that a query is set.
@@ -927,15 +989,211 @@ static void PlasmaAdbcStreamRelease(struct ArrowArrayStream *stream) {
   free(st);
 }
 
+// The `plasma_adbc_session_query`/`plasma_adbc_session_exec` request of a statement: its session, SQL text
+// and bound parameter handles.
+static int plasma_adbc_run_request(struct plasma_adbc_sbuf *req, uint64_t session, const char *sql, uint64_t bind, uint64_t stream) {
+  return plasma_adbc_sb_printf(req, "{\"session\":%llu,\"sql\":", (unsigned long long)session) != 0
+         || plasma_adbc_sb_json_str(req, sql) != 0
+         || plasma_adbc_sb_printf(req, ",\"bind\":%llu,\"stream\":%llu}", (unsigned long long)bind, (unsigned long long)stream) != 0;
+}
+
+// The `plasma_adbc_session_ingest` request of a bulk ingest: the target table, mode and bound handles.
+static int plasma_adbc_ingest_request(struct plasma_adbc_sbuf *req, uint64_t session, const struct PlasmaAdbcStatement *state) {
+  const char *mode = "create";
+  if (state->ingest_mode) {
+    // The option value is "adbc.ingest.mode.<mode>"; the engine wants the short mode.
+    const char *prefix = "adbc.ingest.mode.";
+    if (strncmp(state->ingest_mode, prefix, strlen(prefix)) == 0) mode = state->ingest_mode + strlen(prefix);
+  }
+  int bad = plasma_adbc_sb_printf(req, "{\"session\":%llu,\"table\":", (unsigned long long)session) != 0
+            || plasma_adbc_sb_json_str(req, state->ingest_table) != 0
+            || plasma_adbc_sb_puts(req, ",\"db_schema\":") != 0 || plasma_adbc_sb_opt_json_str(req, state->ingest_db_schema) != 0
+            || plasma_adbc_sb_puts(req, ",\"mode\":") != 0 || plasma_adbc_sb_json_str(req, mode) != 0
+            || plasma_adbc_sb_printf(req, ",\"bind\":%llu,\"stream\":%llu}", (unsigned long long)state->bind, (unsigned long long)state->stream) != 0;
+  return bad;
+}
+
+// Runs the bulk ingest of a statement that has a target table and no SQL query: the bound batch or stream
+// becomes the table (mode "create"), or is appended to it. Writes the rows written into `rows_affected`.
+static AdbcStatusCode plasma_adbc_statement_ingest(struct PlasmaAdbcStatement *stmt, struct ArrowArrayStream *out, int64_t *rows_affected, struct AdbcError *error) {
+  struct plasma_adbc_sbuf req = {0};
+  if (plasma_adbc_ingest_request(&req, stmt->connection ? stmt->connection->session : 0, stmt) != 0) {
+    plasma_adbc_sb_free(&req);
+    return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+  }
+  uint64_t rows = 0;
+  uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
+  uint64_t rc = plasma_adbc_session_ingest((const uint8_t *)req.data, req.len, &rows, err, sizeof err);
+  plasma_adbc_sb_free(&req);
+  if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) return plasma_adbc_query_error(error, rc, (const char *)err);
+  if (rows_affected) *rows_affected = (int64_t)rows;
+  if (out) {
+    // The caller asked for a result set as well: serve an empty one (zero columns, zero rows).
+    struct ArrowSchema *schema = plasma_adbc_new_schema("+s", NULL, 0, NULL, 0);
+    struct ArrowArray *array = plasma_adbc_new_array(0, 1, 0);
+    if (!schema || !array) {
+      if (schema) { plasma_adbc_arrow_schema_release(schema); free(schema); }
+      if (array) { plasma_adbc_arrow_array_release(array); free(array); }
+      return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+    }
+    struct ArrowSchema s = *schema;
+    struct ArrowArray a = *array;
+    free(schema);
+    free(array);
+    return plasma_adbc_oneshot_stream(out, &s, &a, error);
+  }
+  return ADBC_STATUS_OK;
+}
+
+static AdbcStatusCode PlasmaAdbcStatementBind(struct AdbcStatement *statement, struct ArrowArray *values, struct ArrowSchema *schema, struct AdbcError *error) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcStatement *state = statement ? statement->private_data : NULL;
+  if (!state) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "statement is not initialized");
+  if (!values || !schema) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "values and schema must not be NULL");
+  if (state->stream) {
+    plasma_adbc_params_close(state->stream);
+    state->stream = 0;
+  }
+  if (state->bind) {
+    plasma_adbc_params_close(state->bind);
+    state->bind = 0;
+  }
+  uint64_t handle = 0;
+  uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
+  uint64_t rc = plasma_adbc_params_open((uint64_t)(uintptr_t)schema, (uint64_t)(uintptr_t)values, &handle, err, sizeof err);
+  // The driver takes ownership of the caller's structs (ADBC: it calls their release callbacks itself),
+  // after the engine has copied the batch out of them.
+  if (values->release) values->release(values);
+  if (schema->release) schema->release(schema);
+  if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) return plasma_adbc_query_error(error, rc, (const char *)err);
+  state->bind = handle;
+  return ADBC_STATUS_OK;
+}
+
+static AdbcStatusCode PlasmaAdbcStatementBindStream(struct AdbcStatement *statement, struct ArrowArrayStream *stream, struct AdbcError *error) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcStatement *state = statement ? statement->private_data : NULL;
+  if (!state) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "statement is not initialized");
+  if (!stream) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "stream is NULL");
+  if (state->bind) {
+    plasma_adbc_params_close(state->bind);
+    state->bind = 0;
+  }
+  if (state->stream) {
+    plasma_adbc_params_close(state->stream);
+    state->stream = 0;
+  }
+  if (!stream->get_schema || !stream->get_next) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "the stream has no get_schema/get_next callbacks");
+  struct ArrowSchema schema;
+  memset(&schema, 0, sizeof schema);
+  int grc = stream->get_schema(stream, &schema);
+  if (grc != 0) {
+    const char *msg = stream->get_last_error ? stream->get_last_error(stream) : NULL;
+    if (stream->release) stream->release(stream);
+    return plasma_adbc_set_error(error, ADBC_STATUS_IO, "cannot read the bound stream's schema: %s", msg ? msg : "get_schema failed");
+  }
+  uint64_t handle = 0;
+  uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
+  uint64_t rc = plasma_adbc_params_stream_open((uint64_t)(uintptr_t)&schema, &handle, err, sizeof err);
+  if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) {
+    if (schema.release) schema.release(&schema);
+    if (stream->release) stream->release(stream);
+    return plasma_adbc_query_error(error, rc, (const char *)err);
+  }
+  // Read the whole stream now, one batch at a time, into the handle; the caller may release the stream as
+  // soon as BindStream returns.
+  AdbcStatusCode status = ADBC_STATUS_OK;
+  for (;;) {
+    struct ArrowArray array;
+    memset(&array, 0, sizeof array);
+    grc = stream->get_next(stream, &array);
+    if (grc != 0) {
+      const char *msg = stream->get_last_error ? stream->get_last_error(stream) : NULL;
+      status = plasma_adbc_set_error(error, ADBC_STATUS_IO, "cannot read the bound stream: %s", msg ? msg : "get_next failed");
+      break;
+    }
+    if (!array.release) break;  // end of stream
+    uint8_t perr[PLASMA_ADBC_ERROR_MAX] = {0};
+    uint64_t prc = plasma_adbc_params_push(handle, (uint64_t)(uintptr_t)&schema, (uint64_t)(uintptr_t)&array, perr, sizeof perr);
+    if (array.release) array.release(&array);
+    if (prc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) {
+      status = plasma_adbc_query_error(error, prc, (const char *)perr);
+      break;
+    }
+  }
+  if (schema.release) schema.release(&schema);
+  if (stream->release) stream->release(stream);
+  if (status != ADBC_STATUS_OK) {
+    plasma_adbc_params_close(handle);
+    return status;
+  }
+  state->stream = handle;
+  return ADBC_STATUS_OK;
+}
+
+static AdbcStatusCode PlasmaAdbcStatementGetParameterSchema(struct AdbcStatement *statement, struct ArrowSchema *schema, struct AdbcError *error) {
+  plasma_adbc_thread();
+  struct PlasmaAdbcStatement *state = statement ? statement->private_data : NULL;
+  if (!state) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "statement is not initialized");
+  if (!schema) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "schema is NULL");
+  if (!state->query) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "no SQL query set; call AdbcStatementSetSqlQuery first");
+  struct plasma_adbc_sbuf req = {0};
+  if (plasma_adbc_sb_puts(&req, "{\"sql\":") != 0 || plasma_adbc_sb_json_str(&req, state->query) != 0 || plasma_adbc_sb_puts(&req, "}") != 0) {
+    plasma_adbc_sb_free(&req);
+    return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+  }
+  memset(schema, 0, sizeof *schema);
+  uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
+  uint64_t rc = plasma_adbc_params_schema((const uint8_t *)req.data, req.len, (uint64_t)(uintptr_t)schema,
+                                          (uint64_t)(uintptr_t)&plasma_adbc_release_schema,
+                                          (uint64_t)(uintptr_t)&plasma_adbc_release_array, err, sizeof err);
+  plasma_adbc_sb_free(&req);
+  if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) return plasma_adbc_query_error(error, rc, (const char *)err);
+  return ADBC_STATUS_OK;
+}
+
 static AdbcStatusCode PlasmaAdbcStatementExecuteQuery(struct AdbcStatement *statement, struct ArrowArrayStream *out, int64_t *rows_affected, struct AdbcError *error) {
   plasma_adbc_thread();
   struct PlasmaAdbcStatement *stmt = statement->private_data;
   if (!stmt) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "statement is not initialized");
+  // A bulk ingest: a target table is set and no SQL query is. (A set query wins, so a statement can ingest
+  // and then run SQL on the same statement.)
+  if (!stmt->query && stmt->ingest_table) {
+    return plasma_adbc_statement_ingest(stmt, out, rows_affected, error);
+  }
   if (!stmt->query)
-    return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "no SQL query set; call AdbcStatementSetSqlQuery first");
+    return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_ARGUMENT, "no SQL query set; call AdbcStatementSetSqlQuery first, or set an ingest target table");
   if (stmt->result) {
     plasma_adbc_result_close(stmt->result);
     stmt->result = 0;
+  }
+  if (stmt->bind || stmt->stream || !out) {
+    // A statement with bound parameters, or one run for its effect only (out is NULL, as
+    // AdbcStatementExecuteUpdate does): run it on the connection's session.
+    struct plasma_adbc_sbuf req = {0};
+    if (plasma_adbc_run_request(&req, stmt->connection ? stmt->connection->session : 0, stmt->query, stmt->bind, stmt->stream) != 0) {
+      plasma_adbc_sb_free(&req);
+      return plasma_adbc_set_error(error, ADBC_STATUS_INTERNAL, "out of memory");
+    }
+    uint8_t err[PLASMA_ADBC_ERROR_MAX] = {0};
+    if (out) {
+      struct ArrowSchema schema;
+      struct ArrowArray array;
+      memset(&schema, 0, sizeof schema);
+      memset(&array, 0, sizeof array);
+      uint64_t rc = plasma_adbc_session_query((const uint8_t *)req.data, req.len, (uint64_t)(uintptr_t)&schema, (uint64_t)(uintptr_t)&array,
+                                             (uint64_t)(uintptr_t)&plasma_adbc_release_schema, (uint64_t)(uintptr_t)&plasma_adbc_release_array, err, sizeof err);
+      plasma_adbc_sb_free(&req);
+      if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) return plasma_adbc_query_error(error, rc, (const char *)err);
+      if (rows_affected) *rows_affected = -1;
+      return plasma_adbc_oneshot_stream(out, &schema, &array, error);
+    }
+    uint64_t rows = 0;
+    uint64_t rc = plasma_adbc_session_exec((const uint8_t *)req.data, req.len, &rows, err, sizeof err);
+    plasma_adbc_sb_free(&req);
+    if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) return plasma_adbc_query_error(error, rc, (const char *)err);
+    if (rows_affected) *rows_affected = (int64_t)rows;
+    return ADBC_STATUS_OK;
   }
   size_t qlen = strlen(stmt->query);
   uint64_t handle = 0;
@@ -944,11 +1202,6 @@ static AdbcStatusCode PlasmaAdbcStatementExecuteQuery(struct AdbcStatement *stat
   if (rc != 0 || plasma_adbc_rt_int("blood_last_trap_code") != 0) return plasma_adbc_query_error(error, rc, (const char *)err);
   stmt->result = handle;
   if (rows_affected) *rows_affected = -1;
-  if (!out) {
-    plasma_adbc_result_close(handle);
-    stmt->result = 0;
-    return ADBC_STATUS_OK;
-  }
   struct PlasmaAdbcStream *stream = calloc(1, sizeof *stream);
   if (!stream) {
     plasma_adbc_result_close(handle);
@@ -972,7 +1225,12 @@ static AdbcStatusCode PlasmaAdbcStatementRelease(struct AdbcStatement *statement
   struct PlasmaAdbcStatement *state = statement->private_data;
   if (state) {
     if (state->result) plasma_adbc_result_close(state->result);
+    if (state->bind) plasma_adbc_params_close(state->bind);
+    if (state->stream) plasma_adbc_params_close(state->stream);
     free(state->query);
+    free(state->ingest_table);
+    free(state->ingest_db_schema);
+    free(state->ingest_mode);
     free(state);
     statement->private_data = NULL;
   }
@@ -1007,8 +1265,11 @@ AdbcStatusCode plasma_adbc_driver_init(int version, void *driver, struct AdbcErr
   d->StatementNew = PlasmaAdbcStatementNew;
   d->StatementSetSqlQuery = PlasmaAdbcStatementSetSqlQuery;
   d->StatementSetOption = PlasmaAdbcStatementSetOption;
+  d->StatementBind = PlasmaAdbcStatementBind;
+  d->StatementBindStream = PlasmaAdbcStatementBindStream;
   d->StatementPrepare = PlasmaAdbcStatementPrepare;
   d->StatementExecuteQuery = PlasmaAdbcStatementExecuteQuery;
+  d->StatementGetParameterSchema = PlasmaAdbcStatementGetParameterSchema;
   d->StatementRelease = PlasmaAdbcStatementRelease;
   return ADBC_STATUS_OK;
 }
