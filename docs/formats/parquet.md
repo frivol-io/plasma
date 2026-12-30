@@ -43,7 +43,8 @@ are columns nested more than 100 levels deep.
 
 A reader does not need the whole file. `FileBytes.parts(first, first_at, second, second_at, len)` describes two
 pieces of a file of `len` bytes, each with its offset in the file, and `read_metadata_from`, `Reader.over` and
-`table_statistics_from` take one in place of the whole file. To read one row group, keep the tail of the file in
+`table_statistics_from` take one in place of the whole file. `FileBytes.ranges(parts, parts_at, tail, tail_at, len)`
+describes any number of pieces besides the tail. To read one row group, keep the tail of the file in
 memory and load the row group's bytes:
 
 ```text
@@ -57,10 +58,13 @@ let r = plasma.formats.parquet.Reader.over(FileBytes.parts(group, group_at, tail
 
 `tail_start` is where the page indexes and Bloom filters written after the data start; the tail from there to the
 end holds them and the footer. `group_span` is the range of bytes that holds all column chunks of row group `g`.
-`needed_span(tail_bytes, g, options)` is the smaller range that a reader with `options` needs: the chunks of the
-selected columns only, or `(0, 0)` when the statistics rule the row group out for `options.condition`. A reader
-given only the tail skips such a row group by the same check, without reading its data.
-A read that needs bytes that are in neither piece fails with an error.
+`needed_ranges(tail_bytes, g, options)` lists the ranges that a reader with `options` needs: the chunks of the
+selected columns only, sorted, with chunks less than `RANGE_GAP` (1 MiB) apart merged into one range. It is empty
+when the statistics rule the row group out for `options.condition`. A reader given only the tail skips such a row
+group by the same check, without reading its data. `needed_span(tail_bytes, g, options)` merges those ranges into
+the single range from the first to the last, for a scan that reads them all in one `pread`.
+`FileBytes.ranges(parts, parts_at, tail, tail_at, len)` gives a reader any number of ranges and the tail.
+A read that needs bytes that are in none of the pieces fails with an error.
 
 ### On all cores
 
