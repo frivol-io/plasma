@@ -1,8 +1,7 @@
 # User guide
 
 :::{note}
-Pages are added as features land (milestone M1 onward). Every Python example on these pages runs as
-a doctest in CI, so the examples are what runs today.
+Plasma is pre-alpha. These pages describe what works today; CI runs every Python example.
 :::
 
 ```{toctree}
@@ -10,16 +9,16 @@ a doctest in CI, so the examples are what runs today.
 
 quickstart
 sql-from-python
-agents
 dataframes
 reading-data
 writing-data
+errors
 statements
 intervals
 inspecting-queries
 optimizing
-threads
 memory
+threads
 data-types
-errors
+agents
 ```

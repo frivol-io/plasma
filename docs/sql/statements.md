@@ -16,7 +16,8 @@ an error:
 >>> pm.sql("SELECT 1; SELECT 2")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: found a second statement; run one statement at a time
+plasma._sql.SqlError: syntax error: found a second statement;
+    run one statement at a time
 ```
 
 ## Queries
@@ -47,39 +48,53 @@ rows, so `pm.sql` refuses both:
 >>> pm.sql("EXPLAIN SELECT 1")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: EXPLAIN shows the plans of a query and has no result to use here; leave it out
+plasma._sql.SqlError: syntax error: EXPLAIN shows the plans of a
+    query and has no result to use here; leave it out
 ```
 
 ## DDL and DML
 
-`CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `INSERT INTO` and `COPY` are parsed and planned, but they
-return no rows and change a session's catalog, data directory or files, and `pm.sql` has no session, so
-from Python they are refused; the statements live on the [views](views.md),
-[create-table-as](create-table-as.md), [INSERT](insert.md) and [COPY](copy.md) pages. Everything else —
-`UPDATE`, `DELETE`, `CREATE TABLE` with a column list, `ALTER`, `GRANT`, transactions — is a syntax error
-that says so:
+These statements return no rows. They need an engine session, so `pm.sql` refuses them:
+
+- [`CREATE VIEW` and `DROP VIEW`](views.md)
+- [`CREATE TABLE AS`](create-table-as.md)
+- [`INSERT INTO`](insert.md)
+- [`COPY`](copy.md)
+
+Everything else is not supported: `UPDATE`, `DELETE`, `CREATE TABLE` with a column list, `ALTER`, `GRANT` and
+transactions. The error says so:
 
 ```{doctest}
 >>> pm.sql("CREATE TABLE t (a INTEGER)")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: CREATE TABLE with a column list is not supported; write CREATE TABLE name AS query, which takes the columns from the query
+plasma._sql.SqlError: syntax error: CREATE TABLE with a column
+    list is not supported; write CREATE TABLE name AS query, which
+    takes the columns from the query
 >>> pm.sql("CREATE TABLE t AS SELECT 1 AS x")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: CREATE TABLE AS writes a file and returns no rows; run it as a statement on a session, not as a query
+plasma._sql.SqlError: syntax error: CREATE TABLE AS writes a
+    file and returns no rows; run it as a statement on a session,
+    not as a query
 >>> pm.sql("INSERT INTO t VALUES (1)")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: INSERT INTO adds rows to a table and returns no rows; run it as a statement on a session, not as a query
+plasma._sql.SqlError: syntax error: INSERT INTO adds rows to a
+    table and returns no rows; run it as a statement on a session,
+    not as a query
 >>> pm.sql("COPY t TO 'out.csv'")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: COPY moves rows between a table and a file and returns no rows; run it as a statement on a session, not as a query
+plasma._sql.SqlError: syntax error: COPY moves rows between a
+    table and a file and returns no rows; run it as a statement on a
+    session, not as a query
 >>> pm.sql("DELETE FROM t")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW, CREATE TABLE AS, INSERT and COPY are supported so far
+plasma._sql.SqlError: syntax error: expected SELECT, but found
+    `DELETE`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW, CREATE
+    TABLE AS, INSERT and COPY are supported so far
 ```
 
 Tables come from Python instead: pass them to `pm.sql` as keyword arguments or name them as
@@ -96,7 +111,8 @@ error:
 >>> pm.sql("SELECT $1")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: parameter $1 has no value, because parameters are not supported yet; write the value in the query
+plasma._sql.SqlError: parameter $1 has no value, because
+    parameters are not supported yet; write the value in the query
 ```
 
 ## Differences from PostgreSQL

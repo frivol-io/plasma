@@ -26,8 +26,16 @@ USING (column [, ...]) [AS alias]
 ```{doctest}
 >>> import plasma as pm
 >>> import pyarrow as pa
->>> orders = pa.table({"o_orderkey": [1, 2, 3], "o_custkey": [1, 2, 1], "o_totalprice": [100.0, 50.0, 25.0]})
->>> customer = pa.table({"c_custkey": [1, 2, 9], "c_name": ["Ann", "Bob", "Cid"]})
+>>> orders = pa.table(
+...     {
+...         "o_orderkey": [1, 2, 3],
+...         "o_custkey": [1, 2, 1],
+...         "o_totalprice": [100.0, 50.0, 25.0],
+...     }
+... )
+>>> customer = pa.table(
+...     {"c_custkey": [1, 2, 9], "c_name": ["Ann", "Bob", "Cid"]}
+... )
 >>> pm.sql("""
 ... SELECT o.o_orderkey, c.c_name
 ... FROM orders AS o JOIN customer AS c ON o.o_custkey = c.c_custkey
@@ -46,9 +54,17 @@ neither.
 with every column name that both sides share.
 
 ```{doctest}
->>> pm.sql("SELECT * FROM (VALUES (1, 'a')) AS a(id, x) JOIN (VALUES (1, 'b')) AS b(id, y) USING (id)").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT *
+...     FROM (VALUES (1, 'a')) AS a(id, x)
+...     JOIN (VALUES (1, 'b')) AS b(id, y) USING (id)
+... """).to_arrow().to_pydict()
 {'id': [1], 'x': ['a'], 'y': ['b']}
->>> pm.sql("SELECT * FROM (VALUES (1, 'a')) AS a(id, x) NATURAL JOIN (VALUES (1, 'b')) AS b(id, y)").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT *
+...     FROM (VALUES (1, 'a')) AS a(id, x)
+...     NATURAL JOIN (VALUES (1, 'b')) AS b(id, y)
+... """).to_arrow().to_pydict()
 {'id': [1], 'x': ['a'], 'y': ['b']}
 ```
 
@@ -56,29 +72,41 @@ with every column name that both sides share.
 
 ```{doctest}
 >>> pm.sql("""
-... SELECT c.c_name, o.o_orderkey
-... FROM customer AS c LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
-... ORDER BY c.c_name, o.o_orderkey NULLS LAST
+...     SELECT c.c_name, o.o_orderkey
+...     FROM customer AS c
+...     LEFT JOIN orders AS o ON o.o_custkey = c.c_custkey
+...     ORDER BY c.c_name, o.o_orderkey NULLS LAST
 ... """).to_arrow().to_pydict()
-{'c_name': ['Ann', 'Ann', 'Bob', 'Cid'], 'o_orderkey': [1, 3, 2, None]}
+{'c_name': ['Ann', 'Ann', 'Bob', 'Cid'],
+ 'o_orderkey': [1, 3, 2, None]}
 >>> pm.sql("""
-... SELECT o.o_orderkey, c.c_name
-... FROM orders AS o RIGHT JOIN customer AS c ON o.o_custkey = c.c_custkey
-... ORDER BY o.o_orderkey NULLS LAST, c.c_name
+...     SELECT o.o_orderkey, c.c_name
+...     FROM orders AS o
+...     RIGHT JOIN customer AS c ON o.o_custkey = c.c_custkey
+...     ORDER BY o.o_orderkey NULLS LAST, c.c_name
 ... """).to_arrow().to_pydict()
-{'o_orderkey': [1, 2, 3, None], 'c_name': ['Ann', 'Bob', 'Ann', 'Cid']}
+{'o_orderkey': [1, 2, 3, None],
+ 'c_name': ['Ann', 'Bob', 'Ann', 'Cid']}
 >>> pm.sql("""
-... SELECT o.o_orderkey, c.c_name
-... FROM orders AS o FULL JOIN customer AS c ON o.o_custkey = c.c_custkey
-... ORDER BY o.o_orderkey NULLS LAST, c.c_name
+...     SELECT o.o_orderkey, c.c_name
+...     FROM orders AS o
+...     FULL JOIN customer AS c ON o.o_custkey = c.c_custkey
+...     ORDER BY o.o_orderkey NULLS LAST, c.c_name
 ... """).to_arrow().to_pydict()
-{'o_orderkey': [1, 2, 3, None], 'c_name': ['Ann', 'Bob', 'Ann', 'Cid']}
+{'o_orderkey': [1, 2, 3, None],
+ 'c_name': ['Ann', 'Bob', 'Ann', 'Cid']}
 ```
 
 ## CROSS JOIN and commas
 
 ```{doctest}
->>> pm.sql("SELECT a.x, b.y FROM (VALUES (1), (2)) AS a(x), (VALUES ('p'), ('q')) AS b(y) ORDER BY 1, 2").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT a.x, b.y
+...     FROM (
+...         VALUES (1), (2)
+...     ) AS a(x), (VALUES ('p'), ('q')) AS b(y)
+...     ORDER BY 1, 2
+... """).to_arrow().to_pydict()
 {'x': [1, 1, 2, 2], 'y': ['p', 'q', 'p', 'q']}
 ```
 

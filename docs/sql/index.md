@@ -4,9 +4,8 @@ Plasma implements the SQL:2016 query language. Where the standard leaves behavio
 follows PostgreSQL. This reference covers statements, data types, operators, functions and the
 differences from PostgreSQL.
 
-Every example on these pages runs: the docs build executes it against the real engine with
-`pm.sql` (see [SQL from Python](../user-guide/sql-from-python.md)), so what you read is what
-Plasma does. Tables in the examples are small `pyarrow` tables passed to `pm.sql` by name.
+The examples run with [`pm.sql`](../user-guide/sql-from-python.md) on small `pyarrow` tables. The docs build
+tests them against the engine, so the results shown are real.
 
 ```{toctree}
 :maxdepth: 1

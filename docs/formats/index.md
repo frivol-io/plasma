@@ -1,21 +1,16 @@
 # Formats and storage
 
-:::{note}
-Status: design only, except for the formats with a page of their own below.
-:::
-
-| Format | Read | Write |
+| Format | From SQL and Python | From Blood |
 |---|---|---|
-| CSV | [Blood API only](csv.md) | [Blood API only](csv.md#writing) |
-| Parquet | [Blood API only](parquet.md) | [Blood API only](parquet.md#writing-a-file) |
-| JSON / NDJSON | [NDJSON read, Blood API only](json.md) | [NDJSON and array write, Blood API only](json.md#writing) |
-| Delta Lake | [SQL, Python and Blood API](delta.md#query-a-table-from-sql-and-python) | [append and overwrite, Blood API only](delta.md#write-to-a-table) |
-| Apache Iceberg | [REST catalog client, table reads](iceberg.md) | planned (M8) |
+| [CSV](csv.md) | read and write | read and write |
+| [Parquet](parquet.md) | read and write | read and write |
+| [Delta Lake](delta.md) | read | read and write |
+| [Apache Iceberg](iceberg.md) | not yet | read and append |
+| [JSON and NDJSON](json.md) | not yet | read and write |
 
-| Storage | Status |
-|---|---|
-| Local files | planned (M1) |
-| S3, GCS, Azure Blob/ADLS, HTTP(S) | planned (M5), **not for production** until Blood's TLS is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)) |
+From Python, start with [Reading data](../user-guide/reading-data.md) and
+[Writing data](../user-guide/writing-data.md). Files must be on the local disk. The pages below describe
+each format in detail, with the Blood API.
 
 ```{toctree}
 :maxdepth: 1

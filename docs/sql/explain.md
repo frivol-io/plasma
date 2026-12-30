@@ -15,7 +15,8 @@ checked like any other, so an unknown column is an error. A plan has no rows, so
 >>> pm.sql("EXPLAIN SELECT 1")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: EXPLAIN shows the plans of a query and has no result to use here; leave it out
+plasma._sql.SqlError: syntax error: EXPLAIN shows the plans of a
+    query and has no result to use here; leave it out
 ```
 
 [Inspecting queries](../user-guide/inspecting-queries.md) explains the output: the logical plan,
@@ -41,7 +42,8 @@ the output is:
 >>> pm.sql("EXPLAIN ANALYZE SELECT 1")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: EXPLAIN ANALYZE runs the query to measure it and has no result to use here; leave it out
+plasma._sql.SqlError: syntax error: EXPLAIN ANALYZE runs the
+    query to measure it and has no result to use here; leave it out
 ```
 
 `LazyFrame.explain(analyze=True)` prints the same `Execution` part for a lazy frame (see

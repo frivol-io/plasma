@@ -1,9 +1,5 @@
 # How Plasma optimizes queries
 
-:::{note}
-Status: the optimizer exists, but you cannot run a query with it yet.
-:::
-
 Plasma rewrites a query before it runs. The result stays the same, but fewer rows and columns are read. You do
 not have to turn anything on. The [plan of a query](inspecting-queries.md) shows what changed.
 

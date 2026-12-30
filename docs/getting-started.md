@@ -1,40 +1,43 @@
 # Getting started
 
 :::{note}
-Status: not released yet. The package name is reserved for `blood-plasma` on PyPI.
+Plasma is **pre-alpha** and not on PyPI yet, so `pip install` does not work today. Until then,
+[build it from source](https://github.com/frivol-io/plasma/blob/main/AGENTS.md#commands).
 :::
 
-Once released, install Plasma with:
+## Install
 
 ```sh
 pip install blood-plasma
 ```
 
-and import it as `plasma`:
+You need CPython 3.11 or newer. The free-threaded builds 3.13t and 3.14t work too.
 
-```python
-import plasma as pm
-```
+## Run a query
 
-## Supported Pythons
-
-CPython 3.11 or newer, including the free-threaded (no-GIL) builds `3.13t` and `3.14t`. The wheel is
-`py3-none-<platform>`: it bundles `libplasma` and loads it with `ctypes`, so the same wheel works on
-every supported Python, and the C API is safe to call from several Python threads at once — see the
-[design notes](internals/design.md#design-python).
-
-Run SQL over pyarrow tables, pandas DataFrames or files:
+Use the name of a pandas DataFrame or Arrow table as the table name:
 
 ```{doctest}
 >>> import pyarrow as pa
 >>> import plasma as pm
->>> orders = pa.table({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
->>> pm.sql("SELECT city, sum(qty) AS total FROM orders GROUP BY city ORDER BY city").to_arrow().to_pydict()
+>>> orders = pa.table({
+...     "city": ["Oslo", "Lima", "Oslo"],
+...     "qty": [2, 5, 3],
+... })
+>>> result = pm.sql("""
+...     SELECT city, sum(qty) AS total
+...     FROM orders
+...     GROUP BY city
+...     ORDER BY city
+... """)
+>>> result.to_arrow().to_pydict()
 {'city': ['Lima', 'Oslo'], 'total': [5, 5]}
 ```
 
-See [SQL from Python](user-guide/sql-from-python.md) for how tables are found, and the
-[quickstart](user-guide/quickstart.md) for a tour of the user guide.
+`to_pandas()` returns the result as a pandas DataFrame instead.
 
-To build from source, follow the commands in
-[`AGENTS.md`](https://github.com/frivol-io/plasma/blob/main/AGENTS.md#commands).
+## Next steps
+
+- [Quickstart](user-guide/quickstart.md): SQL, dataframes and files in five minutes
+- [SQL from Python](user-guide/sql-from-python.md): how Plasma finds your tables
+- [SQL reference](sql/index.md): every statement, type and function

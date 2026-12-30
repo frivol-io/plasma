@@ -23,13 +23,41 @@ parentheses.
 
 ```{doctest}
 >>> import plasma as pm
->>> pm.sql("SELECT x FROM (VALUES (1), (2)) AS t(x) UNION SELECT x FROM (VALUES (2), (3)) AS u(x) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (2)) AS t(x)
+...     UNION
+...     SELECT x
+...     FROM (VALUES (2), (3)) AS u(x)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'x': [1, 2, 3]}
->>> pm.sql("SELECT x FROM (VALUES (1), (1)) AS t(x) UNION ALL SELECT x FROM (VALUES (1)) AS u(x) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (1)) AS t(x)
+...     UNION ALL
+...     SELECT x
+...     FROM (VALUES (1)) AS u(x)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'x': [1, 1, 1]}
->>> pm.sql("SELECT x FROM (VALUES (1), (2), (2)) AS t(x) INTERSECT ALL SELECT x FROM (VALUES (2), (2), (3)) AS u(x) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (2), (2)) AS t(x)
+...     INTERSECT ALL
+...     SELECT x
+...     FROM (VALUES (2), (2), (3)) AS u(x)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'x': [2, 2]}
->>> pm.sql("SELECT x FROM (VALUES (1), (1), (2)) AS t(x) EXCEPT ALL SELECT x FROM (VALUES (1)) AS u(x) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (1), (2)) AS t(x)
+...     EXCEPT ALL
+...     SELECT x
+...     FROM (VALUES (1)) AS u(x)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'x': [1, 2]}
 ```
 
@@ -45,11 +73,23 @@ names of the first query. If the types in a column differ, both sides are cast t
 of the other side.
 
 ```{doctest}
->>> pm.sql("SELECT CAST(x AS text) AS x FROM (SELECT 1 AS x UNION SELECT 2.5) AS u ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT CAST(x AS text) AS x
+...     FROM (SELECT 1 AS x UNION SELECT 2.5) AS u
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'x': ['1.0', '2.5']}
->>> pm.sql("SELECT pg_typeof(x) AS t FROM (SELECT 1 AS x UNION SELECT 2.5) AS u").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT pg_typeof(x) AS t
+...     FROM (SELECT 1 AS x UNION SELECT 2.5) AS u
+... """).to_arrow().to_pydict()
 {'t': ['decimal(11, 1)', 'decimal(11, 1)']}
->>> pm.sql("SELECT NULL AS x UNION SELECT 1 ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT NULL AS x
+...     UNION
+...     SELECT 1
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'x': [1, None]}
 ```
 
@@ -64,7 +104,17 @@ Parentheses change that:
 | `a EXCEPT b EXCEPT c` | `(a EXCEPT b) EXCEPT c` |
 
 ```{doctest}
->>> pm.sql("SELECT x FROM (VALUES (1), (2)) AS t(x) UNION SELECT x FROM (VALUES (2)) AS u(x) INTERSECT SELECT x FROM (VALUES (2)) AS v(x) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (2)) AS t(x)
+...     UNION
+...     SELECT x
+...     FROM (VALUES (2)) AS u(x)
+...     INTERSECT
+...     SELECT x
+...     FROM (VALUES (2)) AS v(x)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'x': [1, 2]}
 ```
 
@@ -78,12 +128,26 @@ then only use the name or position of a column of the result, not an expression.
 parentheses to give it clauses of its own:
 
 ```{doctest}
->>> pm.sql("(SELECT x FROM (VALUES (3), (1)) AS t(x)) UNION ALL (SELECT x FROM (VALUES (2)) AS u(x)) ORDER BY 1 LIMIT 2").to_arrow().to_pydict()
+>>> pm.sql("""
+...     (SELECT x FROM (VALUES (3), (1)) AS t(x))
+...     UNION ALL
+...     (SELECT x FROM (VALUES (2)) AS u(x))
+...     ORDER BY 1
+...     LIMIT 2
+... """).to_arrow().to_pydict()
 {'x': [1, 2]}
->>> pm.sql("SELECT x FROM (VALUES (1)) AS t(x) UNION SELECT 2 ORDER BY x + 1")
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1)) AS t(x)
+...     UNION
+...     SELECT 2
+...     ORDER BY x + 1
+... """)
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: after UNION, INTERSECT or EXCEPT, ORDER BY can only use the name or position of a column of the result; add this to every SELECT and sort by its position
+plasma._sql.SqlError: syntax error: after UNION, INTERSECT or
+    EXCEPT, ORDER BY can only use the name or position of a column
+    of the result; add this to every SELECT and sort by its position
 ```
 
 If the parentheses hold the whole query, clauses may follow them too, but not if there is a `LIMIT`

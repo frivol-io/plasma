@@ -10,15 +10,17 @@ inlines the query's plan, so a view is a name for a query, not a copy of its row
 changes, the view sees the new rows.
 
 :::{note}
-Status: views live in an engine session, which runs one statement at a time and keeps the views between
-them. `pm.sql` has no session yet, so from Python these statements are refused:
+This does not work from Python yet. It needs an engine session, which `pm.sql` does not have. See
+[what to use instead](../user-guide/statements.md#what-to-use-instead).
 
 ```{doctest}
 >>> import plasma as pm
 >>> pm.sql("CREATE VIEW v AS SELECT 1 AS x")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: CREATE VIEW stores a query under a name and returns no rows; run it as a statement on a session, not as a query
+plasma._sql.SqlError: syntax error: CREATE VIEW stores a query
+    under a name and returns no rows; run it as a statement on a
+    session, not as a query
 ```
 :::
 
@@ -29,8 +31,14 @@ plan under `name`. The view's columns are the query's columns; an optional list 
 as in a [common table expression](common-table-expressions.md):
 
 ```sql
-CREATE VIEW expensive AS SELECT id, price FROM items WHERE price > 100;
-CREATE VIEW totals (kind, total) AS SELECT kind, sum(price) FROM items GROUP BY kind;
+CREATE VIEW expensive AS
+SELECT id, price
+FROM items
+WHERE price > 100;
+CREATE VIEW totals (kind, total) AS
+SELECT kind, sum(price)
+FROM items
+GROUP BY kind;
 ```
 
 A view can read other views and tables, including views defined earlier. A view cannot read itself:

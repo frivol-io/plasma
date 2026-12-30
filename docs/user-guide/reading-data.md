@@ -1,137 +1,138 @@
-# Reading data: scans
+# Reading data
 
-`pm.scan_csv`, `pm.scan_parquet` and `pm.scan_delta` return a lazy frame over a file or table
-folder: nothing is read until `collect()` runs the plan (or a sink writes it). The eager twins
-`pm.read_csv`, `pm.read_parquet` and `pm.read_delta` read the whole input into a `DataFrame` right
-away. All examples below create their fixtures under `/tmp`.
+| Format | Start a query | Read all rows now |
+|---|---|---|
+| CSV | `pm.scan_csv(path)` | `pm.read_csv(path)` |
+| Parquet | `pm.scan_parquet(path)` | `pm.read_parquet(path)` |
+| Delta Lake | `pm.scan_delta(path)` | `pm.read_delta(path)` |
+
+The `scan_` functions return a `LazyFrame`. Plasma reads the file when you call `collect()`, and only the
+parts the query needs. The `read_` functions return a `DataFrame` with all rows.
+
+```{testsetup}
+import os, shutil, tempfile
+folder, start = tempfile.mkdtemp(), os.getcwd()
+os.chdir(folder)
+with open("orders.csv", "w") as f:
+    _ = f.write("city,qty\nOslo,2\nLima,5\nOslo,3\n")
+import json
+import pyarrow as pa
+import pyarrow.parquet as pq
+pq.write_table(pa.table({"city": ["Oslo", "Lima"], "qty": [2, 5]}), "orders.parquet")
+os.makedirs("events/_delta_log")
+pq.write_table(pa.table({"id": [1, 2], "city": ["Oslo", "Lima"]}), "events/part-0.parquet")
+pq.write_table(pa.table({"id": [3], "city": ["Rome"]}), "events/part-1.parquet")
+schema = {"type": "struct", "fields": [
+    {"name": "id", "type": "long", "nullable": False},
+    {"name": "city", "type": "string", "nullable": True},
+]}
+def add(path):
+    return {"add": {"path": path, "partitionValues": {}, "size": os.path.getsize("events/" + path),
+                    "modificationTime": 0, "dataChange": True}}
+def commit(version, seconds, *actions):
+    log = f"events/_delta_log/{version:020}.json"
+    with open(log, "w") as f:
+        f.write("".join(json.dumps(action) + "\n" for action in actions))
+    os.utime(log, (seconds, seconds))
+commit(
+    0,
+    1767225600,
+    {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+    {"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}},
+                  "schemaString": json.dumps(schema), "partitionColumns": [],
+                  "configuration": {}, "createdTime": 0}},
+    add("part-0.parquet"),
+)
+commit(1, 1769904000, add("part-1.parquet"))
+```
 
 ## CSV
 
-`pm.scan_csv(path)` reads a CSV file with a header row: the header names the columns and the types
-are inferred from the first rows. The file is parsed in chunks of about 1 MiB on all cores, so a
-file larger than memory is fine.
+The first line must hold the column names. Plasma works out the types from the first rows.
 
 ```{doctest}
->>> import os, tempfile
 >>> import plasma as pm
->>> with tempfile.TemporaryDirectory(dir="/tmp") as d:
-...     csv = os.path.join(d, "orders.csv")
-...     with open(csv, "w") as f:
-...         _ = f.write("city,qty\nOslo,2\nLima,5\nOslo,3\n")
-...     print(pm.scan_csv(csv).filter(pm.col("qty") > 2).collect().to_pylist())
-...     print(pm.read_csv(csv).to_pylist())
+>>> orders = pm.scan_csv("orders.csv")
+>>> orders.filter(pm.col("qty") > 2).collect().to_pylist()
 [{'city': 'Lima', 'qty': 5}, {'city': 'Oslo', 'qty': 3}]
-[{'city': 'Oslo', 'qty': 2}, {'city': 'Lima', 'qty': 5}, {'city': 'Oslo', 'qty': 3}]
 ```
 
-A CSV file follows RFC 4180; input that breaks its quoting or row rules fails the query that reads
-it. See [CSV](../formats/csv.md).
+The file can be larger than memory: Plasma reads it in pieces of about 1 MiB. A line that breaks the
+CSV rules stops the query with an error. See [CSV](../formats/csv.md) for these rules.
 
 ## Parquet
 
-`pm.scan_parquet(path)` reads a Parquet file lazily: only the columns the query uses, and — with a
-`WHERE` on a column the file is sorted by — only the row groups that can match, from the statistics
-in the footer. `explain(analyze=True)` shows what a scan read and skipped:
-
 ```{doctest}
->>> import pyarrow as pa
->>> import pyarrow.parquet as pq
->>> with tempfile.TemporaryDirectory(dir="/tmp") as d:
-...     parquet = os.path.join(d, "orders.parquet")
-...     _ = pq.write_table(pa.table({"city": ["Oslo", "Lima"], "qty": [2, 5]}), parquet)
-...     lf = pm.scan_parquet(parquet).filter(pm.col("qty") > 2)
-...     print(lf.collect().to_pylist())
-...     print(lf.explain(analyze=True).split("Execution")[1].strip())
+>>> orders = pm.scan_parquet("orders.parquet")
+>>> large = orders.filter(pm.col("qty") > 2)
+>>> large.collect().to_pylist()
 [{'city': 'Lima', 'qty': 5}]
-Result rows: 1
-  Spilled bytes: 0
-  Scan pipeline 1: values read 3, pages read 2, pages skipped 0, row groups read 1, skipped by statistics 0, by bloom filter 0, by page index 0
 ```
 
-See [How Plasma optimizes queries](optimizing.md#data-in-parquet-files-is-skipped) and
-[Parquet](../formats/parquet.md).
+Plasma reads only the columns you use, and skips parts of the file that cannot match your filter. To see
+how much it read and skipped, use `explain(analyze=True)`:
+
+```{doctest}
+>>> print(large.explain(analyze=True).split("Execution")[1])
+<BLANKLINE>
+  Result rows: 1
+  Spilled bytes: 0
+  Scan pipeline 1: values read 3, pages read 2,
+    pages skipped 0, row groups read 1,
+    skipped by statistics 0, by bloom filter 0,
+    by page index 0
+<BLANKLINE>
+```
+
+[How Plasma optimizes queries](optimizing.md#data-in-parquet-files-is-skipped) explains how to skip more.
 
 ## Delta Lake
 
-A Delta table is the folder with the `_delta_log` in it. `pm.scan_delta(path)` is a lazy frame over
-its newest version; `pm.read_delta(path)` reads it right away. Both take `version=` (a commit
-number) or `at=` (a `datetime` or an RFC 3339 string) to read an older snapshot. The scan applies
-deletion vectors and column mapping of the log and skips the files that its partition values and
-statistics rule out.
-
-The example writes the two-commit log by hand, because Python has no Delta write API yet:
+Pass the folder of the table, the one that contains `_delta_log`:
 
 ```{doctest}
->>> import json
->>> d = tempfile.mkdtemp(dir="/tmp")
->>> table = os.path.join(d, "events")
->>> os.makedirs(os.path.join(table, "_delta_log"))
->>> _ = pq.write_table(pa.table({"id": [1, 2], "city": ["Oslo", "Lima"]}), os.path.join(table, "part-0.parquet"))
->>> _ = pq.write_table(pa.table({"id": [3], "city": ["Rome"]}), os.path.join(table, "part-1.parquet"))
->>> schema = {"type": "struct", "fields": [
-...     {"name": "id", "type": "long", "nullable": False},
-...     {"name": "city", "type": "string", "nullable": True},
-... ]}
->>> log0 = os.path.join(table, "_delta_log", "00000000000000000000.json")
->>> log1 = os.path.join(table, "_delta_log", "00000000000000000001.json")
->>> with open(log0, "w") as f:
-...     _ = f.write(json.dumps({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}) + "\n")
-...     _ = f.write(json.dumps({"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}},
-...                                           "schemaString": json.dumps(schema), "partitionColumns": [],
-...                                           "configuration": {}, "createdTime": 0}}) + "\n")
-...     _ = f.write(json.dumps({"add": {"path": "part-0.parquet", "partitionValues": {},
-...                                      "size": os.path.getsize(os.path.join(table, "part-0.parquet")),
-...                                      "modificationTime": 0, "dataChange": True}}) + "\n")
->>> with open(log1, "w") as f:
-...     _ = f.write(json.dumps({"add": {"path": "part-1.parquet", "partitionValues": {},
-...                                      "size": os.path.getsize(os.path.join(table, "part-1.parquet")),
-...                                      "modificationTime": 0, "dataChange": True}}) + "\n")
->>> os.utime(log0, (1.0, 1.0))   # without in-commit timestamps, a commit's time is its log file's time
->>> os.utime(log1, (2.0, 2.0))
->>> print(pm.scan_delta(table).filter(pm.col("id") > 1).collect().to_pylist())
+>>> events = pm.scan_delta("events")
+>>> events.filter(pm.col("id") > 1).collect().to_pylist()
 [{'id': 2, 'city': 'Lima'}, {'id': 3, 'city': 'Rome'}]
->>> print(pm.read_delta(table, version=0).to_pylist())
+```
+
+To read an older version, pass its number or a time:
+
+```{doctest}
+>>> pm.read_delta("events", version=0).to_pylist()
 [{'id': 1, 'city': 'Oslo'}, {'id': 2, 'city': 'Lima'}]
->>> print(pm.read_delta(table, at="1970-01-01T00:00:01.500Z").to_pylist())
+>>> pm.read_delta("events", at="2026-01-15T12:00:00Z").to_pylist()
 [{'id': 1, 'city': 'Oslo'}, {'id': 2, 'city': 'Lima'}]
 ```
 
-See [Delta Lake](../formats/delta.md) for the log format, deletion vectors, column mapping and file
-skipping.
+See [Delta Lake](../formats/delta.md) for the features it supports.
 
-## File paths in `pm.sql`
+## Files in SQL
 
-A keyword argument of `pm.sql` may also be a path: one ending in `.parquet` is read as Parquet, any
-other path as CSV, and a Delta table folder as a Delta table. `pm.DeltaTable(path, version=..., at=...)`
-names one version of a Delta table:
+Pass the path as a keyword argument, and use its name in the query:
 
 ```{doctest}
->>> with tempfile.TemporaryDirectory(dir="/tmp") as d2:
-...     csv = os.path.join(d2, "orders.csv")
-...     with open(csv, "w") as f:
-...         _ = f.write("city,qty\nOslo,2\nLima,5\nOslo,3\n")
-...     parquet = os.path.join(d2, "orders.parquet")
-...     _ = pq.write_table(pa.table({"city": ["Oslo", "Lima"], "qty": [2, 5]}), parquet)
-...     print(pm.sql("SELECT city, sum(qty) AS total FROM sales GROUP BY city ORDER BY city", sales=csv).to_arrow().to_pydict())
-...     print(pm.sql("SELECT count(*) AS n FROM orders", orders=parquet).to_arrow().to_pydict())
+>>> pm.sql("""
+...     SELECT city, sum(qty) AS total
+...     FROM sales
+...     GROUP BY city
+...     ORDER BY city
+... """, sales="orders.csv").to_arrow().to_pydict()
 {'city': ['Lima', 'Oslo'], 'total': [5, 5]}
-{'n': [2]}
 ```
+
+This works for Parquet files and Delta tables too. For an older version of a Delta table, pass
+`pm.DeltaTable`:
 
 ```{doctest}
->>> print(pm.sql("SELECT city FROM events WHERE id = 3", events=pm.DeltaTable(table)).to_arrow().to_pydict())
-{'city': ['Rome']}
->>> print(pm.sql("SELECT count(*) AS n FROM events", events=pm.DeltaTable(table, version=0)).to_arrow().to_pydict())
+>>> old = pm.DeltaTable("events", version=0)
+>>> pm.sql(
+...     "SELECT count(*) AS n FROM events", events=old
+... ).to_arrow().to_pydict()
 {'n': [2]}
->>> import shutil
->>> shutil.rmtree(d)
 ```
 
-## Which one to use
-
-| You want | Use |
-|---|---|
-| a lazy frame over a file or table folder, to keep chaining | `pm.scan_csv` / `pm.scan_parquet` / `pm.scan_delta` |
-| the rows in a `DataFrame` right away | `pm.read_csv` / `pm.read_parquet` / `pm.read_delta` |
-| a file as a table in a `pm.sql` query | pass the path as a keyword argument |
-| an older Delta snapshot in a query | `pm.DeltaTable(path, version=...)` / `at=...` |
+```{testcleanup}
+os.chdir(start)
+shutil.rmtree(folder)
+```

@@ -13,9 +13,13 @@ A subquery in `FROM` works like a table. It needs a name, and an alias can renam
 >>> import pyarrow as pa
 >>> items = pa.table({"kind": ["a", "b", "a"], "price": [10, 5, 7]})
 >>> pm.sql("""
-... SELECT kind, n
-... FROM (SELECT kind, count(*) AS n FROM items GROUP BY kind) AS per_kind
-... ORDER BY kind
+...     SELECT kind, n
+...     FROM (
+...         SELECT kind, count(*) AS n
+...         FROM items
+...         GROUP BY kind
+...     ) AS per_kind
+...     ORDER BY kind
 ... """).to_arrow().to_pydict()
 {'kind': ['a', 'b'], 'n': [2, 1]}
 ```
@@ -29,12 +33,24 @@ A subquery that returns one column can stand wherever an expression can. Without
 is null. More than one row is an error:
 
 ```{doctest}
->>> orders = pa.table({"o_orderkey": [1, 2, 3], "o_custkey": [1, 2, 1], "o_totalprice": [100.0, 50.0, 25.0]})
->>> customer = pa.table({"c_custkey": [1, 2], "c_name": ["Ann", "Bob"]})
+>>> orders = pa.table(
+...     {
+...         "o_orderkey": [1, 2, 3],
+...         "o_custkey": [1, 2, 1],
+...         "o_totalprice": [100.0, 50.0, 25.0],
+...     }
+... )
+>>> customer = pa.table(
+...     {"c_custkey": [1, 2], "c_name": ["Ann", "Bob"]}
+... )
 >>> pm.sql("""
-... SELECT c.c_name,
-...        (SELECT max(o.o_totalprice) FROM orders AS o WHERE o.o_custkey = c.c_custkey) AS biggest
-... FROM customer AS c ORDER BY c.c_name
+...     SELECT c.c_name, (
+...         SELECT max(o.o_totalprice)
+...         FROM orders AS o
+...         WHERE o.o_custkey = c.c_custkey
+...     ) AS biggest
+...     FROM customer AS c
+...     ORDER BY c.c_name
 ... """).to_arrow().to_pydict()
 {'c_name': ['Ann', 'Bob'], 'biggest': [100.0, 50.0]}
 ```
@@ -50,13 +66,40 @@ is null. More than one row is an error:
 | `x > ALL (query)` | the comparison is true for every value, or there are none |
 
 ```{doctest}
->>> pm.sql("SELECT c.c_name FROM customer AS c WHERE EXISTS (SELECT 1 FROM orders AS o WHERE o.o_custkey = c.c_custkey) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT c.c_name
+...     FROM customer AS c
+...     WHERE EXISTS (
+...         SELECT 1
+...         FROM orders AS o
+...         WHERE o.o_custkey = c.c_custkey
+...     )
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'c_name': ['Ann', 'Bob']}
->>> pm.sql("SELECT x FROM (VALUES (1), (2), (3)) AS t(x) WHERE x IN (SELECT o_custkey FROM orders) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (2), (3)) AS t(x)
+...     WHERE x IN (SELECT o_custkey FROM orders)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'x': [1, 2]}
->>> pm.sql("SELECT x FROM (VALUES (1), (2), (3)) AS t(x) WHERE x > ALL (SELECT o_custkey FROM orders) OR x > ANY (SELECT o_custkey FROM orders) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (2), (3)) AS t(x)
+...     WHERE x > ALL (
+...         SELECT o_custkey
+...         FROM orders
+...     ) OR x > ANY (SELECT o_custkey FROM orders)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'x': [2, 3]}
->>> pm.sql("SELECT (1, 2) IN (SELECT x, y FROM (VALUES (1, 2), (3, 4)) AS u(x, y)) AS v").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT (1, 2) IN (
+...         SELECT x, y
+...         FROM (VALUES (1, 2), (3, 4)) AS u(x, y)
+...     ) AS v
+... """).to_arrow().to_pydict()
 {'v': [True]}
 ```
 

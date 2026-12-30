@@ -10,7 +10,11 @@ no Python or SQL API yet.
 ## Reading NDJSON
 
 ```text
-let r = plasma.formats.json.Reader.new("events.ndjson", data, plasma.formats.json.ReadOptions {})?
+let r = plasma.formats.json.Reader.new(
+    "events.ndjson",
+    data,
+    plasma.formats.json.ReadOptions {},
+)?
 // For a top-level JSON array: ReadOptions { format: .Array, .. }
 while r.next_batch()? is .Some(batch) {
     ...
@@ -29,9 +33,20 @@ single JSON object; anything else is an error naming the file and line.
 ## Reading in chunks
 
 ```text
-let layout = plasma.formats.json.Layout.of("events.ndjson", data, plasma.formats.json.ReadOptions {}, 1 << 20)?
+let layout = plasma.formats.json.Layout.of(
+    "events.ndjson",
+    data,
+    plasma.formats.json.ReadOptions {},
+    1 << 20,
+)?
 for c in layout.chunks {
-    let r = plasma.formats.json.ChunkReader.new("events.ndjson", data, layout, c, 2048)
+    let r = plasma.formats.json.ChunkReader.new(
+        "events.ndjson",
+        data,
+        layout,
+        c,
+        2048,
+    )
     while r.next_batch()? is .Some(batch) {
         ...
     }
@@ -54,7 +69,12 @@ file order.
 The executor reads a whole NDJSON buffer this way, with one chunk per morsel, so every worker parses:
 
 ```text
-let batches = plasma.exec.operators.read_ndjson("events.ndjson", data, plasma.formats.json.ReadOptions {}, settings)?
+let batches = plasma.exec.operators.read_ndjson(
+    "events.ndjson",
+    data,
+    plasma.formats.json.ReadOptions {},
+    settings,
+)?
 ```
 
 `read_ndjson` uses all workers of `settings` by default (`workers = 0`), and returns the batches in
@@ -86,7 +106,10 @@ too.
 ## Writing
 
 ```text
-let w = plasma.formats.json.Writer.new(schema, plasma.formats.json.Format.Ndjson)?
+let w = plasma.formats.json.Writer.new(
+    schema,
+    plasma.formats.json.Format.Ndjson,
+)?
 w.write_batch(batch, mut out)?
 w.finish(mut out)
 ```

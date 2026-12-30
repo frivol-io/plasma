@@ -11,12 +11,18 @@ when the two types can't convert at all.
 
 ```{doctest}
 >>> import plasma as pm
->>> pm.sql("SELECT CAST('42' AS INTEGER) AS n, 42::text AS s, CAST(1 AS DOUBLE PRECISION) AS f, CAST(TRUE AS text) AS b").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT
+...         CAST('42' AS INTEGER) AS n, 42::text AS s,
+...         CAST(1 AS DOUBLE PRECISION) AS f,
+...         CAST(TRUE AS text) AS b
+... """).to_arrow().to_pydict()
 {'n': [42], 's': ['42'], 'f': [1.0], 'b': ['true']}
 >>> pm.sql("SELECT CAST('abc' AS INTEGER)")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: cannot cast 'abc' to Int32; use TRY_CAST to get NULL instead
+plasma._sql.SqlError: cannot cast 'abc' to Int32; use TRY_CAST
+    to get NULL instead
 ```
 
 `TRY_CAST` does not exist yet: the parser reads it as a function call and refuses it.
@@ -47,8 +53,25 @@ plasma._sql.SqlError: cannot cast 'abc' to Int32; use TRY_CAST to get NULL inste
 | Interval | Interval | the target's `n`; finer digits are cut off when it is coarser |
 
 ```{doctest}
->>> pm.sql("SELECT CAST(1.5 AS text) AS a, CAST(CAST(1e20 AS double precision) AS text) AS b, CAST('NaN'::double precision AS text) AS c, CAST(DATE '2024-01-31' AS text) AS d, CAST(TIMESTAMP '2024-01-31 08:30:00' AS text) AS e, CAST(CAST('2024-02-29' AS date) AS text) AS f, CAST(INTERVAL '1 day 02:03:04.5' AS text) AS g, CAST(CAST('26:03:04' AS interval) AS text) AS h").to_arrow().to_pydict()
-{'a': ['1.5'], 'b': ['1e+20'], 'c': ['NaN'], 'd': ['2024-01-31'], 'e': ['2024-01-31 08:30:00'], 'f': ['2024-02-29'], 'g': ['1 day 02:03:04.5'], 'h': ['1 day 02:03:04']}
+>>> pm.sql("""
+...     SELECT
+...         CAST(1.5 AS text) AS a,
+...         CAST(CAST(1e20 AS double precision) AS text) AS b,
+...         CAST('NaN'::double precision AS text) AS c,
+...         CAST(DATE '2024-01-31' AS text) AS d,
+...         CAST(TIMESTAMP '2024-01-31 08:30:00' AS text) AS e,
+...         CAST(CAST('2024-02-29' AS date) AS text) AS f,
+...         CAST(INTERVAL '1 day 02:03:04.5' AS text) AS g,
+...         CAST(CAST('26:03:04' AS interval) AS text) AS h
+... """).to_arrow().to_pydict()
+{'a': ['1.5'],
+ 'b': ['1e+20'],
+ 'c': ['NaN'],
+ 'd': ['2024-01-31'],
+ 'e': ['2024-01-31 08:30:00'],
+ 'f': ['2024-02-29'],
+ 'g': ['1 day 02:03:04.5'],
+ 'h': ['1 day 02:03:04']}
 ```
 
 Not every cast exists yet; these are errors that say so, for example casting a string without a
@@ -59,7 +82,8 @@ type to `bytea` (`'\x61'::bytea`; use `decode('61', 'hex')` instead), or a `time
 >>> pm.sql("SELECT CAST('08:30:00' AS time)")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: Plasma cannot cast unknown to time(6) yet; rewrite CAST('08:30:00' AS time(6)) without it
+plasma._sql.SqlError: Plasma cannot cast unknown to time(6) yet;
+    rewrite CAST('08:30:00' AS time(6)) without it
 ```
 
 Time zones are UTC or a fixed offset such as `+02:00`. A column in a named zone such as `Europe/Amsterdam`, which can

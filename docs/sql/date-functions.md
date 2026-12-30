@@ -6,12 +6,19 @@ same function under its other name. The result is a decimal, and null if the val
 ```{doctest}
 >>> import plasma as pm
 >>> pm.sql("""
-... SELECT CAST(extract(year FROM DATE '2024-02-29') AS integer) AS year,
-...        CAST(extract(week FROM DATE '2021-01-03') AS integer) AS week,
-...        CAST(extract(second FROM TIMESTAMP '2024-02-29 10:30:15.5') AS text) AS second,
-...        CAST(date_part('year', DATE '2024-02-29') AS integer) AS part
+...     SELECT
+...         CAST(extract(year FROM DATE '2024-02-29') AS integer)
+...             AS year,
+...         CAST(extract(week FROM DATE '2021-01-03') AS integer)
+...             AS week,
+...         CAST(extract(second
+...             FROM TIMESTAMP '2024-02-29 10:30:15.5') AS text)
+...             AS second,
+...         CAST(date_part('year', DATE '2024-02-29') AS integer)
+...             AS part
 ... """).to_arrow().to_pydict()
-{'year': [2024], 'week': [53], 'second': ['15.500000'], 'part': [2024]}
+{'year': [2024], 'week': [53], 'second': ['15.500000'],
+ 'part': [2024]}
 ```
 
 The field is a word or a string, in upper or lower case. It must be fixed when the query is written.
@@ -61,8 +68,18 @@ A condition such as `extract(year FROM day) = 2024` is checked on every row. To
 | `date_trunc('second', TIMESTAMP '2024-02-28 23:59:59.5')` | `2024-02-28 23:59:59` |
 
 ```{doctest}
->>> pm.sql("SELECT CAST(date_trunc('month', DATE '2024-02-29') AS text) AS a, CAST(date_trunc('week', TIMESTAMP '2024-02-29 10:30:15') AS text) AS b, CAST(date_trunc('hour', TIMESTAMP '2024-02-29 10:30:15') AS text) AS c").to_arrow().to_pydict()
-{'a': ['2024-02-01 00:00:00'], 'b': ['2024-02-26 00:00:00'], 'c': ['2024-02-29 10:00:00']}
+>>> pm.sql("""
+...     SELECT
+...         CAST(date_trunc('month', DATE '2024-02-29') AS text)
+...             AS a,
+...         CAST(date_trunc('week',
+...             TIMESTAMP '2024-02-29 10:30:15') AS text) AS b,
+...         CAST(date_trunc('hour',
+...             TIMESTAMP '2024-02-29 10:30:15') AS text) AS c
+... """).to_arrow().to_pydict()
+{'a': ['2024-02-01 00:00:00'],
+ 'b': ['2024-02-26 00:00:00'],
+ 'c': ['2024-02-29 10:00:00']}
 ```
 
 The field must be a word or a string, in upper or lower case, fixed when the query is written. Fields that
@@ -77,7 +94,13 @@ returns a microsecond `timestamp`. The stride must be greater than zero. Null in
 | `date_bin(INTERVAL '1 day', DATE '2024-02-29', DATE '2024-01-01')` | `2024-02-29 00:00:00` |
 
 ```{doctest}
->>> pm.sql("SELECT CAST(date_bin(INTERVAL '15 minutes', TIMESTAMP '2024-02-29 10:30:15', TIMESTAMP '2024-02-29 10:07:30') AS text) AS v").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT CAST(date_bin(
+...         INTERVAL '15 minutes',
+...         TIMESTAMP '2024-02-29 10:30:15',
+...         TIMESTAMP '2024-02-29 10:07:30'
+...     ) AS text) AS v
+... """).to_arrow().to_pydict()
 {'v': ['2024-02-29 10:22:30']}
 ```
 
@@ -98,24 +121,38 @@ Years and months are refused in `make_interval`, because their length in days va
 minutes and seconds.
 
 ```{doctest}
->>> pm.sql("SELECT CAST(make_date(2024, 2, 29) AS text) AS a, CAST(make_timestamp(2024, 2, 29, 23, 59, 59.5) AS text) AS b").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT
+...         CAST(make_date(2024, 2, 29) AS text) AS a,
+...         CAST(make_timestamp(2024, 2, 29, 23, 59, 59.5) AS text)
+...             AS b
+... """).to_arrow().to_pydict()
 {'a': ['2024-02-29'], 'b': ['2024-02-29 23:59:59.5']}
 >>> pm.sql("""
-... SELECT make_interval(0, 0, 1, 2, 3, 4, 5.5) = INTERVAL '9 days 03:04:05.5' AS made,
-...        justify_days(INTERVAL '36' HOUR) = INTERVAL '1 day 12 hours' AS days,
-...        justify_hours(INTERVAL '25' HOUR) = INTERVAL '1 day 01:00:00' AS hours,
-...        justify_interval(INTERVAL '25' HOUR + INTERVAL '30' DAY) = INTERVAL '31 days 01:00:00' AS just
+...     SELECT
+...         make_interval(0, 0, 1, 2, 3, 4, 5.5)
+...             = INTERVAL '9 days 03:04:05.5' AS made,
+...         justify_days(INTERVAL '36' HOUR)
+...             = INTERVAL '1 day 12 hours' AS days,
+...         justify_hours(INTERVAL '25' HOUR)
+...             = INTERVAL '1 day 01:00:00' AS hours,
+...         justify_interval(INTERVAL '25' HOUR + INTERVAL '30' DAY)
+...             = INTERVAL '31 days 01:00:00' AS just
 ... """).to_arrow().to_pydict()
 {'made': [True], 'days': [True], 'hours': [True], 'just': [True]}
 ```
 
 ## TO_DATE and TO_TIMESTAMP
 
-`to_date(text, format)` and `to_timestamp(text, format)` parse a text with a format pattern, with the PostgreSQL
-tokens `YYYY`, `YY`, `MM`, `DD`, `HH24`, `HH12`, `HH`, `MI`, `SS`, `MS`, `US`, `FF`, `AM` and `PM` (any case).
-Whitespace in the pattern matches any whitespace in the text; anything else in the pattern is a literal. `YY`
-is 2000–2068 for 00–68 and 1969–1999 for 69–99. `to_date` gives a `date`, `to_timestamp` a microsecond
-`timestamp`. Null in, null out. A text that does not fit the pattern, or a date that does not exist, is an error.
+`to_date(text, format)` turns a text into a `date`, and `to_timestamp(text, format)` into a `timestamp` with
+microseconds. The format says what each part of the text means, as in PostgreSQL:
+
+- Date: `YYYY`, `YY`, `MM`, `DD`. `YY` is 2000–2068 for 00–68 and 1969–1999 for 69–99.
+- Time: `HH24`, `HH12`, `HH`, `MI`, `SS`, `MS`, `US`, `FF`, `AM`, `PM`.
+- A space matches any whitespace. Every other character must be in the text as written.
+
+You can write these in upper or lower case. Null gives null. A text that does not fit the format, or a date that
+does not exist, is an error.
 
 | Expression | Result |
 |---|---|
@@ -126,8 +163,16 @@ is 2000–2068 for 00–68 and 1969–1999 for 69–99. `to_date` gives a `date`
 | `to_timestamp('2024-02-29 23:59:59.5', 'YYYY-MM-DD HH24:MI:SS.FF')` | `2024-02-29 23:59:59.5` |
 
 ```{doctest}
->>> pm.sql("SELECT CAST(to_date('29.02.2024', 'DD.MM.YYYY') AS text) AS a, CAST(to_date('24-02-29', 'YY-MM-DD') AS text) AS b, CAST(to_timestamp('2024-02-29 11:22:33 PM', 'YYYY-MM-DD HH12:MI:SS AM') AS text) AS c").to_arrow().to_pydict()
-{'a': ['2024-02-29'], 'b': ['2024-02-29'], 'c': ['2024-02-29 23:22:33']}
+>>> pm.sql("""
+...     SELECT
+...         CAST(to_date('29.02.2024', 'DD.MM.YYYY') AS text) AS a,
+...         CAST(to_date('24-02-29', 'YY-MM-DD') AS text) AS b,
+...         CAST(to_timestamp('2024-02-29 11:22:33 PM',
+...             'YYYY-MM-DD HH12:MI:SS AM') AS text) AS c
+... """).to_arrow().to_pydict()
+{'a': ['2024-02-29'],
+ 'b': ['2024-02-29'],
+ 'c': ['2024-02-29 23:22:33']}
 ```
 
 ## Differences from PostgreSQL

@@ -26,9 +26,19 @@ Without a schema, the types are [inferred](#inferring-a-schema).
 ## Reading in chunks
 
 ```text
-let layout = plasma.formats.csv.FileLayout.open("orders.csv", .{}, 1 << 20)?
+let layout = plasma.formats.csv.FileLayout.open(
+    "orders.csv",
+    .{},
+    1 << 20,
+)?
 for c in layout.chunks {
-    let r = plasma.formats.csv.Reader.chunk("orders.csv", bytes_of(c), layout, c.line, 2048)
+    let r = plasma.formats.csv.Reader.chunk(
+        "orders.csv",
+        bytes_of(c),
+        layout,
+        c.line,
+        2048,
+    )
     ...
 }
 ```
@@ -153,7 +163,8 @@ column, `nan` in a `Float64` column, or `1` in a `Boolean` column. Give a schema
 Errors name the file, line and column:
 
 ```text
-orders.csv:4:1: column `n`: `three` is not an Int64 (-9223372036854775808 to 9223372036854775807)
+orders.csv:4:1: column `n`: `three` is not an Int64
+    (-9223372036854775808 to 9223372036854775807)
 ```
 
 Lines count every line feed, including those inside quotes. Columns count characters from 1 and

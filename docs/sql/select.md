@@ -36,18 +36,30 @@ Plasma takes one statement at a time; see [statements](statements.md).
 
 ## FROM
 
-A source is a table, a [subquery](subqueries.md), a [join](joins.md) or
-`generate_series(start, stop [, step])`, which returns the integers from `start` to `stop` by
-`step`, 1 if left out. Its one column is named `generate_series`; give the source an alias with
-column names to rename it. A subquery can be `LATERAL`, which lets it read the columns of the
-sources to its left: `FROM a, LATERAL (SELECT ... WHERE b.id = a.id) s`. Write a table as `name`,
-`schema.name` or `catalog.schema.name`, with an optional alias: `lineitem AS l` or `lineitem l`.
-An alias can also rename the columns: `lineitem AS l (order_key, part_key)`.
+A source is one of these:
+
+- a table: `name`, `schema.name` or `catalog.schema.name`
+- a [subquery](subqueries.md). With `LATERAL` it can read the columns of the sources to its left:
+  `FROM a, LATERAL (SELECT ... WHERE b.id = a.id) s`
+- a [join](joins.md)
+- `generate_series(start, stop [, step])`, the integers from `start` to `stop`. The step is 1 if you leave it
+  out, and the column is named `generate_series`
+
+Each source can have an alias, `lineitem AS l` or `lineitem l`, which can also rename the columns:
+`lineitem AS l (order_key, part_key)`.
 
 ```{doctest}
->>> pm.sql("SELECT generate_series FROM generate_series(1, 5) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT generate_series
+...     FROM generate_series(1, 5)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'generate_series': [1, 2, 3, 4, 5]}
->>> pm.sql("SELECT generate_series AS g FROM generate_series(10, 2, -3) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT generate_series AS g
+...     FROM generate_series(10, 2, -3)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'g': [4, 7, 10]}
 >>> pm.sql("""
 ... SELECT i.kind, s.doubled
@@ -67,11 +79,22 @@ An item is an expression, `*`, or `*` with a table name, such as `l.*`. Name an 
 such as `YEAR`; the error message says when it is needed.
 
 ```{doctest}
->>> pm.sql("SELECT * FROM items ORDER BY price").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT *
+...     FROM items
+...     ORDER BY price
+... """).to_arrow().to_pydict()
 {'kind': ['b', 'a', 'a'], 'price': [5, 7, 10]}
->>> pm.sql("SELECT i.* FROM items AS i ORDER BY i.price").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT i.*
+...     FROM items AS i
+...     ORDER BY i.price
+... """).to_arrow().to_pydict()
 {'kind': ['b', 'a', 'a'], 'price': [5, 7, 10]}
->>> pm.sql("SELECT count(t.*) FROM items AS t").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT count(t.*)
+...     FROM items AS t
+... """).to_arrow().to_pydict()
 {'count': [3]}
 ```
 
@@ -86,23 +109,38 @@ function inside them if there is one; for `CASE` that is the `ELSE` value. A quo
 ## WHERE
 
 ```{doctest}
->>> pm.sql("SELECT kind, price FROM items WHERE price > 6 ORDER BY price").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT kind, price
+...     FROM items
+...     WHERE price > 6
+...     ORDER BY price
+... """).to_arrow().to_pydict()
 {'kind': ['a', 'a'], 'price': [7, 10]}
 ```
 
 ## DISTINCT and DISTINCT ON
 
-`SELECT DISTINCT` returns each row once. `SELECT DISTINCT ON (expr, ...)` returns the first row of
-each group of equal `expr` values, where "first" is decided by `ORDER BY` as in PostgreSQL: without
-`ORDER BY` the choice is arbitrary, and `ORDER BY` items need not be in the select list.
-`DISTINCT ON` cannot be combined with `GROUP BY`, `HAVING`, grouping sets or aggregate functions;
-group in a subquery in `FROM` instead. Unlike `DISTINCT`, the `DISTINCT ON` expressions need not be
-in the select list.
+`SELECT DISTINCT` returns each row once.
+
+`SELECT DISTINCT ON (expr, ...)` returns one row for each value of `expr`: the first one in the order of
+`ORDER BY`. Without `ORDER BY` you can get any of them. The expressions in `DISTINCT ON` and `ORDER BY` do not
+have to be in the select list.
+
+You cannot combine `DISTINCT ON` with `GROUP BY`, `HAVING`, grouping sets or aggregate functions. Group in a
+subquery in `FROM` instead.
 
 ```{doctest}
->>> pm.sql("SELECT DISTINCT kind FROM items ORDER BY kind").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT DISTINCT kind
+...     FROM items
+...     ORDER BY kind
+... """).to_arrow().to_pydict()
 {'kind': ['a', 'b']}
->>> pm.sql("SELECT DISTINCT ON (kind) kind, price FROM items ORDER BY kind, price DESC").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT DISTINCT ON (kind) kind, price
+...     FROM items
+...     ORDER BY kind, price DESC
+... """).to_arrow().to_pydict()
 {'kind': ['a', 'b'], 'price': [10, 5]}
 ```
 
@@ -113,11 +151,26 @@ A query with `GROUP BY`, `HAVING` or an aggregate returns one row for each group
 empty.
 
 ```{doctest}
->>> pm.sql("SELECT kind, count(*) AS n, sum(price) AS total FROM items GROUP BY kind ORDER BY kind").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT kind, count(*) AS n, sum(price) AS total
+...     FROM items
+...     GROUP BY kind
+...     ORDER BY kind
+... """).to_arrow().to_pydict()
 {'kind': ['a', 'b'], 'n': [2, 1], 'total': [17, 5]}
->>> pm.sql("SELECT count(*) AS n, sum(price) AS total FROM items WHERE price > 100").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT count(*) AS n, sum(price) AS total
+...     FROM items
+...     WHERE price > 100
+... """).to_arrow().to_pydict()
 {'n': [0], 'total': [None]}
->>> pm.sql("SELECT kind, count(*) AS n FROM items GROUP BY kind HAVING count(*) > 1 ORDER BY kind").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT kind, count(*) AS n
+...     FROM items
+...     GROUP BY kind
+...     HAVING count(*) > 1
+...     ORDER BY kind
+... """).to_arrow().to_pydict()
 {'kind': ['a'], 'n': [2]}
 ```
 
@@ -131,9 +184,19 @@ An item of `GROUP BY` is one of these:
   groups once
 
 ```{doctest}
->>> pm.sql("SELECT price % 2 AS parity, count(*) FROM items GROUP BY price % 2 ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT price % 2 AS parity, count(*)
+...     FROM items
+...     GROUP BY price % 2
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'parity': [0, 1], 'count': [1, 2]}
->>> pm.sql("SELECT kind, count(*) FROM items GROUP BY 1 ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT kind, count(*)
+...     FROM items
+...     GROUP BY 1
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'kind': ['a', 'b'], 'count': [2, 1]}
 ```
 
@@ -141,12 +204,20 @@ Outside aggregates, the select list, `HAVING` and `ORDER BY` can use only groupe
 their own or inside bigger ones:
 
 ```{doctest}
->>> pm.sql("SELECT (price + 1) * 2 AS doubled FROM items GROUP BY price + 1 ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT (price + 1) * 2 AS doubled
+...     FROM items
+...     GROUP BY price + 1
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'doubled': [12, 16, 22]}
 >>> pm.sql("SELECT price FROM items GROUP BY kind")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: column items.price has more than one value in a group; add it to GROUP BY, or use an aggregate such as max(items.price); grouping by a key is not enough, because Plasma tables have no primary keys
+plasma._sql.SqlError: column items.price has more than one value
+    in a group; add it to GROUP BY, or use an aggregate such as
+    max(items.price); grouping by a key is not enough, because
+    Plasma tables have no primary keys
 ```
 
 Plasma tables have no primary keys, so grouping by a key does not make the other columns of that
@@ -155,16 +226,29 @@ the select list; write out what it stands for.
 
 ### Grouping sets: ROLLUP, CUBE, GROUPING SETS
 
-`GROUP BY ROLLUP(a, b)`, `CUBE(a, b)` and `GROUPING SETS ((a), (b), ())` aggregate over several
-sets of grouping expressions at once, as if the query were the `UNION ALL` of one query per set. A
-column that the current set does not group by is NULL in its rows. `ROLLUP(a, b)` is
-`GROUPING SETS ((a, b), (a), ())`, `CUBE(a, b)` is every subset of `{a, b}`, and a parenthesized
-list such as `(a, b)` groups as one element.
+To group in several ways in one query, use one of these:
+
+- `GROUP BY GROUPING SETS ((a), (b), ())` groups by `a`, then by `b`, then takes all rows together
+- `GROUP BY ROLLUP(a, b)` is short for `GROUPING SETS ((a, b), (a), ())`
+- `GROUP BY CUBE(a, b)` is short for `GROUPING SETS ((a, b), (a), (b), ())`
+
+The result is the `UNION ALL` of one query per set. A column is NULL in the rows of a set that does not group by
+it. A list in parentheses, such as `(a, b)`, counts as one element.
 
 ```{doctest}
->>> pm.sql("SELECT kind, sum(price) AS total FROM items GROUP BY ROLLUP(kind) ORDER BY 1 NULLS LAST").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT kind, sum(price) AS total
+...     FROM items
+...     GROUP BY ROLLUP(kind)
+...     ORDER BY 1 NULLS LAST
+... """).to_arrow().to_pydict()
 {'kind': ['a', 'b', None], 'total': [17, 5, 22]}
->>> pm.sql("SELECT kind, sum(price) AS total FROM items GROUP BY GROUPING SETS ((kind), ()) ORDER BY 1 NULLS LAST").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT kind, sum(price) AS total
+...     FROM items
+...     GROUP BY GROUPING SETS ((kind), ())
+...     ORDER BY 1 NULLS LAST
+... """).to_arrow().to_pydict()
 {'kind': ['a', 'b', None], 'total': [17, 5, 22]}
 ```
 
@@ -173,7 +257,12 @@ leftmost argument is the highest bit. It is only allowed with `ROLLUP`, `CUBE` o
 `GROUPING SETS`.
 
 ```{doctest}
->>> pm.sql("SELECT grouping(kind) AS g, count(*) FROM items GROUP BY ROLLUP(kind) ORDER BY 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT grouping(kind) AS g, count(*)
+...     FROM items
+...     GROUP BY ROLLUP(kind)
+...     ORDER BY 1
+... """).to_arrow().to_pydict()
 {'g': [0, 0, 1], 'count': [2, 1, 3]}
 ```
 
@@ -184,9 +273,18 @@ of the same name, the opposite of `GROUP BY`. An expression need not be in the s
 with `SELECT DISTINCT`.
 
 ```{doctest}
->>> pm.sql("SELECT kind FROM items ORDER BY price DESC LIMIT 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT kind
+...     FROM items
+...     ORDER BY price DESC
+...     LIMIT 1
+... """).to_arrow().to_pydict()
 {'kind': ['a']}
->>> pm.sql("SELECT x FROM (VALUES (1), (NULL), (2)) AS t(x) ORDER BY x DESC NULLS LAST").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (NULL), (2)) AS t(x)
+...     ORDER BY x DESC NULLS LAST
+... """).to_arrow().to_pydict()
 {'x': [2, 1, None]}
 ```
 
@@ -200,16 +298,34 @@ Both take a whole number from 0, written out. `NULL` means no limit, or no offse
 rows that are tied with the last returned one in every `ORDER BY` key, so it needs `ORDER BY`.
 
 ```{doctest}
->>> pm.sql("SELECT x FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x LIMIT 2 OFFSET 1").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (2), (3), (4)) AS t(x)
+...     ORDER BY x
+...     LIMIT 2
+...     OFFSET 1
+... """).to_arrow().to_pydict()
 {'x': [2, 3]}
->>> pm.sql("SELECT x FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x FETCH FIRST 2 ROWS ONLY").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (2), (3)) AS t(x)
+...     ORDER BY x
+...     FETCH FIRST 2 ROWS ONLY
+... """).to_arrow().to_pydict()
 {'x': [1, 2]}
->>> pm.sql("SELECT x FROM (VALUES (1), (2), (2), (3)) AS t(x) ORDER BY x FETCH FIRST 2 ROWS WITH TIES").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT x
+...     FROM (VALUES (1), (2), (2), (3)) AS t(x)
+...     ORDER BY x
+...     FETCH FIRST 2 ROWS WITH TIES
+... """).to_arrow().to_pydict()
 {'x': [1, 2, 2]}
 >>> pm.sql("SELECT x FROM (VALUES (1)) AS t(x) LIMIT x")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: LIMIT must be a constant number, such as 10 or 2 * 5; columns and subqueries are not supported there
+plasma._sql.SqlError: syntax error: LIMIT must be a constant
+    number, such as 10 or 2 * 5; columns and subqueries are not
+    supported there
 ```
 
 ## Operator precedence
@@ -262,20 +378,51 @@ From tightest to loosest, as in
 
 ```{doctest}
 >>> pm.sql("""
-... SELECT 2 ^ 10 AS power, 7 / 2 AS quotient, 7 % 3 AS remainder, 'Post' || 'gre' || 'SQL' AS word
+...     SELECT
+...         2 ^ 10 AS power, 7 / 2 AS quotient, 7 % 3 AS remainder,
+...         'Post' || 'gre' || 'SQL' AS word
 ... """).to_arrow().to_pydict()
-{'power': [1024.0], 'quotient': [3], 'remainder': [1], 'word': ['PostgreSQL']}
->>> pm.sql("SELECT 2 BETWEEN 1 AND 3 AS a, 5 BETWEEN SYMMETRIC 3 AND 1 AS b, 2 IN (1, 2, 3) AS c, 3 IN (1, 2, NULL) AS d").to_arrow().to_pydict()
+{'power': [1024.0], 'quotient': [3], 'remainder': [1],
+ 'word': ['PostgreSQL']}
+>>> pm.sql("""
+...     SELECT
+...         2 BETWEEN 1 AND 3 AS a,
+...         5 BETWEEN SYMMETRIC 3 AND 1 AS b, 2 IN (1, 2, 3) AS c,
+...         3 IN (1, 2, NULL) AS d
+... """).to_arrow().to_pydict()
 {'a': [True], 'b': [False], 'c': [True], 'd': [None]}
->>> pm.sql("SELECT NULL IS NULL AS a, 1 NOTNULL AS b, NULL IS DISTINCT FROM NULL AS c, 1 IS NOT DISTINCT FROM 1 AS d").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT
+...         NULL IS NULL AS a, 1 NOTNULL AS b,
+...         NULL IS DISTINCT FROM NULL AS c,
+...         1 IS NOT DISTINCT FROM 1 AS d
+... """).to_arrow().to_pydict()
 {'a': [True], 'b': [True], 'c': [False], 'd': [True]}
->>> pm.sql("SELECT (1, 2) = (1, 2) AS a, (1, 2) < (1, 3) AS b, (1, 2) IN ((1, 2), (3, 4)) AS c").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT
+...         (1, 2) = (1, 2) AS a, (1, 2) < (1, 3) AS b,
+...         (1, 2) IN ((1, 2), (3, 4)) AS c
+... """).to_arrow().to_pydict()
 {'a': [True], 'b': [True], 'c': [True]}
->>> pm.sql("SELECT (DATE '2024-01-01', DATE '2024-01-10') OVERLAPS (DATE '2024-01-05', DATE '2024-01-20') AS v").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT (DATE '2024-01-01', DATE '2024-01-10')
+...         OVERLAPS (DATE '2024-01-05', DATE '2024-01-20') AS v
+... """).to_arrow().to_pydict()
 {'v': [True]}
->>> pm.sql("SELECT CAST('42' AS INTEGER) AS n, 42::text AS s, CAST(DATE '2024-01-31' + INTERVAL '1' DAY AS text) AS next_day").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT
+...         CAST('42' AS INTEGER) AS n,
+...         42::text AS s,
+...         CAST(DATE '2024-01-31' + INTERVAL '1' DAY AS text)
+...             AS next_day
+... """).to_arrow().to_pydict()
 {'n': [42], 's': ['42'], 'next_day': ['2024-02-01 00:00:00']}
->>> pm.sql("SELECT CASE WHEN price > 6 THEN 'big' ELSE 'small' END AS size FROM items ORDER BY price").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT CASE WHEN price > 6 THEN 'big' ELSE 'small' END
+...         AS size
+...     FROM items
+...     ORDER BY price
+... """).to_arrow().to_pydict()
 {'size': ['small', 'big', 'big']}
 ```
 
@@ -308,7 +455,11 @@ any length.
 A `VALUES` query in `FROM` can be given an alias and column names:
 
 ```{doctest}
->>> pm.sql("SELECT a, b FROM (VALUES (1, 'x'), (2, 'y')) AS t(a, b) ORDER BY a").to_arrow().to_pydict()
+>>> pm.sql("""
+...     SELECT a, b
+...     FROM (VALUES (1, 'x'), (2, 'y')) AS t(a, b)
+...     ORDER BY a
+... """).to_arrow().to_pydict()
 {'a': [1, 2], 'b': ['x', 'y']}
 ```
 
@@ -322,11 +473,16 @@ and subqueries in `FROM`.
 
 ## Not supported yet
 
-These give an error that names the feature: some [subqueries](subqueries.md#not-supported-yet);
-recursive queries that use columns of an outer query or refer to each other; `SEARCH DEPTH FIRST`
-and `CYCLE`; arrays and field selection; `COLLATE`; `AT TIME ZONE`; an `ORDER BY` inside a call;
-`WITHIN GROUP`; named arguments; `CURRENT_DATE` and similar words; positional parameters `$1`;
-aggregates with `FILTER (WHERE ...)` (parsed, but they cannot run yet).
+These give an error that names the feature:
+
+- some [subqueries](subqueries.md#not-supported-yet)
+- recursive queries that use columns of an outer query or refer to each other
+- `SEARCH DEPTH FIRST` and `CYCLE`
+- arrays and field selection
+- `COLLATE`, `AT TIME ZONE`, `CURRENT_DATE` and similar words
+- an `ORDER BY` inside a call, `WITHIN GROUP`, and named arguments
+- aggregates with `FILTER (WHERE ...)`
+- parameters such as `$1`
 
 ## Differences from PostgreSQL
 

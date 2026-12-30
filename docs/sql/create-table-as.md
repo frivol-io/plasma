@@ -4,15 +4,19 @@
 CREATE TABLE name AS query
 ```
 
-`CREATE TABLE name AS query` runs the query and writes its rows to a new table: a local
-[Parquet](../formats/parquet.md) file `<name>.parquet` in the data directory of the session. The new
-table's columns are the query's columns, with their types and nullability. After the statement, the
-table can be read like any other table, in the same session and in later sessions that open the same
-directory:
+`CREATE TABLE name AS query` runs the query and writes its rows to a new table. The table has the columns of
+the query, with the same types.
+
+The table is a [Parquet](../formats/parquet.md) file `<name>.parquet` in the data directory of the session.
+You can use it in the same session, and in later sessions that open the same directory:
 
 ```sql
 CREATE TABLE report AS
-  SELECT kind, sum(price) AS total FROM items WHERE price > 4 GROUP BY kind ORDER BY kind;
+SELECT kind, sum(price) AS total
+FROM items
+WHERE price > 4
+GROUP BY kind
+ORDER BY kind;
 
 SELECT * FROM report;
 ```
@@ -22,15 +26,17 @@ part. Creating a table whose name is already a table, a view or a file in the da
 error. The query is any [query](select.md), including one that reads [views](views.md).
 
 :::{note}
-Status: the table is written by an engine session, which runs one statement at a time and keeps its
-directory. `pm.sql` has no session yet, so from Python this statement is refused:
+This does not work from Python yet. It needs an engine session, which `pm.sql` does not have. See
+[what to use instead](../user-guide/statements.md#what-to-use-instead).
 
 ```{doctest}
 >>> import plasma as pm
 >>> pm.sql("CREATE TABLE report AS SELECT 1 AS x")
 Traceback (most recent call last):
   ...
-plasma._sql.SqlError: syntax error: CREATE TABLE AS writes a file and returns no rows; run it as a statement on a session, not as a query
+plasma._sql.SqlError: syntax error: CREATE TABLE AS writes a
+    file and returns no rows; run it as a statement on a session,
+    not as a query
 ```
 :::
 
