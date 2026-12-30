@@ -1,0 +1,179 @@
+namespace plasma.formats.parquet
+
+priv fn filtered(file: [u8], metadata: FileMetadata, columns: [str], move condition: Condition, batch_rows: u64, filter_rows: bool) -> (str, ReadCounts) fails { Error } {
+    let r = Reader.new(file, metadata, ReadOptions { columns: .Some(columns.to_vec()), condition: .Some(condition), batch_rows, filter_rows })?
+    let out = ""
+    while r.next_batch()? is .Some(batch) {
+        for i in 0..batch.rows() {
+            for c in 0..batch.column_count() {
+                out.push(cell(batch.column(c), i))
+                out.push(if c + 1 < batch.column_count() { "," } else { ";" })
+            }
+        }
+    }
+    (out, r.counts())
+}
+
+/// The values of the fixture `page_index`, from `generate_index.py`.
+priv fn big_of(i: u64) -> Option<u64> {
+    if i % 7 == 0 || i / 50 == 3 { .None } else { .Some(i / 30 * 7919 % 100) }
+}
+
+/// Whether row `i` of the fixture meets case `case` of the test below.
+priv fn wanted(case: u64, i: u64) -> bool {
+    match case {
+        0 => i >= 298 && i < 301,
+        1 => i > 550,
+        2 => big_of(i) == .Some(3),
+        3 => big_of(i).is_none() && i < 100,
+        4 => i > 500 || i % 200 == 150,
+        5 => i >= 100 && i < 120,
+        6 => i >= 150 && i < 153,
+        7 => i == 259 || i == 300 || i == 599,
+        _ => i < 30 && i % 11 != 0,
+    }
+}
+
+priv fn case_condition(case: u64) -> Condition {
+    let id_in: Vec<Literal> = [whole_number(258), whole_number(259), whole_number(300), whole_number(599)]
+    match case {
+        0 => .All { parts: [is("id", .GreaterOrEqual, whole_number(298)), is("id", .Less, whole_number(301))] },
+        1 => is("price", .Greater, .Exact { unscaled: plasma.columnar.Int128.from_i64(25), scale: 1 }),
+        2 => is("big", .Equal, whole_number(3)),
+        3 => .All { parts: [.IsNull { column: "big" }, is("id", .Less, whole_number(100))] },
+        4 => .Any { parts: [is("real", .Greater, .Double(100.0)), .IsNull { column: "real" }] },
+        5 => is("real", .Equal, .Double(0.0)),
+        6 => is("text", .Equal, .Text("é050")),
+        7 => .All { parts: [is("unsigned", .Less, whole_number(3_000_000_000)), .In { column: "id", values: id_in }] },
+        _ => .All { parts: [is("text", .Less, .Text("010")), .IsNotNull { column: "text" }] },
+    }
+}
+
+priv fn rows_of(text: str) -> u64 {
+    text.split(";").len() - 1
+}
+
+/// The rows of `got` whose id meets case `case`, after checking that `got` has rows of `all` only, in order.
+priv fn meeting(case: u64, got: str, all: str) -> str {
+    let whole = all.split(";")
+    let at: u64 = 0
+    let out = ""
+    for row in got.split(";") {
+        if row.is_empty() { continue }
+        while at < whole.len() && whole[at] != row { at += 1 }
+        if at == whole.len() { return "a row that the whole read does not have: $row" }
+        let id = std.num.parse_u64(row.split(",")[0]) catch {
+            std.Malformed { .. } => return "no id in $row",
+            std.Overflow { .. } => return "no id in $row",
+        }
+        if wanted(case, id) {
+            out.push(row)
+            out.push(";")
+        }
+    }
+    out
+}
+
+test "a read that filters rows keeps those that meet the condition" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let rows = all_rows(file, metadata)?
+        for case in 0..9u64 {
+            let want = ""
+            for i in 0..600u64 {
+                if wanted(case, i) {
+                    want.push(rows[i])
+                    want.push(";")
+                }
+            }
+            for batch_rows in [1u64, 7, 2_048] {
+                let (got, counts) = filtered(file, metadata, FLAT, case_condition(case), batch_rows, true)?
+                let (all, whole) = filtered(file, metadata, FLAT, case_condition(case), batch_rows, false)?
+                std.test.assert_eq("case $case in batches of $batch_rows", meeting(case, got, all), want)
+                if batch_rows == 2_048 { std.test.assert_eq("case $case in whole row groups", got, want) }
+                assert counts.values_read <= whole.values_read
+            }
+        }
+    }
+}
+
+test "parts of a condition that one selected column cannot decide filter nothing" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let cases: Vec<(Vec<str>, Condition)> = [
+            (["text", "price"], is("id", .Equal, whole_number(300))),
+            (FLAT.to_vec(), .Any { parts: [is("id", .Less, whole_number(10)), is("price", .Greater, .Exact { unscaled: plasma.columnar.Int128.from_i64(29), scale: 1 })] }),
+            (["id", "tags"], is("id", .Equal, whole_number(301))),
+        ]
+        for (columns, condition) in cases {
+            let (got, _) = filtered(file, metadata, columns, condition.clone(), 2_048, true)?
+            let (want, _) = filtered(file, metadata, columns, condition.clone(), 2_048, false)?
+            assert got == want && rows_of(got) > 1
+        }
+    }
+}
+
+/// The fixture without its column indexes, so that only statistics leave out rows.
+priv fn without_page_statistics(mut metadata: FileMetadata) {
+    for g in 0..metadata.row_groups.len() {
+        for c in 0..metadata.row_groups[g].chunks.len() {
+            metadata.row_groups[g].chunks[c].column_index = Stored {}
+        }
+    }
+}
+
+test "the other columns are decoded only for the kept rows, skipping pages without any" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        without_page_statistics(mut metadata)
+        let (got, counts) = filtered(file, metadata, FLAT, is("id", .Equal, whole_number(300)), 2_048, true)?
+        assert rows_of(got) == 1 && got.starts_with("300,")
+        assert counts.values_read == 250 + 5 && counts.pages_skipped > 0
+        let (_, whole) = filtered(file, metadata, FLAT, is("id", .Equal, whole_number(300)), 2_048, false)?
+        assert whole.values_read == 6 * 250 && whole.pages_skipped == 0
+        let null_big: Condition = .All { parts: [is("id", .Less, whole_number(100)), .IsNull { column: "big" }] }
+        let (some, both) = filtered(file, metadata, FLAT, null_big, 2_048, true)?
+        assert rows_of(some) == 15 && both.values_read == 250 + 100 + 4 * 15
+    }
+}
+
+test "the column that keeps the fewest rows is decoded first" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        without_page_statistics(mut metadata)
+        let condition: Condition = .All { parts: [is("id", .Less, whole_number(249)), .IsNull { column: "big" }] }
+        let (got, counts) = filtered(file, metadata, FLAT, condition, 50, true)?
+        let kept = rows_of(got)
+        assert kept == 79
+        assert counts.values_read < 250 + 249 + 4 * kept
+        let filters: Vec<FilterColumn> = [
+            FilterColumn { selected: 0, leaf: Leaf { physical: .Int32, width: 0, logical: .None, optional: false }, checks: [], seen: 100, kept: 90 },
+            FilterColumn { selected: 1, leaf: Leaf { physical: .Int32, width: 0, logical: .None, optional: false }, checks: [], seen: 0, kept: 0 },
+            FilterColumn { selected: 2, leaf: Leaf { physical: .Int32, width: 0, logical: .None, optional: false }, checks: [], seen: 90, kept: 9 },
+        ]
+        assert filter_order(filters) == [2u64, 0, 1]
+    }
+}
+
+test "a filter that keeps most rows falls back to decoding whole batches" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let r = Reader.new(file, metadata, ReadOptions { columns: .Some(["id", "big"]), row_groups: .Some([0u64]), condition: .Some(is("id", .NotEqual, whole_number(3))), batch_rows: 7, filter_rows: true })?
+        let rows: u64 = 0
+        while r.next_batch()? is .Some(batch) { rows += batch.rows() }
+        assert rows == 249 && r.counts().values_read == 7 + 6 + 2 * 243
+    }
+}
+
+test "kept rows become ranges and positions" {
+    let ranges: Vec<RowRange> = [RowRange { start: 2, end: 6 }, RowRange { start: 10, end: 13 }]
+    let kept = narrow(ranges, [true, true, false, true, true, true, false])
+    assert kept == [RowRange { start: 2, end: 4 }, RowRange { start: 5, end: 6 }, RowRange { start: 10, end: 12 }]
+    assert positions(ranges, kept) == [0u32, 1, 3, 4, 5]
+    assert narrow(ranges, [false, false, false, false, false, false, false]).is_empty()
+}

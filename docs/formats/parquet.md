@@ -34,6 +34,7 @@ their size and takes them back for the next, instead of allocating new ones per 
 | `max_memory` | 1 GiB | Most bytes of decompressed pages, dictionaries and output to hold at once |
 | `wide_timestamp_unit` | see [below](#timestamps-in-96-bits) | Unit for timestamps stored in 96 bits |
 | `condition` | none | Skip data in which no row can meet this. See [Skipping data](#skipping-data) |
+| `filter_rows` | false | Leave out rows that do not meet `condition` too. See [Filtering rows](#filtering-rows) |
 
 Nested columns read as Arrow `List`, `Map` and `Struct` arrays: groups become structs, `LIST`-annotated
 groups become lists (the standard 3-level encoding and two-level repeated fields), `MAP`-annotated groups
@@ -78,7 +79,8 @@ A file with fewer than two row groups per worker would leave workers idle, so it
 split by column: each worker takes one column of a row group at a time, and the columns of each
 batch are put back side by side. A file with one large row group and several columns therefore
 reads on several workers. This needs every selected column to be flat and to have a name of its
-own; otherwise each worker takes whole row groups. A row group skipped by its statistics counts
+own, and no `filter_rows` with a condition, which would make each column keep other rows; otherwise each
+worker takes whole row groups. A row group skipped by its statistics counts
 once, not once per column.
 
 ## Skipping data
@@ -105,8 +107,8 @@ Other rows that do not meet it still come back. The reader uses, in this order:
 3. The page index, to skip pages. All columns skip the same rows. A column without an offset index is
    walked page by page, and the pages it does not need are not decompressed.
 
-`Reader.counts()` tells how many row groups each step skipped, and how many data pages of the columns
-were read and skipped.
+`Reader.counts()` tells how many row groups each step skipped, how many data pages of the columns
+were read and skipped, and how many values were decoded (`values_read`, nulls included).
 
 Comparisons follow SQL: a null meets none of them, NaN equals NaN and is larger than any other float,
 and -0.0 equals 0.0. The value has to be of the column's kind. Integers and decimals compare with each
@@ -123,6 +125,23 @@ When in doubt, the reader keeps the data. It does so for:
 - floats that may include NaN, if NaN meets the condition;
 - Bloom filters for zeros, 16-bit floats, decimals in BYTE_ARRAY and values the column cannot store;
 - pages, if the read includes a nested column.
+
+### Filtering rows
+
+With `filter_rows: true` the reader also leaves out rows of the row groups it reads. It splits the condition
+at its top-level `All` into parts, and uses each part that depends on one selected flat column alone. For each
+batch it decodes those filter columns first, one after another, each only for the rows that the ones before
+kept, and then decodes the other columns only for the rows that all of them kept. Within a page it walks past
+the values of rows it leaves out without decoding them, and with an offset index it does not read pages that
+hold none of the kept rows.
+
+The filter column that kept the smallest share of its rows so far in the row group goes first. Once the filter
+columns keep more than half of the rows of a row group, the rest of it is decoded whole, as without
+`filter_rows`, because walking past a few rows at a time is then slower than decoding them.
+
+Rows that do not meet the condition can still come back: parts that use several columns, or a column that is
+not selected, filter nothing, and neither does a row group decoded whole. Filter the batches as well. Reads with
+a nested column do not filter rows.
 
 A damaged index or Bloom filter is ignored if the damage shows. A page that does not have the rows the
 index gives it is an error. Otherwise the reader has to believe what the file says about its data, and it
