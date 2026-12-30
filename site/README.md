@@ -19,6 +19,9 @@ npm ci
 npm run dev    # http://localhost:5173/plasma/
 ```
 
+Keep code lines in `docs/` under 70 characters, so that they fit on the page. In a doctest, you can break a long result
+over several lines. On a phone, long lines wrap.
+
 This leaves out the Python API reference. `just docs-serve` builds the whole site, that included.
 
 `convert.mjs` copies `docs/` to `pages/` and rewrites the Sphinx directives, so never edit `pages/`. The build fails
