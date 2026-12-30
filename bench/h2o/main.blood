@@ -1,0 +1,184 @@
+namespace plasma.bench.h2o
+
+@derive(cli.Command)
+priv struct Arguments {
+    @cli.Command(positional: true, help: "Folder of one data set made by bench/h2o/prepare.py, such as bench/data/h2o/G1_1e7_1e2_0_0")
+    folder: str,
+    @cli.Command(help: "groupby or join", default: "groupby")
+    task: str,
+    @cli.Command(help: "csv or parquet", default: "csv")
+    format: str,
+    @cli.Command(help: "Questions to run, such as 1,3; all if empty", default: "")
+    questions: str,
+    @cli.Command(help: "Timed runs per question; the benchmark runs each twice", default: "2")
+    runs: u64,
+    @cli.Command(help: "Worker threads; 0 uses every core", default: "0")
+    workers: u64,
+    @cli.Command(help: "Run each question under this memory limit, such as 4GiB; the default if left out", default: "")
+    memory_limit: str,
+    @cli.Command(help: "memory loads the tables before the runs, as the benchmark does; files reads them in every run", default: "memory")
+    source: str,
+    @cli.Command(help: "Write one CSV line per run to this file", default: "")
+    log: str,
+}
+
+priv struct Loaded {
+    tables: plasma.exec.operators.Tables,
+    catalog: plasma.plan.MemoryCatalog,
+    // Only Parquet files have statistics; tables in memory are sampled.
+    statistics: plasma.optimizer.Statistics,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = cli.parse<Arguments>(std.os.args())?
+        provide { std.tasks.PoolTasks } { if run_questions(a)? { 0 } else { 1 } }
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            2
+        },
+        std.sys.IoError { .. } => 2,
+        usage => cli.report(usage),
+    }
+}
+
+// Returns whether every question gave the right answer.
+priv fn run_questions(a: Arguments) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    if a.task != "groupby" && a.task != "join" { fail Failure { message: "unknown task ${a.task}; use groupby or join" } }
+    if a.format != "csv" && a.format != "parquet" { fail Failure { message: "unknown format ${a.format}; use csv or parquet" } }
+    if a.source != "memory" && a.source != "files" { fail Failure { message: "unknown source ${a.source}; use memory or files" } }
+    if a.runs == 0 { fail Failure { message: "--runs is 0; use at least 1" } }
+    let questions = chosen(a.task, a.questions)?
+    let answers = parse_answers(read_text(std.path.join(a.folder, "answers.txt"))?)?
+    let limit = plasma.exec.scheduler.parse_memory_limit(.Some(a.memory_limit.clone())) catch { plasma.exec.scheduler.SettingsError { message } => fail Failure { message } }
+    let settings = plasma.exec.scheduler.Settings { workers: a.workers, morsel_rows: plasma.exec.scheduler.DEFAULT_MORSEL_ROWS, memory_limit: limit }
+    let started = std.perf.now_ns()
+    let loaded = load(a.folder, a.format, a.source == "memory", tables_of(a.task))?
+    let names = std.text.join(tables_of(a.task), ", ")
+    if a.source == "memory" {
+        std.sys.Stdio.write_out("Loaded $names from ${a.format} files in ${milliseconds(std.perf.now_ns() - started)} ms. This time is not part of the results.\n\n")?
+    } else {
+        std.sys.Stdio.write_out("The tables $names stay in ${a.format} files; each run reads them.\n\n")?
+    }
+    let header = "| Query | Question | Result |"
+    let line = "|---|---|---|"
+    for run in 1..a.runs + 1 {
+        header = "$header Run $run (ms) |"
+        line = "$line---|"
+    }
+    std.sys.Stdio.write_out("$header Rows |\n$line---|\n")?
+    let data = std.path.file_name(std.path.normalize(a.folder)) catch { std.NotFound {} => a.folder.clone() }
+    let log = "task,data,question,name,run,time_sec,out_rows,out_cols,chk,result,note\n"
+    let right: u64 = 0
+    let notes: Vec<str> = []
+    for q in questions {
+        // Printed before the question runs, so that a crash shows which one it was.
+        std.sys.Stdio.write_out("| ${q.number} | ${q.name} ")?
+        let want = answers.lookup(q.number) ?? Summary { rows: 0, columns: 0, checks: [] }
+        let prefix = "${a.task},$data,${q.number},${q.name}"
+        match measured(q, want, loaded, settings, a.runs) {
+            .Right { times, got } => {
+                right += 1
+                let cells = ""
+                let sums = std.text.join(["$x" for x in got.checks], ";")
+                for run in 0..times.len() {
+                    cells = "$cells ${milliseconds(times[run])} |"
+                    log = "$log$prefix,${run + 1},${seconds(times[run])},${got.rows},${got.columns},$sums,ok,\n"
+                }
+                std.sys.Stdio.write_out("| ok |$cells ${got.rows} |\n")?
+            },
+            .Wrong(note) => {
+                std.sys.Stdio.write_out("| WRONG |${" |".repeat(a.runs)} |\n")?
+                notes.push("Question ${q.number} gave a wrong answer: $note")
+                log = "$log$prefix,,,,,,wrong,${quoted(note)}\n"
+            },
+            .Failed(note) => {
+                std.sys.Stdio.write_out("| failed |${" |".repeat(a.runs)} |\n")?
+                notes.push("Question ${q.number} failed: $note")
+                log = "$log$prefix,,,,,,failed,${quoted(note)}\n"
+            },
+        }
+    }
+    std.sys.Stdio.write_out("\n$right of ${questions.len()} questions gave the right answer.\n")?
+    for n in notes { std.sys.Stdio.write_out("- $n\n")? }
+    if !a.log.is_empty() { std.sys.write_text(a.log, log)? }
+    right == questions.len()
+}
+
+priv enum Outcome {
+    // From the first run to the last, in nanoseconds.
+    Right { times: Vec<u64>, got: Summary },
+    Wrong(str),
+    Failed(str),
+}
+
+priv fn measured(q: Question, want: Summary, loaded: Loaded, settings: plasma.exec.scheduler.Settings, runs: u64) -> Outcome needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    if want.checks.is_empty() { return .Failed("answers.txt has no line for it; make the file again with bench/h2o/prepare.py") }
+    let times: Vec<u64> = []
+    let got = Summary { rows: 0, columns: 0, checks: [] }
+    for _ in 0..runs {
+        let started = std.perf.now_ns()
+        let batches = answered(q.sql, loaded, settings) catch { Failure { message } => return .Failed(message) }
+        times.push(std.perf.now_ns() - started)
+        got = summary_of(batches, q.checks) catch { Failure { message } => return .Failed(message) }
+        if difference(got, want, q.checks) is .Some(note) { return .Wrong(note) }
+    }
+    .Right { times, got }
+}
+
+priv fn answered(sql: str, loaded: Loaded, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let plan = plasma.sql.plan_query(sql, loaded.catalog) catch {
+        plasma.sql.SyntaxError { message, .. } => fail Failure { message },
+        plasma.sql.BindError { message, .. } => fail Failure { message },
+    }
+    let sampled = plasma.exec.operators.sampled_statistics(plan, loaded.tables, loaded.statistics.clone())
+    let better = plasma.optimizer.optimize_with(move plan, sampled, false) catch { plasma.optimizer.Error { message } => fail Failure { message } }
+    try {
+        plasma.exec.operators.execute(plasma.exec.operators.plan_pipelines_with(better.plan.clone(), sampled)?, loaded.tables, settings)?
+    } catch { plasma.exec.operators.Error { message } => fail Failure { message } }
+}
+
+priv fn load(folder: str, format: str, in_memory: bool, names: [str]) -> Loaded needs { std.sys.Fs } fails { Failure } {
+    let out = Loaded { tables: plasma.exec.operators.Tables.new(), catalog: plasma.plan.MemoryCatalog.new(), statistics: plasma.optimizer.Statistics.new() }
+    for name in names {
+        let path = std.path.join(folder, "$name.$format")
+        try {
+            out.catalog.add(plasma.exec.operators.file_table(name.clone(), path)?)?
+            if in_memory {
+                out.tables.add(name, plasma.exec.operators.read_file(path)?)
+            } else {
+                out.tables.add_file(name, path)?
+                if out.tables.statistics_of(name) is .Some(s) { out.statistics.add(name, s.clone()) }
+            }
+        } catch {
+            plasma.exec.operators.Error { message } => fail Failure { message: "$path: $message" },
+            plasma.types.TypeError { message } => fail Failure { message: "$path: $message" },
+            plasma.plan.NameError { message, .. } => fail Failure { message },
+            std.sys.IoError { .. } => fail Failure { message: "cannot read $path; make it with bench/h2o/prepare.py" },
+        }
+    }
+    out
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot read $path; make it with bench/h2o/prepare.py" },
+        std.Malformed { .. } => fail Failure { message: "$path is not UTF-8" },
+    }
+}
+
+priv fn quoted(text: str) -> str {
+    "\"${text.replace("\"", "\"\"").replace("\n", " ")}\""
+}
+
+priv fn milliseconds(ns: u64) -> str {
+    let tenths = (ns + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn seconds(ns: u64) -> str {
+    let thousandths = (ns + 500_000) / 1_000_000
+    let part = "${thousandths % 1000}"
+    "${thousandths / 1000}.${"0".repeat(3 - part.len())}$part"
+}

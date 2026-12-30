@@ -8,7 +8,7 @@ Plasma is measured against other leading engines on the same machine, with the s
 | [TPC-H](#tpc-h) | SF1, SF10, SF100 | all 22 queries give the right answer at SF1, also under a 64 MiB limit |
 | [Scaling](#scaling) | 8M rows, made in memory | runs; one worker against all cores |
 | [ClickBench](#clickbench) | 1M rows by default, up to 100M | 42 of 43 queries run |
-| H2O db-benchmark (groupby, join) | 0.5 GB to 50 GB | planned (M2) |
+| [H2O db-benchmark](#h2o-db-benchmark) (groupby, join) | 0.5 GB, 5 GB, 50 GB | 13 of 15 questions give the right answer at 0.5 GB; 6 and 9 need functions Plasma lacks |
 
 ## TPC-H
 
@@ -157,6 +157,48 @@ the same expression without `GROUP BY` works.
 [`clickhouse/queries.sql`](https://github.com/ClickHouse/ClickBench/blob/33f74b7ddde8b9acfa6fdb398f2dd092b8d008d5/clickhouse/queries.sql)
 in ClickBench at commit `33f74b7`, and the data is ClickBench's, from `datasets.clickhouse.com`. The query texts are
 not in this repository, because their terms have not been checked. These are not official ClickBench results.
+
+## H2O db-benchmark
+
+`bench/h2o` runs the group-by questions (1 to 10) and join questions (1 to 5) of the
+[H2O db-benchmark](https://h2oai.github.io/db-benchmark/) and checks every answer. You need
+[uv](https://docs.astral.sh/uv/) and the Blood compiler.
+
+```sh
+uv run --script bench/h2o/prepare.py   # data and answer checks in bench/data/h2o
+bench/h2o/run.py                       # run, check and time the 15 questions
+just bench-h2o                         # both; just bench-h2o 5GB for another size
+```
+
+`--size` picks 0.5GB (10 million rows, the default), 5GB (100 million) or 50GB (1 billion), named like the
+benchmark after the size of the group-by CSV file. `prepare.py` keeps all rows in memory and computes the checks
+from them. At 0.5GB it needs up to 2.3 GiB, and that grows with the rows, so 5GB and 50GB need machines with
+10 and 100 times as much. Both scripts take `--task groupby` or `--task join`, and the other data sets of the
+benchmark with `--groups 1e1` or `2e0`, `--nas 5` and `--sorted`.
+`run.py --questions 1,3` runs only those two, and `run.py --help` lists the other options.
+
+**Data.** `prepare.py` ports the benchmark's R generators (`_data/groupby-datagen.R` and
+`_data/join-datagen.R`) to NumPy with the same seed, 108. The numbers come out different, because R and NumPy
+draw them differently, but the columns, their distributions, the keys that join and those that do not, the
+missing values and the sorting are the same. Each data set has its own folder named as in the benchmark, such
+as `G1_1e7_1e2_0_0` with `x.csv`, and `J1_1e7_NA_0_0` with `x.csv`, `small.csv`, `medium.csv` and
+`big.csv`. Like the benchmark, it writes CSV; `--format parquet` on both scripts writes and reads Parquet.
+
+**Runs.** As in the benchmark, the tables are loaded into memory first, and that time is not part of the
+results. Each question then runs twice, and both times are recorded. `run.py --source files` leaves the tables
+in their files and reads them in every run, as the TPC-H runs do. The SQL of each question is the one of the
+benchmark's SQL solutions, in `bench/h2o/questions.blood`.
+
+**Checks.** The benchmark compares solutions by the number of rows of each answer and the sums of its
+measure columns. `prepare.py` computes them from the data it made, with PyArrow and NumPy, and `run.py` checks
+every run against them: the rows and columns must be equal, and the sums may differ in the seventh significant
+digit, because the order of the additions changes them. A question that Plasma refuses is `failed` and a wrong
+answer is `WRONG`; both get a line with the reason, and `run.py` then exits with 1.
+
+**Results.** `run.py` prints the machine, OS, Plasma commit and data above the results. It also writes that
+whole output to `bench/results/h2o/<date>-<time>-<size>.md`, and adds one line per run to
+`bench/results/h2o/time.csv`, with the time, rows, columns and sums of the answer and the machine and versions,
+like the `time.csv` of the benchmark. Git ignores `bench/results`.
 
 ## Kernel baseline
 
