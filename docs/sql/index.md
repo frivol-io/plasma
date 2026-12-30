@@ -14,6 +14,8 @@ Plasma does. Tables in the examples are small `pyarrow` tables passed to `pm.sql
 statements
 select
 common-table-expressions
+views
+create-table-as
 joins
 set-operations
 subqueries
