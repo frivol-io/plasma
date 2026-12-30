@@ -1,0 +1,348 @@
+namespace plasma.exec.operators
+
+priv fn part_fields() -> Vec<plasma.columnar.Field> {
+    [
+        plasma.columnar.Field { name: "id", data_type: .Int64, nullable: false },
+        plasma.columnar.Field { name: "name", data_type: .Utf8, nullable: true },
+        plasma.columnar.Field { name: "grp", data_type: .Int32, nullable: false },
+    ].to_vec()
+}
+
+// A batch of `count` rows whose `id` runs from `from`: `name` is null every eleventh id, `grp` is `id % 3`.
+priv fn part_batch(from: u64, count: u64) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(count)
+    let names = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(count)
+    let grps = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(count)
+    let i: u64 = 0
+    while i < count {
+        let id = from + i
+        ids.push(id.to_i64())
+        if id % 11 == 0 { names.push_null() } else { names.push(std.bytes.of_str("n${id % 7}"))? }
+        grps.push((id % 3).to_i32())
+        i += 1
+    }
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: part_fields() }, [.I64(ids.finish(.Int64)?), .Offsets32(names.finish(.Utf8)?), .I32(grps.finish(.Int32)?)])?
+}
+
+// Writes `batches` to `path` with row groups of `group_rows` rows.
+priv fn write_parts(path: str, move schema: plasma.columnar.Schema, group_rows: u64, batches: [plasma.columnar.RecordBatch], workers: u64) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    write_parquet(path, move schema, plasma.formats.parquet.WriteOptions { row_group_rows: group_rows }, batches, plasma.exec.scheduler.Settings { workers, morsel_rows: 4 })?
+}
+
+// The rows of a query over a table registered from `paths`, planned and run the way the SQL path does.
+priv fn run_files_query(paths: [str], source: str, workers: u64, morsel_rows: u64) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let table = file_table_files("t", paths)?
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(table)?
+        let plan = plasma.sql.plan_query(source, catalog)?
+        let tables = Tables.new()
+        tables.add_parquet_files("t", [p.clone() for p in paths])?
+        let physical = plan_pipelines(plan)?
+        let batches = execute(physical, tables, plasma.exec.scheduler.Settings { workers, morsel_rows })?
+        file_text(batches.view_of())
+    } catch {
+        Error { message } => "error: $message",
+        plasma.types.TypeError { message } => "type: $message",
+        plasma.sql.BindError { message, .. } => "bind: $message",
+        plasma.plan.NameError { message, .. } => "name: $message",
+        plasma.sql.SyntaxError { message, .. } => "syntax: $message",
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+// The rows of a query and what its scans read, planned with the statistics of the tables, so that an
+// aggregate the footers answer never opens a file.
+priv fn ran_many(paths: [str], query: str, workers: u64, skipping: bool) -> (str, plasma.formats.parquet.ReadCounts) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
+    let total = plasma.formats.parquet.ReadCounts {}
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table_files("t", paths)?)?
+        let tables = Tables.new()
+        tables.add_parquet_files("t", [p.clone() for p in paths])?
+        let statistics = plasma.optimizer.Statistics.new()
+        if tables.statistics_of("t") is .Some(known) { statistics.add("t", known) }
+        let logical = plasma.sql.plan_query(query, catalog)?
+        // With `skipping`, the filter is handed to the scan and the footers' statistics answer what they can;
+        // without it, the rule that hands filters to scans is left out, so every row group is read.
+        let optimized = if skipping {
+            plasma.optimizer.optimize_with(logical, statistics, false)?
+        } else {
+            let rules: Vec<plasma.optimizer.Rule> = []
+            for r in plasma.optimizer.default_rules() {
+                if r.name() != "hand_filters_to_scans" { rules.push(r.clone()) }
+            }
+            plasma.optimizer.optimize(logical, rules.view_of(), false)?
+        }
+        let physical = plan_pipelines_with(optimized.plan, statistics)?
+        let done = execute_with_counts(physical, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 3 })?
+        for s in done.scans { add_counts(mut total, s.counts) }
+        (result_text(done.batches), total)
+    } catch {
+        Error { message } => ("error: $message", total),
+        plasma.sql.SyntaxError { message, .. } => ("syntax: $message", total),
+        plasma.sql.BindError { message, .. } => ("bind: $message", total),
+        plasma.optimizer.Error { message } => ("error: $message", total),
+        plasma.types.TypeError { message } => ("type: $message", total),
+        plasma.plan.NameError { message, .. } => ("name: $message", total),
+        std.sys.IoError { .. } => ("io error", total),
+    }
+}
+
+// Three files of ten rows each, in row groups of `group_rows` rows.
+priv fn three_parts(tmp: std.r#test.TempDir, group_rows: u64) -> Vec<str> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let paths: Vec<str> = []
+    for k in 0..3u64 {
+        let path = tmp.join("part_$k.parquet")?
+        let batch = part_batch(k * 10, 10)?
+        write_parts(path, batch.schema().to_owned(), group_rows, [batch], 2)?
+        paths.push(path)
+    }
+    paths
+}
+
+test "a table of many Parquet files gives the same answers as one file with all rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-files")?
+        defer tmp.close_quiet()
+        let parts = three_parts(tmp, 4)?
+        let whole = tmp.join("whole.parquet")?
+        write_parts(whole, plasma.columnar.Schema { fields: part_fields() }, 4, [part_batch(0, 10)?, part_batch(10, 10)?, part_batch(20, 10)?], 2)?
+        let queries: Vec<str> = [
+            "SELECT id, name, grp FROM t ORDER BY id",
+            "SELECT count(*), sum(id), min(id), max(id) FROM t",
+            "SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp",
+            "SELECT id FROM t WHERE id >= 25 ORDER BY id",
+            "SELECT name FROM t WHERE grp = 1 ORDER BY id LIMIT 4",
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id - 1 WHERE a.id < 3 ORDER BY a.id",
+            "SELECT id FROM t ORDER BY id DESC LIMIT 3",
+            "SELECT count(*) FROM t WHERE id > 1000",
+            "SELECT count(name) FROM t",
+        ]
+        for workers in [1u64, 4] {
+            for morsel in [2u64, 7] {
+                for q in queries.view_of() {
+                    let many = run_files_query(parts.view_of(), q, workers, morsel)
+                    let one = run_files_query([whole.clone()], q, workers, morsel)
+                    std.test.assert_eq("$q over ${parts.len()} files, $workers workers, morsel $morsel", many, one)
+                    assert !many.starts_with("error") && !many.starts_with("bind") && !many.starts_with("syntax")
+                }
+            }
+        }
+        // The answers are the ones the rows say, not just the same in both layouts.
+        assert run_files_query(parts.view_of(), "SELECT count(*), sum(id) FROM t", 2, 2) == "30,435"
+        assert run_files_query(parts.view_of(), "SELECT id FROM t WHERE id >= 28 ORDER BY id", 2, 2) == "28;29"
+        assert run_files_query(parts.view_of(), "SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp", 2, 2) == "0,10;1,10;2,10"
+    }
+}
+
+test "a whole read of many files, when there are too few row groups to stream, gives the same answers" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-files-eager")?
+        defer tmp.close_quiet()
+        // One row group per file: three row groups leave four workers idle, so the scan reads whole files.
+        let parts = three_parts(tmp, 100)?
+        let whole = tmp.join("whole.parquet")?
+        write_parts(whole, plasma.columnar.Schema { fields: part_fields() }, 100, [part_batch(0, 10)?, part_batch(10, 10)?, part_batch(20, 10)?], 2)?
+        let queries: Vec<str> = [
+            "SELECT id, name, grp FROM t ORDER BY id",
+            "SELECT count(*), sum(id) FROM t WHERE id >= 10",
+            "SELECT id FROM t WHERE name IS NULL ORDER BY id",
+            "SELECT grp, count(*), min(id) FROM t GROUP BY grp ORDER BY grp",
+        ]
+        for q in queries.view_of() {
+            let many = run_files_query(parts.view_of(), q, 4, 3)
+            let one = run_files_query([whole.clone()], q, 4, 3)
+            std.test.assert_eq("$q", many, one)
+            assert !many.starts_with("error")
+        }
+        assert run_files_query(parts.view_of(), "SELECT count(*) FROM t", 4, 3) == "30"
+    }
+}
+
+test "the statistics of a table of many files count all their rows and bounds" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-files-stats")?
+        defer tmp.close_quiet()
+        let parts = three_parts(tmp, 4)?
+        let tables = Tables.new()
+        tables.add_parquet_files("t", parts)?
+        if tables.statistics_of("t") is .Some(s) {
+            assert s.rows == 30
+        } else {
+            std.test.fail_msg("the table has no statistics")
+        }
+        // The footers of all files answer an aggregate over a sorted column without reading a page.
+        for workers in [1u64, 4] {
+            let (rows, counts) = ran_many(parts.view_of(), "SELECT min(id), max(id), count(*) FROM t", workers, true)
+            assert rows == "0,29,30"
+            std.test.assert_eq("read ${counts.pages_read} pages and ${counts.row_groups_read} row groups", counts.pages_read + counts.row_groups_read, 0)
+            let (filtered, read) = ran_many(parts.view_of(), "SELECT count(*) FROM t WHERE id > 1000", workers, true)
+            assert filtered == "0"
+            std.test.assert_eq("read ${read.row_groups_read} row groups", read.row_groups_read, 0)
+        }
+    }
+}
+
+test "a streamed scan of many files skips row groups in every file by their statistics" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-files-stream")?
+        defer tmp.close_quiet()
+        let parts = three_parts(tmp, 4)?
+        // Nine row groups over three files; `id >= 1000` rules out every one of them.
+        let (rows, counts) = ran_many(parts.view_of(), "SELECT id FROM t WHERE id >= 1000", 4, true)
+        assert rows == ""
+        assert counts.row_groups_skipped_by_statistics == 9 && counts.row_groups_read == 0
+        // `id >= 25` reads only the row groups of the last file that can hold a row: 24..27 and 28..29.
+        let (rows, counts) = ran_many(parts.view_of(), "SELECT id FROM t WHERE id >= 25", 4, true)
+        assert rows == "25;26;27;28;29"
+        assert counts.row_groups_read == 2
+        assert counts.row_groups_skipped_by_statistics == 7
+        // Without skipping, every row group of every file is read, and the rows are the same.
+        let (all, whole) = ran_many(parts.view_of(), "SELECT id FROM t WHERE id >= 25", 4, false)
+        assert all == rows
+        assert whole.row_groups_read == 9 && whole.row_groups_skipped_by_statistics == 0
+    }
+}
+
+test "a glob registers all matching files as one table" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-files-glob")?
+        defer tmp.close_quiet()
+        let parts = three_parts(tmp, 4)?
+        std.sys.Fs.write(tmp.join("notes.txt")?, std.bytes.of_str("not parquet"))?
+        std.sys.Fs.create_dir(tmp.join("sub")?)?
+        let inner = tmp.join("sub/inner.parquet")?
+        write_parts(inner, plasma.columnar.Schema { fields: part_fields() }, 4, [part_batch(30, 5)?], 2)?
+        // The glob finds the three parts, in path order, and not the other files.
+        let found = expand_glob("${tmp.path()}/part_*.parquet")?
+        assert found.len() == 3
+        assert found[0].ends_with("part_0.parquet") && found[2].ends_with("part_2.parquet")
+        // `**` also looks below, `?` and `[...]` match one byte and a class.
+        assert expand_glob("${tmp.path()}/**/*.parquet")?.len() == 4
+        assert expand_glob("${tmp.path()}/part_[01].parquet")?.len() == 2
+        assert expand_glob("${tmp.path()}/part_?.parquet")?.len() == 3
+        assert expand_glob("${tmp.path()}/nothing_*.parquet")?.is_empty()
+        // A table registered by glob answers like one registered from the list.
+        let table = file_table_glob("t", "${tmp.path()}/part_*.parquet")?
+        assert table.columns.len() == 3 && table.columns[0].name == "id"
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(table)?
+        let tables = Tables.new()
+        tables.add_parquet_glob("t", "${tmp.path()}/part_*.parquet")?
+        let physical = plan_pipelines(plasma.sql.plan_query("SELECT count(*), sum(id) FROM t", catalog)?)?
+        let batches = execute(physical, tables, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 3 })?
+        assert file_text(batches.view_of()) == "30,435"
+        let listed = run_files_query(parts.view_of(), "SELECT count(*), sum(id) FROM t", 2, 3)
+        assert listed == "30,435"
+        // A glob that matches nothing is an error that names the pattern.
+        let outcome = try { let t = Tables.new(); t.add_parquet_glob("t", "${tmp.path()}/nothing_*.parquet")?; "ok" } catch {
+            Error { message } => message,
+            std.sys.IoError { .. } => "io error",
+        }
+        assert outcome == "no files match `${tmp.path()}/nothing_*.parquet`"
+    }
+}
+
+test "registering many files refuses a file with other columns, a non-Parquet path and no files" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-files-bad")?
+        defer tmp.close_quiet()
+        let parts = three_parts(tmp, 4)?
+        let other = tmp.join("other.parquet")?
+        let batch = part_batch(0, 4)?
+        let extra_ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(4)
+        extra_ids.push(1)
+        extra_ids.push(2)
+        extra_ids.push(3)
+        extra_ids.push(4)
+        let extra = plasma.columnar.RecordBatch.new(
+            plasma.columnar.Schema { fields: [batch.schema().fields[0].clone(), plasma.columnar.Field { name: "extra", data_type: .Int64, nullable: true }] },
+            [batch.column(0).to_owned(), .I64(extra_ids.finish(.Int64)?)],
+        )?
+        write_parts(other, extra.schema().to_owned(), 4, [extra], 2)?
+        let csv = tmp.join("rows.csv")?
+        std.sys.Fs.write(csv, std.bytes.of_str("id\n1\n"))?
+        let tables = Tables.new()
+        let outcome = try { tables.add_parquet_files("t", [parts[0].clone(), other.clone()])?; "ok" } catch {
+            Error { message } => message,
+            std.sys.IoError { .. } => "io error",
+        }
+        assert outcome == "$other has other columns than ${parts[0]}; the files of one table must have one schema"
+        let outcome = try { let t = Tables.new(); t.add_parquet_files("t", [parts[0].clone(), csv.clone()])?; "ok" } catch {
+            Error { message } => message,
+            std.sys.IoError { .. } => "io error",
+        }
+        assert outcome == "$csv does not end in `.parquet`; a table of many files reads Parquet only"
+        let outcome = try { let t = Tables.new(); t.add_parquet_files("t", [])?; "ok" } catch {
+            Error { message } => message,
+            std.sys.IoError { .. } => "io error",
+        }
+        assert outcome == "no files to register as table `t`"
+    }
+}
+
+test "a query that needs a file that is gone names that file" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-files-gone")?
+        defer tmp.close_quiet()
+        let parts = three_parts(tmp, 4)?
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table_files("t", parts.view_of())?)?
+        let tables = Tables.new()
+        tables.add_parquet_files("t", parts)?
+        std.sys.Fs.remove(parts[2].clone())?
+        let physical = plan_pipelines(plasma.sql.plan_query("SELECT sum(id) FROM t", catalog)?)?
+        let outcome = try { execute(physical, tables, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 3 })?; "ran" } catch {
+            Error { message } => message,
+        }
+        assert outcome.contains("${parts[2]}: cannot read row group ")
+    }
+}
+
+// The rows of `source` over a table registered from `paths`, taken one batch at a time.
+priv fn lazily_files(paths: [str], source: str, settings: plasma.exec.scheduler.Settings) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table_files("t", paths)?)?
+        let tables = Tables.new()
+        tables.add_parquet_files("t", [p.clone() for p in paths])?
+        let running = start_query(plan_pipelines(plasma.sql.plan_query(source, catalog)?)?, move tables, settings)?
+        let batches = Vec.new<plasma.columnar.RecordBatch>()
+        while running.next()? is .Some(b) {
+            batches.push(b)
+        }
+        file_text(batches.view_of())
+    } catch {
+        Error { message } => "error: $message",
+        plasma.types.TypeError { message } => "type: $message",
+        plasma.sql.BindError { message, .. } => "bind: $message",
+        plasma.plan.NameError { message, .. } => "name: $message",
+        plasma.sql.SyntaxError { message, .. } => "syntax: $message",
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+test "a result taken one batch at a time over many files has the rows of a whole run" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-files-lazy")?
+        defer tmp.close_quiet()
+        let parts = three_parts(tmp, 4)?
+        let queries: Vec<str> = [
+            "SELECT id, name, grp FROM t",
+            "SELECT id FROM t WHERE grp = 1",
+            "SELECT id FROM t WHERE id > 1000",
+            "SELECT id FROM t ORDER BY id LIMIT 5",
+            "SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp",
+        ]
+        for q in queries.view_of() {
+            for workers in [1u64, 4] {
+                let settings = plasma.exec.scheduler.Settings { workers, morsel_rows: 4 }
+                let lazy = lazily_files(parts.view_of(), q, settings)
+                let whole = run_files_query(parts.view_of(), q, workers, 4)
+                std.test.assert_eq("$q taken batch by batch on $workers workers", lazy, whole)
+                assert !lazy.starts_with("error")
+            }
+        }
+    }
+}
