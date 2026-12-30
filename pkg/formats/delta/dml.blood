@@ -1,0 +1,584 @@
+namespace plasma.formats.delta
+
+/// The row of a table that a source row of a MERGE matched.
+@derive(Copy, Eq, Show)
+pub struct MergeTarget {
+    /// A file of the table that the write is based on, by its index in `Snapshot.files`.
+    pub file: u64,
+    /// A row of that file, counting the rows that its deletion vector leaves out.
+    pub row: u64,
+}
+
+/// What a MERGE does with a source row that matched a target row.
+@derive(Copy, Eq, Show)
+pub enum MergeAction {
+    /// The matched target row is replaced by the next row of `MergeClauses.update_values`.
+    Update,
+    /// The matched target row is deleted.
+    Delete,
+    /// The matched target row stays as it is.
+    Keep,
+}
+
+/// The clauses of a MERGE beyond the per-row `MergeAction`.
+pub struct MergeClauses {
+    /// Source rows without a match are inserted.
+    pub insert_unmatched: bool,
+    /// New values for the source rows whose action is `Update`, in source order.
+    pub update_values: Vec<plasma.columnar.RecordBatch>,
+}
+
+/// A write that changes the rows that are already in a table: DELETE, UPDATE and MERGE. Like the DuckDB
+/// delta extension, it rewrites the files that a change touches instead of writing deletion vectors, so
+/// the commit has a remove action for every rewritten file and an add action for every new one.
+pub struct DmlWriter {
+    priv base: Snapshot,
+    priv rules: WriteRules,
+    priv sink: Sink,
+    // For every file of the base, whether this write removes it.
+    priv removes: Vec<bool>,
+    // The Delta operation of the commit: DELETE, UPDATE or MERGE. Empty until a change was made.
+    priv operation: str,
+    priv parameters: str,
+    priv deleted_rows: u64,
+    priv updated_rows: u64,
+    priv inserted_rows: u64,
+    priv failed: bool,
+}
+
+/// Starts a write to `table`, which should be the newest version. It is an error if the table asks for
+/// something that Plasma cannot write, or if it only allows appends.
+pub fn DmlWriter.new(move table: Snapshot, options: WriteOptions) -> DmlWriter fails { Error } {
+    let place = table_name(table.table)
+    check_writable(table.protocol, table.configuration, table.mapping, table.schema_text, place)?
+    let rules = write_rules(table.protocol, table.configuration)?
+    if rules.append_only {
+        fail invalid_request("$place only allows appends (`delta.appendOnly`), so its rows cannot be deleted, updated or merged")
+    }
+    if options.file_bytes == 0 { fail invalid_request("file_bytes is 0; it must be at least 1") }
+    let removes = Vec.filled(table.files.len(), false)
+    let sink = new_sink(table, rules, options)?
+    DmlWriter { base: table, rules, sink, removes, operation: "", parameters: "", deleted_rows: 0, updated_rows: 0, inserted_rows: 0, failed: false }
+}
+
+/// Deletes every row for which `filter` is true. The files that have such a row are rewritten without it.
+/// Files that the filter skips by their partition values or statistics are not read.
+pub fn DmlWriter.delete_where(mut w: DmlWriter, filter: Filter) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    w.check_usable()?
+    w.failed = true
+    dml_set_operation(mut w, "DELETE", "\"predicate\":${quoted(filter_text(filter.clone()))}")?
+    let p = w.base.prune(filter)?
+    for i in p.files {
+        let old = file_batch(w.base, i)?
+        let mask = filter_mask(w.base, filter, old)?
+        let hits = mask_hits(mask)
+        if hits > 0 {
+            let deleted = mask_deleted(mask, old.rows())
+            let update_at = Vec.filled<Option<u64>>(old.rows(), .None)
+            w.rewrite_file(i, deleted, update_at, .None)?
+            w.deleted_rows += hits
+        }
+    }
+    w.failed = false
+}
+
+/// Replaces every row for which `filter` is true with a row of `values`: the first row of `values` for
+/// the first matching row, and so on, in file and row order. The files that have such a row are rewritten.
+pub fn DmlWriter.update_where(mut w: DmlWriter, filter: Filter, move values: Vec<plasma.columnar.RecordBatch>) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    w.check_usable()?
+    w.failed = true
+    dml_set_operation(mut w, "UPDATE", "\"predicate\":${quoted(filter_text(filter.clone()))}")?
+    let updates = table_batch_of(w.base, move values)?
+    let p = w.base.prune(filter)?
+    let next: u64 = 0
+    for i in p.files {
+        let old = file_batch(w.base, i)?
+        let mask = filter_mask(w.base, filter, old)?
+        let hits = mask_hits(mask)
+        if hits == 0 { continue }
+        if next + hits > updates.rows() {
+            fail invalid_request("the filter selects more rows than the ${updates.rows()} replacement rows that were given")
+        }
+        let deleted = Vec.filled<bool>(old.rows(), false)
+        let update_at = Vec.with_capacity<Option<u64>>(old.rows())
+        for r in 0..old.rows() {
+            if mask.view().get(r) == .Some(true) {
+                update_at.push(.Some(next))
+                next += 1
+            } else {
+                update_at.push(.None)
+            }
+        }
+        w.rewrite_file(i, deleted, update_at, .Some(updates.clone()))?
+        w.updated_rows += hits
+    }
+    if next != updates.rows() {
+        fail invalid_request("the filter selects $next rows, but ${updates.rows()} replacement rows were given")
+    }
+    w.failed = false
+}
+
+/// Merges `source` into the table. `matches` and `actions` have one entry per row of `source`: `matches[k]`
+/// is the target row that source row k matched, or nothing when it matched none, and `actions[k]` says
+/// what happens to a matched row. A source row may match at most one target row, and a target row at most
+/// one source row. Source rows without a match are inserted when `clauses.insert_unmatched` is set.
+pub fn DmlWriter.merge(mut w: DmlWriter, move source: Vec<plasma.columnar.RecordBatch>, matches: [Option<MergeTarget>], actions: [MergeAction], move clauses: MergeClauses) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    w.check_usable()?
+    w.failed = true
+    let src = table_batch_of(w.base, move source)?
+    let updates = table_batch_of(w.base, move clauses.update_values)?
+    let total = src.rows()
+    if matches.len() != total || actions.len() != total {
+        fail invalid_request("MERGE has $total source rows, but ${matches.len()} matches and ${actions.len()} actions; there must be one of each per source row")
+    }
+    let n_updates: u64 = 0
+    for k in 0..actions.len() { if actions[k] is .Update { n_updates += 1 } }
+    if n_updates != updates.rows() {
+        fail invalid_request("MERGE updates $n_updates rows, but ${updates.rows()} replacement rows were given")
+    }
+    let seen = Set.new<(u64, u64)>()
+    // file, row, action, and for an update the row of `updates` that replaces the target row.
+    let edits: Vec<(u64, u64, MergeAction, u64)> = []
+    let inserted: Vec<u32> = []
+    let next_update: u64 = 0
+    for k in 0..total {
+        match matches[k] {
+            .Some(t) => {
+                if t.file >= w.base.files.len() {
+                    fail invalid_request("MERGE matches file ${t.file}, but the table has ${w.base.files.len()} files")
+                }
+                if !seen.insert((t.file, t.row)) {
+                    fail invalid_request("MERGE matched more than one source row to the same target row: file ${t.file}, row ${t.row}")
+                }
+                let action = actions[k]
+                let update_row = if action is .Update { let u = next_update; next_update += 1; u } else { 0 }
+                edits.push((t.file, t.row, action, update_row))
+            },
+            .None => { if clauses.insert_unmatched { inserted.push(k.to_u32()) } },
+        }
+    }
+    dml_set_operation(mut w, "MERGE", "\"sourceRows\":\"$total\"")?
+    let touched: Vec<u64> = []
+    for j in 0..edits.len() {
+        let file = edits[j].0
+        let known = false
+        for i in 0..touched.len() { if touched[i] == file { known = true } }
+        if !known { touched.push(file) }
+    }
+    for i in 0..touched.len() {
+        let file = touched[i]
+        let old = file_batch(w.base, file)?
+        let rows = old.rows()
+        let deleted = Vec.filled<bool>(rows, false)
+        let update_at = Vec.filled<Option<u64>>(rows, .None)
+        for j in 0..edits.len() {
+            let (f, row, action, update_row) = edits[j]
+            if f != file { continue }
+            if row >= rows {
+                fail invalid_request("MERGE matches row $row of file $file, but the file has $rows rows")
+            }
+            match action {
+                .Delete => {
+                    deleted[row] = true
+                    w.deleted_rows += 1
+                },
+                .Update => {
+                    update_at[row] = .Some(update_row)
+                    w.updated_rows += 1
+                },
+                .Keep => {},
+            }
+        }
+        w.rewrite_file(file, deleted, update_at, .Some(updates.clone()))?
+    }
+    if !inserted.is_empty() {
+        let adds = taken(src, inserted, "the source rows")?
+        sink_add_batch(mut w.sink, adds.into_columns())?
+        w.inserted_rows += inserted.len()
+    }
+    w.failed = false
+}
+
+/// Writes the commit: a remove action for every file that this write changed, an add action for every new
+/// file, and a checkpoint when the table asks for one at this version. If another commit was made in the
+/// meantime, the write goes after it, unless that commit removed a file that this write changes; then the
+/// error is of kind `Conflict`.
+pub fn DmlWriter.commit(move w: DmlWriter) -> Commit needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    w.check_usable()?
+    if w.operation.is_empty() { fail invalid_request("nothing to write: no row was deleted, updated or merged") }
+    let (added, totals) = sink_finish(mut w.sink)?
+    let touched: Vec<str> = []
+    let removed_files: u64 = 0
+    for i in 0..w.base.files.len() {
+        if w.removes[i] {
+            touched.push(percent_decoded(w.base.files[i].source.path)?)
+            removed_files += 1
+        }
+    }
+    let c = PreparedCommit {
+        folder: w.base.table.clone(),
+        base: w.base.version,
+        replaces: false,
+        transaction: new_uuid()?,
+        info: dml_commit_info(w.base, w.operation, w.parameters, removed_files, totals, w.deleted_rows, w.updated_rows, w.inserted_rows),
+        actions: "",
+        has_clock: w.rules.commit_clock.is_some(),
+        touched: touched,
+    }
+    let now = now_milliseconds()
+    for i in 0..w.base.files.len() {
+        if w.removes[i] { push_removed(mut c.actions, w.base.files[i], now) }
+    }
+    c.actions.push(added)
+    let version = commit(c)?
+    let failure: Option<Error> = .None
+    if version % w.rules.checkpoint_interval == 0 {
+        write_checkpoint(w.base.table, version, w.rules) catch { Error { kind, message } => failure = .Some(Error { kind, message }) }
+    }
+    Commit { version, checkpoint_error: failure }
+}
+
+priv fn DmlWriter.check_usable(w: DmlWriter) fails { Error } {
+    if w.failed { fail invalid_request("an earlier part of this write failed; start a new one") }
+}
+
+priv fn dml_set_operation(mut w: DmlWriter, move operation: str, move parameters: str) fails { Error } {
+    if w.operation.is_empty() {
+        w.operation = operation
+        w.parameters = parameters
+    } else if w.operation != operation {
+        fail invalid_request("this write already does a ${w.operation}; one commit does one kind of change")
+    }
+}
+
+// Rewrites the file `i` of the base: `deleted[r]` drops row r and `update_at[r]` replaces row r with row
+// `update_at[r]` of `updates`. The new file goes to the store under the partition values of the old one.
+priv fn DmlWriter.rewrite_file(mut w: DmlWriter, i: u64, deleted: Vec<bool>, update_at: Vec<Option<u64>>, move updates: Option<plasma.columnar.RecordBatch>) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let old = file_batch(w.base, i)?
+    let rows = old.rows()
+    if deleted.len() != rows || update_at.len() != rows {
+        fail invalid_request("file $i has $rows rows, but the change describes ${deleted.len()}")
+    }
+    let new = edited_rows(move old, move updates, deleted, update_at)?
+    if new.rows() > 0 {
+        // The new rows go through the partitioning again, so that an update of a partition column moves its rows.
+        sink_add_batch(mut w.sink, new.into_columns())?
+    }
+    w.removes[i] = true
+}
+
+priv fn dml_commit_info(s: Snapshot, operation: str, parameters: str, removed_files: u64, t: Totals, deleted: u64, updated: u64, inserted: u64) -> str {
+    let extra = if operation == "DELETE" {
+        ",\"numDeletedRows\":\"$deleted\""
+    } else if operation == "UPDATE" {
+        ",\"numUpdatedRows\":\"$updated\""
+    } else {
+        ",\"numDeletedRows\":\"$deleted\",\"numUpdatedRows\":\"$updated\",\"numInsertedRows\":\"$inserted\""
+    }
+    "\"operation\":\"$operation\",\"operationParameters\":{$parameters},\"readVersion\":${s.version},\"isBlindAppend\":false,\"operationMetrics\":{\"numFiles\":\"${t.files}\",\"numOutputRows\":\"${t.rows}\",\"numOutputBytes\":\"${t.bytes}\",\"numRemovedFiles\":\"$removed_files\"$extra}"
+}
+
+// The rows of one file as one batch, with the columns of the table schema.
+priv fn file_batch(s: Snapshot, i: u64) -> plasma.columnar.RecordBatch needs { objstore.ObjectStore } fails { Error } requires i < s.files.len() {
+    let batches = s.read_file(i)?
+    plasma.kernels.concat_batches(batches) catch {
+        plasma.columnar.InvalidArray { message } => fail damaged("${s.files[i].path}: $message"),
+        plasma.columnar.InvalidBatch { message } => fail damaged("${s.files[i].path}: $message"),
+    }
+}
+
+// The rows of a file after the edit: the rows that are not deleted, with the updated rows replaced by the
+// rows of `updates` at the positions that `update_at` gives, in row order.
+priv fn edited_rows(move old: plasma.columnar.RecordBatch, move updates: Option<plasma.columnar.RecordBatch>, deleted: [bool], update_at: [Option<u64>]) -> plasma.columnar.RecordBatch fails { Error } {
+    let n = old.rows()
+    let perm: Vec<u32> = []
+    let any_update = false
+    for r in 0..n {
+        if deleted[r] { continue }
+        match update_at[r] {
+            .Some(u) => {
+                any_update = true
+                perm.push(n.to_u32() + u.to_u32())
+            },
+            .None => perm.push(r.to_u32()),
+        }
+    }
+    if any_update {
+        let u = updates ?? fail invalid_request("the change updates rows, but gives no replacement rows")
+        let combined = plasma.kernels.concat_batches([old, u]) catch {
+            plasma.columnar.InvalidArray { message } => fail damaged("the rewritten file: $message"),
+            plasma.columnar.InvalidBatch { message } => fail damaged("the rewritten file: $message"),
+        }
+        return taken(combined, perm, "the rewritten file")?
+    }
+    taken(old, perm, "the rewritten file")?
+}
+
+// The batches as one batch with the columns and types of the table schema.
+priv fn table_batch_of(s: Snapshot, move values: Vec<plasma.columnar.RecordBatch>) -> plasma.columnar.RecordBatch fails { Error } {
+    let batches: Vec<plasma.columnar.RecordBatch> = []
+    for b in move values {
+        let rows = b.rows()
+        let columns = conform_batch(s, b)?
+        batches.push(plasma.columnar.RecordBatch.with_rows(s.schema.clone(), columns, rows) catch { plasma.columnar.InvalidBatch { message } => fail invalid_request(message) })
+    }
+    if batches.is_empty() {
+        let columns = Vec.with_capacity<plasma.columnar.Array>(s.schema.fields.len())
+        for f in s.schema.fields { columns.push(constant(.Null, f.data_type, 0)?) }
+        return plasma.columnar.RecordBatch.with_rows(s.schema.clone(), move columns, 0) catch { plasma.columnar.InvalidBatch { message } => fail invalid_request(message) }
+    }
+    plasma.kernels.concat_batches(batches) catch {
+        plasma.columnar.InvalidArray { message } => fail damaged("the rows: $message"),
+        plasma.columnar.InvalidBatch { message } => fail damaged("the rows: $message"),
+    }
+}
+
+// The rows of `b` for which `f` is true. A null result counts as false.
+priv fn filter_mask(s: Snapshot, f: Filter, b: plasma.columnar.RecordBatch) -> plasma.columnar.BooleanArray fails { Error } {
+    match f {
+        .All => all_bits(b.rows(), true),
+        .None => all_bits(b.rows(), false),
+        .Compare { column, op, value } => {
+            let a = column_array(s, b, column)?
+            compare_column(op, a, value)?
+        },
+        .IsNull { column, negated } => {
+            let a = column_array(s, b, column)?
+            let out = plasma.columnar.BooleanBuilder.with_capacity(a.len())
+            for i in 0..a.len() { out.push(if negated { a.is_valid(i) } else { !a.is_valid(i) }) }
+            out.finish()
+        },
+        .And(parts) => {
+            let out = all_bits(b.rows(), true)
+            for p in parts {
+                let next = filter_mask(s, p, b)?
+                let prev = out
+                out = plasma.kernels.and(prev.view(), next.view())
+            }
+            out
+        },
+        .Or(parts) => {
+            let out = all_bits(b.rows(), false)
+            for p in parts {
+                let next = filter_mask(s, p, b)?
+                let prev = out
+                out = plasma.kernels.or(prev.view(), next.view())
+            }
+            out
+        },
+    }
+}
+
+priv fn all_bits(rows: u64, bit: bool) -> plasma.columnar.BooleanArray {
+    plasma.columnar.BooleanArray.from_bits(plasma.columnar.Bitmap.filled(rows, bit), plasma.columnar.Bitmap.filled(0, true))
+}
+
+priv fn mask_hits(m: plasma.columnar.BooleanArray) -> u64 {
+    let v = m.view()
+    let n: u64 = 0
+    for i in 0..v.len() { if v.get(i) == .Some(true) { n += 1 } }
+    n
+}
+
+priv fn mask_deleted(m: plasma.columnar.BooleanArray, rows: u64) -> Vec<bool> {
+    let v = m.view()
+    [v.get(r) == .Some(true) for r in 0..rows]
+}
+
+// The column of a batch by its name in the table schema; a field of a struct is `outer.inner`.
+priv fn column_array(s: Snapshot, b: plasma.columnar.RecordBatch, column: str) -> plasma.columnar.Array fails { Error } {
+    let (top, path) = resolve_column(s, column) ?? fail invalid_request("the table has no column `$column`")
+    let a = b.column(top).to_owned()
+    for name in path.view_of()[1..] {
+        let .Struct(x) = a else { fail invalid_request("the column `$column` has no field `$name`") }
+        let fields = match a.data_type() {
+            .Struct { fields } => fields.clone(),
+            _ => fail invalid_request("the column `$column` has no field `$name`"),
+        }
+        let at = fields.find_index({ g => g.name == name }) ?? fail invalid_request("the column `$column` has no field `$name`")
+        a = x.child(at).to_owned()
+    }
+    a
+}
+
+priv fn kernel_op(op: CmpOp) -> plasma.kernels.CmpOp {
+    match op {
+        .Eq => .Eq,
+        .NotEq => .NotEq,
+        .Lt => .Lt,
+        .LtEq => .LtEq,
+        .Gt => .Gt,
+        .GtEq => .GtEq,
+    }
+}
+
+priv fn compare_column(op: CmpOp, a: plasma.columnar.Array, v: Value) -> plasma.columnar.BooleanArray fails { Error } {
+    let k = kernel_op(op)
+    let t = a.data_type()
+    match a {
+        .Boolean(x) => {
+            let b: Option<bool> = match v {
+                .Boolean(b) => .Some(b),
+                .Null => .None,
+                _ => fail bad_compare(t, v),
+            }
+            plasma.kernels.compare_with(k, x.len()) { i => bool_pair(x.view().get(i), b) }
+        },
+        .I32(x) => {
+            if t is .Date32 {
+                let d: Option<i32> = match v {
+                    .Date(d) => .Some(d),
+                    .Null => .None,
+                    _ => fail bad_compare(t, v),
+                }
+                return plasma.kernels.compare_scalar(k, x.view(), d)
+            }
+            match v {
+                .Null => wide_int(k, a, .None)?,
+                .Integer(n) => wide_int(k, a, .Some(n))?,
+                .Float(f) => wide_float(k, a, .Some(f.to_f64()))?,
+                .Double(d) => wide_float(k, a, .Some(d))?,
+                _ => fail bad_compare(t, v),
+            }
+        },
+        .I8(_) | .I16(_) | .U8(_) | .U16(_) | .U32(_) | .U64(_) => match v {
+            .Null => wide_int(k, a, .None)?,
+            .Integer(n) => wide_int(k, a, .Some(n))?,
+            .Float(f) => wide_float(k, a, .Some(f.to_f64()))?,
+            .Double(d) => wide_float(k, a, .Some(d))?,
+            _ => fail bad_compare(t, v),
+        },
+        .I64(x) => {
+            if t is .Timestamp { .. } {
+                let n: Option<i64> = match v {
+                    .Timestamp(n) => .Some(n),
+                    .Integer(n) => .Some(n),
+                    .Null => .None,
+                    _ => fail bad_compare(t, v),
+                }
+                return plasma.kernels.compare_scalar(k, x.view(), n)
+            }
+            match v {
+                .Null => plasma.kernels.compare_scalar(k, x.view(), .None),
+                .Integer(n) => plasma.kernels.compare_scalar(k, x.view(), .Some(n)),
+                .Float(f) => wide_float(k, a, .Some(f.to_f64()))?,
+                .Double(d) => wide_float(k, a, .Some(d))?,
+                _ => fail bad_compare(t, v),
+            }
+        },
+        .F32(_) | .F64(_) => {
+            let d: Option<f64> = match v {
+                .Double(d) => .Some(d),
+                .Float(f) => .Some(f.to_f64()),
+                .Integer(n) => .Some(n.to_f64()),
+                .Null => .None,
+                _ => fail bad_compare(t, v),
+            }
+            wide_float(k, a, d)?
+        },
+        .I128(x) => {
+            let .Decimal128 { precision, scale } = t else { fail unsupported("Plasma cannot compare a column of type $t") }
+            let dec = plasma.types.DecimalType.new(precision.to_u64(), scale.to_u64()) catch { plasma.types.TypeError { message } => fail damaged(message) }
+            let b: Option<plasma.columnar.Int128> = match v {
+                .Decimal(d) => .Some(d),
+                .Null => .None,
+                _ => fail bad_compare(t, v),
+            }
+            plasma.kernels.compare_decimals_scalar(k, x.view(), dec, b, dec)
+        },
+        _ => {
+            if t.is_utf8() || t == .Binary || t == .LargeBinary || t == .BinaryView || t == .Utf8View {
+                let bytes: Option<[u8]> = match v {
+                    .Text(s) => .Some(std.bytes.of_str(s)),
+                    .Binary(b) => .Some(b.clone()),
+                    .Null => .None,
+                    _ => fail bad_compare(t, v),
+                }
+                let target: plasma.columnar.DataType = if t.is_utf8() { .Utf8View } else { .BinaryView }
+                let casted = cast_to(a, target)?
+                let .Views(w) = casted else { fail damaged("casting $t to $target gave ${casted.data_type()}") }
+                plasma.kernels.compare_views_scalar(k, w, bytes)
+            } else {
+                fail unsupported("Plasma cannot compare a column of type $t with $v")
+            }
+        },
+    }
+}
+
+priv fn wide_int(k: plasma.kernels.CmpOp, a: plasma.columnar.Array, n: Option<i64>) -> plasma.columnar.BooleanArray fails { Error } {
+    let casted = cast_to(a, .Int64)?
+    let .I64(w) = casted else { fail damaged("casting ${a.data_type()} to Int64 gave ${casted.data_type()}") }
+    plasma.kernels.compare_scalar(k, w.view(), n)
+}
+
+priv fn wide_float(k: plasma.kernels.CmpOp, a: plasma.columnar.Array, d: Option<f64>) -> plasma.columnar.BooleanArray fails { Error } {
+    let casted = cast_to(a, .Float64)?
+    let .F64(w) = casted else { fail damaged("casting ${a.data_type()} to Float64 gave ${casted.data_type()}") }
+    plasma.kernels.compare_scalar(k, w.view(), d)
+}
+
+priv fn cast_to(a: plasma.columnar.Array, t: plasma.columnar.DataType) -> plasma.columnar.Array fails { Error } {
+    plasma.kernels.cast(a, t) catch { plasma.kernels.CastError { message } => fail invalid_request("cannot compare ${a.data_type()} with that value: $message") }
+}
+
+priv fn bad_compare(t: plasma.columnar.DataType, v: Value) -> Error {
+    invalid_request("cannot compare a column of type $t with $v")
+}
+
+priv fn bool_pair(a: Option<bool>, b: Option<bool>) -> plasma.kernels.Pair {
+    let order: std.Ordering = if a == b { .Equal } else if b == .Some(true) { .Less } else { .Greater }
+    plasma.kernels.Pair { left_null: a is .None, right_null: b is .None, order }
+}
+
+priv fn op_text(op: CmpOp) -> str {
+    match op {
+        .Eq => "=",
+        .NotEq => "!=",
+        .Lt => "<",
+        .LtEq => "<=",
+        .Gt => ">",
+        .GtEq => ">=",
+    }
+}
+
+priv fn value_text(v: Value) -> str {
+    match v {
+        .Null => "NULL",
+        .Boolean(b) => if b { "true" } else { "false" },
+        .Integer(n) => "$n",
+        .Float(f) => "$f",
+        .Double(d) => "$d",
+        .Decimal(d) => "$d",
+        .Date(d) => "DATE '$d'",
+        .Timestamp(t) => "TIMESTAMP '$t'",
+        .Text(s) => quoted(s),
+        .Binary(b) => {
+            let out = "X'"
+            for x in b {
+                let h = x.to_u64()
+                out.push("0123456789abcdef"[h / 16..h / 16 + 1])
+                out.push("0123456789abcdef"[h % 16..h % 16 + 1])
+            }
+            out.push("'")
+            out
+        },
+    }
+}
+
+// The filter as SQL-ish text for the commit log.
+priv fn filter_text(move f: Filter) -> str {
+    match move f {
+        .All => "true",
+        .None => "false",
+        .Compare { column, op, value } => "$column ${op_text(op)} ${value_text(value)}",
+        .IsNull { column, negated } => "$column IS ${if negated { "NOT " } else { "" }}NULL",
+        .And(parts) => {
+            if parts.is_empty() { return "true" }
+            "(${std.text.join([filter_text(move p) for p in move parts], " AND ")})"
+        },
+        .Or(parts) => {
+            if parts.is_empty() { return "false" }
+            "(${std.text.join([filter_text(move p) for p in move parts], " OR ")})"
+        },
+    }
+}
