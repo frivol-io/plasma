@@ -2,8 +2,9 @@
 
 A :class:`LazyFrame` builds a logical plan in Blood from expression trees; nothing is
 translated to SQL. ``collect`` runs the plan on all cores and returns a :class:`DataFrame`.
-Arrow and pandas are interop edges only: build frames with ``pm.DataFrame({...})``, read them
-with ``to_arrow()``/``to_pandas()``.
+Arrow and pandas are interop edges only: build frames with ``pm.DataFrame({...})``,
+``pm.from_arrow`` or ``pm.from_pandas``, read them with ``to_arrow()``/``to_pandas()``, and hand
+either frame to any Arrow tool through ``__arrow_c_stream__``.
 
 >>> import plasma as pm
 >>> orders = pm.DataFrame({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
@@ -18,6 +19,7 @@ import os
 from plasma import _native
 from plasma._delta import DeltaTable
 from plasma._sql import (
+    Result,
     SqlError,
     _ARRAY_RELEASE,
     _ARRAY_SLOTS,
@@ -35,6 +37,10 @@ from plasma._sql import (
 )
 
 _SOURCE = "frame_src"
+_TAKEN = (
+    "this DataFrame's rows were already taken by to_arrow(), to_pandas() or __arrow_c_stream__(); "
+    "run the query again instead of reusing it"
+)
 
 
 class Expr:
@@ -280,7 +286,7 @@ class DataFrame:
 
     Build one from columns with :class:`DataFrame` itself, or get one from
     :meth:`LazyFrame.collect`. Arrow and pandas appear only when you ask for them:
-    `to_arrow()` and `to_pandas()`.
+    `to_arrow()`, `to_pandas()` and `__arrow_c_stream__()`.
 
     >>> import plasma as pm
     >>> df = pm.DataFrame({"city": ["Oslo", "Lima"], "qty": [2, 5]})
@@ -296,7 +302,8 @@ class DataFrame:
 
     def __init__(self, data=None, *, _slots=None):
         """A frame from a dict of columns (``{"city": [...], "qty": [...]}``), a list of row
-        dicts, a :class:`LazyFrame`, or a pyarrow/pandas table.
+        dicts, a :class:`LazyFrame`, or anything Arrow can read: a pyarrow table, a pandas
+        ``DataFrame``, another plasma ``DataFrame``, any object with ``__arrow_c_stream__``.
 
         >>> import plasma as pm
         >>> pm.DataFrame([{"a": 1}, {"a": 2}]).to_pylist()
@@ -360,20 +367,42 @@ class DataFrame:
         rows, cols = self.shape
         return f"DataFrame: {rows} rows, {cols} columns {self.columns}"
 
+    def _take_batch(self, needed_for: str):
+        if self._consumed:
+            raise SqlError(_TAKEN)
+        pa = _pyarrow(needed_for)
+        schema = pa.Schema._import_from_c(ctypes.addressof(self._schema))
+        batch = pa.RecordBatch._import_from_c(ctypes.addressof(self._array), schema)
+        self._consumed = True
+        return pa, schema, batch
+
     def to_arrow(self):
-        """The rows as a ``pyarrow.Table``; needs pyarrow.
+        """The rows as a ``pyarrow.Table``; needs pyarrow. The table shares the engine's buffers
+        (no copy), and taking it uses the frame up: call it once.
 
         >>> import plasma as pm
         >>> pm.DataFrame({"a": [1]}).to_arrow().to_pydict()
         {'a': [1]}
         """
-        if self._consumed:
-            raise SqlError("this DataFrame's rows were already taken by to_arrow() or to_pandas(); run the query again instead of reusing it")
-        pa = _pyarrow("to_arrow()")
-        schema = pa.Schema._import_from_c(ctypes.addressof(self._schema))
-        batch = pa.RecordBatch._import_from_c(ctypes.addressof(self._array), schema)
-        self._consumed = True
+        pa, schema, batch = self._take_batch("to_arrow()")
         return pa.Table.from_batches([batch], schema=schema)
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        """Export the rows through the Arrow PyCapsule interface; needs pyarrow. Any Arrow-based
+        tool reads the frame this way — ``pa.table(df)``, ``pa.RecordBatchReader.from_stream(df)``,
+        or passing it as a table to :func:`plasma.sql` — one batch at a time, without a copy.
+        Reading the stream uses the frame up.
+
+        >>> import plasma as pm
+        >>> import pyarrow as pa
+        >>> pa.table(pm.DataFrame({"a": [1, 2]})).to_pydict()
+        {'a': [1, 2]}
+        >>> pa.RecordBatchReader.from_stream(pm.DataFrame({"b": ["x"]})).read_all().to_pydict()
+        {'b': ['x']}
+        """
+        pa, schema, batch = self._take_batch("__arrow_c_stream__()")
+        reader = pa.RecordBatchReader.from_batches(schema, [batch])
+        return reader.__arrow_c_stream__(requested_schema)
 
     def to_pandas(self):
         """The rows as a ``pandas.DataFrame``; needs pandas and pyarrow.
@@ -410,7 +439,7 @@ class DataFrame:
         [{'a': 2}, {'a': 3}]
         """
         if self._consumed:
-            raise SqlError("this DataFrame's rows were already taken by to_arrow() or to_pandas(); run the query again instead of reusing it")
+            raise SqlError(_TAKEN)
         return LazyFrame([], [_SOURCE], [], [(self._schema, self._array, False)], [], [], _owner=self)
 
     def write_csv(self, path) -> None:
@@ -602,6 +631,37 @@ class LazyFrame:
         """
         return DataFrame(_slots=self._call("plasma_frame"))
 
+    def to_arrow(self):
+        """Run the frame and return its rows as a ``pyarrow.Table``; needs pyarrow. The table
+        shares the engine's buffers (no copy).
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2]}).lazy().filter(pm.col("a") > 1).to_arrow().to_pydict()
+        {'a': [2]}
+        """
+        return self.collect().to_arrow()
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        """Run the frame and export its rows through the Arrow PyCapsule interface; needs
+        pyarrow. Any Arrow-based tool reads the frame this way — ``pa.table(lf)`` or
+        ``pa.RecordBatchReader.from_stream(lf)`` — one batch at a time, without a copy.
+
+        >>> import plasma as pm
+        >>> import pyarrow as pa
+        >>> pa.table(pm.DataFrame({"a": [1, 2]}).lazy()).to_pydict()
+        {'a': [1, 2]}
+        """
+        return self.collect().__arrow_c_stream__(requested_schema)
+
+    def to_pandas(self):
+        """Run the frame and return its rows as a ``pandas.DataFrame``; needs pandas and pyarrow.
+
+        >>> import plasma as pm
+        >>> pm.DataFrame({"a": [1, 2]}).lazy().to_pandas().to_dict("list")
+        {'a': [1, 2]}
+        """
+        return self.to_arrow().to_pandas()
+
     def explain(self, analyze: bool = False, format: str = "text") -> str:
         """The plans of this frame, without running it: the same output as SQL ``EXPLAIN`` of the same
         query. ``format`` is ``"text"`` (the default) or ``"json"``, a versioned JSON document with the
@@ -761,14 +821,28 @@ def _frame_from_data(data) -> LazyFrame:
 
 
 def from_arrow(table) -> LazyFrame:
-    """A lazy frame over a ``pyarrow.Table`` or ``RecordBatch``, a pandas ``DataFrame``, or any
-    object with ``__arrow_c_stream__``.
+    """A lazy frame over anything Arrow can read: a ``pyarrow.Table`` or ``RecordBatch``, a
+    pandas ``DataFrame``, a plasma ``DataFrame`` or ``Result``, or any object with
+    ``__arrow_c_stream__``.
 
     >>> import plasma as pm, pyarrow as pa
     >>> pm.from_arrow(pa.table({"a": [1, 2]})).collect().shape
     (2, 1)
+    >>> pm.from_arrow(pm.DataFrame({"a": [3]})).collect().to_pylist()
+    [{'a': 3}]
     """
-    return LazyFrame([], [_SOURCE], [], [(s, a, True) for s, a in _export(table)], [], [])
+    pa = _pyarrow("from_arrow()")
+    if isinstance(table, Result):
+        table = table.to_arrow()
+    elif type(table).__module__.startswith("pandas"):
+        table = pa.Table.from_pandas(table, preserve_index=False)
+    elif not isinstance(table, (pa.Table, pa.RecordBatch)):
+        table = pa.table(table)
+    if isinstance(table, pa.Table) and len(table.to_batches()) > 1:
+        # plasma_frame takes one batch per table name, so a multi-batch table arrives as one batch
+        table = table.combine_chunks()
+    exported = [(s, a, True) for s, a in _export(table)]
+    return LazyFrame([], [_SOURCE] * len(exported), [], exported, [], [])
 
 
 def from_pandas(df) -> LazyFrame:
