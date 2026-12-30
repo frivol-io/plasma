@@ -4,6 +4,12 @@ Strings are UTF-8, and lengths and positions count characters (code points), not
 one code point has length 1, and `'e'` with a combining accent has length 2. The functions work on `text`
 in every Arrow layout. A null argument gives null, except in `concat` and `concat_ws`; `\|\|` is null when either side is null. Results follow PostgreSQL 16.
 
+```{doctest}
+>>> import plasma as pm
+>>> pm.sql("SELECT length('café') AS len, octet_length('café') AS bytes, bit_length('héllo') AS bits, lower('AbC') AS lo, upper('AbC') AS up, initcap('hi THERE') AS cap, char_length('café') AS chars").to_arrow().to_pydict()
+{'len': [4], 'bytes': [5], 'bits': [48], 'lo': ['abc'], 'up': ['ABC'], 'cap': ['Hi There'], 'chars': [4]}
+```
+
 | Function | Result |
 |---|---|
 | `length(s)` | the number of characters |
@@ -56,6 +62,29 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 
 `concat_ws` is null only if the separator is.
 
+```{doctest}
+>>> pm.sql("SELECT substring('abcdef' FROM 2 FOR 3) AS a, substring('abcdef', 2, 3) AS b, substring('hello' FROM 0 FOR 3) AS c, substring('2024-02-29', '(\\d+)-(\\d+)') AS re").to_arrow().to_pydict()
+{'a': ['bcd'], 'b': ['bcd'], 'c': ['he'], 're': ['2024-02']}
+>>> pm.sql("SELECT trim('  x  ') AS a, trim(BOTH 'xy' FROM 'xyxabyx') AS b, btrim('xxhixx', 'x') AS c, ltrim('xxabc', 'x') AS d, rtrim('abcxx', 'x') AS e").to_arrow().to_pydict()
+{'a': ['x'], 'b': ['ab'], 'c': ['hi'], 'd': ['abc'], 'e': ['abc']}
+>>> pm.sql("SELECT concat('a', 1, true, NULL) AS a, concat_ws('-', 'a', NULL, 'b') AS b, 'Post' || 'gre' || 'SQL' AS c, 'a' || NULL AS n").to_arrow().to_pydict()
+{'a': ['a1t'], 'b': ['a-b'], 'c': ['PostgreSQL'], 'n': [None]}
+>>> pm.sql("SELECT left('abcdef', 2) AS a, right('abcdef', 2) AS b, left('abcdef', -2) AS c, lpad('hi', 5, 'xy') AS d, rpad('hi', 5) AS e, lpad('hello', 3) AS f").to_arrow().to_pydict()
+{'a': ['ab'], 'b': ['ef'], 'c': ['abcd'], 'd': ['xyxhi'], 'e': ['hi   '], 'f': ['hel']}
+>>> pm.sql("SELECT repeat('ab', 3) AS a, repeat('ab', -1) AS b, reverse('abc') AS c, replace('aaa', 'aa', 'b') AS d").to_arrow().to_pydict()
+{'a': ['ababab'], 'b': [''], 'c': ['cba'], 'd': ['ba']}
+>>> pm.sql("SELECT split_part('a,b,c', ',', 2) AS a, split_part('a,b,c', ',', -1) AS b, translate('banana', 'an', 'o') AS c").to_arrow().to_pydict()
+{'a': ['b'], 'b': ['c'], 'c': ['booo']}
+>>> pm.sql("SELECT overlay('abcdef', 'XX', 3, 2) AS a, overlay('Txxxxas' placing 'hom' from 2 for 4) AS b").to_arrow().to_pydict()
+{'a': ['abXXef'], 'b': ['Thomas']}
+>>> pm.sql("SELECT position('b' IN 'abc') AS a, strpos('abc', 'b') AS b, starts_with('abc', 'ab') AS c, ascii('A') AS d, chr(65) AS e").to_arrow().to_pydict()
+{'a': [2], 'b': [2], 'c': [True], 'd': [65], 'e': ['A']}
+>>> pm.sql("SELECT quote_ident('Foo Bar') AS a, quote_literal('O''Neil') AS b, quote_nullable(NULL) AS c, quote_nullable(42) AS d, format('%s=%s (%%)', 'a', 1) AS e").to_arrow().to_pydict()
+{'a': ['"Foo Bar"'], 'b': ["'O''Neil'"], 'c': ['NULL'], 'd': ["'42'"], 'e': ['a=1 (%)']}
+>>> pm.sql("SELECT to_hex(255) AS a, md5('abc') AS b, like_escape('100%_off') AS c").to_arrow().to_pydict()
+{'a': ['000000ff'], 'b': ['900150983cd24fb0d6963f7d28e17f72'], 'c': ['100\\%\\_off']}
+```
+
 - `substring` starts counting at `start` even if that lies before the string, so
   `substring('hello' FROM 0 FOR 3)` is `'he'`. A negative count is an error.
 - `trim` treats `chars` as a set, in any order: `trim(BOTH 'xy' FROM 'xyxabyx')` is `'ab'`. Without
@@ -67,6 +96,18 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 - `overlay('Txxxxas' placing 'hom' from 2 for 4)` is `'Thomas'`. A `start` below 1 counts into `count`, and a negative `count` is an error.
 - `replace` does not overlap: `replace('aaa', 'aa', 'b')` is `'ba'`. `split_part('a,b,c', ',', -1)` is
   `'c'` and `split_part('abc', '', 1)` is `'abc'`; position 0 is an error.
+
+`bytea` values come from `decode`, `convert_to`, the SHA functions or table columns; a string cast
+to `bytea` directly, as in `'\x61'::bytea`, is not supported yet.
+
+```{doctest}
+>>> pm.sql("SELECT encode(decode('616263', 'hex'), 'hex') AS a, encode(decode('616263', 'hex'), 'base64') AS b, crc32(decode('68656c6c6f', 'hex')) AS c, get_byte(decode('00ff10', 'hex'), 1) AS d, get_bit(decode('00ff10', 'hex'), 8) AS e").to_arrow().to_pydict()
+{'a': ['616263'], 'b': ['YWJj'], 'c': [907060870], 'd': [255], 'e': [1]}
+>>> pm.sql("SELECT encode(set_byte(decode('00ff10', 'hex'), 1, 7), 'hex') AS a, encode(set_bit(decode('00ff10', 'hex'), 0, 1), 'hex') AS b, encode(sha256(decode('61', 'hex')), 'hex') AS c").to_arrow().to_pydict()
+{'a': ['000710'], 'b': ['80ff10'], 'c': ['ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb']}
+>>> pm.sql("SELECT convert_from(convert_to('héllo', 'UTF8'), 'UTF8') AS v, encode(convert_to('héllo', 'UTF8'), 'hex') AS w").to_arrow().to_pydict()
+{'v': ['héllo'], 'w': ['68c3a96c6c6f']}
+```
 
 The texts that `concat`, `concat_ws`, `repeat`, `lpad`, `rpad`, `replace` or `translate` returns for a batch of rows can have 256 MiB
 together. More is an error, so that a call such as `repeat(s, 1000000000)` does not use up the memory.
@@ -91,6 +132,11 @@ A backslash before a character takes away its special meaning. `ESCAPE` chooses 
 | `'AbC' ILIKE 'aBc'` | true |
 | `'Straße' ILIKE 'STRASSE'` | false; case folding is ASCII |
 
+```{doctest}
+>>> pm.sql("SELECT '100%' LIKE '100\\%' AS a, 'abc' ILIKE 'A_C' AS b, 'abc' NOT LIKE 'x%' AS c, '100%' LIKE '100#%' ESCAPE '#' AS d, '日本語' LIKE '日_語' AS e").to_arrow().to_pydict()
+{'a': [True], 'b': [True], 'c': [True], 'd': [True], 'e': [True]}
+```
+
 ## Regular expressions
 
 `s ~ pattern` is true when the POSIX-style regular expression `pattern` matches anywhere in `s`;
@@ -111,6 +157,13 @@ SELECT 'Apple' ~ '^[A-Z]', 'Apple' ~* '^apple$';
 SELECT regexp_replace('2024-02-29', '(\d+)-(\d+)-(\d+)', '\3.\2.\1');
 ```
 
+```{doctest}
+>>> pm.sql("SELECT 'Apple' ~ '^[A-Z]' AS a, 'Apple' ~* '^apple$' AS b, 'Apple' !~ '^b' AS c").to_arrow().to_pydict()
+{'a': [True], 'b': [True], 'c': [True]}
+>>> pm.sql("SELECT regexp_like('AbC', '^abc$', 'i') AS a, regexp_count('aaa', 'a') AS b, regexp_substr('abc', 'b') AS c, regexp_replace('2024-02-29', '(\\d+)-(\\d+)-(\\d+)', '\\3.\\2.\\1') AS d, regexp_replace('aaa', 'a', 'b', 'g') AS e").to_arrow().to_pydict()
+{'a': [True], 'b': [3], 'c': ['b'], 'd': ['29.02.2024'], 'e': ['bbb']}
+```
+
 A pattern that ends in its escape character is an error, but only for a string that matches everything
 before it and has characters left. `'abc' LIKE 'ab\'` fails and `'xyz' LIKE 'ab\'` is false, as in
 PostgreSQL.
@@ -129,6 +182,11 @@ true, and a pattern that ends in its escape character is an error.
 | `'Straße' SIMILAR TO 'Stra%'` | true |
 | `'STRASSE' SIMILAR TO 'Stra%'` | false |
 
+```{doctest}
+>>> pm.sql("SELECT 'apple pie' SIMILAR TO 'a%(p|i)e' AS a, 'Straße' SIMILAR TO 'Stra%' AS b, 'STRASSE' SIMILAR TO 'Stra%' AS c, '100%' SIMILAR TO '100#%' ESCAPE '#' AS d").to_arrow().to_pydict()
+{'a': [True], 'b': [True], 'c': [False], 'd': [True]}
+```
+
 ## Letter case
 
 `lower`, `upper` and `ILIKE` use Unicode's simple mapping, which replaces one character by one character
@@ -142,5 +200,19 @@ the C library. Its ICU locales use the full mapping, so these results differ:
 | `lower('ΑΣ')` | `ασ` | `ας` |
 | `lower('İ')` | `i` | `i` and a combining dot |
 
+```{doctest}
+>>> pm.sql("SELECT upper('ß') AS a, upper('ﬁ') AS b, lower('ΑΣ') AS c, lower('İ') AS d").to_arrow().to_pydict()
+{'a': ['ß'], 'b': ['ﬁ'], 'c': ['ασ'], 'd': ['i']}
+```
+
 The mapping is from Unicode 18. An older PostgreSQL or C library leaves letters alone that were added or
 given a counterpart later.
+
+## Differences from PostgreSQL
+
+- `btrim`, `ltrim` and `rtrim` need the characters to remove as a second argument; the one-argument
+  forms are errors. PostgreSQL also allows them to be left out. `trim(s)` removes spaces only.
+- `char`/`varchar` with a length do not exist; there is no `N'abc'` string constant.
+- Case mapping is Unicode's simple mapping, as with PostgreSQL's C locale; see
+  [letter case](#letter-case) for the differences from ICU locales.
+- A string cast to `bytea` (`'\x61'::bytea`) is not supported yet; use `decode('61', 'hex')`.

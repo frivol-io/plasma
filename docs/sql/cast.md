@@ -1,19 +1,25 @@
 # CAST
 
-:::{note}
-Status: the cast kernels exist; SQL syntax for `CAST` and `TRY_CAST` comes with the SQL parser.
-:::
-
 ```sql
 CAST(expr AS type)
-TRY_CAST(expr AS type)
+expr::type
 ```
 
 `CAST` converts a value to another type and raises an error when the value doesn't fit. The error
-names the value and the target type, for example
-`cannot cast '1.5' to Int32; use TRY_CAST to get NULL instead`. `TRY_CAST` returns `NULL` for such
-values. Both return `NULL` for a `NULL` input, and both raise an error when the two types can't
-convert at all.
+names the value and the target type. Both return `NULL` for a `NULL` input, and both raise an error
+when the two types can't convert at all.
+
+```{doctest}
+>>> import plasma as pm
+>>> pm.sql("SELECT CAST('42' AS INTEGER) AS n, 42::text AS s, CAST(1 AS DOUBLE PRECISION) AS f, CAST(TRUE AS text) AS b").to_arrow().to_pydict()
+{'n': [42], 's': ['42'], 'f': [1.0], 'b': ['true']}
+>>> pm.sql("SELECT CAST('abc' AS INTEGER)")
+Traceback (most recent call last):
+  ...
+plasma._sql.SqlError: cannot cast 'abc' to Int32; use TRY_CAST to get NULL instead
+```
+
+`TRY_CAST` does not exist yet: the parser reads it as a function call and refuses it.
 
 | From | To | Rules |
 |---|---|---|
@@ -37,5 +43,30 @@ convert at all.
 | Date or timestamp | String | `YYYY-MM-DD` and `YYYY-MM-DD HH:MM:SS[.fraction]`, with trailing zeros of the fraction removed. A `timestamp with time zone` is shown in its zone with the offset, as in PostgreSQL: `2024-03-01 10:00:00+00`, `2024-03-01 15:30:00+05:30`. |
 | Date or timestamp | Date or timestamp | A timestamp keeps its date when cast to a date; a date becomes midnight. Between a `timestamp with time zone` and a date or `timestamp`, the wall clock time in the zone is kept; between two zones, the point in time is. |
 
+```{doctest}
+>>> pm.sql("SELECT CAST(1.5 AS text) AS a, CAST(CAST(1e20 AS double precision) AS text) AS b, CAST('NaN'::double precision AS text) AS c, CAST(DATE '2024-01-31' AS text) AS d, CAST(TIMESTAMP '2024-01-31 08:30:00' AS text) AS e, CAST(CAST('2024-02-29' AS date) AS text) AS f").to_arrow().to_pydict()
+{'a': ['1.5'], 'b': ['1e+20'], 'c': ['NaN'], 'd': ['2024-01-31'], 'e': ['2024-01-31 08:30:00'], 'f': ['2024-02-29']}
+```
+
+Not every cast exists yet; these are errors that say so, for example casting a string without a
+type to `bytea` (`'\x61'::bytea`; use `decode('61', 'hex')` instead), or an `interval` or `time` to
+`text`:
+
+```{doctest}
+>>> pm.sql("SELECT CAST('08:30:00' AS time)")
+Traceback (most recent call last):
+  ...
+plasma._sql.SqlError: Plasma cannot cast unknown to time(6) yet; rewrite CAST('08:30:00' AS time(6)) without it
+```
+
 Time zones are UTC or a fixed offset such as `+02:00`. A column in a named zone such as `Europe/Amsterdam`, which can
 come from Parquet or Arrow data, casts to other zones, but a cast that needs its offset is an error naming the zone.
+
+## Differences from PostgreSQL
+
+- `TRY_CAST` does not exist yet.
+- A string without a type cannot be cast to `bytea`, and `interval`, `time` and `time with time
+  zone` cannot be cast to `text`; those casts are errors. `date` and `timestamp` cast to `text` as
+  shown above.
+- PostgreSQL casts between more type pairs implicitly in some places; Plasma's implicit casts are
+  exactly the ones in the [table](data-types.md#casts).

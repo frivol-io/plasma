@@ -16,11 +16,11 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `log(x)` | the base-10 logarithm of `x`, as `double precision` |
 | `log(base, x)` | the logarithm of `x` to base `base`, as `double precision` |
 | `power(a, b)`, `pow(a, b)` | `a` raised to the power `b`, as `double precision` |
-| `a ^ b` | the same as `pow(a, b)` | `2 ^ 10` | `1024.0` |
+| `a ^ b` | the same as `pow(a, b)`; `2 ^ 10` is `1024.0` |
 | `mod(a, b)` | the remainder of `a / b`, with the sign of `a`: the same as `a % b`, but null when `b` is 0 |
 | `div(a, b)` | `a / b` rounded towards zero, of the common type; an error when `b` is 0 |
 | `factorial(n)` | `n!` as `bigint`, for `n` from 0 to 20; outside that, an error |
-| `width_bucket(v, lo, hi, count)` | the 1-based bucket `v` falls in between `lo` and `hi`; 0 outside on the low side, `count + 1` on the high side, as `integer`; with `lo > hi` the buckets run the other way | `width_bucket(4.5, 0, 10, 4)` | `2` |
+| `width_bucket(v, lo, hi, count)` | the 1-based bucket `v` falls in between `lo` and `hi`; 0 outside on the low side, `count + 1` on the high side, as `integer`; with `lo > hi` the buckets run the other way; `width_bucket(4.5, 0, 10, 4)` is `2` |
 | `bit_count(n)` | the number of set bits in `n`, as `bigint`; negative numbers count their two's complement bits |
 | `isfinite(x)`, `isinf(x)`, `isnan(x)` | whether `x` is a finite number, infinite or not a number, as `boolean` |
 
@@ -62,6 +62,30 @@ These are errors, as in PostgreSQL: `sqrt` of a negative number, `ln`, `log` and
 number, `log` to base 1, `power` of zero to a negative power or of a negative number to a power that is not whole,
 and a result of `exp` or `power` that is too large or too small for `double precision`. So are `sin`, `cos`,
 `tan` and `cot` of infinity, `asin`, `acos` and `atanh` of a number outside -1 to 1, and `acosh` of a number below 1.
+
+## Examples
+
+Every example runs against the engine:
+
+```{doctest}
+>>> import plasma as pm
+>>> pm.sql("SELECT abs(-3) AS a, sign(-3) AS b, ceil(2.1) AS c, floor(2.9) AS d, trunc(2.9) AS e, round(2.5) AS f, round(2.567, 2) AS g, sqrt(9) AS h, cbrt(-27) AS i").to_arrow().to_pydict()
+{'a': [3], 'b': [-1], 'c': [3.0], 'd': [2.0], 'e': [2.0], 'f': [3.0], 'g': [2.57], 'h': [3.0], 'i': [-3.0]}
+>>> pm.sql("SELECT pow(2, 10) AS a, log(100) AS b, log(2, 8) AS c, log10(0.01) AS d, exp(0) AS e, ln(1) AS f, mod(7, 3) AS g, mod(7, 0) AS h, div(7, 2) AS i").to_arrow().to_pydict()
+{'a': [1024.0], 'b': [2.0], 'c': [3.0], 'd': [-2.0], 'e': [1.0], 'f': [0.0], 'g': [1], 'h': [None], 'i': [3]}
+>>> pm.sql("SELECT factorial(5) AS a, gcd(12, 18) AS b, lcm(4, 6) AS c, width_bucket(4.5, 0, 10, 4) AS d, bit_count(7) AS e").to_arrow().to_pydict()
+{'a': [120], 'b': [6], 'c': [12], 'd': [2], 'e': [3]}
+>>> pm.sql("SELECT sin(0) AS a, cos(0) AS b, tan(0) AS c, atan2(0, -1) AS d, degrees(pi()) AS e, radians(180) AS f").to_arrow().to_pydict()
+{'a': [0.0], 'b': [1.0], 'c': [0.0], 'd': [3.141592653589793], 'e': [180.0], 'f': [3.141592653589793]}
+>>> pm.sql("SELECT asin(0) AS a, acos(1) AS b, atan(1) AS c, sinh(0) AS d, cosh(0) AS e, tanh(0) AS f, asinh(0) AS g, acosh(1) AS h, atanh(0) AS i, cot(1) AS j").to_arrow().to_pydict()
+{'a': [0.0], 'b': [0.0], 'c': [0.7853981633974483], 'd': [0.0], 'e': [1.0], 'f': [0.0], 'g': [0.0], 'h': [0.0], 'i': [0.0], 'j': [0.6420926159343306]}
+>>> pm.sql("SELECT isfinite(1.0) AS a, isinf('infinity'::double precision) AS b, isnan('nan'::double precision) AS c").to_arrow().to_pydict()
+{'a': [True], 'b': [True], 'c': [True]}
+>>> pm.sql("SELECT 1 / 0")
+Traceback (most recent call last):
+  ...
+plasma._sql.SqlError: division by zero
+```
 
 ## Differences from PostgreSQL
 

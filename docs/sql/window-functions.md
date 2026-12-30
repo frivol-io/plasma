@@ -1,16 +1,18 @@
 # Window functions
 
-:::{note}
-Status: Plasma parses, checks and plans the window functions described here but cannot run them yet.
-:::
-
 A window function computes a value for each row from other rows, without combining them into one:
 
-```sql
-SELECT o_custkey, o_orderkey, o_totalprice,
-       rank() OVER (PARTITION BY o_custkey ORDER BY o_totalprice DESC) AS place,
-       sum(o_totalprice) OVER (PARTITION BY o_custkey ORDER BY o_orderkey) AS spent_so_far
-FROM orders;
+```{doctest}
+>>> import plasma as pm
+>>> import pyarrow as pa
+>>> orders = pa.table({"o_orderkey": [1, 2, 3], "o_custkey": [1, 1, 2], "o_totalprice": [100.0, 50.0, 25.0]})
+>>> pm.sql("""
+... SELECT o_orderkey, o_totalprice,
+...        rank() OVER (PARTITION BY o_custkey ORDER BY o_totalprice DESC) AS place,
+...        sum(o_totalprice) OVER (PARTITION BY o_custkey ORDER BY o_orderkey) AS spent_so_far
+... FROM orders ORDER BY o_orderkey
+... """).to_arrow().to_pydict()
+{'o_orderkey': [1, 2, 3], 'o_totalprice': [100.0, 50.0, 25.0], 'place': [1, 2, 1], 'spent_so_far': [100.0, 150.0, 25.0]}
 ```
 
 ```text
@@ -23,9 +25,10 @@ start, end: UNBOUNDED PRECEDING | offset PRECEDING | CURRENT ROW | offset FOLLOW
 excluded:   CURRENT ROW | GROUP | TIES | NO OTHERS
 ```
 
-`PARTITION BY` splits the rows into partitions. A function only sees the partition of its row. Without it all rows
-are one partition. `ORDER BY` orders the rows in each partition for the function; it does not order the result
-of the query. Nulls sort as in [`ORDER BY` of a query](select.md#order-by).
+`PARTITION BY` splits the rows into partitions. A function only sees the partition of its row.
+Without it all rows are one partition. `ORDER BY` orders the rows in each partition for the
+function; it does not order the result of the query. Nulls sort as in
+[`ORDER BY` of a query](select.md#order-by).
 
 ## Functions
 
@@ -43,20 +46,56 @@ of the query. Nulls sort as in [`ORDER BY` of a query](select.md#order-by).
 | `last_value(x)` | `x` of the last row in the frame |
 | `nth_value(x, n)` | `x` of row `n` in the frame, from 1 |
 
-`row_number`, `rank` and `dense_rank` return `bigint`, `percent_rank` and `cume_dist` return `double precision`,
-`ntile` returns `integer`, and the others the type of `x`.
-`offset` and `n` are `integer`. `x` and `default` are converted to their [common type](data-types.md#common-type).
+`row_number`, `rank` and `dense_rank` return `bigint`, `percent_rank` and `cume_dist` return
+`double precision`, `ntile` returns `integer`, and the others the type of `x`. `offset` and `n` are
+`integer`. `x` and `default` are converted to their [common type](data-types.md#common-type).
 
-Every [aggregate function](functions.md#aggregate-functions) also works with `OVER`, with the same types and nulls. It
-uses the rows in the frame, and `FILTER` uses only those that meet the condition.
+```{doctest}
+>>> pm.sql("""
+... SELECT x, row_number() OVER (ORDER BY x) AS rn, rank() OVER (ORDER BY x) AS r, dense_rank() OVER (ORDER BY x) AS dr
+... FROM (VALUES (1), (2), (2), (3)) AS t(x) ORDER BY x
+... """).to_arrow().to_pydict()
+{'x': [1, 2, 2, 3], 'rn': [1, 2, 3, 4], 'r': [1, 2, 2, 4], 'dr': [1, 2, 2, 3]}
+>>> pm.sql("""
+... SELECT x, percent_rank() OVER (ORDER BY x) AS pr, cume_dist() OVER (ORDER BY x) AS cd, ntile(2) OVER (ORDER BY x) AS nt
+... FROM (VALUES (1), (2), (3), (4)) AS t(x) ORDER BY x
+... """).to_arrow().to_pydict()
+{'x': [1, 2, 3, 4], 'pr': [0.0, 0.3333333333333333, 0.6666666666666666, 1.0], 'cd': [0.25, 0.5, 0.75, 1.0], 'nt': [1, 1, 2, 2]}
+>>> pm.sql("""
+... SELECT x, lag(x) OVER (ORDER BY x) AS prev, lead(x, 1, 0) OVER (ORDER BY x) AS next
+... FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x
+... """).to_arrow().to_pydict()
+{'x': [1, 2, 3], 'prev': [None, 1, 2], 'next': [2, 3, 0]}
+>>> pm.sql("""
+... SELECT x,
+...        first_value(x) OVER (ORDER BY x) AS f,
+...        last_value(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS l,
+...        nth_value(x, 2) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS n
+... FROM (VALUES (1), (2), (3)) AS t(x) ORDER BY x
+... """).to_arrow().to_pydict()
+{'x': [1, 2, 3], 'f': [1, 1, 1], 'l': [3, 3, 3], 'n': [2, 2, 2]}
+```
 
-Rows that `ORDER BY` does not tell apart are *ties*. Their order is not fixed, so `row_number`, `lag` and frames in
-`ROWS` can differ between runs with ties. Add a unique column to `ORDER BY` to prevent that.
+Every [aggregate function](functions.md#aggregate-functions) also works with `OVER`, with the same
+types and nulls. It uses the rows in the frame.
+
+```{doctest}
+>>> pm.sql("""
+... SELECT x, kind, sum(x) OVER (PARTITION BY kind ORDER BY x) AS running
+... FROM (VALUES (1, 'a'), (2, 'a'), (10, 'b')) AS t(x, kind)
+... ORDER BY kind, x
+... """).to_arrow().to_pydict()
+{'x': [1, 2, 10], 'kind': ['a', 'a', 'b'], 'running': [1, 3, 10]}
+```
+
+Rows that `ORDER BY` does not tell apart are *ties*. Their order is not fixed, so `row_number`,
+`lag` and frames in `ROWS` can differ between runs with ties. Add a unique column to `ORDER BY` to
+prevent that.
 
 ## Frames
 
-The frame is the part of the partition that aggregates, `first_value`, `last_value` and `nth_value` use. The other
-functions ignore it. The unit decides how bounds count:
+The frame is the part of the partition that aggregates, `first_value`, `last_value` and
+`nth_value` use. The other functions ignore it. The unit decides how bounds count:
 
 | Unit | `offset PRECEDING` starts at | `CURRENT ROW` is |
 |---|---|---|
@@ -64,39 +103,48 @@ functions ignore it. The unit decides how bounds count:
 | `GROUPS` | the first row of the group of ties `offset` groups before this one | this row and its ties |
 | `RANGE` | the first row whose `ORDER BY` value is at most `offset` before the value of this row | this row and its ties |
 
-A frame with only a start ends at `CURRENT ROW`. **Without a frame it is `RANGE UNBOUNDED PRECEDING`**: from the start of
-the partition to the last tie of the row, or the whole partition if there is no `ORDER BY`. So
-`last_value(x) OVER (ORDER BY y)` is not the last value of the partition. For that, write
-`ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`.
+A frame with only a start ends at `CURRENT ROW`. **Without a frame it is `RANGE UNBOUNDED
+PRECEDING`**: from the start of the partition to the last tie of the row, or the whole partition
+if there is no `ORDER BY`. So `last_value(x) OVER (ORDER BY y)` is not the last value of the
+partition. For that, write `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`.
 
-`EXCLUDE` leaves rows out of the frame: the row itself (`CURRENT ROW`), the row and its ties (`GROUP`), or only
-its ties (`TIES`).
+`EXCLUDE` leaves rows out of the frame: the row itself (`CURRENT ROW`), the row and its ties
+(`GROUP`), or only its ties (`TIES`).
+
+```{doctest}
+>>> pm.sql("""
+... SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s,
+...        count(*) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS c
+... FROM (VALUES (1), (2), (2), (3)) AS t(x) ORDER BY x
+... """).to_arrow().to_pydict()
+{'x': [1, 2, 2, 3], 's': [1, 3, 4, 5], 'c': [3, 4, 4, 3]}
+```
 
 - An offset is a constant from 0. A calculation such as `2 + 1` works, a column does not.
 - `GROUPS` needs `ORDER BY`. `RANGE` with an offset needs exactly one `ORDER BY` expression.
-- `RANGE` with an offset works for numbers, dates, times, timestamps and intervals. For the last four the
-  offset is an interval: `ORDER BY o_orderdate RANGE INTERVAL '7' DAY PRECEDING`.
-- With `RANGE` the frame of a row with a null in `ORDER BY` has the other nulls, and what `UNBOUNDED` adds.
+- `RANGE` with an offset works for numbers, dates, times, timestamps and intervals. For the last
+  four the offset is an interval: `ORDER BY o_orderdate RANGE INTERVAL '7' DAY PRECEDING`.
+- With `RANGE` the frame of a row with a null in `ORDER BY` has the other nulls, and what
+  `UNBOUNDED` adds.
 - A frame can be empty. Then `count` is 0 and the others are null.
 
 ## Named windows
 
-`WINDOW name AS (window) [, ...]` after `HAVING` names windows, so that several calls can use one. A window can
-start from an earlier one and add an order or a frame:
+`WINDOW name AS (window) [, ...]` after `HAVING` names windows, so that several calls can use one.
+A window can start from an earlier one and add an order or a frame:
 
-```sql
-SELECT o_orderkey, rank() OVER newest, count(*) OVER (newest ROWS 6 PRECEDING)
-FROM orders
-WINDOW customer AS (PARTITION BY o_custkey), newest AS (customer ORDER BY o_orderdate DESC);
+```{doctest}
+>>> pm.sql("SELECT x, rank() OVER w FROM (VALUES (2), (1), (3)) AS t(x) WINDOW w AS (ORDER BY x) ORDER BY x").to_arrow().to_pydict()
+{'x': [1, 2, 3], 'rank': [1, 2, 3]}
 ```
 
 It cannot add a `PARTITION BY`, a second `ORDER BY`, or anything to a window that has a frame.
 
 ## Where they can be used
 
-Window functions can be in the select list and in `ORDER BY`. They run after `WHERE`, `GROUP BY` and `HAVING`, and before
-`DISTINCT` and `LIMIT`. In a query with `GROUP BY` they see one row per group, and can contain aggregates:
-`rank() OVER (ORDER BY sum(x) DESC)`.
+Window functions can be in the select list and in `ORDER BY`. They run after `WHERE`, `GROUP BY`
+and `HAVING`, and before `DISTINCT` and `LIMIT`. In a query with `GROUP BY` they see one row per
+group, and can contain aggregates: `rank() OVER (ORDER BY sum(x) DESC)`.
 
 To filter on the result, use a subquery:
 
@@ -107,8 +155,13 @@ WHERE n = 1;
 ```
 
 `lag`, `lead`, `first_value`, `last_value` and `nth_value` take `IGNORE NULLS` or `RESPECT NULLS`
-between the call and `OVER`, as in PostgreSQL: `lag(x, 1) IGNORE NULLS OVER (ORDER BY y)` skips null
-values when it steps; the default is `RESPECT NULLS`.
+between the call and `OVER`, as in PostgreSQL: `lag(x, 1) IGNORE NULLS OVER (ORDER BY y)` skips
+null values when it steps; the default is `RESPECT NULLS`.
+
+```{doctest}
+>>> pm.sql("SELECT x, lag(x) IGNORE NULLS OVER (ORDER BY x) AS v FROM (VALUES (1), (NULL), (3)) AS t(x) ORDER BY x").to_arrow().to_pydict()
+{'x': [1, 3, None], 'v': [None, 1, 3]}
+```
 
 ## Not supported yet
 
@@ -117,12 +170,14 @@ These give an error:
 - aggregates that Plasma does not have, such as `stddev`
 - `DISTINCT` in a call, such as `count(DISTINCT x) OVER ()`. PostgreSQL does not have it either
 - a subquery as the offset of a frame
-- a window function in a query with `GROUPING SETS`, `ROLLUP` or `CUBE`. Group in a subquery in `FROM` instead
+- a window function in a query with `GROUPING SETS`, `ROLLUP` or `CUBE`. Group in a subquery in
+  `FROM` instead
 - intervals of months and years as the offset of `RANGE`
+- `FILTER (WHERE ...)` after `OVER`
 
 ## Differences from PostgreSQL
 
-- The types of `sum` and `avg` [differ](functions.md#differences-from-postgresql). A `sum` of integers is an error only if the
-  result for some row does not fit in 64 bits.
-- In a text without a type, as in `RANGE '7 days' PRECEDING`, PostgreSQL finds an interval. Plasma needs
-  `INTERVAL '7' DAY`.
+- The types of `sum` and `avg` [differ](functions.md#differences-from-postgresql). A `sum` of
+  integers is an error only if the result for some row does not fit in 64 bits.
+- In a text without a type, as in `RANGE '7 days' PRECEDING`, PostgreSQL finds an interval. Plasma
+  needs `INTERVAL '7' DAY`.

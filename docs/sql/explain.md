@@ -1,17 +1,23 @@
 # EXPLAIN
 
-:::{note}
-Status: Plasma parses `EXPLAIN`, but cannot run SQL statements yet, so the plans cannot be read
-from Python so far.
-:::
-
 ```text
 EXPLAIN select_statement
 ```
 
-`EXPLAIN` shows how Plasma would run a [SELECT](select.md), without running it. The statement is checked
-like any other, so an unknown column is an error.
-[Inspecting queries](../user-guide/inspecting-queries.md) explains the output.
+`EXPLAIN` shows how Plasma would run a [SELECT](select.md), without running it. The statement is
+checked like any other, so an unknown column is an error. A plan has no rows, so from Python
+`pm.sql` refuses it and the plans are read through the engine's own interface instead:
+
+```{doctest}
+>>> import plasma as pm
+>>> pm.sql("EXPLAIN SELECT 1")
+Traceback (most recent call last):
+  ...
+plasma._sql.SqlError: syntax error: EXPLAIN shows the plans of a query and has no result to use here; leave it out
+```
+
+[Inspecting queries](../user-guide/inspecting-queries.md) explains the output: the logical plan,
+the optimized plan and the physical plan.
 
 ## Differences from PostgreSQL
 
@@ -22,4 +28,4 @@ The output is Plasma's own. These forms are errors:
 | `EXPLAIN ANALYZE` | Not supported yet: it has to run the query |
 | `EXPLAIN VERBOSE` | Not needed: every column is always shown |
 | `EXPLAIN (option, ...)`, such as `FORMAT JSON`, `ANALYZE`, `COSTS` or `BUFFERS` | Not supported yet |
-| `EXPLAIN` before anything but `SELECT` | Plasma has no other statements yet |
+| `EXPLAIN` before anything but a query | Plasma has no other statements yet, see [statements](statements.md) |

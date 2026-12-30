@@ -1,19 +1,30 @@
 # Lexical structure
 
-:::{note}
-Status: the lexer described here is implemented, but Plasma cannot run SQL yet.
-:::
-
 SQL text is UTF-8 and is read as a series of tokens: keywords, identifiers, constants, operators
 and punctuation. Whitespace and comments separate tokens and otherwise have no meaning. Plasma
 follows [PostgreSQL's lexical structure](https://www.postgresql.org/docs/current/sql-syntax-lexical.html);
 the differences are [listed below](#differences-from-postgresql).
+
+```{doctest}
+>>> import plasma as pm
+>>> pm.sql("SELECT 1 -- a comment\n/* a block comment */ AS one").to_arrow().to_pydict()
+{'one': [1]}
+```
 
 ## Identifiers
 
 An unquoted identifier starts with a letter or `_` and continues with letters, digits, `_` and `$`.
 Every non-ASCII character counts as a letter. `A` to `Z` fold to lower case, so `Orders`, `ORDERS`
 and `orders` are the same name. Other letters keep their case: `ÉTÉ` becomes `ÉtÉ`.
+
+```{doctest}
+>>> import pyarrow as pa
+>>> t = pa.table({"Order ID": [1], "ÉtÉ": [2]})
+>>> pm.sql('SELECT "Order ID", "ÉtÉ" FROM t').to_arrow().to_pydict()
+{'Order ID': [1], 'ÉtÉ': [2]}
+>>> pm.sql("SELECT order_id FROM (VALUES (1)) AS t(ORDER_ID)").to_arrow().to_pydict()
+{'order_id': [1]}
+```
 
 A quoted identifier keeps its case and can hold any character except the zero character. Write
 `""` for a double quote inside it. It cannot be empty.
@@ -68,12 +79,18 @@ stands for that character. The result must be valid UTF-8.
 
 In both forms, code points above `FFFF` can also be written as a surrogate pair.
 
-`N'abc'` is a string constant of type `NCHAR`.
+`N'abc'` is refused: Plasma does not pad or limit text, so there is no `char` type.
+
+```{doctest}
+>>> pm.sql("SELECT 'it''s' AS a, E'a\\tb' AS b, U&'d\\0061ta' AS c, $$it's$$ AS d, $q$hi$q$ AS e, 'foo'\n'bar' AS f").to_arrow().to_pydict()
+{'a': ["it's"], 'b': ['a\tb'], 'c': ['data'], 'd': ["it's"], 'e': ['hi'], 'f': ['foobar']}
+```
 
 ## Bit-string constants
 
 `B'1001'` holds binary digits and `X'1FF'` holds hexadecimal digits. Both can continue on another
-line like plain strings.
+line like plain strings. The lexer reads them, but using one is an error: bit strings are not
+supported yet; use an integer such as `0b101`, or a `bytea`.
 
 ## Numeric constants
 
@@ -82,6 +99,11 @@ line like plain strings.
 | Integer | `42`, `1_500_000` |
 | Hexadecimal, octal, binary integer | `0x42F`, `0o273`, `0b1001` |
 | Decimal | `3.5`, `4.`, `.001`, `5e2`, `1.925e-3` |
+
+```{doctest}
+>>> pm.sql("SELECT 42 AS a, 1_500_000 AS b, 0x42F AS c, 0o273 AS d, 0b1001 AS e, CAST(3.5 AS text) AS f, CAST(5e2 AS text) AS g").to_arrow().to_pydict()
+{'a': [42], 'b': [1500000], 'c': [1071], 'd': [187], 'e': [9], 'f': ['3.5'], 'g': ['500']}
+```
 
 The lexer keeps every digit, with no rounding. A single `_` may separate digits. A minus sign is an
 operator, not part of the number. A letter, `_` or `$` directly after a number is an error, so
@@ -107,7 +129,8 @@ An operator is a run of up to 63 of these characters:
 `( ) [ ] , ; .` have their usual meaning. `::` is a cast, as in `'1.23'::real`. `:` , `:=`, `=>` and
 `..` are tokens of their own.
 
-`$1`, `$2` and so on are positional parameters, up to `$2147483647`.
+`$1`, `$2` and so on are positional parameters, up to `$2147483647`. Values cannot be bound yet, so
+a query that uses one is an error; see [statements](statements.md#parameters).
 
 ## Comments
 

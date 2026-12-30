@@ -18,7 +18,7 @@ sorts, the rows a join builds its table from, the rows it returns and the rows a
 columns of a small Parquet file that it decodes whole. By default the limit is 80% of the machine's memory: on
 Linux the smaller of its physical RAM and the cgroup memory limit the process runs under; where the platform does
 not report its memory (macOS today) there is no default. Unless a limit is set, the rounds of a
-[recursive query](../sql/select.md#recursive-queries) are capped at 1 GiB on top of it.
+[recursive query](../sql/common-table-expressions.md#recursive-queries) are capped at 1 GiB on top of it.
 
 To set one, set `PLASMA_MEMORY_LIMIT` before starting Python:
 

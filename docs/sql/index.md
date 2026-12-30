@@ -1,28 +1,29 @@
 # SQL reference
 
-:::{note}
-Status: Plasma parses the [SELECT statements](select.md), [joins](joins.md),
-[set operations](set-operations.md), [window functions](window-functions.md) and [EXPLAIN](explain.md) described here, but cannot run SQL yet. See [the design notes](../internals/design.md#sql-dialect).
-:::
-
 Plasma implements the SQL:2016 query language. Where the standard leaves behaviour open, Plasma
-follows PostgreSQL. This reference will cover statements, data types, operators, functions and
-the differences from PostgreSQL, each with tested examples.
+follows PostgreSQL. This reference covers statements, data types, operators, functions and the
+differences from PostgreSQL.
+
+Every example on these pages runs: the docs build executes it against the real engine with
+`pm.sql` (see [SQL from Python](../user-guide/sql-from-python.md)), so what you read is what
+Plasma does. Tables in the examples are small `pyarrow` tables passed to `pm.sql` by name.
 
 ```{toctree}
 :maxdepth: 1
 
-cast
-data-types
-date-functions
-explain
-functions
-joins
-lexical-structure
-math-functions
+statements
 select
+common-table-expressions
+joins
 set-operations
-string-functions
 subqueries
 window-functions
+functions
+math-functions
+string-functions
+date-functions
+data-types
+cast
+lexical-structure
+explain
 ```
