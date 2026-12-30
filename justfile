@@ -100,6 +100,11 @@ bench-h2o size="0.5GB" *args:
 bench-compare *args:
     uv run --script bench/compare/run.py {{args}}
 
+[group('perf')]
+[doc('Render the saved records in bench/results into a Markdown results page; see bench/README.md')]
+bench-results *args:
+    bench/results/render.py {{args}}
+
 [group('docs')]
 [doc('Build the docs and the website with warnings as errors, then run the doc examples')]
 docs:
