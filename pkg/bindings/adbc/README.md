@@ -9,16 +9,22 @@ against Plasma.
 Status: **skeleton** (issue #131). Supported today:
 
 - database/connection/statement init and release (`AdbcDatabase*`, `AdbcConnection*`, `AdbcStatement*`)
-- `AdbcStatementSetSqlQuery` + `AdbcStatementExecuteQuery` for `SELECT`, run via `plasma_sql_open`
+- `AdbcStatementSetSqlQuery` + `AdbcStatementExecuteQuery` for `SELECT`, run via `plasma_sql_open`;
+  the query request carries the file tables of the connection's session, so it reads the `.parquet`
+  tables of the database's `uri` directory
+- connection metadata over that session: `ConnectionGetInfo` (static driver info, built in C including
+  the dense-union `info_value`), `ConnectionGetObjects` (the ADBC catalog hierarchy, with depth and
+  pattern filters), `ConnectionGetTableSchema` (NOT_FOUND for a missing table) and `ConnectionGetTableTypes`,
+  answered by the `plasma_meta_*` calls of `plasma.capi`
 - results as an `ArrowArrayStream` (Arrow C Stream Interface), one record batch per `get_next`
 - errors as `AdbcError` messages; ADBC API versions 1.0.0 and 1.1.0
 
-Not yet: parameter binding, ingestion (`StatementBind*`), metadata (`ConnectionGetInfo`,
-`ConnectionGetObjects`, `ConnectionGetTableSchema`), partitions, Substrait, non-SELECT statements
-beyond running them for their side effects with `out = NULL`. Autocommit is always on;
-`ConnectionCommit`/`ConnectionRollback` are no-ops. Database options: `uri` is stored, `username`/
-`password` are accepted and ignored; connection options `adbc.connection.autocommit` and
-`adbc.connection.readonly` are accepted; anything else returns `ADBC_STATUS_NOT_FOUND`.
+Not yet: parameter binding, ingestion (`StatementBind*`), `GetStatistics`, `ReadPartition`, partitions,
+Substrait, non-SELECT statements beyond running them for their side effects with `out = NULL`.
+Autocommit is always on; `ConnectionCommit`/`ConnectionRollback` are no-ops. Database options: `uri` is
+the session's data directory (its `.parquet` files are the connection's tables), `username`/`password`
+are accepted and ignored; connection options `adbc.connection.autocommit` and `adbc.connection.readonly`
+are accepted; anything else returns `ADBC_STATUS_NOT_FOUND`.
 
 ## Build
 
@@ -66,12 +72,16 @@ yet; `scripts/adbc_validation.py` is the interim gap list (issue #131). The user
 
 - `package.blood` — package manifest; the `Ffi` block compiles `driver.c` and exports `AdbcDriverInit`.
 - `lib.blood` — the `plasma_adbc_*` C ABI the driver shim calls: `AdbcDriverInit` (forwards to C), driver
-  and engine versions, `plasma_adbc_open` (one SQL query via `plasma.capi.open_result`),
-  `plasma_adbc_result_schema` / `plasma_adbc_result_next` / `plasma_adbc_result_close`, and the
-  `plasma_adbc_release_schema` / `plasma_adbc_release_array` callbacks that exported Arrow structs
-  carry.
-- `driver.c` — the ADBC driver itself: the `AdbcDriver` table, database/connection/statement state, and
-  the `ArrowArrayStream` over an open result handle.
+  and engine versions, `plasma_adbc_open` (one SQL query via `plasma.capi.open_result`, with the
+  connection's session handle for its file tables), `plasma_adbc_session_open` / `plasma_adbc_session_close`
+  (the connection's session), `plasma_adbc_meta_objects` / `plasma_adbc_meta_table_types` /
+  `plasma_adbc_meta_table_schema` (the metadata calls), `plasma_adbc_result_schema` /
+  `plasma_adbc_result_next` / `plasma_adbc_result_close`, and the `plasma_adbc_release_schema` /
+  `plasma_adbc_release_array` callbacks that exported Arrow structs carry.
+- `driver.c` — the ADBC driver itself: the `AdbcDriver` table, database/connection/statement state, the
+  `ArrowArrayStream` over an open result handle, a one-shot `ArrowArrayStream` over one exported metadata
+  batch, and the static `GetInfo` result built as Arrow C Data Interface structs (the engine has no union
+  arrays, so the driver makes the dense union itself).
 - `adbc.h` — vendored from
   [apache/arrow-adbc](https://github.com/apache/arrow-adbc), tag `apache-arrow-adbc-25`, commit
   `1f9f5540dbcb695c540dfcdafeea421c7d94adb1`, file `c/include/arrow-adbc/adbc.h` (Apache-2.0). To

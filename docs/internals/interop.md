@@ -100,6 +100,24 @@ table into one batch on the Python side.
 runs one more round of it, so a result larger than `memory_limit` can be read. `plasma_result_rows`
 and passing the result as a table run the rest of the query first and keep its batches.
 
+## Sessions and catalog metadata
+
+`plasma_session_open` takes a JSON request `{"dir": ".plasma", "files": [{"name": "...", "path": "..."}], "memory_limit": 0}`
+and writes a handle to a `Session` (see `pkg/bindings/capi/session.blood`) into `handle`; every `.parquet`
+file directly in `dir` is registered as a table named after the file, like `CREATE TABLE AS` writes
+them. `plasma_session_close` frees the handle. The metadata calls answer from the session:
+
+| Call | Does |
+|---|---|
+| `plasma_meta_objects(request, out_schema, out_array, ...)` | Exports the ADBC `GetObjects` hierarchy of the session as one record batch: `{"session": 7, "depth": 0, "catalog": null, "db_schema": null, "table_name": null, "table_types": null, "column_name": null}`, where `depth` is 0 for all levels, 1 catalogs, 2 db schemas, 3 tables, and the rest are ADBC search patterns (`%`/`_`) |
+| `plasma_meta_table_types(out_schema, out_array, ...)` | Exports the table types (`table`, `view`) as one batch with a `table_type` column |
+| `plasma_meta_table_schema(request, out_schema, ...)` | Exports the schema of the table `{"session": 7, "catalog": null, "db_schema": null, "table": "orders"}` names; a missing table fails with a message starting `not found:` |
+
+The plain functions `open_session`, `close_session`, `session_files`, `objects_batch`, `table_schema_of`,
+`export_objects`, `export_table_schema` and `table_types_batch` are what packages that wrap the C API
+(such as the ADBC driver) call directly. `session_files` gives the session's file tables as the
+`files` of a query request, so a query sees the same tables the metadata lists.
+
 ## ADBC driver
 
 `pkg/bindings/adbc` builds `libplasma_adbc`, an [ADBC](https://arrow.apache.org/adbc/) driver that
@@ -116,9 +134,19 @@ a cdylib links just those — so the shim never calls `plasma_*` directly.
 exported structs carry this driver's own `plasma_adbc_release_schema`/`plasma_adbc_release_array`
 callbacks, which call `plasma.capi.release_schema_at`/`release_array_at`. The `blood_*` runtime symbols
 are resolved with `dlsym` on the library's own handle, so the same file links into test binaries.
-`scripts/adbc_smoke.py` builds the driver and runs a SELECT through ctypes, and through
-`adbc_driver_manager` when that package is installed; `scripts/adbc_validation.py` probes every
-feature area of the ADBC validation suite and prints the supported/gap table (the user-facing page is
+
+`AdbcConnectionInit` opens a session on the database's `uri` directory (`plasma_session_open`), so the
+connection's metadata calls and queries share its tables; the file tables go into every query request
+(`plasma_adbc_open` takes the session handle). The metadata calls answer over it: `ConnectionGetObjects`
+and `ConnectionGetTableTypes` export one batch with `plasma_meta_objects`/`plasma_meta_table_types` and
+serve it from a one-shot `ArrowArrayStream`; `ConnectionGetTableSchema` exports the schema directly with
+`plasma_meta_table_schema` and maps the `not found:` error to `ADBC_STATUS_NOT_FOUND`; `ConnectionGetInfo`
+builds the static driver info in C — including the dense-union `info_value` of the ADBC INFO_SCHEMA, which
+the engine cannot express because `plasma.columnar` has no union type — and serves that from a one-shot
+stream too. `scripts/adbc_smoke.py` builds the driver and runs a SELECT and the metadata calls through
+ctypes, and through `adbc_driver_manager` when that package is installed; `scripts/adbc_validation.py`
+probes every feature area of the ADBC validation suite and prints the supported/gap table
+(pytest coverage in `python/tests/test_adbc.py`; the user-facing page is
 [user-guide/adbc.md](../user-guide/adbc.md)).
 
 ## ABI version
