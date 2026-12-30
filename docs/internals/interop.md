@@ -108,7 +108,9 @@ exported structs carry this driver's own `plasma_adbc_release_schema`/`plasma_ad
 callbacks, which call `plasma.capi.release_schema_at`/`release_array_at`. The `blood_*` runtime symbols
 are resolved with `dlsym` on the library's own handle, so the same file links into test binaries.
 `scripts/adbc_smoke.py` builds the driver and runs a SELECT through ctypes, and through
-`adbc_driver_manager` when that package is installed.
+`adbc_driver_manager` when that package is installed; `scripts/adbc_validation.py` probes every
+feature area of the ADBC validation suite and prints the supported/gap table (the user-facing page is
+[user-guide/adbc.md](../user-guide/adbc.md)).
 
 ## ABI version
 

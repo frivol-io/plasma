@@ -80,6 +80,11 @@ build-adbc:
 adbc-smoke:
     uv run --locked python scripts/adbc_smoke.py
 
+[group('check')]
+[doc('Probe the ADBC driver against the validation suite feature areas and print the gap table')]
+adbc-validation:
+    uv run --no-sync --with adbc-driver-manager --with pyarrow python scripts/adbc_validation.py
+
 [group('build')]
 [doc('Remove build outputs')]
 clean:
