@@ -105,6 +105,17 @@ the runner with a fake session, and runs the green smoke suite (`smoke/basic.tes
 of the vendored SQLite suite against the real engine. See
 [`tests/sqllogictest/AGENTS.md`](https://github.com/frivol-io/plasma/blob/main/tests/sqllogictest/AGENTS.md)
 for the format details, the skip list and how to add tests.
+## Differential testing
+
+The same queries also run on Plasma and on a reference engine (DuckDB, fetched with `uv --with`,
+not a project dependency), and the result sets are compared order-insensitively and type-aware.
+Run the whole corpus with `uv run python tests/differential/harness.py` (exit 1 on any new
+mismatch; `--minimize --json out.json` prints a minimal reproduction of each). CI runs a small
+smoke subset of it with pytest (`tests/differential/test_differential_smoke.py`, skipped when
+DuckDB is unavailable). See
+[Differential testing](https://github.com/frivol-io/plasma/blob/main/docs/internals/differential-testing.md)
+in the internals docs for the corpus, the comparison rules, the skip list and how to add another
+reference engine.
 
 ## CI
 

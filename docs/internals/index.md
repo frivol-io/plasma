@@ -21,7 +21,8 @@ one piece of the executor.
    [memory and spilling](memory.md), [hash joins](hash-joins.md), [grouped aggregation](group-by.md)
    and [format readers](format-readers.md).
 5. Around the engine: [Pipelines as a graph](pipeline-graph.md) (the planned next step),
-   [Interop](interop.md) (the C API other languages call) and [Fuzzing](fuzzing.md).
+   [Interop](interop.md) (the C API other languages call), [Fuzzing](fuzzing.md) and
+   [Differential testing](differential-testing.md) (running the same queries on other engines).
 
 ```{toctree}
 :maxdepth: 1
@@ -45,6 +46,7 @@ format-readers
 pipeline-graph
 interop
 fuzzing
+differential-testing
 ```
 
 ## The path of a query
