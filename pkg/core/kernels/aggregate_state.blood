@@ -1,10 +1,10 @@
 namespace plasma.kernels
 
 /// The partial state of `groups`, one row per group, as arrays that `merge_state` takes back. COUNT(DISTINCT) keeps
-/// its values in a table of its own and has no such state.
+/// its values in a table of its own and MEDIAN keeps a list of them, so neither has such a state.
 pub fn Accumulator.state(acc: Accumulator, groups: [u64]) -> Vec<plasma.columnar.Array> fails { AggregateError } {
-    if acc.func == .CountDistinct {
-        fail AggregateError { message: "COUNT(DISTINCT) has no partial state to spill" }
+    if acc.func == .CountDistinct || acc.func == .Median {
+        fail AggregateError { message: "${acc.func.name()} has no partial state to spill" }
     }
     let n = groups.len()
     let known = acc.counts.len()
@@ -51,6 +51,39 @@ pub fn Accumulator.state(acc: Accumulator, groups: [u64]) -> Vec<plasma.columnar
             out.push(.I128(primitive_out(move decimals, .Decimal128 { precision: 38, scale: 0 })?))
             out.push(.I128(primitive_out(move sums, .Decimal128 { precision: 38, scale: 0 })?))
         },
+        // A variance of integers spills its i128 sum and sum of squares like a decimal state; a variance
+        // of floats spills two float columns.
+        .VarFloat => {
+            let sums = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            let sqs = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            for g in groups {
+                sums.push(if g < known { acc.floats[g] } else { 0.0 })
+                sqs.push(if g < known { acc.sumsqs[g] } else { 0.0 })
+            }
+            out.push(.F64(primitive_out(move sums, .Float64)?))
+            out.push(.F64(primitive_out(move sqs, .Float64)?))
+        },
+        .CorrSums => {
+            let sx = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            let sy = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            let sxy = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            let sx2 = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            let sy2 = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            let zero = CorrState { sum_x: 0.0, sum_y: 0.0, sum_xy: 0.0, sum_x2: 0.0, sum_y2: 0.0 }
+            for g in groups {
+                let c = if g < known { acc.corr[g] } else { zero }
+                sx.push(c.sum_x)
+                sy.push(c.sum_y)
+                sxy.push(c.sum_xy)
+                sx2.push(c.sum_x2)
+                sy2.push(c.sum_y2)
+            }
+            out.push(.F64(primitive_out(move sx, .Float64)?))
+            out.push(.F64(primitive_out(move sy, .Float64)?))
+            out.push(.F64(primitive_out(move sxy, .Float64)?))
+            out.push(.F64(primitive_out(move sx2, .Float64)?))
+            out.push(.F64(primitive_out(move sy2, .Float64)?))
+        },
         .Bool => {},
     }
     out
@@ -96,6 +129,22 @@ pub fn Accumulator.merge_state(mut acc: Accumulator, state: [plasma.columnar.Arr
             other.decimals = d.values().to_vec()
             other.dsums = sums.values().to_vec()
         },
+        .VarFloat => {
+            let .F64(x) = state[1] else { fail bad_state(acc, 1) }
+            let .F64(q) = state[2] else { fail bad_state(acc, 2) }
+            other.floats = x.values().to_vec()
+            other.sumsqs = q.values().to_vec()
+        },
+        .CorrSums => {
+            let cols: Vec<Vec<f64>> = []
+            for j in 1..6 {
+                let .F64(c) = state[j] else { fail bad_state(acc, j) }
+                cols.push(c.values().to_vec())
+            }
+            for r in 0..n {
+                other.corr[r] = CorrState { sum_x: cols[0][r], sum_y: cols[1][r], sum_xy: cols[2][r], sum_x2: cols[3][r], sum_y2: cols[4][r] }
+            }
+        },
         .Bool => {},
     }
     acc.merge(other, ids, group_count)?
@@ -106,15 +155,20 @@ pub fn Accumulator.state_columns(acc: Accumulator) -> u64 {
     state_width(state_kind(acc))
 }
 
-// AVG of integers adds them up as floats.
+// AVG of integers adds them up as floats. A variance of integers spills like a decimal state, so that
+// its i128 sum and sum of squares survive the spill.
 priv fn state_kind(acc: Accumulator) -> Kind {
-    if acc.func == .Avg && (acc.kind == .Signed || acc.kind == .Unsigned) { .Float } else { acc.kind }
+    if acc.func == .Avg && (acc.kind == .Signed || acc.kind == .Unsigned) { return .Float }
+    if is_var(acc.func) { return if acc.kind == .Float { .VarFloat } else { .Decimal } }
+    if acc.func == .Corr { return .CorrSums }
+    acc.kind
 }
 
 priv fn state_width(kind: Kind) -> u64 {
     match kind {
         .Signed | .Unsigned | .Float | .Bytes => 2,
-        .Decimal => 3,
+        .Decimal | .VarFloat => 3,
+        .CorrSums => 6,
         .Bool => 1,
     }
 }
