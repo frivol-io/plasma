@@ -9,6 +9,7 @@
   needs no lock; data crosses as Arrow C Data Interface.
 - `hatch_build.py` builds `libplasma` into `plasma/_lib/` with `blood build`, so installing the
   package (including `uv sync`) needs `blood` on `PATH`. uv rebuilds it when a `.blood` file changes.
+  A wheel is built with `--release --lto full`; the editable install of `uv sync` is not, so it builds faster.
 - The API is lazy and expression-based (`pm.col("x").sum()`). Every public object needs a docstring with a
   runnable example (`uv run pytest` runs them as doctests).
 - Tests: `uv run pytest` from the repository root (config in `pytest.ini`). Add Python

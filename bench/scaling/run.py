@@ -35,7 +35,7 @@ def main() -> int:
     program = ROOT / "build" / "scaling"
     program.parent.mkdir(exist_ok=True)
     subprocess.run(
-        ["blood", "build", "plasma.bench.scaling.main", "--release", "-o", program],
+        ["blood", "build", "plasma.bench.scaling.main", "--release", "--lto", "full", "-o", program],
         cwd=ROOT, check=True, stdout=sys.stderr,
     )
 
@@ -45,7 +45,7 @@ def main() -> int:
     print(f"- Machine: {processor()}, {os.cpu_count()} cores, {memory:.0f} GiB memory")
     print(f"- OS: {platform.platform()}")
     print(f"- Plasma: {output('git', 'rev-parse', 'HEAD')}{changed}")
-    print(f"- Compiler: {output('blood', '-V')}, --release")
+    print(f"- Compiler: {output('blood', '-V')}, --release --lto full")
     print(f"- Runs: median of {arguments.runs} after one warm-up")
     print(flush=True)
     command = [program, "--rows", arguments.rows, "--runs", arguments.runs, "--workers", arguments.workers]

@@ -41,7 +41,7 @@ def main() -> int:
     program = ROOT / "build" / "tpch"
     program.parent.mkdir(exist_ok=True)
     subprocess.run(
-        ["blood", "build", "plasma.bench.tpch.main", "--release", "-o", program],
+        ["blood", "build", "plasma.bench.tpch.main", "--release", "--lto", "full", "-o", program],
         cwd=ROOT, check=True, stdout=sys.stderr,
     )
 
@@ -52,7 +52,7 @@ def main() -> int:
     print(f"- Machine: {processor()}, {os.cpu_count()} cores, {memory:.0f} GiB memory")
     print(f"- OS: {platform.platform()}")
     print(f"- Plasma: {output('git', 'rev-parse', 'HEAD')}{changed}")
-    print(f"- Compiler: {output('blood', '-V')}, --release")
+    print(f"- Compiler: {output('blood', '-V')}, --release --lto full")
     print(f"- Data: TPC-H scale factor {arguments.scale}, {arguments.format}")
     print(f"- Runs: median of {arguments.runs} after one warm-up, workers: {workers}")
     print("- Tables: read from their files in every run")
