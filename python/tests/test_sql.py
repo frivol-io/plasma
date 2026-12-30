@@ -253,3 +253,40 @@ def test_a_read_result_is_not_a_table():
     list(first.to_reader())
     with pytest.raises(pm.SqlError, match="has been read already"):
         pm.sql("SELECT n FROM first")
+
+
+def test_min_max_and_count_come_from_the_parquet_statistics(tmp_path):
+    path = tmp_path / "nums.parquet"
+    table = pa.table({"x": [5, 1, 9, None, 3], "s": ["b", "a", "c", "d", None]})
+    pq.write_table(table, path, row_group_size=2)
+    out = pm.sql(
+        "SELECT min(x) AS lo, max(x) AS hi, count(*) AS n, count(x) AS nx, min(s) AS slo, max(s) AS shi FROM t",
+        t=str(path),
+    ).to_arrow().to_pydict()
+    assert out == {"lo": [1], "hi": [9], "n": [5], "nx": [4], "slo": ["a"], "shi": ["d"]}
+
+
+def test_min_max_count_over_several_row_groups_and_a_filter(tmp_path):
+    path = tmp_path / "nums.parquet"
+    keys = np.arange(1_000, dtype=np.int64) * 7 % 1_000
+    pq.write_table(pa.table({"k": keys}), path, row_group_size=100)
+    out = pm.sql("SELECT min(k) AS lo, max(k) AS hi, count(*) AS n, count(k) AS nk FROM t", t=str(path)).to_arrow().to_pydict()
+    assert out == {"lo": [0], "hi": [999], "n": [1_000], "nk": [1_000]}
+    # A filter the statistics answer decides the rows, and one they cannot.
+    assert pm.sql("SELECT count(*) AS n FROM t WHERE k > 1_000", t=str(path)).to_arrow().to_pydict() == {"n": [0]}
+    assert pm.sql("SELECT count(*) AS n FROM t WHERE k >= 0", t=str(path)).to_arrow().to_pydict() == {"n": [1_000]}
+    assert pm.sql("SELECT min(k) AS lo FROM t WHERE k > 500", t=str(path)).to_arrow().to_pydict() == {"lo": [501]}
+
+
+def test_min_max_count_on_a_file_without_statistics(tmp_path):
+    path = tmp_path / "nums.parquet"
+    pq.write_table(pa.table({"x": [5, 1, 9, None, 3]}), path, row_group_size=2, write_statistics=False)
+    out = pm.sql("SELECT min(x) AS lo, max(x) AS hi, count(*) AS n, count(x) AS nx FROM t", t=str(path)).to_arrow().to_pydict()
+    assert out == {"lo": [1], "hi": [9], "n": [5], "nx": [4]}
+
+
+def test_min_max_of_an_all_null_column(tmp_path):
+    path = tmp_path / "nulls.parquet"
+    pq.write_table(pa.table({"x": pa.array([None, None], type=pa.int64())}), path)
+    out = pm.sql("SELECT min(x) AS lo, max(x) AS hi, count(*) AS n, count(x) AS nx FROM t", t=str(path)).to_arrow().to_pydict()
+    assert out == {"lo": [None], "hi": [None], "n": [2], "nx": [0]}
