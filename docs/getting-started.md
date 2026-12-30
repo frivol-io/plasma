@@ -26,7 +26,8 @@ Run SQL over pyarrow tables, pandas DataFrames or files:
 {'city': ['Lima', 'Oslo'], 'total': [5, 5]}
 ```
 
-See [SQL from Python](user-guide/sql-from-python.md) for how tables are found.
+See [SQL from Python](user-guide/sql-from-python.md) for how tables are found, and the
+[quickstart](user-guide/quickstart.md) for a tour of the user guide.
 
 To build from source, follow the commands in
 [`AGENTS.md`](https://github.com/frivol-io/plasma/blob/main/AGENTS.md#commands).
