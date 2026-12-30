@@ -1,0 +1,97 @@
+namespace plasma.exec.explain
+
+// Table t of the catalog above, with rows, so that EXPLAIN ANALYZE has something to run.
+priv fn t_batch() -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let id = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(6)
+    for v in [1i32, 2, 3, 4, 5, 6] { id.push(v) }
+    let x = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(6)
+    for v in [10i32, 20, 30, 40, 50, 60] { x.push(v) }
+    let name = plasma.columnar.ViewBuilder.with_capacity(6)
+    for n in ["ann", "bob", "cy", "dee", "eli", "fax"] { name.push(std.bytes.of_str(n).view_of()) }
+    let fields: Vec<plasma.columnar.Field> = [
+        plasma.columnar.Field { name: "id", data_type: .Int32 },
+        plasma.columnar.Field { name: "x", data_type: .Int32 },
+        plasma.columnar.Field { name: "name", data_type: .Utf8View },
+    ]
+    let columns: Vec<plasma.columnar.Array> = [.I32(id.finish(.Int32)?), .I32(x.finish(.Int32)?), .Views(name.finish(.Utf8View)?)]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+// Table u of the catalog above, with rows.
+priv fn u_batch() -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let id = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(3)
+    for v in [1i32, 2, 3] { id.push(v) }
+    let y = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(3)
+    for v in [10i32, 20, 30] { y.push(v) }
+    let city = plasma.columnar.ViewBuilder.with_capacity(3)
+    for c in ["oslo", "lima", "cairo"] { city.push(std.bytes.of_str(c).view_of()) }
+    let fields: Vec<plasma.columnar.Field> = [
+        plasma.columnar.Field { name: "id", data_type: .Int32 },
+        plasma.columnar.Field { name: "y", data_type: .Int32 },
+        plasma.columnar.Field { name: "city", data_type: .Utf8View },
+    ]
+    let columns: Vec<plasma.columnar.Array> = [.I32(id.finish(.Int32)?), .I32(y.finish(.Int32)?), .Views(city.finish(.Utf8View)?)]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+// The statistics of the tables with rows, sampled like a SQL query's, so that the plans are the ones the same
+// query gets when it runs.
+priv fn sampled(plan: plasma.plan.Plan, tables: plasma.exec.operators.Tables, sources: [str]) -> plasma.optimizer.Statistics needs { std.sys.Fs } {
+    let statistics = plasma.optimizer.Statistics.new()
+    for s in sources {
+        if tables.statistics_of(s) is .Some(known) {
+            statistics.add(s, known)
+        }
+    }
+    plasma.exec.operators.sampled_statistics(plan, tables, move statistics)
+}
+
+// Runs one statement of a folder as SQL EXPLAIN ANALYZE (or EXPLAIN) on the tables with rows: the plans,
+// and for ANALYZE also what running the query produced.
+priv fn analyzed(source: str, catalog: plasma.plan.MemoryCatalog) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    try {
+        let tables = plasma.exec.operators.Tables.new()
+        tables.add("t", [t_batch()?])
+        tables.add("u", [u_batch()?])
+        let sources: Vec<str> = ["t", "u"]
+        match move plasma.sql.parse_statement(source)? {
+            .Explain(ast) => {
+                let plan = plasma.sql.lower(move ast, catalog)?
+                let statistics = sampled(plan, tables, sources.view_of())
+                explain(move plan, statistics)
+            },
+            .ExplainAnalyze(ast) => {
+                let plan = plasma.sql.lower(move ast, catalog)?
+                let statistics = sampled(plan, tables, sources.view_of())
+                analyze(move plan, statistics, tables, plasma.exec.scheduler.Settings {})?
+            },
+            other => "not EXPLAIN: ${other.to_sql()}\n",
+        }
+    } catch {
+        plasma.sql.SyntaxError { message, span } => "Error at `${source[span.start..span.end]}`: $message\n",
+        plasma.sql.BindError { message, span } => "Error at `${source[span.start..span.end]}`: $message\n",
+        plasma.exec.operators.Error { message } => "Error: $message\n",
+        plasma.columnar.InvalidArray { .. } | plasma.columnar.InvalidBatch { .. } => "Error: the test tables are invalid\n",
+    }
+}
+
+test "SQL EXPLAIN ANALYZE prints the plans and what the run produced in tests/golden/explain_analyze_sql" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tables = catalog()?
+        golden.check_folder("explain_analyze_sql", ".sql", { source => analyzed(source, tables) })
+    }
+}
+
+test "analyze runs the query and appends the Execution part" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tables = catalog()?
+        let out = analyzed("EXPLAIN ANALYZE SELECT id FROM t WHERE x > 20 ORDER BY id", tables)
+        let plain = analyzed("EXPLAIN SELECT id FROM t WHERE x > 20 ORDER BY id", tables)
+        assert out.starts_with(plain)
+        assert out.contains("\nExecution\n  Result rows: 4\n  Spilled bytes: 0\n")
+        // the tables are in memory, so no scan of a file reports what it skipped
+        assert !out.contains("Scan pipeline")
+        // without ANALYZE nothing runs
+        assert !plain.contains("Execution")
+    }
+}
