@@ -16,6 +16,7 @@ import json
 import os
 
 from plasma import _native
+from plasma._delta import DeltaTable
 from plasma._sql import (
     SqlError,
     _ARRAY_RELEASE,
@@ -458,7 +459,7 @@ class LazyFrame:
     [{'a': 2, 'b': 20}, {'a': 3, 'b': 30}]
     """
 
-    def __init__(self, files, tables, results, exported, ops, blobs=None, _owner=None):
+    def __init__(self, files, tables, results, exported, ops, blobs=None, delta=None, _owner=None):
         """A frame over the named inputs with the ``ops`` to run; see :func:`from_arrow`.
 
         >>> import plasma as pm
@@ -471,16 +472,18 @@ class LazyFrame:
         self._exported = exported
         self._ops = ops
         self._blobs = blobs or []
+        self._delta = delta or []
         self._owner = _owner
 
     def _with_op(self, op: dict) -> "LazyFrame":
-        return LazyFrame(self._files, self._tables, self._results, self._exported, self._ops + [op], self._blobs, self._owner)
+        return LazyFrame(self._files, self._tables, self._results, self._exported, self._ops + [op], self._blobs, self._delta, _owner=self._owner)
 
     def _request(self, sink=None, explain=None) -> bytes:
         req = {
             "source": _SOURCE,
             "ops": self._ops,
             "files": self._files,
+            "delta": self._delta,
             "tables": self._tables,
             "results": self._results,
             "blobs": self._blobs,
@@ -806,6 +809,59 @@ def scan_parquet(path) -> LazyFrame:
     >>> os.unlink(path)
     """
     return LazyFrame([{"name": _SOURCE, "path": os.fspath(path)}], [], [], [], [], [])
+
+
+def scan_delta(path, *, version: int | None = None, at=None) -> LazyFrame:
+    """A lazy frame over a Delta Lake table: its folder with the ``_delta_log`` in it.
+
+    ``version`` reads an older commit, ``at`` the newest one committed at that time (a ``datetime`` or
+    an RFC 3339 string). Without either, the newest version is read. The scan applies deletion vectors,
+    column mapping and partition values of the log, and skips the files that the log's partition values
+    and statistics rule out.
+
+    >>> import plasma as pm, pyarrow as pa, pyarrow.parquet as pq, json, os, tempfile
+    >>> with tempfile.TemporaryDirectory() as d:
+    ...     table = os.path.join(d, "events")
+    ...     os.makedirs(os.path.join(table, "_delta_log"))
+    ...     _ = pq.write_table(pa.table({"id": [1, 2], "city": ["Oslo", "Lima"]}), os.path.join(table, "part-0.parquet"))
+    ...     schema = {"type": "struct", "fields": [{"name": "id", "type": "long", "nullable": False}, {"name": "city", "type": "string", "nullable": True}]}
+    ...     size = os.path.getsize(os.path.join(table, "part-0.parquet"))
+    ...     log = [
+    ...         {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+    ...         {"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}}, "schemaString": json.dumps(schema), "partitionColumns": [], "configuration": {}, "createdTime": 0}},
+    ...         {"add": {"path": "part-0.parquet", "partitionValues": {}, "size": size, "modificationTime": 0, "dataChange": True}},
+    ...     ]
+    ...     with open(os.path.join(table, "_delta_log", "00000000000000000000.json"), "w") as f:
+    ...         for action in log:
+    ...             _ = f.write(json.dumps(action) + "\\n")
+    ...     pm.scan_delta(table).filter(pm.col("id") > 1).collect().to_pylist()
+    [{'id': 2, 'city': 'Lima'}]
+    """
+    return LazyFrame([], [], [], [], [], delta=[DeltaTable(path, version=version, at=at)._source(_SOURCE)])
+
+
+def read_delta(path, *, version: int | None = None, at=None) -> DataFrame:
+    """Read a Delta Lake table into a ``DataFrame`` right away; see :func:`scan_delta`.
+
+    >>> import plasma as pm, pyarrow as pa, pyarrow.parquet as pq, json, os, tempfile
+    >>> with tempfile.TemporaryDirectory() as d:
+    ...     table = os.path.join(d, "events")
+    ...     os.makedirs(os.path.join(table, "_delta_log"))
+    ...     _ = pq.write_table(pa.table({"id": [1, 2]}), os.path.join(table, "part-0.parquet"))
+    ...     schema = {"type": "struct", "fields": [{"name": "id", "type": "long", "nullable": False}]}
+    ...     size = os.path.getsize(os.path.join(table, "part-0.parquet"))
+    ...     log = [
+    ...         {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+    ...         {"metaData": {"id": "t", "format": {"provider": "parquet", "options": {}}, "schemaString": json.dumps(schema), "partitionColumns": [], "configuration": {}, "createdTime": 0}},
+    ...         {"add": {"path": "part-0.parquet", "partitionValues": {}, "size": size, "modificationTime": 0, "dataChange": True}},
+    ...     ]
+    ...     with open(os.path.join(table, "_delta_log", "00000000000000000000.json"), "w") as f:
+    ...         for action in log:
+    ...             _ = f.write(json.dumps(action) + "\\n")
+    ...     pm.read_delta(table).to_pylist()
+    [{'id': 1}, {'id': 2}]
+    """
+    return scan_delta(path, version=version, at=at).collect()
 
 
 def read_csv(path) -> DataFrame:
