@@ -68,7 +68,7 @@ class Session:
         >>> Session().limits
         Limits(max_rows=1000, max_bytes=1048576, max_seconds=60.0)
         """
-        self._allow = list(allow)
+        self.allow = list(allow)
         self.limits = limits or Limits()
         self._sources: dict[str, Source] = {}
 
@@ -96,9 +96,11 @@ class Session:
         """
         if not _NAME.fullmatch(name or ""):
             raise Refused(f"table name `{name}` is not a plain name; use letters, digits and underscores, starting with a letter")
-        resolved = check_path(path, self._allow)
+        resolved = check_path(path, self.allow)
         if not resolved.exists():
             raise Refused(f"`{path}` does not exist; pass a Parquet file, a CSV file or a Delta Lake folder that is there")
+        if resolved.is_dir() and not is_delta_path(resolved):
+            raise Refused(f"`{path}` is a folder, but not a Delta Lake table; pass it without a name to add every table in it")
         if name in self._sources:
             raise Refused(f"table `{name}` is registered twice; give each source its own name")
         kind = "delta" if is_delta_path(resolved) else ("parquet" if resolved.suffix == ".parquet" else "csv")
@@ -107,7 +109,7 @@ class Session:
         return source
 
     def query(self, sql: str) -> QueryResult:
-        """Run one allowed query over the sources and return the rows that fit the limits.
+        """Run one allowed query over the sources it mentions and return the rows that fit the limits.
 
         The statement allowlist runs first, so writes and DDL never reach the engine; then the query
         runs through the C API and the rows stream in one batch at a time until the row, byte or time
@@ -131,8 +133,17 @@ class Session:
         ... truncated at the rows limit: showing 2 rows
         """
         check_read_only(sql)
-        tables = {name: source.path for name, source in self._sources.items()}
-        result = _sql._run(sql, tables)
+        # The engine opens every table it is given, so one broken file would fail every query.
+        text = sql.lower()
+        tables = {name: source.path for name, source in self._sources.items() if name.lower() in text}
+        try:
+            result = _sql._run(sql, tables)
+        except _sql.SqlError as e:
+            missing = re.match(r"table (\S+) does not exist", str(e))
+            if not missing or not self._sources:
+                raise
+            names = ", ".join(self._sources)
+            raise _sql.SqlError(f"table {missing[1].rstrip(',;')} does not exist; the tables here are {names}") from None
         columns = result.columns
         reader = result.to_reader()
         limits = self.limits

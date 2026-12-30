@@ -117,6 +117,10 @@ Parquet file (`.parquet`), a CSV file (anything else), or a Delta Lake folder (a
 `_delta_log` folder), read like the file paths of `pm.sql`. The table name is lower-cased and made
 SQL-safe, so `My Orders.parquet` becomes the table `my_orders`.
 
+The path of any other folder, such as `./data`, adds every table directly in it: CSV files, Parquet files and
+Delta Lake folders. It does not look in deeper folders. If two of them would get the same name, such as
+`orders.csv` and `orders.parquet`, the second becomes `orders_parquet`.
+
 ## Tests
 
 `python/tests/test_mcp.py` starts the server over stdio and speaks raw JSON-RPC to it (initialize,

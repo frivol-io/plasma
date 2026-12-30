@@ -17,8 +17,9 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 import plasma
+from plasma._delta import is_delta_path
 from plasma.mcp.http import DEFAULT_HTTP_ADDR, is_loopback, parse_addr, serve_http
-from plasma.mcp.safety import DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, DEFAULT_MAX_SECONDS, Limits, Refused
+from plasma.mcp.safety import DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, DEFAULT_MAX_SECONDS, Limits, Refused, check_path
 from plasma.mcp.session import Session
 
 INSTRUCTIONS = (
@@ -104,7 +105,7 @@ def create_server(session: Session) -> Server:
             if tables:
                 text = "\n".join(f"{t['name']} ({t['kind']}): {t['path']}" for t in tables)
             else:
-                text = "no tables registered; start `plasma mcp` with files to query them"
+                text = "no tables registered; start `plasma mcp` with files, or with a folder that has CSV, Parquet or Delta Lake tables directly in it"
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=text)],
                 structuredContent={"tables": tables},
@@ -133,7 +134,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         "sources",
         nargs="*",
         metavar="SOURCE",
-        help="a table to register: `path` (named after the file) or `name=path`; a Parquet file, a CSV file, or a Delta Lake folder",
+        help="a table to register: `path` (named after the file) or `name=path`; a Parquet file, a CSV file, or a Delta Lake folder. The `path` of any other folder registers every table directly in it",
     )
     parser.add_argument(
         "--allow",
@@ -181,8 +182,33 @@ def table_name(path: str) -> str:
     return name
 
 
+def folder_tables(folder: str) -> list[tuple[str, str]]:
+    """The name and path of each table directly in ``folder``: Parquet files, CSV files and Delta Lake
+    folders. If two have the same name, the later ones keep their extension in it.
+
+    >>> import pathlib, tempfile
+    >>> with tempfile.TemporaryDirectory() as d:
+    ...     for name in ("orders.csv", "orders.parquet", "notes.txt"):
+    ...         pathlib.Path(d, name).touch()
+    ...     [name for name, _ in folder_tables(d)]
+    ['orders', 'orders_parquet']
+    """
+    tables: dict[str, str] = {}
+    for entry in sorted(os.listdir(folder)):
+        path = os.path.join(folder, entry)
+        if not (is_delta_path(path) or (entry.endswith((".parquet", ".csv")) and os.path.isfile(path))):
+            continue
+        name = table_name(entry)
+        if name in tables:
+            name = table_name(entry.replace(".", "_"))
+        if name in tables:
+            raise Refused(f"`{path}` and `{tables[name]}` would both be the table `{name}`; rename one of them")
+        tables[name] = path
+    return list(tables.items())
+
+
 def session_from_args(args: argparse.Namespace) -> Session:
-    """Build the session of a `plasma mcp` run: the limits and one source per SOURCE argument.
+    """Build the session of a `plasma mcp` run: the limits and the tables of each SOURCE argument.
 
     >>> session_from_args(parse_args(["--max-rows", "7"])).limits
     Limits(max_rows=7, max_bytes=1048576, max_seconds=60.0)
@@ -197,6 +223,10 @@ def session_from_args(args: argparse.Namespace) -> Session:
         else:
             path = spec
             name = table_name(path)
+            if check_path(path, session.allow).is_dir() and not is_delta_path(path):
+                for name, path in folder_tables(path):
+                    session.add_source(name, path)
+                continue
         session.add_source(name, path)
     return session
 

@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from plasma.mcp.server import parse_args, session_from_args
 from plasma.mcp.safety import Limits, Refused, check_path, check_read_only, render_table
 from plasma.mcp.session import Session
 
@@ -198,6 +199,9 @@ def test_session_query_reports_unknown_tables(data_dir):
     session = Session(allow=[data_dir])
     with pytest.raises(Exception, match="does not exist"):
         session.query("SELECT * FROM nowhere")
+    session.add_source("orders", data_dir / "orders.parquet")
+    with pytest.raises(Exception, match="table ordres does not exist; the tables here are orders$"):
+        session.query("SELECT * FROM ordres")
 
 
 def test_session_refuses_paths_outside_the_allowlist(data_dir, tmp_path):
@@ -366,3 +370,41 @@ class TestStdioServer:
         assert completed.returncode == 0
         assert "usage: plasma mcp" in completed.stdout
         assert "--max-rows" in completed.stdout
+
+
+def folder_session(folder, *specs):
+    return session_from_args(parse_args(["--allow", str(folder), *(specs or [str(folder)])]))
+
+
+def test_a_folder_adds_the_tables_directly_in_it(tmp_path):
+    (tmp_path / "orders.csv").write_text("qty\n1\n2\n")
+    pq.write_table(pa.table({"qty": [3]}), tmp_path / "orders.parquet")
+    (tmp_path / "notes.txt").write_text("not a table")
+    (tmp_path / "deeper").mkdir()
+    (tmp_path / "deeper" / "hidden.csv").write_text("a\n1\n")
+    (tmp_path / "events" / "_delta_log").mkdir(parents=True)
+    session = folder_session(tmp_path)
+    assert [(s.name, s.kind) for s in session.sources] == [
+        ("events", "delta"),
+        ("orders", "csv"),
+        ("orders_parquet", "parquet"),
+    ]
+    assert session.query("SELECT sum(qty) AS n FROM orders").rows == [[3]]
+    assert session.query("SELECT sum(qty) AS n FROM orders_parquet").rows == [[3]]
+
+
+def test_an_empty_folder_adds_no_tables(tmp_path):
+    assert folder_session(tmp_path).sources == []
+
+
+def test_folders_are_refused_when_named_outside_or_ambiguous(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    with pytest.raises(Refused, match="without a name"):
+        folder_session(data, f"t={data}")
+    with pytest.raises(Refused, match="outside the allowed roots"):
+        folder_session(data, str(tmp_path))
+    for name in ("a b.csv", "a_b.csv", "a-b.csv"):
+        (data / name).write_text("x\n1\n")
+    with pytest.raises(Refused, match="rename one of them"):
+        folder_session(data)
