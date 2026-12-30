@@ -137,10 +137,10 @@ The values are those of PostgreSQL 16. The differences are:
 - PostgreSQL returns `numeric`, which has no fixed number of digits. The number of digits after the point is
   the same, except that `julian` of a timestamp always has 20 here.
 - PostgreSQL also accepts other spellings of the fields, such as `years` and `yr`.
-- `time`, `interval` and `timestamp with time zone` do not work yet in literals and casts: `TIME
-  '08:30:00'` and casting an `interval` or a `time` to `text` are errors. Use `make_time`,
-  `make_interval` and `INTERVAL '...'` instead, and compare intervals with `=` rather than casting
-  them. Neither do the fields `timezone`, `timezone_hour` and `timezone_minute`.
+- `time` and `timestamp with time zone` do not work yet in literals and casts: `TIME '08:30:00'`
+  and casting a `time` to `text` are errors. Use `make_time` and `INTERVAL '...'` instead. An
+  `interval` casts to `text` the way PostgreSQL prints it, and text casts back to an `interval`;
+  neither do the fields `timezone`, `timezone_hour` and `timezone_minute`.
 - `date_trunc` of a `date` returns a microsecond `timestamp`. PostgreSQL returns a `timestamp with time zone`.
 - `to_date`/`to_timestamp` support the tokens listed above, not the full PostgreSQL set (no month names, `FX`,
   `TM`, `BC`/`AD`, ...). Fields the pattern does not mention default to 1970-01-01 and 00:00:00; PostgreSQL uses

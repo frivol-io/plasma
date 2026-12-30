@@ -59,7 +59,7 @@ a value is stored in a column, as in `INSERT`. An **explicit** cast must be writ
 | `time` | `interval` | `text` | |
 | `timestamp` | `timestamp with time zone` | `date`, `time`, `text` | |
 | `timestamp with time zone` | | `timestamp`, `date`, `time`, `text` | |
-| `interval` | | `time`, `text` | |
+| `interval` | `interval` with more digits | `time`, `text`, `interval` with fewer digits | |
 
 Any other cast is an error. More digits after the second is implicit; fewer needs an assignment.
 
@@ -168,9 +168,12 @@ The precision is the sum of the two columns. When it exceeds 38:
 >>> pm.sql("""
 ... SELECT CAST(DATE '2024-01-31' + INTERVAL '1' DAY AS text) AS date_plus,
 ...        CAST(DATE '2024-01-31' - DATE '2024-01-01' AS integer) AS date_minus_date,
-...        CAST(TIMESTAMP '2024-01-02 00:00:00' - TIMESTAMP '2024-01-01 00:00:00' = INTERVAL '1' DAY AS text) AS ts_diff
+...        CAST(TIMESTAMP '2024-01-02 00:00:00' - TIMESTAMP '2024-01-01 00:00:00' = INTERVAL '1' DAY AS text) AS ts_diff,
+...        CAST(INTERVAL '1 day 02:03:04.5' AS text) AS printed,
+...        CAST(TIMESTAMP '2024-02-29 13:45:59.123456' + INTERVAL '1 day' AS text) AS moved,
+...        CAST(INTERVAL '3 hours' * 2 AS text) AS scaled
 ... """).to_arrow().to_pydict()
-{'date_plus': ['2024-02-01 00:00:00'], 'date_minus_date': [30], 'ts_diff': ['true']}
+{'date_plus': ['2024-02-01 00:00:00'], 'date_minus_date': [30], 'ts_diff': ['true'], 'printed': ['1 day 02:03:04.5'], 'moved': ['2024-03-01 13:45:59.123456'], 'scaled': ['06:00:00']}
 ```
 
 An `unknown` operand takes the type of the other one, except where PostgreSQL reads it differently:
