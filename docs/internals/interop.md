@@ -125,6 +125,35 @@ The plain functions `open_session`, `close_session`, `session_files`, `objects_b
 (such as the ADBC driver) call directly. `session_files` gives the session's file tables as the
 `files` of a query request, so a query sees the same tables the metadata lists.
 
+## Statements with bound parameters and ingest
+
+Plasma's SQL has `$n` placeholders (and the ADBC driver also accepts `?`, numbered in order), but the engine
+binds no parameter values itself, so the C API rewrites parameters into SQL literals: `substitute_parameters`
+walks the lexer's tokens of a query — so string literals, quoted identifiers, comments and dollar-quoted
+strings are never touched — and replaces each `$n`/`?` with `Literal.to_sql` of the bound value, which keeps
+the value's type (a null becomes `CAST(NULL AS ...)`). A bound record batch (one column per parameter)
+becomes `params.blood`'s `Params` behind a handle:
+
+| Call | Does |
+|---|---|
+| `plasma_params_open(schema, array, &handle, ...)` | Imports one record batch and keeps it as the bound parameters |
+| `plasma_params_stream_open(schema, &handle, ...)` | Opens an empty bound stream with the stream's schema |
+| `plasma_params_push(handle, schema, array, ...)` | Imports one more batch of the bound stream |
+| `plasma_params_close(handle)` | Frees the parameter set; closing twice does nothing |
+| `plasma_session_query(request, out_schema, out_array, ...)` | Runs a query on a session and exports its rows as one batch: `{"session": 7, "sql": "SELECT ... WHERE x = $1", "bind": 0, "stream": 0}`; a bound batch runs the query once per bound row, so `SELECT $1` with 3 bound rows answers 3 rows |
+| `plasma_session_exec(request, &rows, ...)` | Runs any statement on a session (same request) and writes the rows it affected; a bound stream drives an `INSERT INTO ... VALUES (?, ...)` whole, appending all its rows at once |
+| `plasma_session_ingest(request, &rows, ...)` | Ingests the bound data into a table: `{"session": 7, "table": "orders", "db_schema": null, "mode": "create", "bind": 0, "stream": 0}`, where `mode` is `create` (write `<dir>/<table>.parquet` like `CREATE TABLE AS`), `append`, `replace` or `create_append`; a missing table fails with `not found:`, an existing one with `create` with `already exists` |
+| `plasma_params_schema(request, out_schema, ...)` | Exports the parameter schema of `{"sql": "SELECT $1, $2"}`: one nullable text field per parameter, named `param1`, ... |
+
+`Session.ingest` (see `pkg/bindings/capi/session.blood`) is the engine side of the ingest: `create`/`replace`
+write the Parquet file and register the table like `CREATE TABLE AS` (a bound stream with no batches still
+creates the empty table with its schema), `append` scans the bound batches under a fresh source and appends
+them to the existing table like `INSERT` does. The plain functions `open_params`, `open_params_stream`,
+`push_params`, `close_params`, `run_session_query`, `run_session_exec`, `run_session_ingest`,
+`params_schema`, `parameter_count`, `substitute_parameters` and `literals_of_batch` are what wrappers call
+directly. A query without placeholders runs once whatever is bound; a query with placeholders and fewer
+bound columns fails with a parameter-count mismatch.
+
 ## ADBC driver
 
 `pkg/bindings/adbc` builds `libplasma_adbc`, an [ADBC](https://arrow.apache.org/adbc/) driver that
@@ -150,10 +179,23 @@ serve it from a one-shot `ArrowArrayStream`; `ConnectionGetTableSchema` exports 
 `plasma_meta_table_schema` and maps the `not found:` error to `ADBC_STATUS_NOT_FOUND`; `ConnectionGetInfo`
 builds the static driver info in C — including the dense-union `info_value` of the ADBC INFO_SCHEMA, which
 the engine cannot express because `plasma.columnar` has no union type — and serves that from a one-shot
-stream too. `scripts/adbc_smoke.py` builds the driver and runs a SELECT and the metadata calls through
-ctypes, and through `adbc_driver_manager` when that package is installed; `scripts/adbc_validation.py`
-probes every feature area of the ADBC validation suite and prints the supported/gap table
-(pytest coverage in `python/tests/test_adbc.py`; the user-facing page is
+stream too.
+
+`AdbcStatementExecuteQuery` dispatches on the statement's state: with an `adbc.ingest.target_table` option
+set and no SQL query it bulk-ingests the bound data (`plasma_adbc_session_ingest`, with the
+`adbc.ingest.mode` option; `rows_affected` is the rows written); with bound parameters
+(`StatementBind`/`StatementBindStream`, kept as `plasma_adbc_params_*` handles — the driver copies the
+caller's batch/stream and releases the caller's structs itself) it runs the query on the session with
+`plasma_adbc_session_query` and serves the one batch from a one-shot stream; with no bound data and an
+`out` stream it runs the query streaming as before (`plasma_adbc_open`); with no `out` (what
+`AdbcStatementExecuteUpdate` does) it runs any statement on the session with `plasma_adbc_session_exec`
+and reports the rows affected — so `CREATE TABLE AS`/`INSERT` work through it.
+`StatementGetParameterSchema` answers with `plasma_adbc_params_schema`. Engine wordings map to statuses
+in `plasma_adbc_query_error`: `not found:` to `ADBC_STATUS_NOT_FOUND`, `already exists` to
+`ADBC_STATUS_ALREADY_EXISTS`. `scripts/adbc_smoke.py` builds the driver and runs a SELECT, bind and
+ingest through ctypes, and through `adbc_driver_manager` when that package is installed;
+`scripts/adbc_validation.py` probes every feature area of the ADBC validation suite and prints the
+supported/gap table (pytest coverage in `python/tests/test_adbc.py`; the user-facing page is
 [user-guide/adbc.md](../user-guide/adbc.md)).
 
 ## ABI version

@@ -116,6 +116,14 @@ still copy, because Blood can't yet view foreign memory as slices
 between calls, such as an open result, sit in a `std.hot` box behind a `u64` handle
 ([#222](https://github.com/frivol-io/plasma/issues/222)). See [interop](interop.md).
 
+SQL parameters (`$n`, and `?` for ADBC callers) are lexed but the binder gives them no values, so the
+C API resolves them at its own boundary instead of growing a parameter path through the planner:
+`plasma.capi` rewrites each placeholder into the SQL literal of the bound value, walking the lexer's
+tokens so quoted text is never rewritten, and runs the statement once per bound row (a bound stream
+drives an `INSERT ... VALUES (?, ...)` whole). That keeps one code path — a query with substituted
+literals — for every caller, at the cost of re-planning per bound row. See
+[interop](interop.md#statements-with-bound-parameters-and-ingest).
+
 (design-release-builds)=
 ## Release builds
 
