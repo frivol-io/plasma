@@ -28,4 +28,4 @@ The output is Plasma's own. These forms are errors:
 | `EXPLAIN ANALYZE` | Not supported yet: it has to run the query |
 | `EXPLAIN VERBOSE` | Not needed: every column is always shown |
 | `EXPLAIN (option, ...)`, such as `FORMAT JSON`, `ANALYZE`, `COSTS` or `BUFFERS` | Not supported yet |
-| `EXPLAIN` before anything but a query | Plasma has no other statements yet, see [statements](statements.md) |
+| `EXPLAIN` before anything but a query | Plasma explains queries only; the DDL statements run on a session, see [statements](statements.md) |
