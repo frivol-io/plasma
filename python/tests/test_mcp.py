@@ -408,3 +408,22 @@ def test_folders_are_refused_when_named_outside_or_ambiguous(tmp_path):
         (data / name).write_text("x\n1\n")
     with pytest.raises(Refused, match="rename one of them"):
         folder_session(data)
+
+
+ROOT = Path(__file__).parents[2]
+
+
+def test_the_claude_code_plugin_starts_the_server(tmp_path):
+    marketplace = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())
+    folder = ROOT / marketplace["plugins"][0]["source"]
+    assert (folder / "SKILL.md").exists()
+    plugin = json.loads((folder / ".claude-plugin/plugin.json").read_text())
+    assert plugin["name"] == marketplace["plugins"][0]["name"]
+    server = plugin["mcpServers"]["plasma"]
+    assert (server["command"], server["args"][0]) == ("plasma", "mcp")
+    (tmp_path / "orders.csv").write_text("qty\n1\n")
+    args = [a.replace("${user_config.data}", plugin["userConfig"]["data"]["default"]) for a in server["args"][1:]]
+    process = StdioServer(*args, cwd=tmp_path)
+    process.initialize()
+    assert process.call("sql", {"query": "SELECT qty FROM orders"})["structuredContent"]["rows"] == [[1]]
+    process.close()

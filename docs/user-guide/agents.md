@@ -9,6 +9,20 @@ cannot change or write files.
 pip install 'blood-plasma[mcp]'
 ```
 
+## Claude Code
+
+The plugin adds the server and a skill that teaches Claude the Python API. `plasma` must be on your `PATH`.
+In Claude Code, run:
+
+```text
+/plugin marketplace add frivol-io/plasma
+/plugin install plasma@plasma
+```
+
+It asks for the folder with your data. Claude can then query every CSV file, Parquet file and Delta Lake table
+directly in that folder. If you leave it empty, it uses the folder you start Claude Code in. To
+change it later, run `/plugin configure plasma@plasma`.
+
 ## Connect an agent on the same computer
 
 Add the server to the settings of your MCP client:
