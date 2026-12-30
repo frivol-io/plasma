@@ -22,6 +22,16 @@ pub struct GroupTable {
     priv fresh: Vec<u32>,
     // A single fixed-width key column reads its bits straight from the array instead of encoding every row.
     priv int_key: bool,
+    // How a key of one word finds its group: `OPEN` before the first batch, `RISING` while keys ascend, `DIRECT`
+    // through `direct` while they lie close together, and `HASHED` through `slots`, which only that way keeps.
+    priv way: u8,
+    priv direct: Vec<u32>,
+    priv direct_low: u64,
+    priv null_group: u64,
+    // The last group seen at each place of a small array, asked before the slots while there are few groups.
+    priv near: Vec<u32>,
+    priv by_near: bool,
+    priv valid: Vec<bool>,
 }
 
 /// The smallest and largest value that a key column is expected to hold, from statistics. A value outside it is
@@ -52,6 +62,16 @@ priv const PACKED_WIDTH: u64 = 8
 priv const BLOCK: u64 = 256
 priv const MAX_CODES: u64 = 65536
 priv const NO_GROUP: u32 = 0xffffffff
+priv const OPEN: u8 = 0
+priv const RISING: u8 = 1
+priv const DIRECT: u8 = 2
+priv const HASHED: u8 = 3
+priv const DIRECT_MAX: u64 = 65536
+priv const DIRECT_CAP: u64 = 131072
+priv const NEAREST: u64 = 12
+priv const NEAR_GROUPS: u64 = 512
+priv const SPREAD: u64 = 0x9E3779B97F4A7C15
+priv const NO_NULL: u64 = 0xffffffffffffffff
 
 pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable fails { GroupError } {
     for t in types {
@@ -82,11 +102,19 @@ pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable f
         code_groups: Vec.new<u32>(),
         fresh: Vec.new<u32>(),
         int_key: width == FIXED_WIDTH,
+        way: HASHED,
+        direct: Vec.new<u32>(),
+        direct_low: 0,
+        null_group: NO_NULL,
+        near: Vec.new<u32>(),
+        by_near: false,
+        valid: Vec.new<bool>(),
     }
 }
 
 /// A table whose keys, when they fit in 64 bits together within `ranges`, are packed into 8 bytes, which hash and
 /// compare faster than one encoded field per key. Every table that keys are moved between needs the same ranges.
+/// A single key of one word finds its group without a hash while keys ascend or lie close together.
 pub fn GroupTable.with_ranges(move types: Vec<plasma.columnar.DataType>, ranges: [Option<KeyRange>]) -> GroupTable fails { GroupError } {
     let packed = packing(types, ranges)
     let t = GroupTable.new(move types)?
@@ -95,7 +123,46 @@ pub fn GroupTable.with_ranges(move types: Vec<plasma.columnar.DataType>, ranges:
         t.width = PACKED_WIDTH
         t.int_key = false
     }
+    if t.int_key || t.packed.len() == 1 {
+        t.way = OPEN
+        t.by_near = true
+    }
     t
+}
+
+/// Whether every group so far came from keys that ascended, so that the groups are in the order of their keys.
+pub fn GroupTable.is_rising(t: GroupTable) -> bool {
+    t.way == RISING
+}
+
+/// The least and greatest key of a table of one word without a null key, as numbers in the order of the key type,
+/// and their groups. Tables with the same key type and ranges can be compared by it.
+@derive(Copy, Eq, Show)
+pub struct KeyReach {
+    pub low: u64,
+    pub high: u64,
+    pub low_group: u64,
+    pub high_group: u64,
+}
+
+pub fn GroupTable.reach(t: GroupTable) -> Option<KeyReach> {
+    if !(t.int_key || t.packed.len() == 1) || t.hashes.is_empty() || !ordered_type(t.types[0]) { return .None }
+    let packed = t.packed.len() == 1
+    let flip = if packed { 0 } else { sign_flip(t.types[0]) }
+    if t.way == RISING {
+        let last = t.hashes.len() - 1
+        return .Some(KeyReach { low: stored_word(t, 0, packed) ^ flip, high: stored_word(t, last, packed) ^ flip, low_group: 0, high_group: last })
+    }
+    if !stored_valid(t, 0, packed) { return .None }
+    let first = stored_word(t, 0, packed) ^ flip
+    let r = KeyReach { low: first, high: first, low_group: 0, high_group: 0 }
+    for g in 1..t.hashes.len() {
+        if !stored_valid(t, g, packed) { return .None }
+        let k = stored_word(t, g, packed) ^ flip
+        if k < r.low { r = KeyReach { low: k, low_group: g, ..r } }
+        if k > r.high { r = KeyReach { high: k, high_group: g, ..r } }
+    }
+    .Some(r)
 }
 
 pub fn GroupTable.is_packed(t: GroupTable) -> bool {
@@ -171,7 +238,7 @@ pub fn GroupTable.byte_size(t: GroupTable) -> u64 {
 }
 
 pub fn GroupTable.batch_bytes(t: GroupTable) -> u64 {
-    t.scratch.cap() + t.outside.cap() + 8 * (t.offsets.cap() + t.words.cap() + t.block.cap()) + 4 * (t.codes.cap() + t.code_groups.cap() + t.fresh.cap())
+    t.scratch.cap() + t.outside.cap() + t.valid.cap() + 4 * (t.direct.cap() + t.near.cap()) + 8 * (t.offsets.cap() + t.words.cap() + t.block.cap()) + 4 * (t.codes.cap() + t.code_groups.cap() + t.fresh.cap())
 }
 
 // The most bytes the table keeps allocating while it adds `rows` new groups, without the keys it encodes per batch.
@@ -245,6 +312,7 @@ pub fn GroupTable.insert(mut t: GroupTable, keys: [view plasma.columnar.Array], 
 // Hashes a block of keys first, then makes room for all of them, so the lookups that follow neither wait on a
 // hash nor move the table.
 priv fn insert_encoded(mut t: GroupTable, n: u64, mut ids: Vec<u64>) {
+    hash_from_now(mut t)
     let s: u64 = 0
     while s < n {
         let e = std.num.min(s + BLOCK, n)
@@ -260,17 +328,18 @@ priv fn insert_encoded(mut t: GroupTable, n: u64, mut ids: Vec<u64>) {
 // instead of encoded into a scratch buffer first. Hash and stored bytes match `encode_fixed`, so they agree with
 // every other path that moves keys between tables.
 priv fn insert_fixed_key(mut t: GroupTable, keys: [view plasma.columnar.Array], mut ids: Vec<u64>) {
+    let signed = 1u64 << 63
     match keys[0] {
-        .I8(x) => insert_fixed(mut t, x.view(), mut ids),
-        .I16(x) => insert_fixed(mut t, x.view(), mut ids),
-        .I32(x) => insert_fixed(mut t, x.view(), mut ids),
-        .I64(x) => insert_fixed(mut t, x.view(), mut ids),
-        .U8(x) => insert_fixed(mut t, x.view(), mut ids),
-        .U16(x) => insert_fixed(mut t, x.view(), mut ids),
-        .U32(x) => insert_fixed(mut t, x.view(), mut ids),
-        .U64(x) => insert_fixed(mut t, x.view(), mut ids),
-        .F32(x) => insert_fixed(mut t, x.view(), mut ids),
-        .F64(x) => insert_fixed(mut t, x.view(), mut ids),
+        .I8(x) => insert_fixed(mut t, x.view(), true, signed, mut ids),
+        .I16(x) => insert_fixed(mut t, x.view(), true, signed, mut ids),
+        .I32(x) => insert_fixed(mut t, x.view(), true, signed, mut ids),
+        .I64(x) => insert_fixed(mut t, x.view(), true, signed, mut ids),
+        .U8(x) => insert_fixed(mut t, x.view(), true, 0, mut ids),
+        .U16(x) => insert_fixed(mut t, x.view(), true, 0, mut ids),
+        .U32(x) => insert_fixed(mut t, x.view(), true, 0, mut ids),
+        .U64(x) => insert_fixed(mut t, x.view(), true, 0, mut ids),
+        .F32(x) => insert_fixed(mut t, x.view(), false, 0, mut ids),
+        .F64(x) => insert_fixed(mut t, x.view(), false, 0, mut ids),
         _ => {
             let n = keys[0].len()
             encode_keys(mut t, keys, n)
@@ -279,25 +348,241 @@ priv fn insert_fixed_key(mut t: GroupTable, keys: [view plasma.columnar.Array], 
     }
 }
 
-priv fn insert_fixed<T: HashKey + Copy>(mut t: GroupTable, v: plasma.columnar.PrimitiveView<T>, mut ids: Vec<u64>) {
+priv fn insert_fixed<T: HashKey + Copy>(mut t: GroupTable, v: plasma.columnar.PrimitiveView<T>, ordered: bool, flip: u64, mut ids: Vec<u64>) {
     let n = v.len()
     let nulls = has_nulls(v.validity())
-    let s: u64 = 0
+    t.words.clear()
+    t.words.reserve(n)
+    t.valid.clear()
+    if nulls {
+        t.valid.reserve(n)
+        for r in 0..n {
+            let valid = v.is_valid(r)
+            t.valid.push(valid)
+            t.words.push(if valid { HashKey.key_bits(v.values[r]) } else { 0 })
+        }
+    } else {
+        for r in 0..n { t.words.push(HashKey.key_bits(v.values[r])) }
+    }
+    insert_words(mut t, n, nulls, false, ordered, flip, 0, mut ids)
+}
+
+// The groups of the batch's keys in `words`, one word each, valid where `valid` says if there are `nulls`. Keys that
+// ascend are told apart from the group before, keys close together find their group in an array, few groups are
+// looked for in a small array first, and everything else is hashed in blocks.
+priv fn insert_words(mut t: GroupTable, n: u64, nulls: bool, packed: bool, ordered: bool, flip: u64, null_word: u64, mut ids: Vec<u64>) {
+    let from: u64 = 0
+    if t.way != HASHED && n > 0 {
+        if !ordered {
+            hash_from_now(mut t)
+        } else if nulls || !rising_words(mut t, n, packed, flip, mut ids) {
+            from = direct_words(mut t, n, nulls, packed, flip, null_word, mut ids)
+        } else {
+            return
+        }
+        if from == n { return }
+    }
+    if t.by_near && t.hashes.len() <= NEAR_GROUPS {
+        from = near_words(mut t, from, n, nulls, packed, mut ids)
+        if from == n { return }
+    }
+    let s = from
     while s < n {
         let e = std.num.min(s + BLOCK, n)
         t.block.clear()
-        if nulls {
-            for r in s..e { t.block.push(fixed_hash(v.is_valid(r), HashKey.key_bits(v.values[r]))) }
+        if packed {
+            for r in s..e { t.block.push(packed_hash(t.words[r])) }
+            reserve_slots(mut t, e - s)
+            for r in s..e { ids.push(packed_group_or_add(mut t, t.words[r], t.block[r - s])) }
+        } else if nulls {
+            for r in s..e { t.block.push(fixed_hash(t.valid[r], t.words[r])) }
+            reserve_slots(mut t, e - s)
+            for r in s..e { ids.push(fixed_group_or_add(mut t, t.valid[r], t.words[r], t.block[r - s])) }
         } else {
-            for r in s..e { t.block.push(fixed_hash(true, HashKey.key_bits(v.values[r]))) }
-        }
-        reserve_slots(mut t, e - s)
-        for r in s..e {
-            let valid = !nulls || v.is_valid(r)
-            ids.push(fixed_group_or_add(mut t, valid, if valid { HashKey.key_bits(v.values[r]) } else { 0 }, t.block[r - s]))
+            for r in s..e { t.block.push(fixed_hash(true, t.words[r])) }
+            reserve_slots(mut t, e - s)
+            for r in s..e { ids.push(fixed_group_or_add(mut t, true, t.words[r], t.block[r - s])) }
         }
         s = e
     }
+}
+
+// Keys that have ascended so far and still do: each opens a group when it differs from the one before, and no hash
+// or array is asked.
+priv fn rising_words(mut t: GroupTable, n: u64, packed: bool, flip: u64, mut ids: Vec<u64>) -> bool {
+    if t.way != OPEN && t.way != RISING { return false }
+    let had = t.hashes.len()
+    let last = if had == 0 { t.words[0] } else { stored_word(t, had - 1, packed) }
+    if (t.words[0] ^ flip) < (last ^ flip) || !ascends(t.words.view_of()[0..n], flip) { return false }
+    t.way = RISING
+    let before = last
+    let fresh = had == 0
+    for r in 0..n {
+        let k = t.words[r]
+        if fresh || k != before { add_word_group(mut t, packed, true, k) }
+        fresh = false
+        before = k
+        ids.push(t.hashes.len() - 1)
+    }
+    true
+}
+
+priv fn ascends(words: [u64], flip: u64) -> bool {
+    let bad = false
+    for r in 1..words.len() { bad = bad || (words[r] ^ flip) < (words[r - 1] ^ flip) }
+    !bad
+}
+
+// Keys within `DIRECT_MAX` of each other, with the groups there are, find their group at their distance from the
+// least of them. Answers how many rows found one; at a key outside of the array the table goes over to hashing.
+@overflow(wrap)
+priv fn direct_words(mut t: GroupTable, n: u64, nulls: bool, packed: bool, flip: u64, null_word: u64, mut ids: Vec<u64>) -> u64 {
+    if t.way != DIRECT {
+        let lo = std.u64.MAX
+        let hi: u64 = 0
+        let any = false
+        for r in 0..n {
+            if !nulls || t.valid[r] {
+                let k = t.words[r] ^ flip
+                lo = std.num.min(lo, k)
+                hi = std.num.max(hi, k)
+                any = true
+            }
+        }
+        for g in 0..t.hashes.len() {
+            if g == t.null_group { continue }
+            let k = stored_word(t, g, packed) ^ flip
+            lo = std.num.min(lo, k)
+            hi = std.num.max(hi, k)
+            any = true
+        }
+        if !any || hi - lo >= DIRECT_MAX {
+            hash_from_now(mut t)
+            return 0
+        }
+        let span = hi - lo + 1
+        let margin = std.num.min(lo, std.num.max(span >> 3, 16))
+        t.direct_low = lo - margin
+        t.direct = Vec.filled<u32>(std.num.min(span + 2 * margin + 64, DIRECT_CAP), NO_GROUP)
+        for g in 0..t.hashes.len() {
+            if g != t.null_group { t.direct[(stored_word(t, g, packed) ^ flip) - t.direct_low] = g.to_u32() }
+        }
+        t.way = DIRECT
+    }
+    let low = t.direct_low
+    let cap = t.direct.len()
+    for r in 0..n {
+        if nulls && !t.valid[r] {
+            if t.null_group == NO_NULL {
+                t.null_group = t.hashes.len()
+                add_word_group(mut t, packed, false, null_word)
+            }
+            ids.push(t.null_group)
+            continue
+        }
+        let d = (t.words[r] ^ flip) - low
+        if d >= cap {
+            hash_from_now(mut t)
+            return r
+        }
+        let id = t.direct[d]
+        if id == NO_GROUP {
+            id = t.hashes.len().to_u32()
+            t.direct[d] = id
+            add_word_group(mut t, packed, true, t.words[r])
+        }
+        ids.push(id.to_u64())
+    }
+    n
+}
+
+// While there are few groups, a key is compared with the group last seen at its place in `near` before the slots
+// are asked. Answers where that stopped paying off.
+priv fn near_words(mut t: GroupTable, from: u64, n: u64, nulls: bool, packed: bool, mut ids: Vec<u64>) -> u64 {
+    if t.near.is_empty() { t.near = Vec.filled<u32>(1u64 << NEAREST, NO_GROUP) }
+    let missed: u64 = 0
+    for r in from..n {
+        let valid = !nulls || t.valid[r]
+        let word = t.words[r]
+        let at = nearest(word)
+        let id = t.near[at]
+        if id != NO_GROUP && word_eq(t, id.to_u64(), packed, valid, word) {
+            ids.push(id.to_u64())
+            continue
+        }
+        missed += 1
+        if t.hashes.len() > NEAR_GROUPS || missed > NEAR_GROUPS + n / 8 {
+            t.by_near = false
+            return r
+        }
+        reserve_slots(mut t, 1)
+        let g = if packed { packed_group_or_add(mut t, word, packed_hash(word)) } else { fixed_group_or_add(mut t, valid, word, fixed_hash(valid, word)) }
+        t.near[at] = g.to_u32()
+        ids.push(g)
+    }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn nearest(word: u64) -> u64 {
+    (word * SPREAD) >> (64 - NEAREST)
+}
+
+priv fn add_word_group(mut t: GroupTable, packed: bool, valid: bool, word: u64) {
+    if packed {
+        t.hashes.push(packed_hash(word))
+        t.rows.push_u64_le(word)
+    } else {
+        t.hashes.push(fixed_hash(valid, word))
+        t.rows.push(if valid { 1 } else { 0 })
+        t.rows.push_u64_le(if valid { word } else { 0 })
+    }
+    t.starts.push(t.rows.len())
+}
+
+@inline(always)
+priv fn word_eq(t: GroupTable, g: u64, packed: bool, valid: bool, word: u64) -> bool {
+    if packed {
+        t.starts[g + 1] - t.starts[g] == PACKED_WIDTH && std.bytes.load_u64_le(t.rows, t.starts[g]) == word
+    } else {
+        let at = g * FIXED_WIDTH
+        t.rows[at] == (if valid { 1 } else { 0 }) && std.bytes.load_u64_le(t.rows, at + 1) == word
+    }
+}
+
+@inline(always)
+@overflow(trap)
+priv fn stored_word(t: GroupTable, g: u64, packed: bool) -> u64 {
+    if packed { std.bytes.load_u64_le(t.rows, t.starts[g]) } else { std.bytes.load_u64_le(t.rows, g * FIXED_WIDTH + 1) }
+}
+
+priv fn stored_valid(t: GroupTable, g: u64, packed: bool) -> bool {
+    if packed {
+        let p = t.packed[0]
+        t.starts[g + 1] - t.starts[g] == PACKED_WIDTH && (stored_word(t, g, true) >> (p.shift + p.bits)) & 1 == 0
+    } else {
+        t.rows[g * FIXED_WIDTH] == 1
+    }
+}
+
+priv fn ordered_type(t: plasma.columnar.DataType) -> bool {
+    !(t is .Float32 | .Float64 | .Boolean)
+}
+
+priv fn sign_flip(t: plasma.columnar.DataType) -> u64 {
+    if t is .UInt8 | .UInt16 | .UInt32 | .UInt64 { 0 } else { 1u64 << 63 }
+}
+
+// Goes over to the slots, which know nothing of the groups opened while keys ascended or found their group in the
+// array.
+priv fn hash_from_now(mut t: GroupTable) {
+    if t.way == HASHED { return }
+    t.way = HASHED
+    t.direct = Vec.new<u32>()
+    let size = std.num.max(INITIAL_SLOTS, t.slots.len())
+    while size < 2 * (t.hashes.len() + 1) { size = 2 * size }
+    fill_slots(mut t, size)
 }
 
 // `hash_bytes` of a validity byte followed by the 8 bytes of `bits`, without writing them out.
@@ -388,28 +673,26 @@ priv fn insert_packed_key(mut t: GroupTable, keys: [view plasma.columnar.Array],
 priv fn packed_column<T: HashKey + Copy>(mut t: GroupTable, v: plasma.columnar.PrimitiveView<T>, p: Packed, mut ids: Vec<u64>) -> bool {
     let null_bit = 1u64 << (p.shift + p.bits)
     let n = v.len()
-    let s: u64 = 0
-    while s < n {
-        let e = std.num.min(s + BLOCK, n)
-        t.words.clear()
-        t.block.clear()
-        for r in s..e {
-            let word = if !v.is_valid(r) {
-                null_bit
-            } else {
-                let x = HashKey.key_bits(v.values[r]).to_i64()
-                if x < p.low || x > p.high {
-                    return false
-                }
-                (x - p.low).to_u64() << p.shift
-            }
-            t.words.push(word)
-            t.block.push(packed_hash(word))
+    let nulls = has_nulls(v.validity())
+    t.words.clear()
+    t.words.reserve(n)
+    t.valid.clear()
+    for r in 0..n {
+        if nulls && !v.is_valid(r) {
+            t.words.push(null_bit)
+            continue
         }
-        reserve_slots(mut t, e - s)
-        for r in s..e { ids.push(packed_group_or_add(mut t, t.words[r - s], t.block[r - s])) }
-        s = e
+        let x = HashKey.key_bits(v.values[r]).to_i64()
+        if x < p.low || x > p.high {
+            return false
+        }
+        t.words.push((x - p.low).to_u64() << p.shift)
     }
+    if nulls {
+        t.valid.reserve(n)
+        for r in 0..n { t.valid.push(v.is_valid(r)) }
+    }
+    insert_words(mut t, n, nulls, true, true, 0, null_bit, mut ids)
     true
 }
 
@@ -598,6 +881,7 @@ pub fn GroupTable.scatter(mut t: GroupTable, keys: [view plasma.columnar.Array],
 }
 
 pub fn GroupTable.insert_rows(mut t: GroupTable, keys: KeyRows, mut ids: Vec<u64>) {
+    hash_from_now(mut t)
     ids.clear()
     ids.reserve(keys.len())
     for r in 0..keys.len() {
@@ -651,6 +935,7 @@ pub fn GroupTable.merge(mut t: GroupTable, other: GroupTable, mut ids: Vec<u64>)
     if other.types != t.types || other.packed != t.packed {
         fail GroupError { message: "cannot merge group tables with different key types or ranges" }
     }
+    hash_from_now(mut t)
     ids.clear()
     ids.reserve(other.len())
     for g in 0..other.len() {
@@ -690,6 +975,7 @@ pub fn GroupTable.merge_groups(mut t: GroupTable, other: GroupTable, groups: [u6
     if other.types != t.types || other.packed != t.packed {
         fail GroupError { message: "cannot merge group tables with different key types or ranges" }
     }
+    hash_from_now(mut t)
     ids.clear()
     ids.reserve(groups.len())
     for g in groups {
@@ -814,7 +1100,10 @@ priv fn array_width(a: plasma.columnar.Array) -> u64 {
 }
 
 priv fn grow(mut t: GroupTable) {
-    let size = 2 * t.slots.len()
+    fill_slots(mut t, 2 * t.slots.len())
+}
+
+priv fn fill_slots(mut t: GroupTable, size: u64) {
     let mask = size - 1
     let slots = Vec.filled<u64>(size, 0)
     for g in 0..t.hashes.len() {

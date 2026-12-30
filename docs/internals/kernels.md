@@ -198,6 +198,26 @@ don't wait on a hash, and the table doesn't move under them. Each shape of key h
   columns. Otherwise the dictionaries are decoded first. The aggregate passes a dictionary column of
   the key's type to the table as it is.
 
+A table from `with_ranges` whose only key is one word (one integer, date or float key, or one packed
+key) picks how a key finds its group from the data, and only ever moves towards hashing:
+
+- **Keys that ascend.** As long as every key of a batch is at least as large as the one before it, and
+  the first at least as large as the table's last group, a key opens a group when it differs from the
+  one before it. Nothing is hashed or looked up. Rows sorted by an order number or written over time
+  come this way. A batch with a null or a key out of order ends it.
+- **Keys close together.** If the keys of the first batch, and the groups there are, lie within 65,536
+  of each other, each key finds its group in an array at its distance from the least key, with some
+  room on both sides. A key outside the array turns the table over to hashing for the rest.
+- **Few groups.** While a hashed table has at most 512 groups, a key is compared with the group last
+  seen at its place in an array of 4,096 before the slots are asked; that needs a cheaper hash and no
+  probe. It stops for good once more than 512 + n/8 keys of a batch miss.
+
+Groups opened these ways store the same bytes and hashes as hashed ones, and stay in first-seen order,
+so they merge, scatter and spill like any other. The slots know nothing of them until the table goes
+over to hashing, which puts all groups there; `merge`, `merge_groups` and `insert_rows` always do.
+`reach()` gives the least and greatest key of such a table without a null key, and their groups, in the
+order of the key type.
+
 An encoding of 8 to 16 bytes, such as one or two
 fixed-width keys, hashes from two 8-byte loads without a call. The table hashes and compares these encodings in
 an open-addressing table that doubles when it is half full. Each slot keeps the top 31 bits of its
