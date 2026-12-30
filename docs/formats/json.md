@@ -2,7 +2,7 @@
 
 :::{note}
 Status: `pkg/formats/json` reads NDJSON (one JSON object per line) or a top-level JSON array into record batches with schema
-inference from a sample, and writes record batches as NDJSON or a JSON array. Nested objects and
+inference from a sample, in parallel chunks on all workers, and writes record batches as NDJSON or a JSON array. Nested objects and
 arrays are currently read as raw JSON text; Struct and List columns arrive in a follow-up. There is
 no Python or SQL API yet.
 :::
@@ -35,6 +35,41 @@ of the file. A batch never spans two pieces, so the batches are the same on one 
 smaller near the ends of pieces than those of one `Reader`. An error names the line in the whole file;
 with several, the first piece's error wins. A JSON array is read on one worker. `settings.workers` and
 `PLASMA_MAX_THREADS` cap the workers as for queries.
+
+## Reading in chunks
+
+```text
+let layout = plasma.formats.json.Layout.of("events.ndjson", data, plasma.formats.json.ReadOptions {}, 1 << 20)?
+for c in layout.chunks {
+    let r = plasma.formats.json.ChunkReader.new("events.ndjson", data, layout, c, 2048)
+    while r.next_batch()? is .Some(batch) {
+        ...
+    }
+}
+```
+
+`Layout.of(source, data, options, chunk_bytes)` infers the schema from the first `sample_rows` lines,
+like `Reader.new`, and cuts the buffer into `chunks` of at least `chunk_bytes` bytes that end after
+a line end: a cut that would fall inside a line moves forward to the end of that line, so no line is
+split between two chunks. `rows` counts the lines that end in the buffer. A raw line feed inside a
+JSON string is invalid, so every line feed in the buffer ends a line. A top-level JSON array is a
+single chunk, so it is read on one worker.
+
+Cutting looks only at line feeds, so the lines are checked when a chunk is read.
+`ChunkReader.new(source, data, layout, chunk, batch_rows)` reads one chunk of the whole buffer `data`,
+which starts on line `chunk.line`, and errors name the line in the file. The chunks can be read in any
+order and at the same time, each on its own worker; read them back in chunk order to get the rows in
+file order.
+
+The executor reads a whole NDJSON buffer this way, with one chunk per morsel, so every worker parses:
+
+```text
+let batches = plasma.exec.operators.read_ndjson("events.ndjson", data, plasma.formats.json.ReadOptions {}, settings)?
+```
+
+`read_ndjson` uses all workers of `settings` by default (`workers = 0`), and returns the batches in
+chunk order, exactly as one `Reader` over the whole buffer returns them: 1 worker and N workers give
+the same batches in the same order.
 
 ## Type inference
 
