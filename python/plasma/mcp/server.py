@@ -1,0 +1,211 @@
+"""The MCP server over stdio: a read-only `sql` tool and a `list_tables` tool over the registered files.
+
+Run it with ``plasma mcp`` (or ``python -m plasma.mcp``); it speaks newline-delimited JSON-RPC on
+stdin/stdout, so any MCP client can start it as a stdio server. It needs the ``mcp`` extra:
+``pip install 'blood-plasma[mcp]'``.
+"""
+
+import argparse
+import os
+import re
+import sys
+
+import anyio
+from mcp import types
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+
+import plasma
+from plasma.mcp.safety import DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, DEFAULT_MAX_SECONDS, Limits, Refused
+from plasma.mcp.session import Session
+
+INSTRUCTIONS = (
+    "Read-only Plasma SQL over the files registered at startup. The `sql` tool runs one query "
+    "(SELECT, VALUES, WITH or TABLE); writes and DDL are refused before execution. Results are "
+    "compact tables limited in rows, bytes and seconds. The `list_tables` tool names the tables a "
+    "query can use."
+)
+
+SQL_TOOL = types.Tool(
+    name="sql",
+    description=(
+        "Run one read-only SQL query on the registered tables and return its rows, both as a compact "
+        "table (text) and as structured rows (columns + rows). Only queries run: INSERT, CREATE, DROP, "
+        "COPY, EXPLAIN and any other statement is refused before it reaches the engine. The result is "
+        "truncated at the server's row, byte or time limit, which the response reports."
+    ),
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "One SQL query: SELECT, VALUES, WITH ... SELECT, or TABLE name.",
+            }
+        },
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+)
+
+LIST_TABLES_TOOL = types.Tool(
+    name="list_tables",
+    description=(
+        "List the tables this server registered (name, kind and path of each), so a `sql` query can "
+        "name them in FROM."
+    ),
+    inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+)
+
+
+def create_server(session: Session) -> Server:
+    """Make the MCP server that serves ``session`` over stdio.
+
+    >>> from plasma.mcp.server import create_server
+    >>> from plasma.mcp.session import Session
+    >>> server = create_server(Session())
+    >>> server.name
+    'plasma'
+    """
+    server = Server("plasma", version=plasma.__version__, instructions=INSTRUCTIONS)
+
+    @server.list_tools()
+    async def _list_tools() -> list[types.Tool]:
+        return [SQL_TOOL, LIST_TABLES_TOOL]
+
+    @server.call_tool()
+    async def _call_tool(name: str, arguments: dict):
+        args = arguments or {}
+        if name == "sql":
+            query = args.get("query")
+            if not isinstance(query, str) or not query.strip():
+                return _error("the `sql` tool needs a `query` string with one SQL query")
+            try:
+                result = session.query(query)
+            except (Refused, plasma.SqlError, ImportError) as e:
+                return _error(str(e))
+            structured = {
+                "columns": result.columns,
+                "rows": result.rows,
+                "num_rows": result.num_rows,
+                "bytes": result.bytes,
+                "truncated": result.truncated,
+                "truncated_at": result.truncated_at,
+            }
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=result.table)],
+                structuredContent=structured,
+            )
+        if name == "list_tables":
+            tables = [
+                {"name": s.name, "path": s.path, "kind": s.kind} for s in session.sources
+            ]
+            if tables:
+                text = "\n".join(f"{t['name']} ({t['kind']}): {t['path']}" for t in tables)
+            else:
+                text = "no tables registered; start `plasma mcp` with files to query them"
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=text)],
+                structuredContent={"tables": tables},
+            )
+        return _error(f"unknown tool `{name}`; the tools are `sql` and `list_tables`")
+
+    return server
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    """Parse the arguments of `plasma mcp`.
+
+    >>> args = parse_args(["--max-rows", "5", "orders=data/orders.parquet"])
+    >>> args.max_rows, args.sources
+    (5, ['orders=data/orders.parquet'])
+    """
+    parser = argparse.ArgumentParser(
+        prog="plasma mcp",
+        description="Run the Plasma MCP server over stdio: read-only SQL tools over the given files.",
+    )
+    parser.add_argument(
+        "sources",
+        nargs="*",
+        metavar="SOURCE",
+        help="a table to register: `path` (named after the file) or `name=path`; a Parquet file, a CSV file, or a Delta Lake folder",
+    )
+    parser.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="a directory that sources may be read from (default: the working directory); repeat to allow more",
+    )
+    parser.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS, help=f"row limit of one query result (default: {DEFAULT_MAX_ROWS})")
+    parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help=f"byte limit of one query result (default: {DEFAULT_MAX_BYTES})")
+    parser.add_argument("--max-seconds", type=float, default=DEFAULT_MAX_SECONDS, help=f"time limit of one query result (default: {DEFAULT_MAX_SECONDS})")
+    return parser.parse_args(argv)
+
+
+def table_name(path: str) -> str:
+    """The table name for a source given without one: the file or folder name, made SQL-safe.
+
+    >>> table_name("data/My Orders.parquet")
+    'my_orders'
+    >>> table_name("2024.csv")
+    't2024'
+    """
+    stem = os.path.basename(str(path).rstrip("/")) or "table"
+    if stem.endswith(".parquet") or stem.endswith(".csv"):
+        stem = stem[: -len(stem.split(".")[-1]) - 1]
+    name = re.sub(r"[^a-z0-9_]", "_", stem.lower())
+    if not name:
+        name = "table"
+    if name[0].isdigit():
+        name = "t" + name
+    return name
+
+
+def session_from_args(args: argparse.Namespace) -> Session:
+    """Build the session of a `plasma mcp` run: the limits and one source per SOURCE argument.
+
+    >>> session_from_args(parse_args(["--max-rows", "7"])).limits
+    Limits(max_rows=7, max_bytes=1048576, max_seconds=60.0)
+    """
+    session = Session(
+        allow=args.allow or [os.getcwd()],
+        limits=Limits(max_rows=args.max_rows, max_bytes=args.max_bytes, max_seconds=args.max_seconds),
+    )
+    for spec in args.sources:
+        if "=" in spec:
+            name, path = spec.split("=", 1)
+        else:
+            path = spec
+            name = table_name(path)
+        session.add_source(name, path)
+    return session
+
+
+def main(argv=None) -> int:
+    """Run the MCP server over stdio until the client closes stdin.
+
+    Sources outside the allowed roots are refused before the server starts:
+
+    >>> main(["--allow", "/definitely/not/allowed", "/also/not/here.parquet"])
+    2
+    """
+    args = parse_args(argv)
+    try:
+        session = session_from_args(args)
+    except Refused as e:
+        print(f"plasma mcp: {e}", file=sys.stderr)
+        return 2
+    anyio.run(_serve, create_server(session))
+    return 0
+
+
+async def _serve(server: Server) -> None:
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, server.create_initialization_options())
+
+
+def _error(message: str) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=message)],
+        isError=True,
+    )
