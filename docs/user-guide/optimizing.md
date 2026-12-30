@@ -63,6 +63,10 @@ This works for conditions that compare a column with a fixed value: `=`, `<>`, `
   does not either.
 - Put conditions that can fail, such as `10 / n > 1`, last. Only the conditions before them are used.
 
+In the row groups it reads, Plasma decodes the columns of such conditions first, and the other columns only for
+the rows that meet them. A condition that keeps few rows therefore saves most of the work even when the file has no
+order.
+
 ## Some aggregates come from the footer
 
 `SELECT count(*), count(x), min(x), max(x) FROM t` on a Parquet file, without `WHERE` or `GROUP BY`, reads no row

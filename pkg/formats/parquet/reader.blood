@@ -14,8 +14,12 @@ pub struct ReadOptions {
     /// unit of the column.
     pub wide_timestamp_unit: Option<plasma.columnar.TimeUnit> = .None,
     /// Leave out row groups and pages in which no row can meet this. Other rows that do not meet it
-    /// still come back. It may use columns that are not selected.
+    /// still come back, unless `filter_rows` leaves them out. It may use columns that are not selected.
     pub condition: Option<Condition> = .None,
+    /// Leave out the rows that do not meet `condition` too. The reader decodes the columns that parts
+    /// of it depend on first, and the other columns only for the rows that meet those parts, unless
+    /// most rows do.
+    pub filter_rows: bool = false,
 }
 
 priv struct Selected {
@@ -41,6 +45,10 @@ pub struct Reader {
     priv ranges_done: u64,
     priv skipper: Option<Skipper>,
     priv counts: ReadCounts,
+    priv filters: Vec<FilterColumn>,
+    /// Rows of the open row group that went through the filter columns, and how many they kept.
+    priv filtered: u64,
+    priv filter_kept: u64,
     priv cursors: Vec<Cursor>,
     priv memory: Memory,
     priv indices: Vec<u32>,
@@ -92,6 +100,10 @@ pub fn Reader.over(file: FileBytes, metadata: FileMetadata, options: ReadOptions
             .Unreadable { reason } => fail Error { kind: reason.kind, message: reason.message.clone() },
         }
     }
+    let filters: Vec<FilterColumn> = []
+    if options.filter_rows && options.condition is .Some(c) && selected.all({ s => !s.nested }) {
+        filters = filter_columns(c, metadata, selected)
+    }
     Reader {
         file,
         metadata,
@@ -105,6 +117,9 @@ pub fn Reader.over(file: FileBytes, metadata: FileMetadata, options: ReadOptions
         ranges_done: 0,
         skipper: if options.condition is .Some(c) { .Some(skipper_of(c, metadata)) } else { .None },
         counts: ReadCounts {},
+        filters,
+        filtered: 0,
+        filter_kept: 0,
         cursors: [],
         memory: Memory { limit: options.max_memory, pool: new_pool() },
         indices: [],
@@ -164,15 +179,33 @@ pub fn Reader.counts(r: Reader) -> ReadCounts {
 pub fn Reader.next_batch(mut r: Reader) -> Option<plasma.columnar.RecordBatch> fails { Error } {
     if r.failed { fail invalid_request("an earlier read from this file failed; open a new reader") }
     r.failed = true
-    while r.ranges_done == r.ranges.len() {
-        if r.next_group == r.row_groups.len() {
-            r.failed = false
-            return .None
+    loop {
+        while r.ranges_done == r.ranges.len() {
+            if r.next_group == r.row_groups.len() {
+                r.failed = false
+                return .None
+            }
+            r.open_row_group()?
         }
-        r.open_row_group()?
+        let ranges = r.take_rows()
+        let rows = row_count(ranges)
+        let read: Option<Vec<plasma.columnar.Array>> = if r.filters_now(rows) { r.read_filtered(ranges, rows)? } else { .Some(r.read_whole(ranges, rows)?) }
+        r.count_pages()
+        r.memory.used = held(r.cursors)
+        let .Some(columns) = move read else { continue }
+        let batch = plasma.columnar.RecordBatch.new(r.schema.clone(), move columns) catch { e => fail malformed(e.message.clone()) }
+        r.failed = false
+        return .Some(batch)
     }
-    let ranges = r.take_rows()
-    let rows = ranges.fold(0u64) { n, range => n + range.end - range.start }
+}
+
+/// Whether the next batch goes through the filter columns first: not once they kept more than half of the rows of
+/// the row group, as walking past a few rows at a time is then slower than decoding them.
+priv fn Reader.filters_now(r: Reader, rows: u64) -> bool {
+    !r.filters.is_empty() && rows <= std.u32.MAX.to_u64() && 2 * r.filter_kept <= r.filtered
+}
+
+priv fn Reader.read_whole(mut r: Reader, ranges: Vec<RowRange>, rows: u64) -> Vec<plasma.columnar.Array> fails { Error } {
     let columns = Vec.with_capacity<plasma.columnar.Array>(r.selected.len())
     let cursors = std.mem.take(mut r.cursors)
     for i in 0..r.selected.len() {
@@ -199,14 +232,59 @@ pub fn Reader.next_batch(mut r: Reader) -> Option<plasma.columnar.RecordBatch> f
                 Error { kind, message } => fail Error { kind, message: "${r.place(i)}, page at byte ${cursors[at].page_at}: $message" }
             }
         }
+        r.counts.values_read += rows
         columns.push(move array)
     }
     r.cursors = move cursors
-    r.count_pages()
-    r.memory.used = held(r.cursors)
-    let batch = plasma.columnar.RecordBatch.new(r.schema.clone(), move columns) catch { e => fail malformed(e.message.clone()) }
-    r.failed = false
-    .Some(batch)
+    columns
+}
+
+/// Decodes the filter columns one after another, each for the rows that the ones before kept, then the other
+/// columns for the rows that all of them kept. `.None` if they kept none.
+priv fn Reader.read_filtered(mut r: Reader, ranges: Vec<RowRange>, rows: u64) -> Option<Vec<plasma.columnar.Array>> fails { Error } {
+    let decoded: Vec<Option<plasma.columnar.Array>> = [.None for _ in 0..r.selected.len()]
+    let decoded_at: Vec<Vec<RowRange>> = [[] for _ in 0..r.selected.len()]
+    let kept = ranges.clone()
+    let left = rows
+    for f in filter_order(r.filters) {
+        let i = r.filters[f].selected
+        let array = r.read_flat(i, kept, left)?
+        let keep = rows_meeting(r.filters[f], array)
+        let next = narrow(kept, keep)
+        let n = row_count(next)
+        r.filters[f].seen += left
+        r.filters[f].kept += n
+        decoded[i] = .Some(move array)
+        decoded_at[i] = std.mem.replace(mut kept, move next)
+        left = n
+        if left == 0 { break }
+    }
+    r.filtered += rows
+    r.filter_kept += left
+    if left == 0 { return .None }
+    let columns = Vec.with_capacity<plasma.columnar.Array>(r.selected.len())
+    for i in 0..r.selected.len() {
+        let array = if std.mem.take(mut decoded[i]) is .Some(a) {
+            if decoded_at[i] == kept { move a } else {
+                plasma.kernels.take(a, positions(decoded_at[i], kept).view_of()) catch {
+                    plasma.columnar.InvalidArray { message } => fail malformed("${r.place(i)}: $message")
+                }
+            }
+        } else {
+            r.read_flat(i, kept, left)?
+        }
+        columns.push(move array)
+    }
+    .Some(columns)
+}
+
+priv fn Reader.read_flat(mut r: Reader, i: u64, ranges: Vec<RowRange>, rows: u64) -> plasma.columnar.Array fails { Error } {
+    let at = r.selected[i].cursor_at
+    let array = read_array(r.file, r.schema.fields[i].data_type, ranges, rows, mut r.cursors[at], mut r.indices, mut r.memory) catch {
+        Error { kind, message } => fail Error { kind, message: "${r.place(i)}, page at byte ${r.cursors[at].page_at}: $message" }
+    }
+    r.counts.values_read += rows
+    array
 }
 
 priv fn Reader.place(r: Reader, i: u64) -> str {
@@ -219,6 +297,12 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
     r.next_group += 1
     r.return_buffers()
     r.memory.used = 0
+    r.filtered = 0
+    r.filter_kept = 0
+    for k in 0..r.filters.len() {
+        r.filters[k].seen = 0
+        r.filters[k].kept = 0
+    }
     if rows == 0 { return }
     let kept: Vec<RowRange> = [RowRange { start: 0, end: rows }]
     if r.skipper is .Some(skipper) {
@@ -240,7 +324,7 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
             let cursor = open_chunk(r.file, spec.leaf, r.metadata.row_groups[g].chunks[first_chunk + k], spec.max_def, spec.max_rep, check, r.verify) catch {
                 Error { kind, message } => fail Error { kind, message: "${r.place(i)}: $message" }
             }
-            if partial {
+            if partial || !r.filters.is_empty() {
                 cursor.pages = read_offset_index(r.file, r.metadata.row_groups[g].chunks[first_chunk + k], rows, r.memory.limit - r.memory.used)
                 r.memory.used += index_memory(cursor)
             }
@@ -271,7 +355,7 @@ priv fn Reader.count_pages(mut r: Reader) {
     let rows = r.metadata.row_groups[r.row_groups[r.next_group - 1]].rows
     for i in 0..r.cursors.len() {
         r.counts.pages_skipped += if done && next_row(r.cursors[i]) < rows {
-            skip_rest(r.file, mut r.cursors[i], rows, mut r.indices, mut r.memory)
+            skip_rest(r.file, mut r.cursors[i], rows, mut r.memory)
         } else {
             r.cursors[i].pages_skipped
         }
@@ -282,8 +366,8 @@ priv fn Reader.count_pages(mut r: Reader) {
 }
 
 /// Returns the skipped pages of `c` with the unread ones, up to the first that is damaged.
-priv fn skip_rest(file: FileBytes, mut c: Cursor, rows: u64, mut indices: Vec<u32>, mut memory: Memory) -> u64 {
-    skip_to(file, mut c, rows, mut indices, mut memory) catch { Error { .. } => return c.pages_skipped }
+priv fn skip_rest(file: FileBytes, mut c: Cursor, rows: u64, mut memory: Memory) -> u64 {
+    skip_to(file, mut c, rows, mut memory) catch { Error { .. } => return c.pages_skipped }
     c.pages_skipped
 }
 
@@ -312,7 +396,7 @@ priv fn read_array(file: FileBytes, data_type: plasma.columnar.DataType, ranges:
     let valid = Bits {}
     let values = Values {}
     for range in ranges {
-        skip_to(file, mut c, range.start, mut indices, mut memory)?
+        skip_to(file, mut c, range.start, mut memory)?
         read_rows(file, mut c, range.end - range.start, mut indices, mut memory, mut valid, mut values)?
     }
     to_array(c.leaf, data_type, rows, valid, mut memory, mut values)?

@@ -506,7 +506,7 @@ of allocating a new one. A warm reader therefore allocates no new read buffers p
 and page faults out of the read loop.
 
 `execute_with_counts` also returns a `ScanCounts` for each scan of a Parquet file: the position of its pipeline in
-the plan, and how many row groups and pages were read and skipped.
+the plan, how many row groups and pages were read and skipped, and how many values were decoded.
 
 ### Scans of CSV files
 
@@ -529,6 +529,11 @@ end with `FileLayout.split`, which reads it a piece of that size at a time. A sc
 `condition_for` turns the filter of a scan into a [condition](../formats/parquet.md#skipping-data) for the Parquet
 reader. Every row for which the filter is true meets the condition; others may meet it too.
 Filters above the scan still run, so the result does not depend on what is skipped.
+
+Scans read with [`filter_rows`](../formats/parquet.md#filtering-rows), so the reader also drops the rows that fail
+the parts of the condition on one column. It decodes those columns first and the scan's other columns only for the
+rows they keep, which saves most of the decoding of a selective filter. When they keep more than half of a row
+group's rows, it decodes the rest of that row group whole.
 
 It translates comparisons of a column with a literal, `BETWEEN`, `IN`, `IS NULL`, `IS DISTINCT FROM`, boolean
 columns, and `AND`, `OR` and `NOT` of those. A part it cannot translate is left out of an `AND`, but makes a

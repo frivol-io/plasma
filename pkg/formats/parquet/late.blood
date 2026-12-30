@@ -1,0 +1,257 @@
+namespace plasma.formats.parquet
+
+/// The parts of the condition that one selected column decides, and how many of the rows they were
+/// given they kept.
+priv struct FilterColumn {
+    selected: u64,
+    leaf: Leaf,
+    checks: Vec<Check>,
+    seen: u64 = 0,
+    kept: u64 = 0,
+}
+
+/// The selected flat columns that parts of `c` depend on alone, with those parts. A part that uses
+/// several columns, or one that is not selected, is left to whoever filters the batches.
+priv fn filter_columns(c: Condition, metadata: FileMetadata, selected: Vec<Selected>) -> Vec<FilterColumn> {
+    let out: Vec<FilterColumn> = []
+    let parts: Vec<Condition> = []
+    conjuncts(c, mut parts)
+    for part in parts {
+        let columns: Vec<CheckedColumn> = []
+        let check = compile(part, metadata, mut columns)
+        if columns.len() != 1 || check is .Open { continue }
+        let .Some(i) = selected.find_index({ s => !s.nested && s.first_chunk == columns[0].chunk }) else { continue }
+        if out.find_index({ f => f.selected == i }) is .Some(at) {
+            out[at].checks.push(move check)
+        } else {
+            out.push(FilterColumn { selected: i, leaf: columns[0].leaf, checks: [move check] })
+        }
+    }
+    out
+}
+
+priv fn conjuncts(c: Condition, mut out: Vec<Condition>) {
+    if c is .All { parts } {
+        for p in parts { conjuncts(p, mut out) }
+    } else {
+        out.push(c.clone())
+    }
+}
+
+/// The filter columns to decode, those that kept the smallest share of their rows first.
+priv fn filter_order(filters: Vec<FilterColumn>) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..filters.len()]
+    for i in 1..order.len() {
+        let j = i
+        while j > 0 && kept_share(filters[order[j]]) < kept_share(filters[order[j - 1]]) {
+            let t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j -= 1
+        }
+    }
+    order
+}
+
+priv fn kept_share(f: FilterColumn) -> f64 {
+    if f.seen == 0 { 1.0 } else { f.kept.to_f64() / f.seen.to_f64() }
+}
+
+/// Which rows of `a` meet all checks of `f`.
+priv fn rows_meeting(f: FilterColumn, a: plasma.columnar.Array) -> Vec<bool> {
+    let out = Vec.filled(a.len(), true)
+    for check in f.checks { and_into(mut out, check_rows(check, f.leaf, a)) }
+    out
+}
+
+priv fn and_into(mut out: Vec<bool>, other: Vec<bool>) {
+    for i in 0..out.len() { out[i] = out[i] && other[i] }
+}
+
+priv fn or_into(mut out: Vec<bool>, other: Vec<bool>) {
+    for i in 0..out.len() { out[i] = out[i] || other[i] }
+}
+
+priv fn check_rows(check: Check, leaf: Leaf, a: plasma.columnar.Array) -> Vec<bool> {
+    let n = a.len()
+    match check {
+        .Open => Vec.filled(n, true),
+        .All { parts } => {
+            let out = Vec.filled(n, true)
+            for p in parts { and_into(mut out, check_rows(p, leaf, a)) }
+            out
+        },
+        .Any { parts } => {
+            let out = Vec.filled(n, false)
+            for p in parts { or_into(mut out, check_rows(p, leaf, a)) }
+            out
+        },
+        .IsNull { .. } => [!a.is_valid(i) for i in 0..n],
+        .IsNotNull { .. } => [a.is_valid(i) for i in 0..n],
+        .Compare { comparison, values, .. } => {
+            let out = Vec.filled(n, false)
+            for v in values { compare_into(comparison, v, scale_of(leaf), a, mut out) }
+            out
+        },
+    }
+}
+
+/// Marks the rows of `a` that compare with `key` like `comparison`. A comparison that cannot be
+/// worked out counts as met.
+priv fn compare_into(comparison: Comparison, key: Key, scale: u32, a: plasma.columnar.Array, mut out: Vec<bool>) {
+    match a {
+        .I8(x) => integers(comparison, key, scale, x.view(), mut out),
+        .I16(x) => integers(comparison, key, scale, x.view(), mut out),
+        .I32(x) => integers(comparison, key, scale, x.view(), mut out),
+        .I64(x) => integers(comparison, key, scale, x.view(), mut out),
+        .U8(x) => integers(comparison, key, scale, x.view(), mut out),
+        .U16(x) => integers(comparison, key, scale, x.view(), mut out),
+        .U32(x) => integers(comparison, key, scale, x.view(), mut out),
+        .U64(x) => {
+            let v = x.view()
+            for i in 0..v.len() {
+                if v.get(i) is .Some(y) && holds(comparison, compare_keys(.Exact { unscaled: plasma.columnar.Int128 { lo: y, hi: 0 }, scale }, key)) { out[i] = true }
+            }
+        },
+        .I128(x) => decimals(comparison, key, scale, x.view(), mut out),
+        .F32(x) => {
+            let v = x.view()
+            for i in 0..v.len() {
+                if v.get(i) is .Some(y) && holds(comparison, compare_keys(.Real(y.to_f64()), key)) { out[i] = true }
+            }
+        },
+        .F64(x) => {
+            let v = x.view()
+            for i in 0..v.len() {
+                if v.get(i) is .Some(y) && holds(comparison, compare_keys(.Real(y), key)) { out[i] = true }
+            }
+        },
+        .Boolean(x) => {
+            let v = x.view()
+            for i in 0..v.len() {
+                if v.get(i) is .Some(y) && holds(comparison, compare_keys(whole(if y { 1 } else { 0 }, 0), key)) { out[i] = true }
+            }
+        },
+        .Offsets32(x) => compare_strings(comparison, key, x, mut out),
+        .Offsets64(x) => compare_strings(comparison, key, x, mut out),
+        _ => {
+            for i in 0..out.len() { out[i] = true }
+        },
+    }
+}
+
+/// `key` in units of `scale`, if it has no more digits after the point.
+priv fn at_scale(key: Key, scale: u32) -> Option<plasma.columnar.Int128> {
+    let .Exact { unscaled, scale: own } = key else { return .None }
+    if own > scale { return .None }
+    let v = unscaled
+    for _ in own..scale { v = times_ten(v) ?? return .None }
+    .Some(v)
+}
+
+@inline
+priv fn is_present(valid: Option<plasma.columnar.BitmapView>, i: u64) -> bool {
+    if valid is .Some(b) { b.get(i) } else { true }
+}
+
+@inline
+priv fn holds_order(comparison: Comparison, less: bool, greater: bool) -> bool {
+    match comparison {
+        .Equal => !less && !greater,
+        .NotEqual => less || greater,
+        .Less => less,
+        .LessOrEqual => !greater,
+        .Greater => greater,
+        .GreaterOrEqual => !less,
+    }
+}
+
+priv fn integers<T: Word + Copy>(comparison: Comparison, key: Key, scale: u32, v: plasma.columnar.PrimitiveView<T>, mut out: Vec<bool>) {
+    let values = v.values
+    let valid = v.validity
+    let near = at_scale(key, scale)
+    if near is .Some(k) && k.hi == k.lo.to_i64() >> 63 {
+        let bound = k.lo.to_i64()
+        for i in 0..values.len() {
+            let x = Word.to_word<T>(values[i]).to_i64()
+            if holds_order(comparison, x < bound, x > bound) && is_present(valid, i) { out[i] = true }
+        }
+        return
+    }
+    for i in 0..values.len() {
+        if is_present(valid, i) && holds(comparison, compare_keys(whole(Word.to_word<T>(values[i]).to_i64(), scale), key)) { out[i] = true }
+    }
+}
+
+priv fn decimals(comparison: Comparison, key: Key, scale: u32, v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, mut out: Vec<bool>) {
+    let values = v.values
+    let valid = v.validity
+    if at_scale(key, scale) is .Some(k) {
+        for i in 0..values.len() {
+            let x = values[i]
+            let less = x.hi < k.hi || x.hi == k.hi && x.lo < k.lo
+            let greater = x.hi > k.hi || x.hi == k.hi && x.lo > k.lo
+            if holds_order(comparison, less, greater) && is_present(valid, i) { out[i] = true }
+        }
+        return
+    }
+    for i in 0..values.len() {
+        if is_present(valid, i) && holds(comparison, compare_keys(.Exact { unscaled: values[i], scale }, key)) { out[i] = true }
+    }
+}
+
+priv fn compare_strings<O: plasma.columnar.Offset + Copy>(comparison: Comparison, key: Key, x: plasma.columnar.VarBinaryArray<O>, mut out: Vec<bool>) {
+    let .Bytes(k) = key else {
+        for i in 0..out.len() { out[i] = true }
+        return
+    }
+    let bound = k.view_of()
+    for i in 0..x.len() {
+        let .Some(y) = x.get(i) else { continue }
+        if holds_order(comparison, comes_before(.Bytes, y, bound), comes_before(.Bytes, bound, y)) { out[i] = true }
+    }
+}
+
+/// The rows of `ranges` that `keep` marks, `keep` having one entry for each of them in order.
+priv fn narrow(ranges: Vec<RowRange>, keep: Vec<bool>) -> Vec<RowRange> {
+    let out: Vec<RowRange> = []
+    let at: u64 = 0
+    for range in ranges {
+        let row = range.start
+        while row < range.end {
+            if !keep[at] {
+                row += 1
+                at += 1
+                continue
+            }
+            let start = row
+            while row < range.end && keep[at] {
+                row += 1
+                at += 1
+            }
+            out.push(RowRange { start, end: row })
+        }
+    }
+    out
+}
+
+/// Where each row of `want` is among the rows of `of`, which hold all of them.
+priv fn positions(of: Vec<RowRange>, want: Vec<RowRange>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let before: u64 = 0
+    for w in want {
+        for row in w.start..w.end {
+            while row >= of[i].end {
+                before += of[i].end - of[i].start
+                i += 1
+            }
+            out.push((before + row - of[i].start).to_u32())
+        }
+    }
+    out
+}
+
+priv fn row_count(ranges: Vec<RowRange>) -> u64 {
+    ranges.fold(0u64) { n, range => n + range.end - range.start }
+}
