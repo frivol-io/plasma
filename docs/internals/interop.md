@@ -91,6 +91,25 @@ The Python `Result` holds a handle. `to_reader()` wraps `plasma_result_next` in 
 runs one more round of it, so a result larger than `memory_limit` can be read. `plasma_result_rows`
 and passing the result as a table run the rest of the query first and keep its batches.
 
+## ADBC driver
+
+`pkg/bindings/adbc` builds `libplasma_adbc`, an [ADBC](https://arrow.apache.org/adbc/) driver that
+links the engine in through `plasma.capi` and exports `AdbcDriverInit`, the entry point the ADBC
+driver manager calls after loading the library. `driver.c` implements the `AdbcDriver` table and the
+`AdbcDatabase`/`AdbcConnection`/`AdbcStatement` state; `lib.blood` exports the `plasma_adbc_*` functions
+it calls, which wrap the plain functions of `plasma.capi` (`open_result`, `export_result_schema`,
+`export_result_next`, `close_result`). A C source can only reference the root package's own exports —
+a cdylib links just those — so the shim never calls `plasma_*` directly.
+
+`AdbcStatementExecuteQuery` runs the query with `plasma_sql_open` and wraps the result handle in an
+`ArrowArrayStream`: `get_schema` exports the schema, each `get_next` moves out the next batch with
+`plasma_result_next` (a released, i.e. `NULL`, array marks the end), `release` closes the handle. The
+exported structs carry this driver's own `plasma_adbc_release_schema`/`plasma_adbc_release_array`
+callbacks, which call `plasma.capi.release_schema_at`/`release_array_at`. The `blood_*` runtime symbols
+are resolved with `dlsym` on the library's own handle, so the same file links into test binaries.
+`scripts/adbc_smoke.py` builds the driver and runs a SELECT through ctypes, and through
+`adbc_driver_manager` when that package is installed.
+
 ## ABI version
 
 `plasma_abi_version()` returns the version of the C API. The Python package refuses to load a
@@ -121,7 +140,7 @@ sizes buffer of a view array. Import still copies, because Blood can't yet view 
 slice ([#179](https://github.com/frivol-io/plasma/issues/179), anomalyco/blood#9104). State that
 lives across calls, such as an open result, also sits in a `std.hot` box behind a `u64` handle. The
 C API has no `ArrowArrayStream` of its own: the Python package builds one with pyarrow from
-`plasma_result_next`.
+`plasma_result_next`, and the ADBC driver builds one in `pkg/bindings/adbc/driver.c` (above).
 
 `plasma_arrow_roundtrip` imports a value and exports it again. The pytest suite uses it to check
 every type against pyarrow, and to check that repeated round trips don't leak.

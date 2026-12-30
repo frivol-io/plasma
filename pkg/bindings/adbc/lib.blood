@@ -1,0 +1,146 @@
+namespace plasma.adbc
+
+// The `plasma_sql_open` request of one SQL query; `files` and `tables` are the required empty fields of
+// the request in `plasma.capi`.
+@derive(std.Json)
+priv struct QueryRequest {
+    query: str,
+    files: Vec<plasma.capi.FileSource>,
+    tables: Vec<str>,
+}
+
+// The C implementation of the ADBC entry point, in driver.c.
+extern service Driver {
+    fn init(version: i32, driver: u64, error: u64) -> u8 = "plasma_adbc_driver_init"
+}
+
+/// The ADBC driver manager entry point: fills `driver` (an `AdbcDriver*`) and `error` (an `AdbcError*`).
+@export("AdbcDriverInit")
+pub fn driver_init(version: i32, driver: u64, error: u64) -> u8 {
+    provide { std.Unsafe, Driver } {
+        Driver.init(version, driver, error)
+    }
+}
+
+/// The version of this ADBC driver, for bug reports and smoke tests.
+@export("plasma_adbc_version")
+pub fn version() -> u32 {
+    1
+}
+
+/// The C API version of the libplasma this driver wraps and links in.
+@export("plasma_adbc_engine_abi")
+pub fn engine_abi() -> u32 {
+    plasma.capi.current_abi_version()
+}
+
+priv fn write_error(message: str, mut out: [u8]) -> u64 {
+    let n = if message.len() < out.len() { message.len() } else { out.len() }
+    for i in 0..n {
+        out[i] = message.byte(i)
+    }
+    if n == 0 { 1 } else { n }
+}
+
+priv fn request_of(query: [u8]) -> Vec<u8> {
+    let text = std.bytes.Bytes.from_vec(query.to_vec()).into_str_lossy()
+    std.bytes.of_str(std.json.encode(QueryRequest { query: text, files: [], tables: [] }))
+}
+
+/// Runs one SQL query like `plasma_sql_open` and writes its result handle into `handle`. Returns 0, or the
+/// length of the message written into `error`.
+@export("plasma_adbc_open")
+pub fn open(query: [u8], mut handle: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let result = try {
+            let request = request_of(query)
+            handle = plasma.capi.open_result(request.view_of(), [], [])?
+            0u64
+        } catch {
+            plasma.capi.QueryError { message } => write_error(message, mut error),
+            plasma.capi.CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Writes the schema of the result `handle` into `out_schema`, with `release_schema` and `release_array`
+/// as the release callbacks. Returns 0, or the length of the message written into `error`.
+@export("plasma_adbc_result_schema")
+pub fn result_schema(handle: u64, out_schema: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, plasma.capi.Heap } {
+        let result = try {
+            plasma.capi.export_result_schema(handle, out_schema, release_schema, release_array)?
+            0u64
+        } catch {
+            plasma.capi.QueryError { message } => write_error(message, mut error),
+            plasma.capi.CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Moves the next record batch of the result `handle` into `out_array` and sets `more`; after the last batch
+/// it sets `more` to false and writes nothing. Returns 0, or the length of the message written into `error`.
+@export("plasma_adbc_result_next")
+pub fn result_next(handle: u64, out_array: u64, release_schema: u64, release_array: u64, mut more: bool, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, plasma.capi.Heap, plasma.capi.Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let result = try {
+            more = plasma.capi.export_result_next(handle, out_array, release_schema, release_array)?
+            0u64
+        } catch {
+            plasma.capi.QueryError { message } => write_error(message, mut error),
+            plasma.capi.CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Frees the result `handle`. Closing a handle twice does nothing.
+@export("plasma_adbc_result_close")
+pub fn result_close(handle: u64) {
+    provide { std.sys.SystemFs } {
+        plasma.capi.close_result(handle)
+    }
+}
+
+/// The release callback for exported schemas, under this driver's own name; see
+/// `plasma_arrow_release_schema` in `plasma.capi`.
+@c_fn("plasma_adbc_release_schema")
+pub fn release_schema(s: u64) {
+    provide { std.Unsafe, plasma.capi.Heap } {
+        plasma.capi.release_schema_at(s)
+    }
+}
+
+/// The release callback for exported arrays, under this driver's own name; see
+/// `plasma_arrow_release_array` in `plasma.capi`.
+@c_fn("plasma_adbc_release_array")
+pub fn release_array(a: u64) {
+    provide { std.Unsafe, plasma.capi.Heap } {
+        plasma.capi.release_array_at(a)
+    }
+}
+
+test "the driver has a version and wraps a libplasma" {
+    assert version() == 1
+    assert engine_abi() > 0
+}
+
+test "a query becomes a request that decodes back to the query" {
+    let queries = ["SELECT 1", "SELECT 'a \"quoted\" \\ string' AS s", "SELECT 1\nFROM t -- a comment"]
+    for q in queries {
+        let request = request_of(std.bytes.of_str(q).view_of())
+        let back = std.json.decode_bytes<QueryRequest>(request.view_of())?
+        assert back.query == q
+    }
+}
+
+test "a request is one line of JSON object with a query field" {
+    let request = request_of(std.bytes.of_str("SELECT 42").view_of())
+    let text = std.bytes.to_str(request.view_of())?
+    assert text.starts_with("{\"query\":")
+    assert text.ends_with("}")
+    assert text.contains("\"files\":[]")
+    assert text.contains("\"tables\":[]")
+}
