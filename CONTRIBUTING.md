@@ -106,6 +106,17 @@ First-time contributors' runs need a maintainer's approval. **Benchmarks** run w
 adds `ci:bench`. Regressions above 5% block merging unless a maintainer adds `perf:accepted` with
 a reason.
 
+**AI review** runs only on a maintainer's explicit request ([#172](https://github.com/frivol-io/plasma/issues/172)):
+add the `ai:review` label to a pull request, or submit a review whose body has a line starting with
+`/review`. The `ai-review` workflow (`.github/workflows/ai-review.yml`) then posts an LLM review as
+pull request review comments. For everyone else — and always for fork pull requests, which never
+receive the secret — the workflow is a no-op. It only posts comments: it never pushes commits and
+never adds attribution. The provider key lives in the `AI_REVIEW_API_KEY` repository secret; the
+model and an OpenAI-compatible endpoint are configurable through the `AI_REVIEW_MODEL` and
+`AI_REVIEW_API_BASE` repository variables (defaults `gpt-5` and `https://api.openai.com/v1`).
+Maintainers are listed in [`.github/MAINTAINERS`](https://github.com/frivol-io/plasma/blob/main/.github/MAINTAINERS),
+which mirrors `GOVERNANCE.md`.
+
 ## Reporting bugs and security issues
 
 Open a bug report using the issue template, with the smallest reproduction you can make.

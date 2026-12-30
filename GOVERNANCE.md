@@ -6,7 +6,8 @@ Plasma is maintained by a small group of maintainers under the `frivol-io` GitHu
 
 - **Contributors**: anyone who opens an issue, reviews, or submits a pull request.
 - **Maintainers**: can review and merge pull requests, triage issues, and run gated benchmarks
-  (`ci:bench`). The maintainers are `feliblo` and `stanlocht`.
+  (`ci:bench`) and the AI code review (`ai:review`, [#172](https://github.com/frivol-io/plasma/issues/172)).
+  The maintainers are `feliblo` and `stanlocht`, listed in `.github/MAINTAINERS`.
 
 ## Decisions
 
