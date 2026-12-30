@@ -34,6 +34,16 @@ workers. This page maps the code. [Compute kernels](kernels.md#grouping) describ
   runs on all cores and no group is merged twice. With one worker there is nothing to merge. When the
   workers' tables hold at most 8,192 groups together, or 64 for each worker, and nothing was flushed,
   scattered or spilled, one thread merges them all: that is faster than splitting so few groups.
+- Integers that lie close together have slots. If the only key is an integer whose range from
+  statistics has more than 8,192 numbers (fewer find their group in the table's array just as fast) and
+  few enough that a slot for each takes about two words for each row of a morsel, every worker's table
+  is made by `GroupTable.with_slots`: it has a group for every number of the range and one for null
+  from the start, at the key's distance from the least number, and notes which of them rows have. A
+  row finds its group without a hash or a lookup, and since every worker gives a key the same group,
+  `merge_slots` combines the tables 8,192 slots at a time on all cores, slot by slot, writing only the
+  slots that some row has. A key outside the range, from statistics that are out of date, gets a group
+  behind the slots, and those groups merge the usual way. Such a table is never flushed and never makes
+  its worker scatter; under a memory limit, or with one worker, tables aren't made that large in advance.
 - Units whose keys ascend keep their groups apart. When a worker starts a unit (a morsel or row group)
   and its table holds only groups whose keys ascended (see [compute kernels](kernels.md#grouping)), the
   table and its accumulators are set aside and the unit starts an empty one. An input sorted by its key,

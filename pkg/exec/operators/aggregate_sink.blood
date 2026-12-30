@@ -186,6 +186,25 @@ priv fn new_groups(plan: AggPlan) -> Groups fails { Error } {
     Groups { table, accs }
 }
 
+// Integers that lie close together have slots: if the only key is an integer whose range from statistics has more
+// numbers than a table of one word finds in its array anyway, and few enough that a slot for each takes no more
+// than two words for each row of a unit, every worker's table has a group for each number. Each worker then gives a
+// key the same group, and the tables are combined slot by slot. Under a memory limit tables aren't made that large
+// in advance.
+priv fn use_slots(mut w: WorkerAgg, plan: AggPlan, partitions: u64, morsel_rows: u64) fails { Error } {
+    if partitions < 2 || w.limited || plan.groups.len() != 1 || plan.ranges.len() != 1 { return }
+    let r = plan.ranges[0] ?? return
+    if r.low < 0 && r.high > std.i64.MAX + r.low { return }
+    let span = (r.high - r.low).to_u64() + 1
+    if span <= SLOTS_FROM || span * (1 + 2 * plan.specs.len()) > 4 * morsel_rows { return }
+    let types: Vec<plasma.columnar.DataType> = [plan.key_types[0].clone()]
+    let t = plasma.kernels.GroupTable.with_slots(move types, plan.ranges) catch { plasma.kernels.GroupError { message } => fail Error { message } }
+    if t.slots() > 0 { w.table = .Some(t) }
+}
+
+priv const SLOTS_FROM: u64 = 8192
+priv const SLOTS_AT_ONCE: u64 = 8192
+
 // A unit whose keys ascended keeps its groups apart from the next one's. Units of a sorted input then have keys of
 // their own, and only those where one unit ends and the next begins are combined.
 priv fn start_unit(mut w: WorkerAgg, plan: AggPlan, unit: u64) fails { Error } {
@@ -223,7 +242,7 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
         t.insert(keys.view_of(), mut w.ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
         group_count = t.len()
         w.seen = w.seen + n
-        if w.partitions > 1 && w.seen >= w.scatter_after && 2 * (w.grouped + group_count) > w.seen && !t.is_rising() {
+        if w.partitions > 1 && w.seen >= w.scatter_after && 2 * (w.grouped + group_count) > w.seen && !t.is_rising() && t.slots() == 0 {
             start_scatter(mut w)
         }
         w.table = .Some(t)
@@ -329,7 +348,7 @@ priv fn hot_groups(plan: AggPlan, partitions: u64, morsel_rows: u64) -> u64 {
 priv fn flush_hot(mut w: WorkerAgg, plan: AggPlan, memory: plasma.memory.Manager) fails { Error } {
     if w.hot_groups == 0 || !w.scattered.is_empty() { return }
     let t = std.mem.take(mut w.table) ?? return
-    if t.len() <= w.hot_groups || t.is_rising() {
+    if t.len() <= w.hot_groups || t.is_rising() || t.slots() > 0 {
         w.table = .Some(t)
         return
     }
@@ -740,17 +759,20 @@ priv fn merge_accs(mut accs: Vec<plasma.kernels.Accumulator>, others: [plasma.ke
 }
 
 priv fn finish_groups(mut w: WorkerAgg, plan: AggPlan, group_count: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let keys: Vec<plasma.columnar.Array> = if w.table is .Some(t) { t.keys() catch { plasma.kernels.GroupError { message } => fail Error { message } } } else { [] }
+    assemble(move keys, mut w.accs, plan, group_count)?
+}
+
+// The batch of `group_count` groups with these keys, if there are keys, and the results of `accs`.
+priv fn assemble(move keys: Vec<plasma.columnar.Array>, mut accs: Vec<plasma.kernels.Accumulator>, plan: AggPlan, group_count: u64) -> plasma.columnar.RecordBatch fails { Error } {
     let fields = Vec.new<plasma.columnar.Field>()
     let columns = Vec.new<plasma.columnar.Array>()
-    if w.table is .Some(t) {
-        let keys = t.keys() catch { plasma.kernels.GroupError { message } => fail Error { message } }
-        for c in 0..plan.groups.len() {
-            fields.push(plasma.columnar.Field { name: plan.groups[c].name.name.clone(), data_type: keys[c].data_type(), nullable: true })
-            columns.push(copied(keys[c])?)
-        }
+    for c in 0..keys.len() {
+        fields.push(plasma.columnar.Field { name: plan.groups[c].name.name.clone(), data_type: keys[c].data_type(), nullable: true })
+        columns.push(copied(keys[c])?)
     }
     for k in 0..plan.specs.len() {
-        let out = w.accs[k].finish(group_count) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
+        let out = accs[k].finish(group_count) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
         let spec = plan.specs[k]
         let typed = if out.data_type() == spec.output { out } else {
             plasma.kernels.cast(out, spec.output) catch { plasma.kernels.CastError { message } => fail Error { message } }
@@ -774,9 +796,17 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
     workers = apart_units(move workers)
     let only_tables = files.is_empty()
     let groups: u64 = 0
+    let slots: u64 = 0
     for w in workers {
         only_tables = only_tables && w.scattered.is_empty() && w.flushed.is_empty()
-        if w.table is .Some(t) { groups += t.len() }
+        if w.table is .Some(t) {
+            groups += t.len()
+            slots = std.num.max(slots, t.slots())
+        }
+    }
+    if slots > 0 {
+        if !only_tables { fail Error { message: "a grouped aggregate with a slot for every key flushed or spilled its groups. This is a bug in Plasma; please report it with the query" } }
+        return merge_slots(workers.view_of(), plan, slots)?
     }
     if only_tables && workers.len() > 1 {
         if groups <= std.num.max(SERIAL_GROUPS, SERIAL_PER_PARTITION * threads) {
@@ -835,6 +865,77 @@ priv fn apart_units(move workers: Vec<WorkerAgg>) -> Vec<WorkerAgg> {
         out.push(move w)
     }
     out
+}
+
+priv struct SlotRange {
+    from: u64,
+    to: u64,
+    out: Option<plasma.columnar.RecordBatch>,
+    error: Option<str>,
+}
+
+// Combines the tables of `with_slots`, a range of slots at a time on all cores, and the groups of keys outside of
+// the slots the usual way, on one more.
+priv fn merge_slots(workers: [WorkerAgg], plan: AggPlan, slots: u64) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks } fails { Error } {
+    let ranges: Vec<SlotRange> = []
+    let from: u64 = 0
+    while from < slots {
+        ranges.push(SlotRange { from, to: std.num.min(from + SLOTS_AT_ONCE, slots), out: .None, error: .None })
+        from += SLOTS_AT_ONCE
+    }
+    let most = slots
+    for w in workers { if w.table is .Some(t) { most = std.num.max(most, t.len()) } }
+    if most > slots { ranges.push(SlotRange { from: slots, to: most, out: .None, error: .None }) }
+    std.tasks.par_for_chunks_mut(mut ranges, 1, { _, mut one =>
+        let (a, b) = (one[0].from, one[0].to)
+        one[0].out = try { .Some(if a < slots { merge_slot_range(workers, plan, a, b)? } else { merge_beyond(workers, plan, a)? }) } catch { Error { message } => {
+            one[0].error = .Some(message)
+            .None
+        } }
+    })
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(ranges.len())
+    for r in move ranges {
+        if r.error is .Some(message) { fail Error { message: message.clone() } }
+        if move r.out is .Some(b) && b.rows() > 0 { out.push(b) }
+    }
+    out
+}
+
+// Slots `a..b` of every table: the same slot is the same key in each, so no key is looked up.
+priv fn merge_slot_range(workers: [WorkerAgg], plan: AggPlan, a: u64, b: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let merged = new_groups(plan)?
+    let hit = Vec.filled<bool>(b - a, false)
+    let keys: Vec<plasma.columnar.Array> = []
+    let ids = Vec.new<u64>()
+    for w in workers {
+        let t = w.table ?? continue
+        if keys.is_empty() { keys = t.keys_in(a, b) catch { plasma.kernels.GroupError { message } => fail Error { message } } }
+        let groups = t.hit_groups(a, b)
+        if groups.is_empty() { continue }
+        ids.clear()
+        for g in groups {
+            ids.push(g - a)
+            hit[g - a] = true
+        }
+        for k in 0..merged.accs.len() {
+            merged.accs[k].merge_groups(w.accs[k], groups.view_of(), ids.view_of(), b - a) catch {
+                plasma.kernels.AggregateError { message } => fail Error { message },
+            }
+        }
+    }
+    let kept = Vec.new<u32>()
+    for i in 0..hit.len() { if hit[i] { kept.push(i.to_u32()) } }
+    if kept.is_empty() { return new_batch(Vec.new<plasma.columnar.Field>(), Vec.new<plasma.columnar.Array>(), 0)? }
+    let batch = assemble(move keys, mut merged.accs, plan, b - a)?
+    if kept.len() == hit.len() { return batch }
+    take_rows(batch, kept.view_of())?
+}
+
+// The groups behind the slots, of keys outside of the range.
+priv fn merge_beyond(workers: [WorkerAgg], plan: AggPlan, from: u64) -> plasma.columnar.RecordBatch fails { Error } {
+    let groups = Vec.with_capacity<Vec<u64>>(workers.len())
+    for w in workers { groups.push(if w.table is .Some(t) { t.hit_groups(from, t.len()) } else { Vec.new<u64>() }) }
+    merge_chunks(workers, groups.view_of(), plan, [], [])?
 }
 
 // A key that the tables of several workers have, in the order of the workers, and its group in each.

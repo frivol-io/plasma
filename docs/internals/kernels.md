@@ -218,6 +218,13 @@ over to hashing, which puts all groups there; `merge`, `merge_groups` and `inser
 `reach()` gives the least and greatest key of such a table without a null key, and their groups, in the
 order of the key type.
 
+`GroupTable.with_slots(types, ranges)` makes a table whose only key is an integer with a range, which has
+a group for every number of the range and then one for null from the start, so that a key's group is its
+distance from the least number in every such table. `slots()` says how many groups those are, and
+`hit_groups(from, to)` which of them rows have; `partition_groups` leaves out the others. A key outside of
+the range goes the general way and gets a group behind the slots. `keys_in(from, to)` decodes the keys of
+a range of groups.
+
 An encoding of 8 to 16 bytes, such as one or two
 fixed-width keys, hashes from two 8-byte loads without a call. The table hashes and compares these encodings in
 an open-addressing table that doubles when it is half full. Each slot keeps the top 31 bits of its

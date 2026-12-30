@@ -32,6 +32,10 @@ pub struct GroupTable {
     priv near: Vec<u32>,
     priv by_near: bool,
     priv valid: Vec<bool>,
+    // With `SLOTS`, the groups `0..slot_count` are every key of the range and then null, in that order, whether rows
+    // have them or not, and `hit` says which do.
+    priv slot_count: u64,
+    priv hit: Vec<bool>,
 }
 
 /// The smallest and largest value that a key column is expected to hold, from statistics. A value outside it is
@@ -66,6 +70,7 @@ priv const OPEN: u8 = 0
 priv const RISING: u8 = 1
 priv const DIRECT: u8 = 2
 priv const HASHED: u8 = 3
+priv const SLOTS: u8 = 4
 priv const DIRECT_MAX: u64 = 65536
 priv const DIRECT_CAP: u64 = 131072
 priv const NEAREST: u64 = 12
@@ -109,6 +114,8 @@ pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable f
         near: Vec.new<u32>(),
         by_near: false,
         valid: Vec.new<bool>(),
+        slot_count: 0,
+        hit: Vec.new<bool>(),
     }
 }
 
@@ -128,6 +135,43 @@ pub fn GroupTable.with_ranges(move types: Vec<plasma.columnar.DataType>, ranges:
         t.by_near = true
     }
     t
+}
+
+/// A table whose only key is an integer with a range in `ranges`, which has a group for every number of the range
+/// and one for null from the start, at the key's distance from the least number. Every such table of an aggregate
+/// gives a key the same group, so tables are combined group by group without looking a key up. A key outside of
+/// the range still gets a group of its own, behind those. Without such a key and range the table is as
+/// `with_ranges` makes it.
+pub fn GroupTable.with_slots(move types: Vec<plasma.columnar.DataType>, ranges: [Option<KeyRange>]) -> GroupTable fails { GroupError } {
+    let t = GroupTable.with_ranges(move types, ranges)?
+    if t.packed.len() != 1 || t.packed[0].high - t.packed[0].low >= 0xffffffff { return t }
+    let p = t.packed[0]
+    let span = (p.high - p.low).to_u64() + 1
+    t.rows.reserve(PACKED_WIDTH * (span + 1))
+    t.hashes.reserve(span + 1)
+    t.starts.reserve(span + 1)
+    for d in 0..span { add_word_group(mut t, true, true, d) }
+    t.null_group = span
+    add_word_group(mut t, true, false, 1u64 << (p.shift + p.bits))
+    t.slot_count = span + 1
+    t.hit = Vec.filled<bool>(span + 1, false)
+    t.way = SLOTS
+    t.by_near = false
+    t
+}
+
+/// How many groups are slots of `with_slots`, or 0.
+pub fn GroupTable.slots(t: GroupTable) -> u64 {
+    t.slot_count
+}
+
+/// The groups of `from..to` that rows have: slots that some row found, and every group behind the slots.
+pub fn GroupTable.hit_groups(t: GroupTable, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for g in from..std.num.min(to, t.hashes.len()) {
+        if g >= t.slot_count || t.hit[g] { out.push(g) }
+    }
+    out
 }
 
 /// Whether every group so far came from keys that ascended, so that the groups are in the order of their keys.
@@ -234,11 +278,11 @@ pub fn KeyRows.byte_size(k: KeyRows) -> u64 {
 }
 
 pub fn GroupTable.byte_size(t: GroupTable) -> u64 {
-    t.rows.cap() + 8 * (t.slots.cap() + t.hashes.cap() + t.starts.cap()) + t.batch_bytes()
+    t.rows.cap() + t.hit.cap() + 8 * (t.slots.cap() + t.hashes.cap() + t.starts.cap()) + 4 * (t.direct.cap() + t.near.cap()) + t.batch_bytes()
 }
 
 pub fn GroupTable.batch_bytes(t: GroupTable) -> u64 {
-    t.scratch.cap() + t.outside.cap() + t.valid.cap() + 4 * (t.direct.cap() + t.near.cap()) + 8 * (t.offsets.cap() + t.words.cap() + t.block.cap()) + 4 * (t.codes.cap() + t.code_groups.cap() + t.fresh.cap())
+    t.scratch.cap() + t.outside.cap() + t.valid.cap() + 8 * (t.offsets.cap() + t.words.cap() + t.block.cap()) + 4 * (t.codes.cap() + t.code_groups.cap() + t.fresh.cap())
 }
 
 // The most bytes the table keeps allocating while it adds `rows` new groups, without the keys it encodes per batch.
@@ -285,6 +329,13 @@ pub fn KeyRows.from_arrays(keys: plasma.columnar.Array, hashes: plasma.columnar.
 }
 
 pub fn GroupTable.insert(mut t: GroupTable, keys: [view plasma.columnar.Array], mut ids: Vec<u64>) fails { GroupError } {
+    insert_keys(mut t, keys, mut ids)?
+    if t.slot_count > 0 && t.way != SLOTS {
+        for g in ids { if g < t.slot_count { t.hit[g] = true } }
+    }
+}
+
+priv fn insert_keys(mut t: GroupTable, keys: [view plasma.columnar.Array], mut ids: Vec<u64>) fails { GroupError } {
     let n = check_table_keys(t.types, keys)?
     ids.clear()
     ids.reserve(n)
@@ -294,7 +345,7 @@ pub fn GroupTable.insert(mut t: GroupTable, keys: [view plasma.columnar.Array], 
             return
         }
         let plain = decoded_keys(keys)?
-        return t.insert(plasma.columnar.Array.views_of(plain.view_of()), mut ids)?
+        return insert_keys(mut t, plasma.columnar.Array.views_of(plain.view_of()), mut ids)?
     }
     if t.packed.len() == 1 {
         if insert_packed_key(mut t, keys, mut ids) {
@@ -371,6 +422,14 @@ priv fn insert_fixed<T: HashKey + Copy>(mut t: GroupTable, v: plasma.columnar.Pr
 // ascend are told apart from the group before, keys close together find their group in an array, few groups are
 // looked for in a small array first, and everything else is hashed in blocks.
 priv fn insert_words(mut t: GroupTable, n: u64, nulls: bool, packed: bool, ordered: bool, flip: u64, null_word: u64, mut ids: Vec<u64>) {
+    if t.way == SLOTS {
+        for r in 0..n {
+            let g = if nulls && !t.valid[r] { t.null_group } else { t.words[r] }
+            t.hit[g] = true
+            ids.push(g)
+        }
+        return
+    }
     let from: u64 = 0
     if t.way != HASHED && n > 0 {
         if !ordered {
@@ -761,7 +820,7 @@ priv fn insert_codes(mut t: GroupTable, keys: [view plasma.columnar.Array], size
     }
     let values = code_values(keys, sizes, t.fresh.view_of())?
     let found = Vec.new<u64>()
-    t.insert(plasma.columnar.Array.views_of(values.view_of()), mut found)?
+    insert_keys(mut t, plasma.columnar.Array.views_of(values.view_of()), mut found)?
     for i in 0..found.len() {
         let code = t.fresh[i].to_u64()
         t.code_groups[code] = found[i].to_u32()
@@ -926,7 +985,19 @@ priv fn check_group_keys(types: [plasma.columnar.DataType], keys: [view plasma.c
 pub fn GroupTable.keys(t: GroupTable) -> Vec<plasma.columnar.Array> fails { GroupError } {
     let out = Vec.with_capacity<plasma.columnar.Array>(t.types.len())
     for c in 0..t.types.len() {
-        out.push(decode(t, c)?)
+        out.push(decode(t, c, 0, t.len())?)
+    }
+    out
+}
+
+/// The keys of groups `from..to`.
+pub fn GroupTable.keys_in(t: GroupTable, from: u64, to: u64) -> Vec<plasma.columnar.Array> fails { GroupError } {
+    if from > to || to > t.len() {
+        fail GroupError { message: "groups $from to $to are not in a table of ${t.len()} groups" }
+    }
+    let out = Vec.with_capacity<plasma.columnar.Array>(t.types.len())
+    for c in 0..t.types.len() {
+        out.push(decode(t, c, from, to)?)
     }
     out
 }
@@ -955,6 +1026,7 @@ pub fn GroupTable.partition_groups(t: GroupTable, partitions: u64) -> Vec<Vec<u6
         out.push(Vec.new<u64>())
     }
     for g in 0..t.hashes.len() {
+        if g < t.slot_count && !t.hit[g] { continue }
         out[partition_of(t.hashes[g], partitions)].push(g)
     }
     out
@@ -1425,12 +1497,12 @@ priv fn field_width(t: GroupTable, column: u64, p: u64) -> u64 {
     if is_bytes(ty) { 5 + read_u64(t.rows, p + 1, 4) } else if ty is .Decimal128 { .. } { DECIMAL_WIDTH } else { FIXED_WIDTH }
 }
 
-priv fn decode(t: GroupTable, column: u64) -> plasma.columnar.Array fails { GroupError } {
+priv fn decode(t: GroupTable, column: u64, from: u64, to: u64) -> plasma.columnar.Array fails { GroupError } {
     let ty = t.types[column]
-    let n = t.len()
+    let n = to - from
     if is_bytes(ty) {
         let b = plasma.columnar.ViewBuilder.with_capacity(n)
-        for g in 0..n {
+        for g in from..to {
             let p = field_start(t, g, column)
             if t.rows[p] == 1 {
                 let len = read_u64(t.rows, p + 1, 4)
@@ -1446,7 +1518,7 @@ priv fn decode(t: GroupTable, column: u64) -> plasma.columnar.Array fails { Grou
     }
     if ty is .Decimal128 { .. } {
         let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
-        for g in 0..n {
+        for g in from..to {
             let p = field_start(t, g, column)
             if t.rows[p] == 1 {
                 b.push(plasma.columnar.Int128 { lo: read_u64(t.rows, p + 1, 8), hi: read_u64(t.rows, p + 9, 8).to_i64() })
@@ -1457,7 +1529,7 @@ priv fn decode(t: GroupTable, column: u64) -> plasma.columnar.Array fails { Grou
         return .I128(b.finish(ty.clone()) catch { plasma.columnar.InvalidArray { message } => fail GroupError { message } })
     }
     let bits = Vec.with_capacity<Option<u64>>(n)
-    for g in 0..n {
+    for g in from..to {
         if !t.packed.is_empty() && t.starts[g + 1] - t.starts[g] == PACKED_WIDTH {
             let p = t.packed[column]
             let word = read_u64(t.rows, t.starts[g], PACKED_WIDTH)
