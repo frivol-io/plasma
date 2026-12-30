@@ -122,6 +122,11 @@ bench-outofcore *args:
     bench/outofcore/run.py {{args}}
 
 [group('perf')]
+[doc('Make the example real-world bundle if missing, then run its queries; see bench/README.md')]
+bench-realworld *args:
+    bench/realworld/run.py {{args}}
+
+[group('perf')]
 [doc('Render the saved records in bench/results into a Markdown results page; see bench/README.md')]
 bench-results *args:
     bench/results/render.py {{args}}

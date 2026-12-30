@@ -1,0 +1,183 @@
+namespace plasma.bench.realworld
+
+@derive(cli.Command)
+priv struct Arguments {
+    @cli.Command(positional: true, help: "A data set bundle: tables.txt, queries/NN.sql and optional answers/NN.txt")
+    folder: str,
+    @cli.Command(help: "Queries to run, such as 1,3; all in queries/ if empty", default: "")
+    queries: str,
+    @cli.Command(help: "Timed runs per query, after one that is not timed", default: "3")
+    runs: u64,
+    @cli.Command(help: "Worker threads; 0 uses every core", default: "0")
+    workers: u64,
+    @cli.Command(help: "Run each query under this memory limit, such as 4GiB; none if left out", default: "")
+    memory_limit: str,
+    @cli.Command(help: "Rows per morsel; 0 uses the default", default: "0")
+    morsel_rows: u64,
+}
+
+// One JSON line per query on standard output, for bench/realworld/run.py.
+@derive(std.Json)
+priv struct Outcome {
+    query: u64,
+    // The timed runs only, in nanoseconds; the warm-up is not in it.
+    nanoseconds: Vec<u64>,
+    // The bytes each timed run wrote to spill files.
+    spilled_bytes: Vec<u64>,
+    rows: u64,
+    // ok, wrong, failed, or unchecked when the bundle has no answer for the query.
+    result: str,
+    note: str,
+}
+
+priv struct Query {
+    number: u64,
+    source: str,
+    ordered: bool,
+    answer: Option<Answer>,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = cli.parse<Arguments>(std.os.args())?
+        provide { std.tasks.PoolTasks } { if run_queries(a)? { 0 } else { 1 } }
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            2
+        },
+        std.sys.IoError { .. } => 2,
+        usage => cli.report(usage),
+    }
+}
+
+// Returns whether every query that has an answer gave the right one.
+priv fn run_queries(a: Arguments) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    if a.runs == 0 { fail Failure { message: "--runs is 0; use at least 1" } }
+    let morsel_rows = if a.morsel_rows == 0 { plasma.exec.scheduler.DEFAULT_MORSEL_ROWS } else { a.morsel_rows }
+    let sources = parse_sources(read_text(std.path.join(a.folder, "tables.txt"))?)?
+    if sources.is_empty() { fail Failure { message: "${a.folder}/tables.txt has no tables" } }
+    let queries = chosen(a.folder, a.queries)?
+    let limit = plasma.exec.scheduler.parse_memory_limit(.Some(a.memory_limit.clone())) catch { plasma.exec.scheduler.SettingsError { message } => fail Failure { message } }
+    let settings = plasma.exec.scheduler.Settings { workers: a.workers, morsel_rows, memory_limit: limit }
+    let loaded = load(a.folder, sources.view_of())?
+    let names: Vec<str> = [s.name.clone() for s in sources]
+    let under = if limit > 0 { " under a memory limit of ${a.memory_limit.trim()}" } else { "" }
+    std.sys.Stdio.write_out("The tables ${std.text.join(names, ", ")} are read from their files in every run$under.\n")?
+    let right: u64 = 0
+    let checked: u64 = 0
+    for q in queries {
+        // Printed before the query runs, so that a crash shows which one it was.
+        std.sys.Stdio.write_out("running ${q.number}\n")?
+        let out = measured(q, loaded, settings, a.runs)
+        if out.result == "ok" || out.result == "unchecked" { right += 1 }
+        if q.answer is .Some(_) { checked += 1 }
+        std.sys.Stdio.write_out("${std.json.encode(out)}\n")?
+    }
+    std.sys.Stdio.write_out("$right of ${queries.len()} queries ran")?
+    if checked > 0 { std.sys.Stdio.write_out(", $checked of them checked, all right")? }
+    std.sys.Stdio.write_out(".\n")?
+    right == queries.len()
+}
+
+// Every run is checked when there is an answer, also the warm-up, whose time does not count.
+priv fn measured(q: Query, loaded: Loaded, settings: plasma.exec.scheduler.Settings, runs: u64) -> Outcome needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let out = Outcome { query: q.number, nanoseconds: [], spilled_bytes: [], rows: 0, result: "failed", note: "" }
+    let times: Vec<u64> = []
+    let spilled: Vec<u64> = []
+    let rows: u64 = 0
+    for run in 0..runs + 1 {
+        let started = std.perf.now_ns()
+        let executed = answered(q.source, loaded, settings) catch { Failure { message } => {
+            out.note = message
+            return out
+        } }
+        let elapsed = std.perf.now_ns() - started
+        if q.answer is .Some(want) {
+            let got = answer_of(executed.batches.view_of()) catch { Failure { message } => {
+                out.note = message
+                return out
+            } }
+            if difference(got, want, q.ordered) is .Some(note) {
+                out.result = "wrong"
+                out.note = note
+                return out
+            }
+        }
+        rows = 0
+        for b in executed.batches { rows += b.rows() }
+        if run > 0 {
+            times.push(elapsed)
+            spilled.push(executed.spilled)
+        }
+    }
+    out.nanoseconds = move times
+    out.spilled_bytes = move spilled
+    out.rows = rows
+    out.result = if q.answer is .Some(_) { "ok" } else { "unchecked" }
+    out
+}
+
+priv fn answered(sql: str, loaded: Loaded, settings: plasma.exec.scheduler.Settings) -> plasma.exec.operators.Executed needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let plan = plasma.sql.plan_query(sql, loaded.catalog) catch {
+        plasma.sql.SyntaxError { message, .. } => fail Failure { message },
+        plasma.sql.BindError { message, .. } => fail Failure { message },
+    }
+    let sampled = plasma.exec.operators.sampled_statistics(plan, loaded.tables, loaded.statistics.clone())
+    let better = plasma.optimizer.optimize_with(move plan, sampled, false) catch { plasma.optimizer.Error { message } => fail Failure { message } }
+    try {
+        plasma.exec.operators.execute_with_counts(plasma.exec.operators.plan_pipelines_with(better.plan.clone(), sampled)?, loaded.tables, settings)?
+    } catch { plasma.exec.operators.Error { message } => fail Failure { message } }
+}
+
+// The queries of the bundle: the `NN.sql` files of its queries folder, in number order, or the ones
+// named in `list`. Each gets its answer from answers/NN.txt when that file is there.
+priv fn chosen(folder: str, list: str) -> Vec<Query> needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let entries = std.sys.Fs.list(std.path.join(folder, "queries")) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot read ${folder}/queries; a bundle has queries/NN.sql files" },
+    }
+    let numbers: Vec<u64> = []
+    for e in entries {
+        let stem = e.name[..e.name.len() - 4].clone()
+        if !e.name.ends_with(".sql") { continue }
+        let number = std.num.parse_u64(stem) catch {
+            std.Malformed { .. } => 0,
+            std.Overflow {} => 0,
+        }
+        if number == 0 { fail Failure { message: "queries/${e.name} is not named NN.sql" } }
+        numbers.push(number)
+    }
+    numbers.sort()
+    if numbers.is_empty() { fail Failure { message: "${folder}/queries has no NN.sql files" } }
+    let wanted: Vec<u64> = []
+    if list.is_empty() {
+        for n in numbers { wanted.push(n) }
+    } else {
+        for part in list.split(",") {
+            let number = std.num.parse_u64(part.trim()) catch {
+                std.Malformed { .. } => 0,
+                std.Overflow {} => 0,
+            }
+            if number == 0 || !numbers.contains(number) { fail Failure { message: "'$part' is not a query of $folder; use ${std.text.join(["$n" for n in numbers], ", ")}" } }
+            wanted.push(number)
+        }
+    }
+    let out: Vec<Query> = []
+    for number in wanted {
+        let source = read_text(std.path.join(folder, "queries/${number}.sql"))?
+        let answer: Option<Answer> = if std.sys.Fs.exists(std.path.join(folder, "answers/${number}.txt"))? {
+            .Some(parse_answer(read_text(std.path.join(folder, "answers/${number}.txt"))?))
+        } else {
+            .None
+        }
+        out.push(Query { number, ordered: source.lower().contains("order by"), source, answer })
+    }
+    out
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot read $path" },
+        std.Malformed { .. } => fail Failure { message: "$path is not UTF-8" },
+    }
+}

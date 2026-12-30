@@ -1,0 +1,164 @@
+namespace plasma.bench.realworld
+
+// One table of a bundle: `name` is the table the queries use, `kind` how its files are found and `path`
+// where they are, relative to the bundle folder unless absolute.
+priv struct Source {
+    name: str,
+    kind: str,
+    path: str,
+}
+
+priv struct Failure {
+    message: str,
+}
+
+// The `tables.txt` of a bundle: one `name<TAB>kind<TAB>path` per line; `#` starts a comment. The kinds
+// are `file` (one Parquet or CSV file), `glob` (the Parquet files a glob matches), `delta` and `iceberg`
+// (a table folder, read through its log, with its data files scanned as Parquet).
+priv fn parse_sources(text: str) -> Vec<Source> fails { Failure } {
+    let out: Vec<Source> = []
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let cells = trimmed.split("\t")
+        if cells.len() != 3 { fail Failure { message: "tables.txt has the line '$trimmed'; use name<TAB>kind<TAB>path" } }
+        let kind = cells[1].trim()
+        if kind != "file" && kind != "glob" && kind != "delta" && kind != "iceberg" {
+            fail Failure { message: "tables.txt has the kind '$kind' for ${cells[0]}; use file, glob, delta or iceberg" }
+        }
+        out.push(Source { name: cells[0].trim().clone(), kind: kind.clone(), path: cells[2].trim().clone() })
+    }
+    out
+}
+
+// Resolves the path of a source against the bundle folder.
+priv fn resolved(bundle: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(bundle, path) }
+}
+
+priv struct Loaded {
+    tables: plasma.exec.operators.Tables,
+    catalog: plasma.plan.MemoryCatalog,
+    statistics: plasma.optimizer.Statistics,
+}
+
+// Registers every table of the bundle. File and glob tables are scanned from their files in every run;
+// Delta and Iceberg tables register their data files, which are Parquet, the same way, so they stream
+// too. A table with deleted rows is refused: the data files would include them.
+priv fn load(bundle: str, sources: [Source]) -> Loaded needs { std.sys.Fs } fails { Failure } {
+    let out = Loaded { tables: plasma.exec.operators.Tables.new(), catalog: plasma.plan.MemoryCatalog.new(), statistics: plasma.optimizer.Statistics.new() }
+    for s in sources {
+        let path = resolved(bundle, s.path)
+        if s.kind == "file" {
+            add_file_table(mut out, s.name, path)?
+            out.tables.add_file(s.name, path) catch {
+                plasma.exec.operators.Error { message } => fail Failure { message: "$path: $message" },
+                std.sys.IoError { .. } => fail Failure { message: "cannot read $path" },
+            }
+        } else if s.kind == "glob" {
+            let paths = plasma.exec.operators.expand_glob(path) catch {
+                plasma.exec.operators.Error { message } => fail Failure { message: "$path: $message" },
+                std.sys.IoError { .. } => fail Failure { message: "cannot read $path" },
+            }
+            if paths.is_empty() { fail Failure { message: "no files match $path" } }
+            add_table(mut out, s.name, paths.view_of())?
+            out.tables.add_parquet_files(s.name, paths) catch {
+                plasma.exec.operators.Error { message } => fail Failure { message: "$path: $message" },
+                std.sys.IoError { .. } => fail Failure { message: "cannot read $path" },
+            }
+        } else if s.kind == "delta" {
+            let files = delta_files(path)?
+            add_table(mut out, s.name, files.view_of())?
+            out.tables.add_parquet_files(s.name, files) catch {
+                plasma.exec.operators.Error { message } => fail Failure { message: "$path: $message" },
+                std.sys.IoError { .. } => fail Failure { message: "cannot read $path" },
+            }
+        } else if s.kind == "iceberg" {
+            let files = iceberg_files(path)?
+            add_table(mut out, s.name, files.view_of())?
+            out.tables.add_parquet_files(s.name, files) catch {
+                plasma.exec.operators.Error { message } => fail Failure { message: "$path: $message" },
+                std.sys.IoError { .. } => fail Failure { message: "cannot read $path" },
+            }
+        } else {
+            fail Failure { message: "unknown kind ${s.kind}" }
+        }
+        if out.tables.statistics_of(s.name) is .Some(st) { out.statistics.add(s.name, st.clone()) }
+    }
+    out
+}
+
+// The catalog entry of one file, Parquet or CSV by its extension.
+priv fn add_file_table(mut loaded: Loaded, name: str, path: str) -> () needs { std.sys.Fs } fails { Failure } {
+    let table = plasma.exec.operators.file_table(name.clone(), path) catch {
+        plasma.exec.operators.Error { message } => fail Failure { message: "$path: $message" },
+        plasma.types.TypeError { message } => fail Failure { message: "$path: $message" },
+        std.sys.IoError { .. } => fail Failure { message: "$path: cannot read it" },
+    }
+    loaded.catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail Failure { message } }
+}
+
+// The catalog entry of a table from its Parquet files.
+priv fn add_table(mut loaded: Loaded, name: str, paths: [str]) -> () needs { std.sys.Fs } fails { Failure } {
+    let table = plasma.exec.operators.file_table_files(name.clone(), paths) catch {
+        plasma.exec.operators.Error { message } => fail Failure { message: "table `$name`: $message" },
+        plasma.types.TypeError { message } => fail Failure { message: "table `$name`: $message" },
+        std.sys.IoError { .. } => fail Failure { message: "table `$name`: cannot read its files" },
+    }
+    loaded.catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail Failure { message } }
+}
+
+// The local paths of the data files of the Delta table at `path`, read through its log in a local store
+// rooted at `/`. Refuses tables with deletion vectors, whose rows the raw files would still hold.
+// The file system root as a local object store, for reading Delta and Iceberg logs.
+priv fn local_store() -> objstore.LocalRoot needs { std.sys.Fs } fails { Failure } {
+    objstore.LocalRoot.open("/") catch { _ => fail Failure { message: "cannot open the file system root as an object store" } }
+}
+
+priv fn delta_files(path: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let key = key_of(path)?
+    provide { objstore.Local(local_store()?) } {
+        let snapshot = plasma.formats.delta.Snapshot.open(key) catch {
+            plasma.formats.delta.Error { message, .. } => fail Failure { message: "$path: $message" },
+        }
+        let out: Vec<str> = []
+        for f in snapshot.files {
+            if f.deleted_rows > 0 {
+                fail Failure { message: "$path has deletion vectors, which this runner does not apply; compact the table or point at a Parquet export of it" }
+            }
+            out.push("/${key}/${f.path}")
+        }
+        if out.is_empty() { fail Failure { message: "$path has no data files" } }
+        out
+    }
+}
+
+// The local paths of the data files of the current snapshot of the Iceberg table at `path`.
+priv fn iceberg_files(path: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let key = key_of(path)?
+    provide { objstore.Local(local_store()?) } {
+        let table = plasma.formats.iceberg.Table.open(key) catch {
+            plasma.formats.iceberg.Error { message, .. } => fail Failure { message: "$path: $message" },
+        }
+        let snapshot = table.current() catch {
+            plasma.formats.iceberg.Error { message, .. } => fail Failure { message: "$path: $message" },
+        } ?? fail Failure { message: "$path has no snapshot" }
+        if !snapshot.deletes.is_empty() {
+            fail Failure { message: "$path has delete files, which this runner does not apply; compact the table or point at a Parquet export of it" }
+        }
+        let out: Vec<str> = []
+        for i in 0..snapshot.files.len() {
+            let key = snapshot.file_key(i) catch { plasma.formats.iceberg.Error { message, .. } => fail Failure { message: "$path: $message" } }
+            out.push("/$key")
+        }
+        if out.is_empty() { fail Failure { message: "$path has no data files" } }
+        out
+    }
+}
+
+// The key of a local path in a store rooted at the file system root.
+priv fn key_of(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => fail Failure { message: "cannot resolve $path" } }
+    if resolved.is_empty() || resolved.byte(0) != 47 { fail Failure { message: "$path is not an absolute path" } }
+    resolved[1..resolved.len()].clone()
+}
