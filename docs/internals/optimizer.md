@@ -139,6 +139,15 @@ For a join it depends on the kind. "Left" means parts that read only the left in
 | right semi | right | left, right |
 | right anti | right | left |
 
+A part above an inner join that reads both inputs goes into the join's condition, and what it says about one
+input alone goes into that input as well. Of an `OR`, that is the `OR` of what each branch says about the
+input, and only if every branch says something; of an `AND`, whatever either side says. So
+`(n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY') OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE')` stays in
+the join and also leaves `n1.n_name = 'FRANCE' OR n1.n_name = 'GERMANY'` on `n1` and the same on `n2`, and Q19
+filters `part` and `lineitem` before it joins them. Every row that meets the part meets what it says about one
+input, so this only applies to parts that cannot raise, and only once: from then on the part is in the join's
+condition, where `push_filters` does not see it again.
+
 A side that the join fills with nulls accepts nothing from above, because the filter also has to see those
 nulls. A side whose rows are returned without a match accepts nothing from the join's condition, because
 the condition only decides what matches. A filter part that cannot raise moves into the right input of a
