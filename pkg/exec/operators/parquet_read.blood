@@ -5,60 +5,86 @@ pub struct ParquetRead {
     pub counts: plasma.formats.parquet.ReadCounts,
 }
 
-priv struct GroupPiece {
+priv struct ReadTask {
+    group: u64,
+    columns: Option<Vec<str>>,
+    // Of the tasks that split a row group, only the first counts the row group itself; all count their pages.
+    counts_group: bool,
+}
+
+priv struct TaskPiece {
     index: u64,
     batches: Vec<plasma.columnar.RecordBatch>,
 }
 
-priv struct GroupJob {
+priv struct TaskJob {
     file: [u8],
     metadata: view plasma.formats.parquet.FileMetadata,
     options: view plasma.formats.parquet.ReadOptions,
-    groups: Vec<u64>,
+    tasks: Vec<ReadTask>,
 }
 
-priv struct GroupState {
-    pieces: Vec<GroupPiece>,
+priv struct TaskState {
+    pieces: Vec<TaskPiece>,
     counts: plasma.formats.parquet.ReadCounts,
     error: Option<plasma.formats.parquet.Error>,
 }
 
-impl plasma.exec.scheduler.MorselWork<GroupState> for GroupJob {
-    fn start(job: GroupJob, worker: u64) -> GroupState {
-        GroupState { pieces: Vec.new<GroupPiece>(), counts: plasma.formats.parquet.ReadCounts {}, error: .None }
+impl plasma.exec.scheduler.MorselWork<TaskState> for TaskJob {
+    fn start(job: TaskJob, worker: u64) -> TaskState {
+        TaskState { pieces: Vec.new<TaskPiece>(), counts: plasma.formats.parquet.ReadCounts {}, error: .None }
     }
 
-    fn step(job: GroupJob, mut state: GroupState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+    fn step(job: TaskJob, mut state: TaskState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let task = job.tasks[m.index]
         let batches: Vec<plasma.columnar.RecordBatch> = []
         try {
-            let r = plasma.formats.parquet.Reader.new(job.file, job.metadata, one_group(job.options, job.groups[m.index]))?
+            let r = plasma.formats.parquet.Reader.new(job.file, job.metadata, task_options(job.options, task))?
             while r.next_batch()? is .Some(b) {
                 batches.push(b)
             }
-            add_counts(mut state.counts, r.counts())
+            if task.counts_group { add_counts(mut state.counts, r.counts()) } else { add_pages(mut state.counts, r.counts()) }
         } catch {
             plasma.formats.parquet.Error { kind, message } => {
                 state.error = .Some(plasma.formats.parquet.Error { kind, message })
                 return .Stop
             },
         }
-        state.pieces.push(GroupPiece { index: m.index, batches })
+        state.pieces.push(TaskPiece { index: m.index, batches })
         .Continue
     }
 }
 
-/// Reads a Parquet file with one row group per morsel, so every worker decodes. The batches come
-/// back in row group order, as one `Reader` would return them. Each worker's reader has its own
-/// `max_memory`.
+/// Reads a Parquet file on all workers. The batches come back in row group order, as one `Reader` would return
+/// them. Each worker takes one row group at a time, or, when there are too few row groups to keep every worker
+/// busy, one column of a row group. Each worker's reader has its own `max_memory`.
 pub fn read_row_groups(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, settings: plasma.exec.scheduler.Settings) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.parquet.Error, plasma.exec.scheduler.SettingsError } {
-    let _ = plasma.formats.parquet.Reader.new(file, metadata, options)?
+    let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX)?
+    read_tasks(file, metadata, options, settings, workers)?
+}
+
+priv fn read_tasks(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, settings: plasma.exec.scheduler.Settings, workers: u64) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.parquet.Error, plasma.exec.scheduler.SettingsError } {
+    let whole = plasma.formats.parquet.Reader.new(file, metadata, options)?
+    let schema = whole.schema().to_owned()
     let groups: Vec<u64> = if options.row_groups is .Some(chosen) { chosen.clone() } else { [g for g in 0..metadata.row_groups.len()] }
     let out = ParquetRead { batches: [], counts: plasma.formats.parquet.ReadCounts {} }
-    let count = groups.len()
-    if count == 0 {
+    if groups.is_empty() {
         return out
     }
-    let job = GroupJob { file, metadata, options, groups }
+    let split = workers > 1 && groups.len() < GROUPS_PER_WORKER * workers && splits_by_column(metadata, schema)
+    let per_group = if split { schema.fields.len() } else { 1 }
+    let tasks: Vec<ReadTask> = []
+    for g in groups {
+        if split {
+            for i in 0..per_group {
+                tasks.push(ReadTask { group: g, columns: .Some([schema.fields[i].name.clone()]), counts_group: i == 0 })
+            }
+        } else {
+            tasks.push(ReadTask { group: g, columns: options.columns.clone(), counts_group: true })
+        }
+    }
+    let count = tasks.len()
+    let job = TaskJob { file, metadata, options, tasks }
     let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count)?
     let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(count)
     for _ in 0..count {
@@ -71,13 +97,72 @@ pub fn read_row_groups(file: [u8], metadata: plasma.formats.parquet.FileMetadata
         add_counts(mut out.counts, states[s].counts)
         let pieces = std.mem.take(mut states[s].pieces)
         for piece in move pieces {
-            let GroupPiece { index, batches } = move piece
+            let TaskPiece { index, batches } = move piece
             slots[index] = move batches
         }
     }
-    for batches in move slots {
-        out.batches.append_move(move batches)
+    if per_group == 1 {
+        for batches in move slots {
+            out.batches.append_move(move batches)
+        }
+        return out
     }
+    let parts: Vec<Vec<plasma.columnar.RecordBatch>> = []
+    for batches in move slots {
+        parts.push(move batches)
+        if parts.len() == per_group {
+            out.batches.append_move(stitch(schema, std.mem.take(mut parts))?)
+        }
+    }
+    out
+}
+
+// Readers of single columns cut the same batches only if they keep the same rows of a row group: the columns
+// are flat, as the reader skips pages only then, and each name picks out one column.
+priv fn splits_by_column(metadata: plasma.formats.parquet.FileMetadata, schema: plasma.columnar.Schema) -> bool {
+    if schema.fields.len() < 2 {
+        return false
+    }
+    for i in 0..schema.fields.len() {
+        let name = schema.fields[i].name
+        for j in 0..i {
+            if schema.fields[j].name == name { return false }
+        }
+        let .Some(at) = metadata.columns.find_index({ c => c.name == name }) else { return false }
+        if !(metadata.columns[at].shape is .Flat { .. }) { return false }
+    }
+    true
+}
+
+priv fn stitch(schema: plasma.columnar.Schema, move parts: Vec<Vec<plasma.columnar.RecordBatch>>) -> Vec<plasma.columnar.RecordBatch> fails { plasma.formats.parquet.Error } {
+    let count = parts[0].len()
+    let columns = Vec.with_capacity<Vec<plasma.columnar.Array>>(count)
+    for _ in 0..count {
+        columns.push(Vec.with_capacity<plasma.columnar.Array>(parts.len()))
+    }
+    for part in move parts {
+        if part.len() != count {
+            fail plasma.formats.parquet.Error { kind: .Malformed, message: "the columns of a row group came back in different batches; read the file with one worker" }
+        }
+        let k = 0u64
+        for b in move part {
+            columns[k].append_move(b.into_columns())
+            k += 1
+        }
+    }
+    let out = Vec.with_capacity<plasma.columnar.RecordBatch>(count)
+    for cs in move columns {
+        let batch = plasma.columnar.RecordBatch.new(schema.clone(), move cs) catch {
+            e => fail plasma.formats.parquet.Error { kind: .Malformed, message: e.message.clone() }
+        }
+        out.push(move batch)
+    }
+    out
+}
+
+priv fn task_options(options: plasma.formats.parquet.ReadOptions, task: ReadTask) -> plasma.formats.parquet.ReadOptions {
+    let out = one_group(options, task.group)
+    out.columns = task.columns.clone()
     out
 }
 
@@ -98,6 +183,10 @@ priv fn add_counts(mut total: plasma.formats.parquet.ReadCounts, c: plasma.forma
     total.row_groups_skipped_by_statistics += c.row_groups_skipped_by_statistics
     total.row_groups_skipped_by_bloom_filter += c.row_groups_skipped_by_bloom_filter
     total.row_groups_skipped_by_page_index += c.row_groups_skipped_by_page_index
+    add_pages(mut total, c)
+}
+
+priv fn add_pages(mut total: plasma.formats.parquet.ReadCounts, c: plasma.formats.parquet.ReadCounts) {
     total.pages_read += c.pages_read
     total.pages_skipped += c.pages_skipped
 }
