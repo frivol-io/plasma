@@ -13,6 +13,7 @@ sql-from-python
 dataframes
 reading-data
 writing-data
+statements
 data-types
 optimizing
 threads
