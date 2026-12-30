@@ -19,20 +19,23 @@ at a time.
 ## Build and probe
 
 - The `HashTable` sink (`Sink::HashTable`, run in `join_sink.blood`) collects the build side's
-  batches in unit order. A second scheduler run evaluates the join keys and files each row by hash
-  partition in its worker's `JoinBuilder`, numbering the build rows by their position; a third run
-  builds partition `p` on worker `p` with `JoinTable.build` (`pkg/core/kernels/join.blood`), so each
-  build row is hashed once and inserted once. A hash table holds at most 2^32 rows.
-- The `HashProbe` operator (`Operator::HashProbe`) evaluates its keys on each unit and looks them up
-  in all partitions, which every worker reads without locks. It gathers the matching pairs with
-  `take`, left columns first, runs the `leftover` on the pairs, and returns them per kind — inner,
-  left, right, full, semi, anti and their right mirrors
+  batches in unit order. Three more scheduler runs build the `JoinIndex`
+  (`pkg/core/kernels/join.blood`): each worker evaluates the join keys of some batches into its own
+  `JoinBuilder`, numbering the build rows by their position; `JoinLayout.of` picks a direct, hashed,
+  packed or bytes index from the key ranges of all builders; each worker deals its keys to the shards; and
+  each shard is built on one worker. Each build row's key is read once and placed once. A hash table holds
+  at most 2^32 rows.
+- The `HashProbe` operator (`Operator::HashProbe`) evaluates its keys on each unit and seeks them in the
+  index, which every worker reads without locks. Without a `leftover`, inner joins take `pairs`, outer
+  joins `outer`, semi and anti joins `found_rows`, and the right mirrors mark build rows from `pairs`. With
+  a `leftover` it gathers the matching pairs with `take`, left columns first, runs the `leftover` on them,
+  and returns them per kind — inner, left, right, full, semi, anti and their right mirrors
   ([running pipelines](execution.md#running-pipelines)). A full join also marks the build rows that
   matched, and an `Unmatched` source then returns the rest.
-- `probe` hashes a block of 256 keys and works out their partitions before it looks any of them
-  up. One or two integer or date keys that never match null use an integer table
-  (`join_ints.blood`), and a single string key a table of its raw bytes; neither side encodes those
-  keys ([kernels](kernels.md#hash-join)).
+- Integer and date keys need no hashing when their range is narrow: their distance from the smallest key
+  is their place. Several integer keys become one word when their ranges allow, and a single string key is
+  indexed by its own bytes; no key is encoded unless it has to be
+  ([kernels](kernels.md#hash-join)).
 
 ## Spilling
 
@@ -54,12 +57,13 @@ A hash table that is not empty passes the range of its keys to the scan of the p
 for each probe key that is a column of the scan, and the Parquet reader then skips the row groups
 outside the range ([running pipelines](execution.md#running-pipelines);
 [filters as Parquet conditions](execution.md#filters-as-parquet-conditions)). For integer and date
-keys it also passes a `KeyFilter` (a bitset or a Bloom filter of the keys), which `scan_condition`
-turns into a `Member` condition: the reader decodes the key column first, drops the rows the filter
-rejects, and decodes the other columns only for the rest.
+keys it also passes a `KeyFilter` (a bitset or a Bloom filter of the keys), which the workers fill from
+the index in parallel. `scan_condition` turns it into a `Member` condition that names the filter by
+position; the scan keeps one copy of its filters and every reader borrows it. The reader decodes the key
+column first, drops the rows the filter rejects, and decodes the other columns only for the rest.
 
 ## Tests
 
-`join_tests.blood` and `join_ints_tests.blood` in `pkg/core/kernels`; `join_sink_tests.blood` and
+`join_tests.blood` and `join_filter_tests.blood` in `pkg/core/kernels`; `join_sink_tests.blood` and
 `memory_limit_tests.blood` (spilling) in `pkg/exec/operators`; join semantics end to end in
 `tests/sqllogictest`.

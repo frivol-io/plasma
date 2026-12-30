@@ -390,17 +390,16 @@ rows needed like a `Collect` sink. If it spills, `limited_runs` reads the runs b
 only the rows the limit keeps to new runs, holding at most a quarter of the free memory at once, and the
 operators above the limit read those as a `Runs` input.
 
-A **HashTable** sink collects the build side's batches in unit order. A second scheduler run gives
-each worker some of those batches: it evaluates the join keys and files them by hash partition in
-its own `JoinBuilder`, numbering the rows by their position in the build side. A third run builds partition
-`p` of the hash table on worker `p` with `JoinTable.build`, as many partitions as there were
-builders. The batches are then concatenated with one worker per column, so a build row number is a row of one
-batch. A hash
-table holds at most 2^32 rows.
+A **HashTable** sink collects the build side's batches in unit order. Three more scheduler runs build the
+`JoinIndex`: each worker evaluates the join keys of some batches into its own `JoinBuilder`, numbering the rows by
+their position in the build side; `JoinLayout.of` picks how keys find their place from the ranges of all builders;
+each worker deals its keys to the shards of that layout; and each shard is built on one worker
+([kernels](kernels.md#hash-join)). The batches are then concatenated with one worker per column, so a build row
+number is a row of one batch. A hash table holds at most 2^32 rows.
 
-A **HashProbe** operator evaluates its keys on each unit and looks them up in all partitions, which
-every worker reads without locks. It gathers the matching pairs with `take`, left columns first.
-When the condition has a `leftover`, it runs on those pairs, and only pairs where it is true match:
+A **HashProbe** operator evaluates its keys on each unit and seeks them in the index, which every worker reads
+without locks. It gathers the matching pairs with `take`, left columns first. When the condition has a `leftover`,
+it runs on those pairs, and only pairs where it is true match:
 
 - `Inner` returns the matching pairs.
 - `Left` and `Right` return each probe row's pairs, or the row once with nulls for the other side
@@ -431,13 +430,17 @@ gets no range, because the rows it would leave out still count there.
 
 For the same keys of an integer or date type, the scan also gets a filter of the keys themselves. Before the scan of
 such a pipeline starts, `prepare_key_filters` makes a `KeyFilter` of each key column of the hash table, once per
-table: a bitset over the range when the keys are dense enough, otherwise a split-block Bloom filter
+table and on all workers, from the index itself: a bitset over the range when the keys are dense enough, a
+split-block Bloom filter for a single hashed key otherwise, and only the range for several keys
 ([kernels](kernels.md#hash-join)). A bitset whose keys fill more than half of their range is dropped, as it would
-keep most of the rows that the range keeps. `scan_filter` hands the others to the scan, and `scan_condition` adds it to the Parquet
-condition as `Member { column, filter }`. That condition skips no row group or page, but with `filter_rows` the
-reader decodes the key column first and drops the rows the filter rejects, so the other columns of the probe side
-are decoded only for rows that can match. The reader stops filtering a row group once its filters keep more than
-half of the rows. A filter never rejects a key of the table, so the probe still gives the same rows.
+keep most of the rows that the range keeps. `scan_filter` hands the others to the scan. The scan keeps one copy of
+them in its `ParquetPlan`, `scan_condition` adds `Member { column, filter }` to the Parquet condition with the
+position of the filter, and every reader of the scan borrows the filters through `Reader.with_key_filters`. A
+streamed scan works out its `ScanFilter` once, while it decides whether to stream. The condition skips no row group
+or page, but with `filter_rows` the reader decodes the key column first and drops the rows the filter rejects, so
+the other columns of the probe side are decoded only for rows that can match. The reader stops filtering a row
+group once its filters keep more than half of the rows. A filter never rejects a key of the table, so the probe
+still gives the same rows.
 
 (spilling-a-hash-join)=
 #### Spilling a hash join
@@ -688,10 +691,11 @@ own state while the morsels stream through, and the states are merged at the end
   partitions (`GroupTable.scatter`), and the merge of partition `p` aggregates the rows scattered to
   `p` (`GroupTable.insert_rows`, `Accumulator.update`). Most keys are then inserted once. A worker
   that runs alone never scatters. Scattered rows stay in memory until the merge.
-- **Hash join build.** Each worker files the keys of some of the build side's batches by hash
-  partition in its own `JoinBuilder`. Worker `p` then builds partition `p` of the hash table with
-  `JoinTable.build`, the only hash table insert of each build row.
-  Probing is a streaming step: every worker probes its morsels against all partitions, read-only.
+- **Hash join build.** Each worker collects the keys of some of the build side's batches in its own
+  `JoinBuilder`, then deals them to the shards of the layout that all builders' key ranges chose. Worker
+  `p` builds shard `p` of the `JoinIndex`, the only place each build row is put. The key filters for
+  the probe side's scan are filled from the index on all workers too.
+  Probing is a streaming step: every worker seeks its morsels in all shards, read-only.
 - **Sort.** Workers sort each morsel into a `SortedRun`. The runs are cut into key ranges, and
   each worker merges whole ranges of all runs, ordered by morsel index. Equal keys are never split
   between ranges, so they keep their input order, as with one worker. `ORDER BY ... LIMIT` keeps

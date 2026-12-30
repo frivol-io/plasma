@@ -66,7 +66,7 @@ planned in `planner.blood` and run by `driver.blood`. To change what an operator
 |---|---|---|
 | Read rows | `Source::Scan`, `Source::Values` | `scan.blood`, `file_scan.blood`, `parquet_scan.blood`, `csv_scan.blood`, `json_scan.blood`; the readers themselves in `pkg/formats/` — [format readers](format-readers.md) |
 | Filter, project, limit | `Operator::Filter`, `Project`, `Limit` | `evaluate.blood`, `compile.blood` — [expressions](execution.md#expressions) |
-| Hash join | `Operator::HashProbe` + `Sink::HashTable` | `join.blood`, `join_sink.blood`, `join_spill.blood`; the hash table in `pkg/core/kernels/join.blood`, `join_ints.blood` — [hash joins](hash-joins.md) |
+| Hash join | `Operator::HashProbe` + `Sink::HashTable` | `join.blood`, `join_sink.blood`, `join_spill.blood`; the index in `pkg/core/kernels/join.blood`, its key filters in `join_filter.blood` — [hash joins](hash-joins.md) |
 | Join without a key | `Operator::NestedLoop` + `Sink::KeepRows` | `nested_loop.blood` |
 | Grouped aggregate | `Sink::Aggregate` | `aggregate_sink.blood`; `GroupTable` and accumulators in `pkg/core/kernels/groups.blood`, `aggregate.blood`, `aggregate_state.blood` — [grouped aggregation](group-by.md) |
 | Sort | `Sink::Sort` | `sort_sink.blood`, `sort_merge.blood`, `top_bound.blood`; the kernel in `pkg/core/kernels/sort.blood` |

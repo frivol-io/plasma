@@ -241,44 +241,67 @@ key to the `KeyRows` of its partition and its row number to that partition's row
 
 ## Hash join
 
-A `JoinBuilder` collects the build side of an equi-join. `insert(keys, first_row)` adds one batch of
-key columns and numbers its rows from `first_row`, so rows from different morsels keep distinct
-numbers. `JoinBuilder.new(types, nulls_equal)` takes one flag per key. A row with a null in a key
-whose flag is false is left out, because `=` never matches null. A key with the flag set treats
-null as a value, as `IS NOT DISTINCT FROM` does.
-`JoinBuilder.new(types, nulls_equal, partitions)` also takes the number of hash partitions.
-`insert` encodes and hashes each build row's key and files the key and the row number under the
-key's partition, without a hash table. `JoinTable.build(builders, p, partitions)` then inserts
-partition `p`'s keys of every builder into one `GroupTable` and stores each key's build rows
-contiguously. Each build row is hashed once and inserted into a hash table once, and building all
-partitions reads each row once in total, not once per partition.
+A hash join indexes its build side in three steps, each of which runs on all workers.
 
-`probe(parts, keys, matches)` works on blocks of 256 probe rows. It first hashes every key of the
-block and works out each key's partition from its hash, then looks each key up in its partition and
-writes one `(probe row, build row)` pair to `JoinMatches` for every match. Hashing a whole block
-before the lookups lets the lookups of one block overlap instead of each waiting on the hash before
-it. The probe side must have the same key types as the build side. `JoinMatches` holds the two row
-vectors and the block's hashes and partitions, and is reused across batches, so each probe worker
-keeps its own. The join operator gathers each output column once per probe batch from the two row
-vectors.
+1. **Collect.** Each worker has a `JoinBuilder` (`join.blood`). `JoinBuilder.new(types, nulls_equal, rows)`
+   takes one flag per key: a row with a null in a key whose flag is false is left out, because `=` never matches
+   null; a key with the flag set treats null as a value, as `IS NOT DISTINCT FROM` does. `insert(keys,
+   first_row)` adds one batch and numbers its rows from `first_row`. Integer and date keys that match no null
+   are kept as 64-bit words with the sign bit flipped, so that unsigned comparison orders them, and the builder
+   keeps the smallest and largest word of each key. One string key that matches no null is kept as its own
+   bytes; any other keys as the encoded row.
+2. **Lay out.** `JoinLayout.of(builders)` looks at the ranges of all builders and picks how a key finds its
+   place:
 
-Each key shape has its own table, so that neither side encodes keys it does not need to:
+   | Keys | Placing | Place of a key |
+   |---|---|---|
+   | Integer keys whose range is less than `max(8 × keys, 65536)` wide | direct | its distance from the smallest key, no hash |
+   | One integer key, or several whose ranges multiply to less than 2^63 | hashed word | a hash of the word; several keys first become one word, `((k1 - low1) × span2 + (k2 - low2)) × …` |
+   | Several integer keys that do not fit one word | packed | a hash of their words as bytes |
+   | Strings and encoded rows | bytes | a hash of the bytes |
 
-| Keys | Table | Hash of |
-|---|---|---|
-| One or two integer or date keys that never match null (most foreign keys) | integer table (`join_ints.blood`) with the key words in the slots | the keys' 64-bit values |
-| One string or binary key that never matches null | `GroupTable` keyed by the value's own bytes | the bytes |
-| Anything else, and keys that match null to null | `GroupTable` keyed by the encoded row | the encoded row |
+   Several keys that fit one word and whose combined range is narrow enough are direct too. The index is cut
+   into shards, up to 1024, so that each shard holds about 32768 keys: by the top bits of the place for a
+   direct index, by the top bits of the hash otherwise. Each builder then deals its keys to the shards
+   (`deal`).
+3. **Build.** `JoinShard.build(layout, builders, deals, p)` builds shard `p` from the keys of every builder
+   that went to it. A direct shard is an array of heads indexed by place. A hashed shard is an
+   open-addressing table at least twice the size of its rows, whose slot comes from the hash bits below the
+   shard bits. When no key of a shard repeats, a head holds the build row itself; otherwise it holds the
+   key's number, and the rows of each key are stored next to each other (`starts`, `list`).
+   `JoinIndex.new(builders, layout, shards)` puts the shards together; `JoinIndex.build(builders)` does all
+   three steps on one thread.
 
-The integer and string tables take their keys straight from the columns on both sides: `insert`
-and `probe` copy and encode nothing per row. A null key finds nothing.
+`seek(keys, matches)` works on blocks of 256 probe rows. It finds each key's shard and head first and writes
+a hit or a miss per row, so the lookups of one block overlap instead of each waiting for the one before. The
+probe side must have the same key types as the build side, and a null key finds nothing. Then:
 
-`KeyFilter.of(column)` (`join_filter.blood`) sums up the integer or date keys of one build column for
-the scan of the probe side: their range, and either a bitset over the range, when it takes at most
-32 bits per key, or a split-block Bloom filter of 16 bits per key, as Parquet defines it. A filter
-over 16 MiB is not made. `holds(x)` is true for every key of the column, so a row it rejects has no
-match; a Bloom filter also lets through about one value in a thousand that is no key.
-`rows(array)` tests a whole column of an integer type and rejects its nulls.
+- `pairs(matches)` writes one `(probe row, build row)` pair per match to `JoinMatches.probe_rows` and
+  `build_rows`, in probe order. When every build key is unique it does this without a branch per row.
+- `outer(matches)` does the same, and gives a probe row without a match one pair with `NO_ROW` as its build
+  row, for outer joins.
+- `found_rows(found)` lists the probe rows that have (or have not) a match, for semi and anti joins.
+- `most_found(matches)` is the most build rows any probe row found, which a `Single` join checks.
+
+`JoinMatches` is reused across batches, so each probe worker keeps its own and a warm probe does not allocate.
+`spill_partitions(keys, parts, level)` gives the spill partition of each key row from the hash of its encoded
+row.
+
+A built index also sums up each integer or date key for the scan of the probe side (`join_filter.blood`).
+`filter_plan(k)` decides what the `KeyFilter` of key `k` holds:
+
+- always the range of the key;
+- for a single key, a bitset over the range when the range is under 2^26 values and the bitset takes no more
+  bytes than `max(Bloom filter, 1 MiB)`; no bitset when the keys fill the whole range;
+- otherwise, for a single hashed key, a split-block Bloom filter of 8 bits per distinct key, from 64 KiB to
+  32 MiB, as Parquet defines it. Its blocks are cut along the shards, so the worker that fills a shard's part
+  needs no lock.
+
+`fill_filter(plan, piece, words)` fills one piece of the filter: a direct index reads the bitset off its
+heads, a hashed one marks its keys. `KeyFilter.of_plan(plan, words)` wraps the result, and `key_filter(k)` does
+it all on one thread. `holds(x)` is true for every key, so a row it rejects has no match; a Bloom filter also
+lets through a few values that are no key. `rows(array)` tests a whole column of an integer type and rejects
+its nulls. `KeyFilter.of(column)` builds an index of one column only to get its filter.
 
 ## Aggregate functions
 
