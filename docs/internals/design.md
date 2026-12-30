@@ -72,8 +72,11 @@ Pipelines hold only the morsels in flight, so scans, filters and projections str
 than memory. A Parquet scan decodes one row group per unit inside its pipeline (see
 [execution](execution.md#scans-of-parquet-files)). The driver reads the bytes of a few row groups from disk
 before each round, so only the footer, the page indexes and the row groups of one round are in memory. A memory manager (`pkg/core/memory`) enforces a budget per query (`memory_limit`
-or `PLASMA_MEMORY_LIMIT`). The default will be 80% of RAM; until Blood can report the machine's memory
-([anomalyco/blood#10990](https://github.com/anomalyco/blood/issues/10990)) there is no limit unless one is set.
+or `PLASMA_MEMORY_LIMIT`). When neither is set, the budget defaults to 80% of the machine's memory: on Linux
+`plasma.memory.total_memory` reads physical RAM from `/proc/meminfo` and the cgroup v2 `memory.max` of the
+process's cgroup through `std.sys.Fs`, and takes the smaller of the two; platforms that do not report their
+memory through the stdlib (macOS today, until Blood can report it,
+[anomalyco/blood#10990](https://github.com/anomalyco/blood/issues/10990)) keep no default limit.
 Hash join, hash aggregate, sort and window reserve memory from it and spill partitions to
 temporary files on local disk when the budget runs out. A spill file holds the Arrow buffers of each batch as
 they are in memory, and its schema stays in memory, so writing and reading need no conversion. Spill files

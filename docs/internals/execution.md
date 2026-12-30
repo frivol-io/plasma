@@ -89,7 +89,7 @@ the next round. After a round without new rows the pipeline with the `Recursion`
 - **No end.** A recursion stops with an error after 1,000,000 rounds.
 - **Memory.** The rounds of a recursion count against `memory_limit`: the rows of all rounds, the table of
   rows so far, and what the pipelines of a round read and collect. The latter is given back
-  after the round. A query without a limit gets one of 1 GiB for its rounds, so that a recursion that doubles
+  after the round. A query with no limit set still gets 1 GiB for its rounds, so that a recursion that doubles
   its rows each round does not fill the memory.
 
 Rounds are often tiny. Batches of fewer than 1,024 rows are put together before they are kept.
@@ -129,8 +129,9 @@ Pipeline 3, after 2
 default). It starts `settings.workers` workers on `std.tasks`. `0`, the default, means one worker
 per core; the count never exceeds the number of morsels. `PLASMA_MAX_THREADS` caps it,
 explicit worker counts included, and an invalid value makes `run` fail with `SettingsError`.
-`settings.memory_limit` is the byte budget of a query, 0 for none; `memory_limit(settings)` lets
-`PLASMA_MEMORY_LIMIT` override it. `execute` makes one `plasma.memory.Manager` for the query and reserves the
+`settings.memory_limit` is the byte budget of a query; `memory_limit(settings)` lets
+`PLASMA_MEMORY_LIMIT` override it, and when neither is set the budget defaults to 80% of the machine's memory
+(`plasma.memory.total_memory`), 0 — no limit — where that is unknown. `execute` makes one `plasma.memory.Manager` for the query and reserves the
 size of every batch that a sink collects or sorts and of every batch of an eagerly decoded Parquet file. Nothing
 is released before the query ends, except between the rounds of a [recursion](#recursion).
 Each worker takes the next morsel from a shared atomic cursor, so fast workers simply take more

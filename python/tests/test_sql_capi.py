@@ -102,3 +102,12 @@ def test_query_over_memory_limit_names_the_limit(lib):
     batch = pa.record_batch({"k": pa.array(range(100_000), pa.int64())})
     with pytest.raises(ValueError, match="the query needs more memory than its limit of 1024 KiB"):
         run_sql(lib, "SELECT k FROM t ORDER BY k DESC", tables=[("t", batch)], memory_limit=1 << 20)
+
+
+def test_query_without_memory_limit_runs_under_the_default(lib):
+    batch = pa.record_batch({"k": pa.array(range(100_000), pa.int64())})
+    query = "SELECT count(*) AS n FROM t GROUP BY k"
+    defaulted = run_sql(lib, query, tables=[("t", batch)])
+    explicit = run_sql(lib, query, tables=[("t", batch)], memory_limit=1 << 40)
+    assert defaulted.num_rows == 100_000
+    assert defaulted.to_pylist() == explicit.to_pylist()
