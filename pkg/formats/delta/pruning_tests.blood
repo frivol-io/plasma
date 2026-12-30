@@ -1,0 +1,213 @@
+namespace plasma.formats.delta
+
+priv const PRUNE_SCHEMA: str = r#"{"type":"struct","fields":[
+    {"name":"id","type":"long","nullable":true},
+    {"name":"letter","type":"string","nullable":true},
+    {"name":"tag","type":"string","nullable":true},
+    {"name":"day","type":"date","nullable":true},
+    {"name":"price","type":"double","nullable":true},
+    {"name":"pair","type":{"type":"struct","fields":[{"name":"x","type":"long","nullable":true}]},"nullable":true}
+]}"#
+
+priv fn test_file(move path: str, values: [Value], move stats: str, size: u64 = 100, deleted: u64 = 0) -> DataFile {
+    DataFile {
+        path: path.clone(),
+        partition_values: values.to_vec(),
+        size,
+        modified: 0,
+        deleted_rows: deleted,
+        source: AddedFile {
+            path,
+            partition_values: [],
+            size: size.to_i64(),
+            modified: 0,
+            statistics: if stats.is_empty() { .Missing } else { .Json(stats) },
+            deletion_vector: .None,
+        },
+    }
+}
+
+priv fn snapshot_of_files(files: [DataFile], partition_columns: [str] = ["letter"]) -> Snapshot fails { Error } {
+    let t = parse_schema(PRUNE_SCHEMA, .None)?
+    Snapshot {
+        version: 0,
+        protocol: Protocol { reader_version: 1, writer_version: 2, reader_features: [], writer_features: [] },
+        id: "t", name: .None, description: .None, schema: t.schema,
+        partition_columns: partition_columns.to_vec(), configuration: [], created: .None,
+        files: files.to_vec(), table: "", mapping: .None, stored: t.stored, schema_text: "",
+    }
+}
+
+priv fn kept(s: Snapshot, filter: Filter) -> str fails { Error } {
+    let p = s.prune(filter)?
+    std.text.join([s.files[i].path.clone() for i in p.files], " ")
+}
+
+priv fn left_out(s: Snapshot, filter: Filter) -> str fails { Error } {
+    let p = s.prune(filter)?
+    std.text.join([s.files[i].path.clone() for i in p.skipped], " ")
+}
+
+priv fn prune_error(s: Snapshot, filter: Filter) -> str {
+    if (try s.prune(filter)).err() is .Some(e) { e.message.clone() } else { "no error" }
+}
+
+test "partition values prune files" {
+    let files = [
+        test_file("a.parquet", [.Text("a")], r#"{"numRecords":10,"minValues":{"id":1},"maxValues":{"id":10},"nullCount":{"id":0}}"#),
+        test_file("b.parquet", [.Text("b")], r#"{"numRecords":10,"minValues":{"id":100},"maxValues":{"id":200},"nullCount":{"id":0}}"#),
+        test_file("c.parquet", [.Null], ""),
+    ]
+    let s = snapshot_of_files(files)?
+    assert kept(s, Filter.compare("letter", .Eq, .Text("a")))? == "a.parquet"
+    assert left_out(s, Filter.compare("letter", .Eq, .Text("a")))? == "b.parquet c.parquet"
+    assert kept(s, Filter.compare("letter", .NotEq, .Text("a")))? == "b.parquet"
+    assert kept(s, Filter.compare("letter", .Eq, .Text("zzz")))? == ""
+    assert kept(s, Filter.is_null("letter", false))? == "c.parquet"
+    assert kept(s, Filter.is_null("letter", true))? == "a.parquet b.parquet"
+    assert kept(s, Filter.or([Filter.compare("letter", .Eq, .Text("a")), Filter.compare("letter", .Eq, .Text("b"))]))? == "a.parquet b.parquet"
+    assert kept(s, Filter.and([Filter.compare("letter", .NotEq, .Text("a")), Filter.compare("letter", .NotEq, .Text("b"))]))? == ""
+    assert kept(s, Filter.not(Filter.compare("letter", .Eq, .Text("a"))))? == "b.parquet"
+    // A column that is no partition column and has no statistics never prunes.
+    assert kept(s, Filter.compare("day", .Eq, .Date(5)))? == "a.parquet b.parquet c.parquet"
+    assert kept(s, Filter.all())? == "a.parquet b.parquet c.parquet"
+    assert kept(s, Filter.none())? == ""
+}
+
+test "file statistics skip files" {
+    let files = [
+        test_file("f1", [], r#"{"numRecords":10,"minValues":{"id":1,"tag":"a","day":"1970-01-02","price":1.5,"pair":{"x":1}},"maxValues":{"id":10,"tag":"m","day":"1970-01-05","price":2.5,"pair":{"x":9}},"nullCount":{"id":0,"tag":0}}"#),
+        test_file("f2", [], r#"{"numRecords":10,"minValues":{"id":100,"price":10.0},"maxValues":{"id":200,"price":20.0},"nullCount":{"id":0}}"#),
+        test_file("f3", [], r#"{"numRecords":4,"minValues":{"id":5},"maxValues":{"id":5},"nullCount":{"id":0}}"#),
+        test_file("f4", [], ""),
+        test_file("f5", [], r#"{"numRecords":3,"nullCount":{"id":3}}"#),
+        test_file("f6", [], r#"{"numRecords":10,"minValues":{"id":1},"maxValues":{"id":10},"nullCount":{"id":0}}"#, 60, 10),
+        test_file("f7", [], r#"{"numRecords":0}"#, 70),
+    ]
+    let s = snapshot_of_files(files, [])?
+    // f6 has only deleted rows and f7 has none, so no filter reads them.
+    assert kept(s, Filter.all())? == "f1 f2 f3 f4 f5"
+    let p = s.prune(Filter.all())?
+    assert p.skipped == [5, 6] && p.skipped_bytes == 130
+    // Minimum and maximum.
+    assert kept(s, Filter.compare("id", .Gt, .Integer(50)))? == "f2 f4 f5"
+    assert kept(s, Filter.compare("id", .GtEq, .Integer(10)))? == "f1 f2 f4 f5"
+    assert kept(s, Filter.compare("id", .Lt, .Integer(5)))? == "f1 f4 f5"
+    assert kept(s, Filter.compare("id", .Eq, .Integer(5)))? == "f1 f3 f4"
+    assert kept(s, Filter.compare("id", .NotEq, .Integer(5)))? == "f1 f2 f4"
+    assert kept(s, Filter.compare("id", .Eq, .Integer(500)))? == "f4"
+    // Null counts.
+    assert kept(s, Filter.is_null("id", false))? == "f4 f5"
+    assert kept(s, Filter.is_null("id", true))? == "f1 f2 f3 f4"
+    // Other types.
+    assert kept(s, Filter.compare("price", .Gt, .Double(2.5)))? == "f2 f3 f4 f5"
+    assert kept(s, Filter.compare("price", .Gt, .Double(2.4)))? == "f1 f2 f3 f4 f5"
+    assert kept(s, Filter.compare("tag", .Gt, .Text("m")))? == "f2 f3 f4 f5"
+    assert kept(s, Filter.compare("tag", .GtEq, .Text("m")))? == "f1 f2 f3 f4 f5"
+    assert kept(s, Filter.compare("day", .Lt, .Date(3)))? == "f1 f2 f3 f4 f5"
+    assert kept(s, Filter.compare("day", .Eq, .Date(11)))? == "f2 f3 f4 f5"
+    // A field of a struct.
+    assert kept(s, Filter.compare("pair.x", .Gt, .Integer(100)))? == "f2 f3 f4 f5"
+    assert kept(s, Filter.compare("pair.x", .Eq, .Integer(5)))? == "f1 f2 f3 f4 f5"
+    // A float literal against integer statistics.
+    assert kept(s, Filter.compare("id", .Gt, .Double(5.5)))? == "f1 f2 f4 f5"
+    // A value that cannot be ordered, such as NaN, never prunes.
+    assert kept(s, Filter.compare("price", .Eq, .Double(std.f64.NAN)))? == "f1 f2 f3 f4 f5"
+}
+
+test "filters combine over partitions and statistics" {
+    let files = [
+        test_file("a", [.Text("a")], r#"{"numRecords":10,"minValues":{"id":1},"maxValues":{"id":10},"nullCount":{"id":0}}"#),
+        test_file("b", [.Text("b")], r#"{"numRecords":10,"minValues":{"id":100},"maxValues":{"id":200},"nullCount":{"id":0}}"#),
+        test_file("c", [.Null], r#"{"numRecords":10,"minValues":{"id":-5},"maxValues":{"id":5},"nullCount":{"id":0}}"#),
+    ]
+    let s = snapshot_of_files(files)?
+    assert kept(s, Filter.and([Filter.compare("letter", .Eq, .Text("a")), Filter.compare("id", .Gt, .Integer(50))]))? == ""
+    assert kept(s, Filter.and([Filter.compare("letter", .Eq, .Text("a")), Filter.compare("id", .Lt, .Integer(50))]))? == "a"
+    assert kept(s, Filter.or([Filter.and([Filter.compare("letter", .Eq, .Text("a")), Filter.compare("id", .Gt, .Integer(5))]), Filter.compare("letter", .Eq, .Text("b"))]))? == "a b"
+    assert kept(s, Filter.not(Filter.or([Filter.compare("letter", .Eq, .Text("a")), Filter.compare("letter", .Eq, .Text("b"))])))? == ""
+    assert kept(s, Filter.and([Filter.compare("id", .Gt, .Integer(0)), Filter.compare("id", .Lt, .Integer(50))]))? == "a c"
+    assert kept(s, Filter.or([Filter.compare("id", .Gt, .Integer(150)), Filter.compare("id", .Lt, .Integer(0))]))? == "b c"
+}
+
+test "a filter that names no column of the table is an error" {
+    let s = snapshot_of_files([test_file("a", [.Text("a")], "")])?
+    assert prune_error(s, Filter.compare("nope", .Eq, .Integer(1))) == "the table has no column `nope`"
+    assert prune_error(s, Filter.is_null("nope", false)) == "the table has no column `nope`"
+    assert prune_error(s, Filter.and([Filter.compare("letter", .Eq, .Text("a")), Filter.compare("pair.y", .Eq, .Integer(1))])) == "the table has no column `pair.y`"
+
+}
+
+test "values compare across their types" {
+    assert compare_values(.Integer(3), .Integer(5)) == .Some(.Less)
+    assert compare_values(.Integer(3), .Double(2.5)) == .Some(.Greater)
+    assert compare_values(.Integer(3), .Float(3.0)) == .Some(.Equal)
+    // An integer that a float cannot hold exactly still compares exactly.
+    assert compare_values(.Integer(9_007_199_254_740_993), .Double(9_007_199_254_740_992.0)) == .Some(.Greater)
+    assert compare_values(.Double(9_007_199_254_740_992.0), .Integer(9_007_199_254_740_993)) == .Some(.Less)
+    assert compare_values(.Double(-0.5), .Integer(0)) == .Some(.Less)
+    assert compare_values(.Double(std.f64.INFINITY), .Integer(std.i64.MAX)) == .Some(.Greater)
+    assert compare_values(.Double(std.f64.NAN), .Integer(1)) == .None
+    assert compare_values(.Float(std.f64.NAN.to_f32()), .Float(1.0)) == .None
+    assert compare_values(.Decimal(plasma.columnar.Int128 { lo: 0, hi: -1 }), .Decimal(plasma.columnar.Int128 { lo: 1, hi: 0 })) == .Some(.Less)
+    assert compare_values(.Decimal(plasma.columnar.Int128 { lo: 5, hi: 0 }), .Decimal(plasma.columnar.Int128 { lo: 5, hi: 0 })) == .Some(.Equal)
+    assert compare_values(.Text("a"), .Text("ab")) == .Some(.Less)
+    assert compare_values(.Text("Z"), .Text("a")) == .Some(.Less)
+    assert compare_values(.Binary([1, 2]), .Binary([1, 2, 0])) == .Some(.Less)
+    assert compare_values(.Boolean(false), .Boolean(true)) == .Some(.Less)
+    assert compare_values(.Date(3), .Date(4)) == .Some(.Less)
+    assert compare_values(.Timestamp(3), .Date(4)) == .None
+    assert compare_values(.Integer(1), .Text("1")) == .None
+}
+
+priv fn add_with(path: str, letter_json: str, size: u64, stats: str) -> str {
+    "{\"add\":{\"path\":\"$path\",\"partitionValues\":{\"letter\":${letter_json}},\"size\":$size,\"modificationTime\":1,\"stats\":${quoted(stats)}}}"
+}
+
+test "a table from the log is pruned and read" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let a = add_with("letter=a/1.parquet", "\"a\"", 30, r#"{"numRecords":3,"minValues":{"id":1},"maxValues":{"id":9},"nullCount":{"id":0}}"#)
+            let b = add_with("letter=b/2.parquet", "\"b\"", 30, r#"{"numRecords":3,"minValues":{"id":100},"maxValues":{"id":200},"nullCount":{"id":0}}"#)
+            let c = add_with("3.parquet", "null", 30, r#"{"numRecords":3,"minValues":{"id":-5},"maxValues":{"id":5},"nullCount":{"id":3}}"#)
+            store("t/_delta_log/${commit_name(0)}", "$PROTOCOL${metadata_line("")}$a\n$b\n$c\n")?
+            store("t/letter=a/1.parquet", fixture("rows"))?
+            store("t/letter=b/2.parquet", fixture("rows"))?
+            store("t/3.parquet", fixture("rows"))?
+            let s = Snapshot.open("t")?
+            assert s.files.len() == 3
+            let by_letter = s.prune(Filter.compare("letter", .Eq, .Text("a")))?
+            assert by_letter.files.len() == 1 && s.files[by_letter.files[0]].path == "letter=a/1.parquet"
+            assert by_letter.skipped.len() == 2 && by_letter.skipped_bytes == 60
+            let by_id = s.prune(Filter.compare("id", .Gt, .Integer(50)))?
+            assert by_id.files.len() == 1 && s.files[by_id.files[0]].path == "letter=b/2.parquet"
+            let all_null = s.prune(Filter.is_null("id", false))?
+            assert all_null.files.len() == 1 && s.files[all_null.files[0]].path == "3.parquet"
+            assert row_text(s.read_where(Filter.compare("letter", .Eq, .Text("a")))?) == row_text(s.read_file(0)?)
+            assert row_text(s.read_where(Filter.compare("id", .Gt, .Integer(50)))?) == row_text(s.read_file(1)?)
+        }
+    }
+}
+
+test "a table that Plasma wrote is pruned by its own statistics" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("delta")?
+        defer t.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(t.path())?) } {
+            let first = new_letters("t", TableOptions { partition_columns: ["letter"] })?
+            assert written(move first, .Append, [(1, "a"), (2, "a"), (100, "b")])? == 1
+            let s = Snapshot.open("t")?
+            assert s.files.len() == 2
+            let by_letter = s.prune(Filter.compare("letter", .Eq, .Text("b")))?
+            assert by_letter.files.len() == 1 && s.files[by_letter.files[0]].partition_values == [.Text("b")]
+            let big = s.prune(Filter.compare("id", .Gt, .Integer(50)))?
+            assert big.files.len() == 1 && s.files[big.files[0]].partition_values == [.Text("b")]
+            let small = s.prune(Filter.compare("id", .Lt, .Integer(50)))?
+            assert small.files.len() == 1 && s.files[small.files[0]].partition_values == [.Text("a")]
+            assert row_text(s.read_where(Filter.compare("letter", .Eq, .Text("b"))))? == "100 b"
+            assert row_text(s.read_where(Filter.compare("id", .Gt, .Integer(50))))? == "100 b"
+        }
+    }
+}

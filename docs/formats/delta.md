@@ -26,6 +26,49 @@ maximum of each column. A value that does not fit the type of its column is left
 texts and round timestamps down to milliseconds, so a `max` of these can be smaller than the largest value.
 The number of rows includes the deleted ones.
 
+## Skipping files
+
+A read can skip the files that cannot have a matching row, from the partition values and the statistics of
+the log, like other Delta readers do:
+
+```text
+let filter = plasma.formats.delta.Filter.and([
+    plasma.formats.delta.Filter.compare("day", .GtEq, .Date(20_000)),
+    plasma.formats.delta.Filter.compare("id", .Lt, .Integer(1_000)),
+])
+let pruning = table.prune(filter)?
+for i in pruning.files {
+    let batches = table.read_file(i)?
+}
+// Or read the files that are left in one go:
+let batches = table.read_where(filter)?
+```
+
+A `Filter` is a predicate on the rows: `Filter.compare(column, op, value)` with one of the operators `.Eq`,
+`.NotEq`, `.Lt`, `.LtEq`, `.Gt`, `.GtEq`, `Filter.is_null(column, negated)` for `IS NULL` and `IS NOT NULL`,
+and `Filter.and`, `Filter.or` and `Filter.not` to combine them. `Filter.all()` is true for every row and
+`Filter.none()` for none. A column is named as in the table schema; a field of a struct is `outer.inner`.
+Naming a column that the table does not have is an error.
+
+`prune(filter)` gives a `Pruning`: the indices of the files that may have a matching row, the indices of the
+skipped files, and the sum of their sizes. A file is skipped only when no row of it can make the filter true:
+
+- A partition column has one value for all rows of its file, so a comparison with it decides for the whole
+  file. A null partition value makes every comparison unknown, so such a file is skipped by `=` and by
+  `IS NOT NULL`, and kept by `IS NULL`.
+- For another column, the minimum and maximum of the file decide: `id > 100` skips a file whose maximum is
+  100 or less. The null count decides `IS NULL` and `IS NOT NULL`, and a comparison with a value that every
+  row is null for. A file whose statistics are missing, or name no bound for the column, is never skipped
+  because of them.
+- A file whose rows are all deleted, or that the log says has no rows, is always skipped.
+
+Values compare across the numeric types, so an integer column can be pruned with a double literal. Texts
+compare byte by byte. A value that cannot be ordered, such as NaN, never prunes.
+
+`read_where(filter)` prunes and then reads the files that are left, in file order; it does not filter the
+rows themselves. Statistics that the log does not parse are treated as missing, so a damaged `stats` string
+never stops a read.
+
 ## Older versions
 
 `Snapshot.open_version(table, 5)` opens the table as it was after commit 5, with the schema, protocol and
