@@ -48,6 +48,30 @@ to it, so every runner prints them above its tables and saves them with the numb
    Plasma commit, engine versions and settings, data and runs above its table, which tells the
    results of one release apart from another's.
 
+## Out-of-core and real-world suites
+
+Two suites measure what the TPC-H, ClickBench and H2O pages above do not: data that does not fit in
+memory, and realistic data sets in the formats they really come in. Both are in
+[`bench/README.md`](https://github.com/frivol-io/plasma/blob/main/bench/README.md) with their options.
+
+The out-of-core suite (`bench/outofcore`, `just bench-outofcore`) generates a fact table and a
+dimension, larger than the memory budget given with `--memory-limit`, and runs eight sort, join and
+group-by workloads over them. Every run records the wall time, the bytes written to spill files (the
+same counter `EXPLAIN ANALYZE` reports) and the peak memory of the process, checks the answer
+against one computed by DuckDB, and saves a JSON record with all of it and its provenance under
+`bench/results/outofcore`. The scale is configurable from a 1M-row default that a smoke run uses
+in seconds up to multi-GB with `--rows 100000000` under a 64 MiB limit.
+
+The real-world suite (`bench/realworld`, `just bench-realworld`) runs a bundle — a `tables.txt` of
+tables (Parquet or CSV files and globs, and Delta Lake or Iceberg table folders read through their
+logs), `queries/NN.sql` and optional `answers/NN.txt` — so any local copy of a public data set can
+be measured the same way: TPC-DS after `dsdgen` and a conversion to Parquet, ClickBench's `hits`
+files, or the TPC-H data the first suite uses. It ships with a small TPC-DS-style example bundle
+that a smoke run checks end to end, and records its JSON under `bench/results/realworld`. Delta and
+Iceberg tables on object storage are read through the `objstore` layers described in
+[the storage docs](formats/storage.md); until a `Transport` for S3 and Azure exists, export such a
+table to Parquet and point the bundle at that.
+
 ## Published results
 
 The example below is TPC-H at scale factor 1 — Plasma against DuckDB and Polars — measured locally on

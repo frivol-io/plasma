@@ -9,6 +9,8 @@ Plasma is measured against other leading engines on the same machine, with the s
 | [Scaling](#scaling) | 8M rows, made in memory | runs; one worker against all cores |
 | [ClickBench](#clickbench) | 1M rows by default, up to 100M | 42 of 43 queries run |
 | [H2O db-benchmark](#h2o-db-benchmark) (groupby, join) | 0.5 GB, 5 GB, 50 GB | 13 of 15 questions give the right answer at 0.5 GB; 6 and 9 need functions Plasma lacks |
+| [Out-of-core](#out-of-core) | 1M rows by default, multi-GB with more | sort, join and group-by workloads run under a memory limit below the data size, spilling |
+| [Real-world data sets](#real-world-data-sets) | the example bundle has 200k rows; any local bundle | 6 of 6 example queries give the right answer |
 | [Other engines](#other-engines) | the same data as above | DuckDB and Polars run the same TPC-H and ClickBench queries |
 
 ## TPC-H
@@ -201,6 +203,132 @@ whole output to `bench/results/h2o/<date>-<time>-<size>.md`, and adds one line p
 `bench/results/h2o/time.csv`, with the time, rows, columns and sums of the answer and the machine and versions,
 like the `time.csv` of the benchmark. Git ignores `bench/results`, except the renderer and the committed
 example in `bench/results/example/`.
+
+## Out-of-core
+
+`bench/outofcore` runs the workload shapes that must spill when the data is larger than the memory
+budget — a full sort, a top-k, a hash join, join-then-group and group-bys with few and many groups —
+and records for every run the wall time, the bytes written to spill files and the peak memory of the
+process. You need [uv](https://docs.astral.sh/uv/) and the Blood compiler.
+
+```sh
+uv run --script bench/outofcore/prepare.py --rows 1000000   # data and answer checks in bench/data/outofcore
+bench/outofcore/run.py --rows 1000000 --memory-limit 64MiB  # run, check and time the 8 workloads
+just bench-outofcore                                          # the same
+```
+
+`run.py` makes the data with `prepare.py` when its folder is missing. `--rows` is the size of the
+`events` fact table and the default of 1M rows is small enough for a smoke run; `--rows 100000000`
+with `--memory-limit 64MiB` is a multi-GB run that forces spilling. The other scale knobs are
+`--items` (rows of the dimension), `--parts` (Parquet files of `events`), `--row-group-rows`,
+`--format csv` (one CSV file per table instead of Parquet parts) and on `run.py` `--queries 1,3,5`,
+`--runs`, `--workers`, `--morsel-rows` and `--build debug` for a binary that builds faster. `run.py
+--help` lists them all.
+
+The workloads are in `bench/outofcore/queries.blood`: workload 1 sorts all rows by `amount`, 2 takes
+the top 1000, 3 hash-joins `events` with `items`, 4 joins and groups by category, 5 groups by user
+(a group per ten rows), 6 by region and device, 7 filters and aggregates, 8 counts distinct users.
+Each runs once as a warm-up and then `--runs` times under `--memory-limit` (the default 64MiB), and
+every run is checked.
+
+**Checks.** `prepare.py` computes `answers.txt` with DuckDB over the generated files: the rows and
+columns of each answer and the sums of its measure columns. The runner compares them like the H2O
+suite does; sums may differ in the seventh significant digit. A workload that Plasma refuses is
+`failed` and a wrong answer is `wrong`; both get a line with the reason and `run.py` exits with 1.
+
+**Results.** `run.py` prints the machine, OS, Plasma commit, compiler, data, runs and memory limit
+above a Markdown table with the median, fastest and slowest run, the spilled MiB and the rows of
+every workload, plus the peak memory of the whole process (`/usr/bin/time`'s `ru_maxrss`). It saves a
+JSON record with the same numbers and provenance to `bench/results/outofcore/outofcore-<date>-<time>.json`:
+
+```json
+{
+  "suite": "outofcore", "version": 1, "date": "...", "machine": "...", "os": "...", "plasma": "...",
+  "compiler": "...", "build": "--release --lto full",
+  "data": {"folder": "bench/data/outofcore/rows-1000000-parquet", "rows": 1000000, "items": 100000,
+           "parts": 8, "row_group_rows": 65536, "format": "parquet"},
+  "runs": 3, "warmup": 1, "workers": "0", "memory_limit": "64MiB", "morsel_rows": "0",
+  "peak_rss_bytes": 123456789,
+  "queries": [{"query": 1, "name": "Sort all rows by amount", "result": "ok", "note": "",
+               "nanoseconds": [8600000], "spilled_bytes": [52000000], "rows": 1000000, "columns": 3,
+               "median_ns": 8600000, "spilled_max_bytes": 52000000}]
+}
+```
+
+The spill bytes are the ones `EXPLAIN ANALYZE` reports (`spilled_bytes` in its `execution` field),
+read from the same counter of the run. A workload whose single largest reservation does not fit in
+the limit fails with a message that says how much more it needs, instead of spilling — with the
+default morsel size that only happens when one morsel or row group alone is bigger than the limit,
+so at real scale (multi-GB data, 64MiB) the sorts spill, as the TPC-H runs under 64 MiB above show.
+
+**Smoke test.** `tests/bench/test_outofcore.py` makes a small data set, runs the join and the
+many-group group-by under 512KiB and checks that they give the right answer, spill, and are recorded
+as JSON:
+
+```sh
+uv run --no-sync pytest tests/bench/test_outofcore.py -q
+```
+
+## Real-world data sets
+
+`bench/realworld` runs a *bundle* of a public data set: a folder with a `tables.txt`, `queries/NN.sql`
+and optional `answers/NN.txt`. It ships with a small example bundle, a TPC-DS-style star schema
+(`sales` in several Parquet files, plus `items`, `customers`, `stores` and `date_dim`) with six
+analytical queries in TPC-DS style — star joins, a rollup, a top-k, a filtered join, a range aggregate
+and a distinct count:
+
+```sh
+uv run --script bench/realworld/prepare.py   # the example bundle in bench/data/realworld/example
+bench/realworld/run.py                         # run, check and time its queries
+just bench-realworld                           # the same; --rows 2000000 for a bigger one
+```
+
+`run.py --bundle /path/to/bundle` runs any other local bundle, with `--queries 1,3`, `--runs`,
+`--workers`, `--memory-limit 4GiB`, `--morsel-rows` and `--build debug` as above. It prints a Markdown
+table and saves a JSON record with the same fields as the out-of-core suite to
+`bench/results/realworld/realworld-<date>-<time>.json`.
+
+**Bundle format.** `tables.txt` has one `name<TAB>kind<TAB>path` per line (`#` starts a comment); paths
+are relative to the bundle folder unless absolute:
+
+| Kind | Path | How it is read |
+|---|---|---|
+| `file` | one file | Parquet or CSV, by its extension |
+| `glob` | a glob | the Parquet files it matches, as one table |
+| `delta` | a Delta table folder | through its `_delta_log`, data files scanned as Parquet |
+| `iceberg` | an Iceberg table folder | through its `metadata`, data files scanned as Parquet |
+
+`queries/NN.sql` are the queries; `answers/NN.txt`, when there, holds the expected answer in the
+TPC-H format: a header line, then one line per row, `|` between the cells, empty for null. A query whose
+SQL has `ORDER BY` must come in that order; any other may come in any order. Numbers may differ in
+the last digits. A query without an answer file is timed and marked `unchecked`.
+
+**Pointing at local copies of public data sets.** Any data set in the shape above works:
+
+- **TPC-DS**: run `dsdgen`, convert the `.dat` tables to Parquet (DuckDB's `COPY` does it), and write a
+  bundle with a `tables.txt`, the queries of the TPC-DS kit with their substitutions filled in, and
+  answers computed by DuckDB over the files — exactly what `bench/realworld/prepare.py` does for the
+  example bundle.
+- **ClickBench**: `hits<TAB>glob<TAB>/path/to/hits_*.parquet` plus the 43 queries that
+  `bench/clickbench/run.py` downloads to `bench/data/clickbench/queries.sql` (bench/clickbench runs
+  them with the `hits` view and its types).
+- **TPC-H**: a `file` entry per table of `bench/data/tpch/sf1`, with the queries and answers of that
+  folder, which `bench/tpch/run.py` already runs.
+- **Delta Lake and Iceberg**: a `delta` or `iceberg` entry pointing at the table folder. Local
+  folders work today, read through the formats layer in `pkg/formats`. Tables with deletion vectors
+  or delete files are refused with a message, because the raw data files would still hold the deleted
+  rows; compact them first, or point at a Parquet export. For tables on object storage, the formats
+  layer reads them through the `objstore` S3, Azure and HTTP layers — see
+  [the storage docs](https://frivol-io.github.io/plasma/formats/storage.html); note that Blood's TLS is
+  unaudited, so that is not for production yet. Until then, export the table to Parquet locally
+  (`pm.scan_delta(path).collect()` from Python, or a `COPY`) and use a `glob` entry.
+
+**Smoke test.** `tests/bench/test_realworld.py` makes the example bundle, runs two queries and checks
+the answers and the JSON record:
+
+```sh
+uv run --no-sync pytest tests/bench/test_realworld.py -q
+```
 
 ## Other engines
 
