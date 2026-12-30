@@ -77,6 +77,12 @@ damaged input: [Fuzzing](fuzzing.md).
   dictionary's long strings whole into its buffer 0, when they are at most twice the long strings its rows
   use, or copies only the long strings of its rows into buffer 1, where plain pages put theirs too.
   `ViewArray.new_unchecked` builds the array without checking the views and the text again.
+- With `filter_rows`, a filter column keeps the dictionary codes of its rows whatever its type
+  (`read_checked`, `dictionary_filter.blood`). If every row of the batch has a code, the checks run once on
+  the dictionary values, made into an array once per column chunk, and the result is kept on the cursor; a
+  row then meets the checks if its code does, and a null row if a null would. Dictionary values that do not
+  make an array, such as strings that are not UTF-8, send the batch down the usual path, so only rows that
+  use them fail.
 
 ## Tests
 

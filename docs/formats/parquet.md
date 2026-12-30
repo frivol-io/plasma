@@ -196,7 +196,9 @@ read selects it. For each batch it decodes those filter columns first, one after
 that the ones before kept, and then decodes the other columns only for the rows that all of them kept. Within a
 page it walks past the values of rows it leaves out without decoding them, and with an offset index it does not
 read pages that hold none of the kept rows. A filter column the read does not select is decoded on its own, and
-`needed_ranges` takes its chunk as well.
+`needed_ranges` takes its chunk as well. When all rows of a filter column in a batch come from dictionary pages,
+its checks run once per dictionary value of the column chunk and each row takes the result of its code; a
+filter column the read does not select is then not decoded into values at all.
 
 The filter column that kept the smallest share of its rows so far in the row group goes first. Once the filter
 columns keep more than half of the rows of a row group, the rest of it is decoded whole, as without
