@@ -32,6 +32,16 @@ workers. This page maps the code. [Compute kernels](kernels.md#grouping) describ
   workers: `partition_groups` lists each table's groups by partition, and worker `p` merges the groups
   listed for partition `p` of every table (`merge_groups`, `Accumulator.merge_groups`), so the merge
   runs on all cores and no group is merged twice. With one worker there is nothing to merge.
+- Units whose keys ascend keep their groups apart. When a worker starts a unit (a morsel or row group)
+  and its table holds only groups whose keys ascended (see [compute kernels](kernels.md#grouping)), the
+  table and its accumulators are set aside and the unit starts an empty one. An input sorted by its key,
+  or written over time, then gives every unit keys of its own. At the merge, if every table (set aside or
+  not) has one key of one word without nulls, and the ranges of their keys overlap at most where one
+  table's range ends and the next one's begins, only the groups of those shared keys are combined, into
+  the first table that has them; every table then writes its own groups, without the ones it gave away,
+  on all cores. Nothing is hashed or partitioned. Otherwise the tables that were set aside merge by
+  partition like those of the workers. Such a table is never flushed as a hot table and never makes its
+  worker scatter, and under a memory limit units aren't set apart, so that the spill sees every group.
 - Null keys form one group; without groups the result is exactly one row, also for empty input.
 - Which expressions go into the `Aggregate` node and which are computed above it is decided by
   `plasma.plan.Grouping` (`pkg/planner/plan/grouping.blood`) during lowering
