@@ -12,16 +12,38 @@ pub enum Outcome {
     ViewsDropped { names: Vec<Vec<str>> },
     /// `CREATE TABLE AS` wrote the rows to a Parquet file and registered the table.
     TableCreated { name: Vec<str>, path: str, rows: u64 },
+    /// `INSERT INTO` appended these rows to the table.
+    RowsInserted { name: Vec<str>, rows: u64 },
+    /// `COPY ... FROM` read the file and appended these rows to the table.
+    RowsLoaded { name: Vec<str>, path: str, rows: u64 },
+    /// `COPY ... TO` wrote these rows to the file.
+    RowsCopied { path: str, rows: u64 },
+}
+
+// One registered table: its catalog entry, and where its rows live.
+priv struct Entry {
+    table: plasma.plan.Table,
+    kind: EntryKind,
+}
+
+priv enum EntryKind {
+    /// The rows are in memory.
+    Memory(Vec<plasma.columnar.RecordBatch>),
+    /// The rows are in this file, read as its path says: Parquet for `.parquet`, CSV otherwise.
+    File(str),
 }
 
 /// A session: the tables, views and data directory that the statements of one caller share. A query sees
-/// the tables and views registered so far; `CREATE VIEW` and `DROP VIEW` change the views, and
-/// `CREATE TABLE name AS query` writes `<dir>/<name>.parquet` and registers it as a table.
+/// the tables and views registered so far; `CREATE VIEW` and `DROP VIEW` change the views, `CREATE TABLE name AS
+/// query` writes `<dir>/<name>.parquet` and registers it as a table, `INSERT INTO` appends rows to a table (in
+/// memory, or by rewriting its file) and `COPY` moves rows between a table or query and a local CSV or
+/// Parquet file.
 pub struct Session {
     priv catalog: plasma.plan.MemoryCatalog,
     priv views: plasma.plan.MemoryViews,
     priv tables: plasma.exec.operators.Tables,
     priv sources: Vec<str>,
+    priv entries: Vec<Entry>,
     priv dir: str,
     priv settings: plasma.exec.scheduler.Settings,
 }
@@ -29,27 +51,23 @@ pub struct Session {
 /// A session whose tables are written into `dir`. The directory is made if it does not exist.
 pub fn Session.new(move dir: str, settings: plasma.exec.scheduler.Settings) -> Session needs { std.sys.Fs } fails { QueryError } {
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot create the data directory $dir: ${kind.message()}" } }
-    Session { catalog: plasma.plan.MemoryCatalog.new(), views: plasma.plan.MemoryViews.new(), tables: plasma.exec.operators.Tables.new(), sources: [], dir, settings }
+    Session { catalog: plasma.plan.MemoryCatalog.new(), views: plasma.plan.MemoryViews.new(), tables: plasma.exec.operators.Tables.new(), sources: [], entries: [], dir, settings }
 }
 
 /// Registers a Parquet or CSV file as a table, like `files` in a `plasma_sql` request.
-pub fn Session.add_file(move s: Session, name: str, path: str) -> Session needs { std.sys.Fs } fails { QueryError } {
+pub fn Session.add_file(move s: Session, name: str, move path: str) -> Session needs { std.sys.Fs } fails { QueryError } {
     let table = plasma.exec.operators.file_table(name.clone(), path) catch {
         plasma.exec.operators.Error { message } => fail QueryError { message: "table `$name`: $message" },
         plasma.types.TypeError { message } => fail QueryError { message: "table `$name`: $message" },
         std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path for table `$name`: ${kind.message()}" },
     }
-    s.catalog.add(move table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
-    s.tables.add_file(name, path) catch {
-        plasma.exec.operators.Error { message } => fail QueryError { message: "table `$name`: $message" },
-        std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path for table `$name`: ${kind.message()}" },
-    }
-    s.sources.push(name.clone())
+    s.entries.push(Entry { table, kind: .File(path) })
+    rebuild(mut s)?
     s
 }
 
 /// Registers in-memory batches as a table, like `tables` in a `plasma_sql` request.
-pub fn Session.add_table(move s: Session, name: str, move batches: Vec<plasma.columnar.RecordBatch>) -> Session fails { QueryError } {
+pub fn Session.add_table(move s: Session, name: str, move batches: Vec<plasma.columnar.RecordBatch>) -> Session needs { std.sys.Fs } fails { QueryError } {
     if batches.is_empty() {
         fail QueryError { message: "table `$name` has no batches; pass at least one record batch" }
     }
@@ -66,13 +84,12 @@ pub fn Session.add_table(move s: Session, name: str, move batches: Vec<plasma.co
         }
         columns.push(plasma.plan.TableColumn { name: f.name.clone(), data_type: t, nullable: f.nullable })
     }
-    s.catalog.add(plasma.plan.Table { name: [name.clone()], source: name.clone(), columns }) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
-    s.tables.add(name, move batches)
-    s.sources.push(name.clone())
+    s.entries.push(Entry { table: plasma.plan.Table { name: [name.clone()], source: name.clone(), columns }, kind: .Memory(move batches) })
+    rebuild(mut s)?
     s
 }
 
-/// Runs one statement. A query returns its rows; the DDL statements change the session and return what they did.
+/// Runs one statement. A query returns its rows; the other statements change the session or its files and return what they did.
 pub fn Session.run(mut s: Session, sql: str) -> Outcome needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
     let planned = plasma.sql.plan_statement(sql, s.catalog, s.views) catch {
         plasma.sql.SyntaxError { message, .. } => fail QueryError { message: "syntax error: $message" },
@@ -140,13 +157,58 @@ pub fn Session.run(mut s: Session, sql: str) -> Outcome needs { std.tasks.Tasks,
             }
             let rows = plasma.exec.operators.write_parquet(path, plasma.columnar.Schema { fields: move arrow }, plasma.formats.parquet.WriteOptions {}, batches.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
             let registered: Vec<str> = if name.len() == 1 { ["public", last.clone()] } else { name.clone() }
-            s.catalog.add(plasma.plan.Table { name: registered, source: source.clone(), columns }) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
-            s.tables.add_file(source, path) catch {
-                plasma.exec.operators.Error { message } => fail QueryError { message: "table `$shown`: $message" },
-                std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path for table `$shown`: ${kind.message()}" },
-            }
-            s.sources.push(source)
+            s.entries.push(Entry { table: plasma.plan.Table { name: registered, source: source.clone(), columns }, kind: .File(path.clone()) })
+            rebuild(mut s)?
             .TableCreated { name, path, rows }
+        },
+        .Insert { name, plan } => {
+            let table = target_table(s.catalog, s.views, name.view_of())?
+            let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
+            let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+            let rows = batch_rows(batches.view_of())
+            append_rows(mut s, table, move batches)?
+            .RowsInserted { name, rows }
+        },
+        .CopyTo { plan, path, options } => {
+            let io = copy_io(move options, path)?
+            let fields = plan.schema().fields.clone()
+            let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
+            let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+            let schema = arrow_schema(fields.view_of())
+            check_batches(batches.view_of(), schema.fields.view_of(), "the copied rows")?
+            let rows = match io.kind {
+                .Parquet => plasma.exec.operators.write_parquet(path, move schema, plasma.formats.parquet.WriteOptions {}, batches.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } },
+                .Csv => plasma.exec.operators.write_csv(path, move schema, io.dialect, batches.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } },
+            }
+            .RowsCopied { path, rows }
+        },
+        .CopyFrom { name, columns, path, options } => {
+            let table = target_table(s.catalog, s.views, name.view_of())?
+            let io = copy_io(move options, path)?
+            let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot look for $path: ${kind.message()}" } }
+            if !there {
+                fail QueryError { message: "cannot read $path: the file does not exist" }
+            }
+            // Register the file under a fresh name, read it, and append its rows to the table like an INSERT.
+            let source = fresh_source(s, "copy")
+            s.tables.add_file_kind(source, path, io.kind, io.options.clone()) catch {
+                plasma.exec.operators.Error { message } => fail QueryError { message: "cannot read $path: $message" },
+                std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path: ${kind.message()}" },
+            }
+            let file = plasma.exec.operators.file_table_as(source.clone(), path, io.kind, io.options) catch {
+                plasma.exec.operators.Error { message } => fail QueryError { message: "cannot read $path: $message" },
+                plasma.types.TypeError { message } => fail QueryError { message: "cannot read $path: $message" },
+                std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path: ${kind.message()}" },
+            }
+            let fields: Vec<plasma.plan.Field> = [plasma.plan.Field { name: plasma.plan.ColumnName.new(c.name), data_type: c.data_type.clone(), nullable: c.nullable } for c in file.columns]
+            let positions: Vec<u64> = [i for i in 0..fields.len()]
+            let scan = plasma.plan.Plan.scan(source, move fields, move positions) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+            let plan = plasma.sql.append_plan(move scan, table, columns.view_of(), plasma.sql.Span { start: 0, end: 0 }) catch { plasma.sql.BindError { message, .. } => fail QueryError { message } }
+            let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
+            let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+            let rows = batch_rows(batches.view_of())
+            append_rows(mut s, table, move batches)?
+            .RowsLoaded { name, path, rows }
         },
     }
 }
@@ -187,4 +249,174 @@ priv fn known_table(catalog: plasma.plan.MemoryCatalog, name: [str]) -> Option<p
 
 priv fn known_view(views: plasma.plan.MemoryViews, name: [str]) -> Option<plasma.plan.View> fails { QueryError } {
     plasma.plan.Views.find_view(views, name) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+}
+
+// The table that an INSERT or COPY FROM writes to: it must be a table, not a view.
+priv fn target_table(catalog: plasma.plan.MemoryCatalog, views: plasma.plan.MemoryViews, name: [str]) -> plasma.plan.Table fails { QueryError } {
+    if (known_view(views, name)?) is .Some(_) {
+        fail QueryError { message: "${plasma.plan.shown_path(name)} is a view, not a table; INSERT and COPY FROM write to tables, not views" }
+    }
+    plasma.plan.require_table(catalog, name) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+}
+
+// Rebuilds the catalog and the table store from the entries, so a table can be appended to or re-registered
+// without the engine growing an update path: memory tables get their batches back, file tables are re-read.
+priv fn rebuild(mut s: Session) -> () needs { std.sys.Fs } fails { QueryError } {
+    let entries = std.mem.take(mut s.entries)
+    let catalog = plasma.plan.MemoryCatalog.new()
+    let tables = plasma.exec.operators.Tables.new()
+    let sources: Vec<str> = []
+    let kept: Vec<Entry> = []
+    for e in move entries {
+        catalog.add(e.table.clone()) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+        match move e.kind {
+            .Memory(batches) => {
+                sources.push(e.table.source.clone())
+                tables.add(e.table.source.clone(), [b.clone() for b in batches.view_of()])
+                kept.push(Entry { table: e.table, kind: .Memory(move batches) })
+            },
+            .File(path) => {
+                let source = e.table.source.clone()
+                sources.push(source.clone())
+                tables.add_file(source, path) catch {
+                    plasma.exec.operators.Error { message } => fail QueryError { message: "table `$source`: $message" },
+                    std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path for table `$source`: ${kind.message()}" },
+                }
+                kept.push(Entry { table: e.table, kind: .File(path) })
+            },
+        }
+    }
+    s.catalog = move catalog
+    s.tables = move tables
+    s.sources = move sources
+    s.entries = move kept
+}
+
+// Appends `batches`, whose columns are the table's, to the table: in memory by extending its batches, from a
+// file by reading the file, appending and writing it back under a temporary name that is renamed over the old one.
+priv fn append_rows(mut s: Session, table: plasma.plan.Table, move batches: Vec<plasma.columnar.RecordBatch>) -> () needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let arrow = arrow_schema_of(table.columns.view_of())
+    check_batches(batches.view_of(), arrow.view_of(), "the inserted rows")?
+    let at: Option<u64> = .None
+    for i in 0..s.entries.len() {
+        if s.entries[i].table.source == table.source { at = .Some(i) }
+    }
+    let .Some(i) = at else { fail QueryError { message: "table ${plasma.plan.shown_path(table.name)} is not in the session" } }
+    let shown = plasma.plan.shown_path(table.name)
+    let old = std.mem.replace(mut s.entries[i].kind, EntryKind.Memory([]))
+    match move old {
+        .Memory(existing) => {
+            let all = existing
+            for b in move batches { all.push(move b) }
+            s.entries[i].kind = EntryKind.Memory(move all)
+        },
+        .File(path) => {
+            let kind = plasma.exec.operators.FileKind.of_path(path)
+            let all = plasma.exec.operators.read_file_as(path, kind, plasma.formats.csv.ReadOptions {}) catch {
+                plasma.exec.operators.Error { message } => fail QueryError { message: "cannot read $path to append to `$shown`: $message" },
+                std.sys.IoError { kind, .. } => fail QueryError { message: "cannot read $path to append to `$shown`: ${kind.message()}" },
+            }
+            check_batches(all.view_of(), arrow.view_of(), "the rows of $path")?
+            for b in move batches { all.push(move b) }
+            let tmp = "$path.plasma-new"
+            match kind {
+                .Parquet => {
+                    let _ = plasma.exec.operators.write_parquet(tmp, plasma.columnar.Schema { fields: arrow.clone() }, plasma.formats.parquet.WriteOptions {}, all.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message: "cannot rewrite $path to append to `$shown`: $message" } }
+                },
+                .Csv => {
+                    let _ = plasma.exec.operators.write_csv(tmp, plasma.columnar.Schema { fields: arrow.clone() }, plasma.formats.csv.Dialect {}, all.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message: "cannot rewrite $path to append to `$shown`: $message" } }
+                },
+            }
+            std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { kind, .. } => fail QueryError { message: "cannot replace $path to append to `$shown`: ${kind.message()}" } }
+            s.entries[i].kind = EntryKind.File(path)
+        },
+    }
+    rebuild(mut s)?
+}
+
+// The Arrow schema of table columns, with every column nullable: a file written from it accepts NULLs anywhere.
+priv fn arrow_schema_of(columns: [plasma.plan.TableColumn]) -> Vec<plasma.columnar.Field> {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(columns.len())
+    for i in 0..columns.len() {
+        let c = columns[i]
+        fields.push(plasma.columnar.Field { name: c.name.clone(), data_type: c.data_type.to_arrow(), nullable: true })
+    }
+    fields
+}
+
+priv fn arrow_schema(fields: [plasma.plan.Field]) -> plasma.columnar.Schema {
+    let arrow = Vec.with_capacity<plasma.columnar.Field>(fields.len())
+    for f in fields {
+        arrow.push(plasma.columnar.Field { name: f.name.name.clone(), data_type: f.data_type.to_arrow(), nullable: f.nullable })
+    }
+    plasma.columnar.Schema { fields: move arrow }
+}
+
+// That every batch has the columns of `schema` by name and type.
+priv fn check_batches(batches: [plasma.columnar.RecordBatch], schema: [plasma.columnar.Field], what: str) -> () fails { QueryError } {
+    for b in batches {
+        let fields = b.schema().fields
+        if fields.len() != schema.len() {
+            fail QueryError { message: "$what have ${fields.len()} columns, but the schema has ${schema.len()}" }
+        }
+        for i in 0..fields.len() {
+            if fields[i].name != schema[i].name || fields[i].data_type != schema[i].data_type {
+                fail QueryError { message: "$what have column `${fields[i].name}` of type ${fields[i].data_type}, but `${schema[i].name}` is ${schema[i].data_type}" }
+            }
+        }
+    }
+}
+
+priv fn batch_rows(batches: [plasma.columnar.RecordBatch]) -> u64 {
+    let rows: u64 = 0
+    for b in batches { rows += b.rows() }
+    rows
+}
+
+// What a COPY reads or writes: the file format and, for CSV, the dialect and read options.
+priv struct CopyIo {
+    kind: plasma.exec.operators.FileKind,
+    dialect: plasma.formats.csv.Dialect,
+    options: plasma.formats.csv.ReadOptions,
+}
+
+// Resolves the options of a COPY: FORMAT picks the file format, the rest set the CSV dialect. Without FORMAT
+// the path decides: `.parquet` is Parquet, anything else is CSV.
+priv fn copy_io(move options: Vec<plasma.sql.CopyOption>, path: str) -> CopyIo fails { QueryError } {
+    let format: Option<plasma.sql.CopyFormat> = .None
+    let dialect = plasma.formats.csv.Dialect {}
+    for o in move options {
+        match move o {
+            .Format(f) => {
+                if format is .Some(_) { fail QueryError { message: "COPY has FORMAT twice; write it once" } }
+                format = .Some(f)
+            },
+            .Header(h) => dialect = plasma.formats.csv.Dialect.with_header(move dialect, h ?? true),
+            .Delimiter(c) => dialect = plasma.formats.csv.Dialect.with_delimiter(move dialect, std.text.byte(c, 0)),
+            .Quote(c) => dialect = plasma.formats.csv.Dialect.with_quote(move dialect, .Some(std.text.byte(c, 0))),
+            .Null(s) => dialect = plasma.formats.csv.Dialect.with_null_text(move dialect, move s),
+        }
+    }
+    plasma.formats.csv.Dialect.validate(dialect) catch { plasma.formats.csv.InvalidOptions { message } => fail QueryError { message: "the options of COPY: $message" } }
+    let kind = match format {
+        .Some(.Csv) => plasma.exec.operators.FileKind.Csv,
+        .Some(.Parquet) => plasma.exec.operators.FileKind.Parquet,
+        .None => plasma.exec.operators.FileKind.of_path(path),
+    }
+    let read_options = plasma.formats.csv.ReadOptions.with_dialect(plasma.formats.csv.ReadOptions {}, dialect.clone())
+    CopyIo { kind, dialect: move dialect, options: read_options }
+}
+
+// A source name for a file that a COPY FROM reads, one that no table of the session uses.
+priv fn fresh_source(s: Session, base: str) -> str {
+    let n: u64 = 0
+    loop {
+        let candidate = "__${base}_${n}"
+        let used = false
+        for src in s.sources.view_of() {
+            if src == candidate { used = true }
+        }
+        if !used { return candidate }
+        n += 1
+    }
 }

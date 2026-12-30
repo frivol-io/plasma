@@ -1,0 +1,164 @@
+namespace plasma.sql
+
+// The DML statements: INSERT INTO and COPY. Like the DDL statements, each ends in a query (INSERT's source),
+// so the parser collects its expressions and tables in the same lists as a SELECT and hands back a whole `Ast`.
+
+priv fn parse_insert(move p: Parser) -> Statement fails { SyntaxError } {
+    let start = here(p).start
+    advance(mut p)
+    expect(mut p, .Keyword(.Into), "INTO after INSERT")?
+    let name = parse_dotted(mut p, expect_name(mut p, "a table name after INSERT INTO")?)?
+    let columns: Vec<Name> = []
+    // `(a, b)` after the table is a column list, but `(SELECT ...)` is the source query in parentheses.
+    if kind(p) == .LeftParen && !starts_query_at(p, 1) {
+        advance(mut p)
+        for c in move parse_name_list(mut p, "a column name of the table after INSERT INTO")? { columns.push(move c) }
+    }
+    if kind(p) is .Keyword(.Default) {
+        fail unsupported(p, "DEFAULT VALUES is not supported; write VALUES with one NULL per column, such as VALUES (NULL, NULL)")
+    }
+    if kind(p) is .Keyword(.On) {
+        fail unsupported(p, "ON CONFLICT is not supported; Plasma appends rows, it does not merge them")
+    }
+    let query = parse_query(mut p)?
+    if kind(p) is .Keyword(.On) {
+        fail unsupported(p, "ON CONFLICT is not supported; Plasma appends rows, it does not merge them")
+    }
+    if kind(p) is .Keyword(.Returning) {
+        fail unsupported(p, "RETURNING is not supported; run a SELECT after the INSERT to see the rows")
+    }
+    finish_statement(mut p)?
+    let span = since(p, start)
+    let Parser { exprs, tables, queries, .. } = move p
+    let source = Ast { exprs: move exprs, tables: move tables, queries: move queries, query: move query }
+    .Insert(Insert { name: move name, columns: move columns, source: move source, span })
+}
+
+// Whether the token `at` places after the current one starts a query: SELECT, WITH, TABLE, VALUES (...)
+// or another opening parenthesis.
+priv fn starts_query_at(p: Parser, at: u64) -> bool {
+    let i = std.num.min(p.at + at, p.tokens.len() - 1)
+    match p.tokens.items[i].kind {
+        .Keyword(.Select | .With | .Table) => true,
+        .Keyword(.Values) => p.tokens.items[std.num.min(i + 1, p.tokens.len() - 1)].kind == .LeftParen,
+        .LeftParen => true,
+        _ => false,
+    }
+}
+
+priv fn parse_copy(move p: Parser) -> Statement fails { SyntaxError } {
+    let start = here(p).start
+    advance(mut p)
+    let target: CopyTargetParse = if kind(p) == .LeftParen {
+        .Query(parse_nested(mut p)?)
+    } else {
+        let name = parse_dotted(mut p, expect_name(mut p, "a table name, or a query in parentheses, after COPY")?)?
+        let columns: Vec<Name> = []
+        if kind(p) == .LeftParen {
+            advance(mut p)
+            for c in move parse_name_list(mut p, "a column name of the table after COPY")? { columns.push(move c) }
+        }
+        .Table { name, columns }
+    }
+    let dir_span = here(p)
+    let to = match kind(p) {
+        .Keyword(.To) => { advance(mut p); true },
+        .Keyword(.From) => { advance(mut p); false },
+        _ => fail unexpected(p, "TO or FROM after the table or query of COPY"),
+    }
+    if target is .Query(_) && !to {
+        fail SyntaxError { message: "COPY (query) can only write TO a file; to read a file into a table, name the table: COPY table FROM 'file'", span: dir_span }
+    }
+    if kind(p) is .Keyword(.Stdin | .Stdout) {
+        fail unsupported(p, "COPY with STDIN or STDOUT is not supported; Plasma copies between tables and local files, so write the file path in quotes")
+    }
+    if kind(p) is .Keyword(.Program) {
+        fail unsupported(p, "COPY ... PROGRAM is not supported; Plasma copies between tables and local files, so write the file path in quotes")
+    }
+    if kind(p) != .String {
+        fail unexpected(p, "a quoted file path after TO or FROM, such as 'data/items.csv'")
+    }
+    let path = p.tokens.text(p.at).to_owned()
+    let path_span = here(p)
+    advance(mut p)
+    let options: Vec<CopyOption> = []
+    let had_with = eat_keyword(mut p, .With)
+    let parenthesized = eat(mut p, .LeftParen)
+    if parenthesized || option_ahead(p) || had_with {
+        while true {
+            options.push(move parse_copy_option(mut p)?)
+            if !eat(mut p, .Comma) { break }
+        }
+        if parenthesized { expect(mut p, .RightParen, "`)` after the options of COPY")? }
+    }
+    finish_statement(mut p)?
+    let span = since(p, start)
+    let target = match move target {
+        .Query(query) => {
+            let Parser { exprs, tables, queries, .. } = move p
+            CopyTarget.Query(Ast { exprs: move exprs, tables: move tables, queries: move queries, query: move query })
+        },
+        .Table { name, columns } => {
+            let Parser { .. } = move p
+            CopyTarget.Table { name: move name, columns: move columns }
+        },
+    }
+    .Copy(Copy { target: move target, to, path: move path, path_span, options: move options, span })
+}
+
+priv enum CopyTargetParse {
+    Query(Query),
+    Table { name: Vec<Name>, columns: Vec<Name> },
+}
+
+// Whether the current token starts a COPY option, for the options without WITH and without parentheses.
+priv fn option_ahead(p: Parser) -> bool {
+    kind(p) is .Keyword(.Format | .Csv | .Parquet | .Header | .Delimiter | .Quote | .Null)
+}
+
+priv fn parse_copy_option(mut p: Parser) -> CopyOption fails { SyntaxError } {
+    match kind(p) {
+        .Keyword(.Format) => {
+            advance(mut p)
+            match kind(p) {
+                .Keyword(.Csv) => { advance(mut p); .Format(.Csv) },
+                .Keyword(.Parquet) => { advance(mut p); .Format(.Parquet) },
+                _ => fail unexpected(p, "CSV or PARQUET after FORMAT"),
+            }
+        },
+        .Keyword(.Csv) => { advance(mut p); .Format(.Csv) },
+        .Keyword(.Parquet) => { advance(mut p); .Format(.Parquet) },
+        .Keyword(.Header) => {
+            advance(mut p)
+            if eat_keyword(mut p, .True) { .Header(.Some(true)) }
+            else if eat_keyword(mut p, .False) { .Header(.Some(false)) }
+            else { .Header(.None) }
+        },
+        .Keyword(.Delimiter) => { advance(mut p); .Delimiter(parse_char(mut p, "DELIMITER")?) },
+        .Keyword(.Quote) => { advance(mut p); .Quote(parse_char(mut p, "QUOTE")?) },
+        .Keyword(.Null) => { advance(mut p); .Null(parse_string(mut p, "NULL")?) },
+        .Keyword(.Escape) => fail unsupported(p, "the ESCAPE option of COPY is not supported; Plasma doubles the quote character to escape it"),
+        .Keyword(.Binary | .Encoding | .Force | .Freeze) => fail unsupported(p, "this option of COPY is not supported; Plasma reads and writes CSV and Parquet files only"),
+        _ => fail unexpected(p, "a COPY option such as FORMAT, HEADER, DELIMITER, QUOTE or NULL"),
+    }
+}
+
+// Reads a quoted single character, such as `','` for DELIMITER.
+priv fn parse_char(mut p: Parser, what: str) -> str fails { SyntaxError } {
+    let at = here(p)
+    let text = parse_string(mut p, what)?
+    if text.len() != 1 || !std.text.is_ascii(text) {
+        fail SyntaxError { message: "$what takes one ASCII character, such as ','", span: at }
+    }
+    text
+}
+
+// Reads a quoted string literal and returns its decoded text.
+priv fn parse_string(mut p: Parser, what: str) -> str fails { SyntaxError } {
+    if kind(p) != .String {
+        fail unexpected(p, "a quoted string after $what, such as 'x'")
+    }
+    let text = p.tokens.text(p.at).to_owned()
+    advance(mut p)
+    text
+}
