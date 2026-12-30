@@ -8,8 +8,8 @@ rows and no driver that runs a pipeline.
 
 `plan_pipelines(plan)` (`pkg/exec/operators`) returns a `PhysicalPlan`. Each `Pipeline` has a source, a list of
 operators and a sink, and rows go through it without waiting for the rest. A sink that needs all rows
-before another pipeline can go on is a breaker: a hash table, kept rows, an aggregate, a sort, a window or a round of a
-recursion.
+before another pipeline can go on is a breaker: a hash table, kept rows, an aggregate, a sort, a window, a round of a
+recursion or the rows of a [shared part](#shared-parts).
 
 | Logical node | Physical plan |
 |---|---|
@@ -100,6 +100,23 @@ the next round. After a round without new rows the pipeline with the `Recursion`
   its rows each round does not fill the memory.
 
 Rounds are often tiny. Batches of fewer than 1,024 rows are put together before they are kept.
+
+### Shared parts
+
+A plan holds its steps, not their rows, so a part that a query reads twice, such as Q15's `revenue` view in the
+join and in the subquery for its maximum, or a common table expression used twice, is in the plan twice. Once the
+optimizer has moved the filters and removed the columns, the physical planner compares every part of the plan with
+the others. Where one comes up more often than the node above it, a pipeline with a `Share` sink keeps its rows the
+first time, and each place that has the part reads them from a `Shared` source instead. The last reader takes the
+rows, the others a copy. Only parts that are worth keeping are shared:
+
+- a part with a join, aggregate, sort, window, union, `INTERSECT` or `EXCEPT` in it;
+- a filtered scan, with projections and limits, if statistics estimate its rows times its columns at 4 million
+  values or fewer. A larger one is read again, as holding it could take more memory than the rest of the query.
+
+A plain scan is read again. Nothing within a recursion is shared, because its rounds read their inputs again, and
+neither is a part that holds a recursion. `EXPLAIN` shows `Keep rows for later pipelines` and
+`Rows kept by pipeline N`.
 
 ### Run order
 
