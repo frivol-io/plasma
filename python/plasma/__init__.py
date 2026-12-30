@@ -5,6 +5,9 @@
 '0.0.0'
 """
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _distribution_version
+
 from plasma._delta import DeltaTable
 from plasma._sql import Result, SqlError, run_script, sql
 from plasma.frame import (
@@ -60,4 +63,7 @@ __all__ = [
     "write_parquet",
 ]
 
-__version__ = "0.0.0"
+try:
+    __version__ = _distribution_version("blood-plasma")
+except PackageNotFoundError:
+    __version__ = "0.0.0"
