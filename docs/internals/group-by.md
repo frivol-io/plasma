@@ -31,7 +31,9 @@ workers. This page maps the code. [Compute kernels](kernels.md#grouping) describ
   keys are inserted once during the merge. The merge is split into as many partitions as there are
   workers: `partition_groups` lists each table's groups by partition, and worker `p` merges the groups
   listed for partition `p` of every table (`merge_groups`, `Accumulator.merge_groups`), so the merge
-  runs on all cores and no group is merged twice. With one worker there is nothing to merge.
+  runs on all cores and no group is merged twice. With one worker there is nothing to merge. When the
+  workers' tables hold at most 8,192 groups together, or 64 for each worker, and nothing was flushed,
+  scattered or spilled, one thread merges them all: that is faster than splitting so few groups.
 - Units whose keys ascend keep their groups apart. When a worker starts a unit (a morsel or row group)
   and its table holds only groups whose keys ascended (see [compute kernels](kernels.md#grouping)), the
   table and its accumulators are set aside and the unit starts an empty one. An input sorted by its key,
