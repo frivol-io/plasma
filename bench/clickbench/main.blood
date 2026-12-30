@@ -1,0 +1,237 @@
+namespace plasma.bench.clickbench
+
+@derive(cli.Command)
+priv struct Arguments {
+    @cli.Command(positional: true, help: "Folder with the hits Parquet files that bench/clickbench/run.py downloads")
+    folder: str,
+    @cli.Command(positional: true, help: "File with one query per line, such as the bench/data/clickbench/queries.sql that bench/clickbench/run.py downloads")
+    queries_file: str,
+    @cli.Command(help: "Read the first this many files, in the order of the numbers in their names; 0 reads all of them", default: "0")
+    files: u64,
+    @cli.Command(help: "Queries to run, such as 1,3,6; all of them if empty", default: "")
+    queries: str,
+    @cli.Command(help: "Runs per query", default: "3")
+    runs: u64,
+    @cli.Command(help: "Worker threads; 0 uses every core", default: "0")
+    workers: u64,
+    @cli.Command(help: "Run each query under this memory limit, such as 4GiB; no limit if left out", default: "")
+    memory_limit: str,
+}
+
+priv struct Failure {
+    message: str,
+}
+
+// One line of JSON per query on standard output, for bench/clickbench/run.py.
+@derive(std.Json)
+priv struct Outcome {
+    query: u64,
+    nanoseconds: Vec<u64>,
+    rows: u64,
+    // The first ANSWER_ROWS rows of the last run, with `|` between the cells and nothing for null.
+    answer: Vec<str>,
+    error: Option<str>,
+}
+
+priv const ANSWER_ROWS: u64 = 100
+
+priv struct Hits {
+    tables: plasma.exec.operators.Tables,
+    statistics: plasma.optimizer.Statistics,
+    catalog: plasma.plan.MemoryCatalog,
+    view: str,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = cli.parse<Arguments>(std.os.args())?
+        provide { std.tasks.PoolTasks } { run_queries(a)? }
+        0
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            2
+        },
+        std.sys.IoError { .. } => 2,
+        usage => cli.report(usage),
+    }
+}
+
+priv fn run_queries(a: Arguments) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    if a.runs == 0 { fail Failure { message: "--runs is 0; use at least 1" } }
+    let sources = query_lines(read_text(a.queries_file)?)
+    let numbers = chosen(a.queries, sources.len())?
+    let limit = plasma.exec.scheduler.parse_memory_limit(.Some(a.memory_limit.clone())) catch { plasma.exec.scheduler.SettingsError { message } => fail Failure { message } }
+    let settings = plasma.exec.scheduler.Settings { workers: a.workers, morsel_rows: plasma.exec.scheduler.DEFAULT_MORSEL_ROWS, memory_limit: limit }
+    let hits = open_hits(a.folder, a.files)?
+    for n in numbers {
+        let out = measured(n, "${hits.view}${sources[n - 1]}", hits, settings, a.runs)
+        std.sys.Stdio.write_out("${std.json.encode(out)}\n")?
+    }
+}
+
+priv fn measured(number: u64, source: str, hits: Hits, settings: plasma.exec.scheduler.Settings, runs: u64) -> Outcome needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let out = Outcome { query: number, nanoseconds: [], rows: 0, answer: [], error: .None }
+    for run in 0..runs {
+        let started = std.perf.now_ns()
+        let batches = answered(source, hits, settings) catch { Failure { message } => {
+            out.error = .Some(message)
+            return out
+        } }
+        out.nanoseconds.push(std.perf.now_ns() - started)
+        if run + 1 < runs { continue }
+        for b in batches { out.rows += b.rows() }
+        out.answer = lines_of(batches) catch { Failure { message } => {
+            out.error = .Some(message)
+            return out
+        } }
+    }
+    out
+}
+
+priv fn lines_of(batches: [plasma.columnar.RecordBatch]) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    for b in batches {
+        let texts: Vec<plasma.columnar.Array> = []
+        for c in 0..b.column_count() {
+            texts.push(plasma.kernels.cast(b.column(c), .Utf8View) catch { plasma.kernels.CastError { message } => fail Failure { message: "cannot print column ${c + 1}: $message" } })
+        }
+        for r in 0..b.rows() {
+            if out.len() == ANSWER_ROWS { return out }
+            let cells: Vec<str> = []
+            for t in texts {
+                let cell = ""
+                if t is .Views(v) && v.get(r) is .Some(bytes) { cell = std.text.from_utf8_lossy(bytes) }
+                cells.push(move cell)
+            }
+            out.push(std.text.join(cells, "|"))
+        }
+    }
+    out
+}
+
+priv fn answered(source: str, hits: Hits, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let plan = plasma.sql.plan_query(source, hits.catalog) catch {
+        plasma.sql.SyntaxError { message, .. } => fail Failure { message },
+        plasma.sql.BindError { message, .. } => fail Failure { message },
+    }
+    let sampled = plasma.exec.operators.sampled_statistics(plan, hits.tables, hits.statistics.clone())
+    let better = plasma.optimizer.optimize_with(move plan, sampled, false) catch { plasma.optimizer.Error { message } => fail Failure { message } }
+    try {
+        plasma.exec.operators.execute(plasma.exec.operators.plan_pipelines_with(better.plan.clone(), hits.statistics)?, hits.tables, settings)?
+    } catch { plasma.exec.operators.Error { message } => fail Failure { message } }
+}
+
+// The Parquet files of hits, each registered as its own table and joined into one by `view`.
+priv fn open_hits(folder: str, files: u64) -> Hits needs { std.sys.Fs } fails { Failure } {
+    let paths = parquet_files(folder)?
+    if paths.len() < std.num.max(files, 1) {
+        fail Failure { message: "$folder has ${paths.len()} .parquet files, not ${std.num.max(files, 1)}; download them with bench/clickbench/run.py" }
+    }
+    if files > 0 { paths.truncate(files) }
+    let out = Hits { tables: plasma.exec.operators.Tables.new(), statistics: plasma.optimizer.Statistics.new(), catalog: plasma.plan.MemoryCatalog.new(), view: "" }
+    let names: Vec<str> = []
+    let columns: Vec<plasma.plan.TableColumn> = []
+    for i in 0..paths.len() {
+        let name = "hits_part_$i"
+        let path = paths[i].clone()
+        let table = try {
+            out.tables.add_file(name, path)?
+            plasma.exec.operators.file_table(name.clone(), path)?
+        } catch {
+            plasma.exec.operators.Error { message } => fail Failure { message: "$path: $message" },
+            std.sys.IoError { .. } => fail Failure { message: "cannot read $path" },
+            plasma.types.TypeError { message } => fail Failure { message: "$path: $message" },
+        }
+        if i == 0 {
+            columns = table.columns.clone()
+        } else if !same_columns(columns, table.columns) {
+            fail Failure { message: "$path has other columns than ${paths[0]}; download the files again with bench/clickbench/run.py" }
+        }
+        if out.tables.statistics_of(name) is .Some(s) { out.statistics.add(name, s.clone()) }
+        out.catalog.add(move table) catch { plasma.plan.NameError { message, .. } => fail Failure { message } }
+        names.push(move name)
+    }
+    out.view = view(names, columns)
+    out
+}
+
+priv fn parquet_files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => fail Failure { message: "cannot read $folder; download the data with bench/clickbench/run.py" } }
+    let names: Vec<str> = []
+    for e in entries {
+        if !e.name.ends_with(".parquet") { continue }
+        let at = names.len()
+        while at > 0 && before(e.name, names[at - 1]) { at -= 1 }
+        names.insert(at, e.name.clone()) catch { std.NotFound { .. } => names.push(e.name.clone()) }
+    }
+    [std.path.join(folder, n) for n in names]
+}
+
+// Names that differ only in their number, such as hits_9.parquet and hits_10.parquet, sort by that number.
+priv fn before(a: str, b: str) -> bool {
+    a.len() < b.len() || (a.len() == b.len() && a < b)
+}
+
+priv fn same_columns(a: [plasma.plan.TableColumn], b: [plasma.plan.TableColumn]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].data_type != b[i].data_type { return false }
+    }
+    true
+}
+
+// A `WITH` clause that gives the files the column names and types of ClickBench's `hits` table.
+priv fn view(tables: [str], columns: [plasma.plan.TableColumn]) -> str {
+    let list = std.text.join([converted(c) for c in columns], ", ")
+    let parts = ["SELECT $list FROM ${plasma.plan.quote_identifier(t)}" for t in tables]
+    "WITH hits AS (${std.text.join(parts, " UNION ALL ")}) "
+}
+
+// The files store texts as bytes, EventDate as days and EventTime as seconds since 1970. The
+// columns get lower-case names, so that the unquoted names in the queries find them.
+priv fn converted(c: plasma.plan.TableColumn) -> str {
+    let quoted = plasma.plan.quote_identifier(c.name)
+    let value = if c.name == "EventDate" {
+        "DATE '1970-01-01' + $quoted"
+    } else if c.name == "EventTime" {
+        "TIMESTAMP '1970-01-01 00:00:00' + make_interval(0, 0, 0, 0, 0, 0, $quoted)"
+    } else if c.data_type == .Bytea {
+        "convert_from($quoted, 'UTF8')"
+    } else {
+        quoted
+    }
+    "$value AS ${c.name.lower()}"
+}
+
+// One query per line, as in ClickBench; empty lines and lines that start with `--` are skipped.
+priv fn query_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let q = line.trim()
+        if q.is_empty() || q.starts_with("--") { continue }
+        out.push(if q.ends_with(";") { q[0..q.len() - 1].clone() } else { q.clone() })
+    }
+    out
+}
+
+priv fn chosen(list: str, count: u64) -> Vec<u64> fails { Failure } {
+    if list.is_empty() { return [n for n in 1..count + 1] }
+    let out: Vec<u64> = []
+    for part in list.split(",") {
+        let number = std.num.parse_u64(part.trim()) catch {
+            std.Malformed { .. } => 0,
+            std.Overflow {} => 0,
+        }
+        if number == 0 || number > count { fail Failure { message: "'$part' is not a query; use numbers from 1 to $count, such as 1,3,6" } }
+        out.push(number)
+    }
+    out
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot read $path" },
+        std.Malformed { .. } => fail Failure { message: "$path is not UTF-8" },
+    }
+}

@@ -1,0 +1,105 @@
+namespace plasma.bench.clickbench
+
+priv const QUERIES: str = "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%';\n\n-- not a query\nSELECT MIN(EventDate), MAX(EventTime) FROM hits;\nSELECT nothing FROM hits;\nSELECT CounterID, COUNT(*) AS c FROM hits GROUP BY CounterID ORDER BY c DESC, CounterID LIMIT 1;\n"
+
+priv struct Row {
+    counter: i32,
+    url: str,
+    date: u16,
+    time: i64,
+}
+
+// A file with the column types of ClickBench's Parquet files.
+priv fn hits_file(rows: [Row]) -> Vec<u8> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error } {
+    let counter = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(rows.len())
+    let url = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(rows.len())
+    let date = plasma.columnar.PrimitiveBuilder.with_capacity<u16>(rows.len())
+    let time = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows.len())
+    for r in rows {
+        counter.push(r.counter)
+        url.push(std.bytes.of_str(r.url))?
+        date.push(r.date)
+        time.push(r.time)
+    }
+    let fields: Vec<plasma.columnar.Field> = [
+        plasma.columnar.Field { name: "CounterID", data_type: .Int32 },
+        plasma.columnar.Field { name: "URL", data_type: .Binary },
+        plasma.columnar.Field { name: "EventDate", data_type: .UInt16 },
+        plasma.columnar.Field { name: "EventTime", data_type: .Int64 },
+    ]
+    let columns: Vec<plasma.columnar.Array> = [.I32(counter.finish(.Int32)?), .Offsets32(url.finish(.Binary)?), .U16(date.finish(.UInt16)?), .I64(time.finish(.Int64)?)]
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions {})?
+    w.write(batch)?
+    w.finish()?
+}
+
+// The outcome of each query on the files hits_9 and hits_10, of which `files` are read.
+priv fn outcomes(files: u64) -> Vec<Outcome> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error } {
+    let tmp = std.r#test.TempDir.with_prefix("plasma-clickbench")?
+    defer tmp.close_quiet()
+    std.sys.Fs.write(tmp.join("hits_9.parquet")?, hits_file([
+        Row { counter: 62, url: "http://google.com/", date: 15901, time: 1373832000 },
+        Row { counter: 1, url: "http://example.com/", date: 15900, time: 1373831999 },
+    ])?)?
+    std.sys.Fs.write(tmp.join("hits_10.parquet")?, hits_file([Row { counter: 62, url: "https://www.google.ru/", date: 15902, time: 1373900000 }])?)?
+    let queries = tmp.join("queries.sql")?
+    std.sys.write_text(queries, QUERIES)?
+    let text = provide { std.sys.Stdio.Capture } {
+        run_queries(Arguments { folder: tmp.path(), queries_file: queries, files, queries: "", runs: 2, workers: 2, memory_limit: "" })?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    [std.json.decode<Outcome>(line)? for line in text.trim().split("\n")]
+}
+
+test "each query gets its times, rows and answer, or its error" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let out = outcomes(0)?
+        assert out.len() == 4
+        assert out[0].query == 1 && out[0].nanoseconds.len() == 2 && out[0].rows == 1 && out[0].answer == ["2"] && out[0].error == .None
+        assert out[1].answer == ["2013-07-14|2013-07-15 14:53:20"]
+        assert out[2].nanoseconds == [] && out[2].error is .Some(e) && e.contains("nothing")
+        assert out[3].query == 4 && out[3].answer == ["62|2"]
+    }
+}
+
+test "files are read in the order of their numbers" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let out = outcomes(1)?
+        assert out[0].answer == ["1"]
+        assert out[3].answer == ["1|1"]
+    }
+}
+
+test "the view gives the columns ClickBench's names and types" {
+    let columns = [
+        plasma.plan.TableColumn { name: "EventDate", data_type: .USmallInt, nullable: true },
+        plasma.plan.TableColumn { name: "EventTime", data_type: .BigInt, nullable: true },
+        plasma.plan.TableColumn { name: "URL", data_type: .Bytea, nullable: true },
+        plasma.plan.TableColumn { name: "CounterID", data_type: .Integer, nullable: true },
+    ]
+    let text = view(["a", "b"], columns)
+    assert text.starts_with("WITH hits AS (SELECT DATE '1970-01-01' + \"EventDate\" AS eventdate, TIMESTAMP '1970-01-01 00:00:00' + make_interval(0, 0, 0, 0, 0, 0, \"EventTime\") AS eventtime, convert_from(\"URL\", 'UTF8') AS url, \"CounterID\" AS counterid FROM a UNION ALL SELECT ")
+    assert text.ends_with(" FROM b) ")
+}
+
+test "query files have one query per line" {
+    assert query_lines(QUERIES).len() == 4
+    assert query_lines(" SELECT 1; \n--x\n\nSELECT 2") == ["SELECT 1", "SELECT 2"]
+}
+
+test "query numbers must be in the file" {
+    assert chosen("", 3)? == [1, 2, 3]
+    assert chosen("3, 1", 3)? == [3, 1]
+    let refused = try { chosen("4", 3)?.len() } catch { Failure { message } => {
+        assert message == "'4' is not a query; use numbers from 1 to 3, such as 1,3,6"
+        0
+    } }
+    assert refused == 0
+}
+
+test "numbered names sort by their number" {
+    assert before("hits_9.parquet", "hits_10.parquet")
+    assert !before("hits_10.parquet", "hits_9.parquet")
+    assert before("hits_1.parquet", "hits_2.parquet")
+}
