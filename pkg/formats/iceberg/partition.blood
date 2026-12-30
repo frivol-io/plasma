@@ -1,0 +1,251 @@
+namespace plasma.formats.iceberg
+
+// Applies a partition transform to one value, and renders partition values in the paths of data
+// files. Only flat columns can be partition sources; the transforms the spec defines for flat types
+// are supported.
+
+priv const MICROS_PER_HOUR: i64 = 3_600_000_000
+priv const MICROS_PER_DAY: i64 = 86_400_000_000
+
+/// The transformed partition value of `v`, or nothing for a null input.
+pub fn transform_value(f: PartitionField, source: Type, v: Option<Value>) -> Option<Value> fails { Error } {
+    let value = v.clone() ?? return .None
+    match f.transform {
+        .Identity => .Some(value),
+        .Void => .None,
+        .Day => .Some(.Integer(day_of(value, f)?)),
+        .Hour => .Some(.Integer(hour_of(value, f)?)),
+        .Month => .Some(.Integer(month_of(value, f)?)),
+        .Year => .Some(.Integer(year_of(value, f)?)),
+        .Bucket(n) => .Some(.Integer(bucket_of(n, source, value, f)?)),
+        .Truncate(n) => .Some(truncate_of(n, source, value, f)?),
+    }
+}
+
+priv fn where(f: PartitionField) -> str {
+    "the partition field `${f.name}`"
+}
+
+priv fn day_of(v: Value, f: PartitionField) -> i64 fails { Error } {
+    match v {
+        .Date(d) => d.to_i64(),
+        .Timestamp(m) => std.i64.div_floor(m, MICROS_PER_DAY),
+        _ => fail unsupported("${where(f)} transforms `$v` with `day`; only a date or a timestamp can be transformed by day"),
+    }
+}
+
+priv fn hour_of(v: Value, f: PartitionField) -> i64 fails { Error } {
+    match v {
+        .Timestamp(m) => std.i64.div_floor(m, MICROS_PER_HOUR),
+        _ => fail unsupported("${where(f)} transforms `$v` with `hour`; only a timestamp can be transformed by hour"),
+    }
+}
+
+priv fn year_of(v: Value, f: PartitionField) -> i64 fails { Error } {
+    let (y, _, _) = ymd_of(day_of(v, f)?)
+    y
+}
+
+priv fn month_of(v: Value, f: PartitionField) -> i64 fails { Error } {
+    let (y, m, _) = ymd_of(day_of(v, f)?)
+    y * 12 + m - 1
+}
+
+// Days since 1970-01-01 to the civil year, month and day (Howard Hinnant's `civil_from_days`).
+priv fn ymd_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = std.i64.div_floor(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    if m <= 2 { y += 1 }
+    (y, m, d)
+}
+
+/// The `bucket[N]` transform: the Murmur3 x86 32-bit hash of the value, made positive, modulo N.
+priv fn bucket_of(n: u32, source: Type, v: Value, f: PartitionField) -> i64 fails { Error } {
+    let hash = murmur3_32(hash_bytes(source, v, f)?, 0)
+    (hash & 0x7fff_ffff).to_i64() % n.to_i64()
+}
+
+// The bytes a value hashes to for `bucket`: the value's fixed-width little-endian form for numbers,
+// raw bytes for texts and binaries, the big-endian unscaled form for decimals.
+priv fn hash_bytes(source: Type, v: Value, f: PartitionField) -> Vec<u8> fails { Error } {
+    match (source.clone(), v.clone()) {
+        (.Boolean, .Boolean(b)) => [if b { 1u8 } else { 0u8 }].to_vec(),
+        (.Int, .Integer(x)) => i32_le(x, f)?,
+        (.Date, .Date(d)) => i32_le(d.to_i64(), f)?,
+        (.Long, .Integer(x)) => i64_le(x),
+        (.Time, .Time(x)) | (.Timestamp, .Timestamp(x)) | (.TimestampTz, .Timestamp(x)) => i64_le(x),
+        (.Float, .Float(x)) => {
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(x.to_bits())
+            b.into_vec()
+        },
+        (.Double, .Double(x)) => {
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(x.to_bits())
+            b.into_vec()
+        },
+        (.Decimal { .. }, .Decimal(d)) => decimal_bytes_be(d),
+        (.String, .Text(s)) => std.bytes.of_str(s),
+        (.Uuid, .Binary(b)) | (.Fixed(_), .Binary(b)) | (.Binary, .Binary(b)) => b,
+        _ => fail unsupported("${where(f)} transforms `$v` with `bucket`; that type cannot be bucketed"),
+    }
+}
+
+priv fn i32_le(x: i64, f: PartitionField) -> Vec<u8> fails { Error } {
+    if x < std.i32.MIN.to_i64() || x > std.i32.MAX.to_i64() { fail unsupported("${where(f)} has the value $x, which a 32-bit column cannot hold") }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(x.to_i32().to_u32())
+    b.into_vec()
+}
+
+priv fn i64_le(x: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(x.to_u64())
+    b.into_vec()
+}
+
+priv fn truncate_of(n: u32, source: Type, v: Value, f: PartitionField) -> Value fails { Error } {
+    let width = n.to_i64()
+    match (source.clone(), v.clone()) {
+        (.Int, .Integer(x)) | (.Long, .Integer(x)) => .Integer(x - std.i64.rem_floor(x, width)),
+        (.String, .Text(s)) => {
+            let bytes: [u8] = s
+            let end = std.num.min(bytes.len(), n.to_u64())
+            while end > 0 && !s.is_char_boundary(end) { end -= 1 }
+            .Text(std.text.from_utf8_slice(bytes[..end]) catch { std.Malformed { .. } => s.clone() })
+        },
+        (.Uuid, .Binary(b)) | (.Fixed(_), .Binary(b)) | (.Binary, .Binary(b)) => .Binary(b[..std.num.min(b.len(), n.to_u64())].to_vec()),
+        _ => fail unsupported("${where(f)} transforms `$v` with `truncate`; that type cannot be truncated"),
+    }
+}
+
+// Murmur3 x86 32-bit, as the Iceberg `bucket` transform hashes values.
+priv fn murmur3_32(data: [u8], seed: u32) -> u32 {
+    let h = seed
+    let blocks = data.len() / 4
+    let i: u64 = 0
+    while i < blocks {
+        let at = i * 4
+        let k = (data[at].to_u32()) | ((data[at + 1].to_u32()) << 8) | ((data[at + 2].to_u32()) << 16) | ((data[at + 3].to_u32()) << 24)
+        k = std.u32.wrapping_mul(k, 0xcc9e2d51)
+        k = std.u32.rotate_left(k, 15)
+        k = std.u32.wrapping_mul(k, 0x1b873593)
+        h = h ^ k
+        h = std.u32.rotate_left(h, 13)
+        h = std.u32.wrapping_add(std.u32.wrapping_mul(h, 5), 0xe6546b64)
+        i += 1
+    }
+    let tail = blocks * 4
+    let rem = data.len() - tail
+    if rem > 0 {
+        let k: u32 = 0
+        let j: u64 = 0
+        while j < rem {
+            k = k ^ ((data[tail + j].to_u32()) << (8 * j.to_u32()))
+            j += 1
+        }
+        k = std.u32.wrapping_mul(k, 0xcc9e2d51)
+        k = std.u32.rotate_left(k, 15)
+        k = std.u32.wrapping_mul(k, 0x1b873593)
+        h = h ^ k
+    }
+    h = h ^ (data.len() & 0xffff_ffff).to_u32()
+    h = h ^ (h >> 16)
+    h = std.u32.wrapping_mul(h, 0x85ebca6b)
+    h = h ^ (h >> 13)
+    h = std.u32.wrapping_mul(h, 0xc2b2ae35)
+    h = h ^ (h >> 16)
+    h
+}
+
+// The `name=value` path segment of one partition field; a null value is written as `null`, and the
+// value text is percent-encoded so that `/`, `%` and `=` cannot change the segment.
+pub fn partition_path_segment(f: PartitionField, move v: Option<Value>) -> str {
+    let out = "${f.name}="
+    std.url.encode_component(mut out, value_path_text(v ?? .Null))
+    out
+}
+
+/// How a partition value is written in a data file path.
+pub fn value_path_text(move v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Boolean(b) => if b { "true" } else { "false" },
+        .Integer(x) => "$x",
+        .Float(x) => "${x}",
+        .Double(x) => "$x",
+        .Decimal(d) => decimal_text(d, 0),
+        .Date(d) => {
+            let (y, m, day) = ymd_of(d.to_i64())
+            "${pad4(y)}-${pad2(m)}-${pad2(day)}"
+        },
+        .Time(t) => "$t",
+        .Timestamp(t) => "$t",
+        .Text(s) => s,
+        .Binary(b) => std.enc.hex_str(b),
+    }
+}
+
+priv fn pad2(x: i64) -> str {
+    let s = "$x"
+    if s.len() < 2 { "0$s" } else { s }
+}
+
+priv fn pad4(x: i64) -> str {
+    let s = "$x"
+    let out = ""
+    while out.len() + s.len() < 4 { out.push("0") }
+    "$out$s"
+}
+
+// The decimal text of an unscaled value at scale 0: plain decimal.
+priv fn decimal_text(d: plasma.columnar.Int128, _scale: u32) -> str {
+    let negative = d.hi < 0
+    let (hi, lo) = if negative { neg128(d.hi, d.lo) } else { (d.hi.to_u64(), d.lo) }
+    let digits = decimal_digits(hi, lo)
+    if negative { "-$digits" } else { digits }
+}
+
+priv fn neg128(hi: i64, lo: u64) -> (u64, u64) {
+    let nlo = std.u64.wrapping_add(std.u64.prefix_xor(lo), 1)
+    let nhi = if nlo == 0 { std.u64.wrapping_add(std.u64.prefix_xor(hi.to_u64()), 1) } else { std.u64.prefix_xor(hi.to_u64()) }
+    (nhi, nlo)
+}
+
+// The 128-bit value (hi, lo) in decimal, by repeated division by 10.
+priv fn decimal_digits(hi: u64, lo: u64) -> str {
+    if hi == 0 && lo == 0 { return "0" }
+    let digits = ""
+    let h = hi
+    let l = lo
+    while h > 0 || l > 0 {
+        let (qh, ql, r) = divmod128_10(h, l)
+        digits = "${r}$digits"
+        h = qh
+        l = ql
+    }
+    digits
+}
+
+// Divides the 128-bit (hi, lo) by 10, bit by bit from the top.
+priv fn divmod128_10(hi: u64, lo: u64) -> (u64, u64, u64) {
+    let qh: u64 = 0
+    let ql: u64 = 0
+    let rem: u64 = 0
+    let i: i32 = 127
+    while i >= 0 {
+        let bit: u64 = if i >= 64 { (hi >> (i - 64).to_u32()) & 1u64 } else { (lo >> i.to_u32()) & 1u64 }
+        rem = (rem << 1) | bit
+        let qbit: u64 = if rem >= 10 { rem -= 10; 1u64 } else { 0u64 }
+        if i >= 64 { qh |= qbit << (i - 64).to_u32() } else { ql |= qbit << i.to_u32() }
+        i -= 1
+    }
+    (qh, ql, rem)
+}

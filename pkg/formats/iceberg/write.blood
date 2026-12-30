@@ -1,0 +1,468 @@
+namespace plasma.formats.iceberg
+
+/// Options of a [`Table.create`].
+pub struct CreateOptions {
+    /// 2 or 3; Plasma writes no v1 tables.
+    pub format_version: i32 = 2,
+    pub properties: Vec<(str, str)> = [],
+}
+
+/// Options of an [`Appender`].
+@derive(Copy)
+pub struct AppendOptions {
+    pub compression: plasma.formats.parquet.Compression = .Snappy,
+}
+
+/// Creates a table without rows in the folder `root` of the store, and opens it. It is an error if
+/// `root` already has a `metadata/` folder.
+pub fn Table.create(root: str, schema: Schema, spec: PartitionSpec, move options: CreateOptions) -> Table needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let folder = folder_of(root)
+    if options.format_version != 2 && options.format_version != 3 {
+        fail invalid_request("format-version ${options.format_version}; Plasma writes 2 or 3")
+    }
+    if schema.fields.is_empty() { fail invalid_request("the schema has no columns") }
+    let last_column: i32 = 0
+    let seen = Set.new<i32>()
+    for f in schema.fields {
+        if f.id < 1 { fail invalid_request("the column `${f.name}` has field id ${f.id}; field ids start at 1") }
+        if !seen.insert(f.id) { fail invalid_request("the field id ${f.id} of the column `${f.name}` is used twice") }
+        if columnar_type(f.data_type) is .None {
+            fail unsupported("the column `${f.name}` has type ${f.data_type}, which Plasma cannot write yet")
+        }
+        if f.id > last_column { last_column = f.id }
+    }
+    let last_partition: i32 = 999
+    let seen_parts = Set.new<i32>()
+    for pf in spec.fields {
+        if schema.field_by_id(pf.source_id) is .None {
+            fail invalid_request("the partition field `${pf.name}` names the source column ${pf.source_id}, which the schema does not have")
+        }
+        if pf.field_id < 1000 { fail invalid_request("the partition field `${pf.name}` has field id ${pf.field_id}; partition field ids start at 1000") }
+        if !seen_parts.insert(pf.field_id) { fail invalid_request("the partition field id ${pf.field_id} of `${pf.name}` is used twice") }
+        if pf.field_id > last_partition { last_partition = pf.field_id }
+    }
+    let listed = objstore.list_all("$folder/metadata/") catch { e => fail storage_error(e) }
+    if !listed.is_empty() { fail invalid_request("`$folder` already has a metadata folder; it is a table already, open it to write to it") }
+    let uuid = new_uuid()?
+    let meta = Metadata {
+        format_version: options.format_version,
+        table_uuid: uuid.clone(),
+        location: folder.clone(),
+        last_updated_ms: now_milliseconds(),
+        last_column_id: last_column,
+        last_sequence_number: 0,
+        schemas: [schema.clone()],
+        current_schema_id: schema.id,
+        specs: [spec.clone()],
+        default_spec_id: spec.id,
+        last_partition_id: last_partition,
+        properties: move options.properties,
+        current_snapshot_id: .None,
+        snapshots: [],
+    }
+    let place = Place { root: folder.clone(), location: folder.clone() }
+    let name = "00000-${uuid}.metadata.json"
+    let key = place_key(place, "metadata/$name", "the metadata file")?
+    let text = write_metadata_json(meta, MetadataLogs {})
+    objstore.ObjectStore.put(key, std.bytes.of_str(text), .Create) catch { e => fail storage_error(e) }
+    let hint_key = place_key(place, "metadata/version-hint.text", "the version hint")?
+    objstore.ObjectStore.put(hint_key, std.bytes.of_str("0"), .Overwrite) catch { e => fail storage_error(e) }
+    Table.open(folder)?
+}
+
+/// An append to a table: rows are added with `write`, and one commit makes them visible as a new
+/// snapshot. Until the commit the table does not change.
+pub struct Appender {
+    priv table: Table,
+    priv schema: Schema,
+    priv spec: PartitionSpec,
+    priv file_schema: plasma.columnar.Schema,
+    priv options: AppendOptions,
+    priv batches: Vec<plasma.columnar.RecordBatch>,
+    priv failed: bool,
+}
+
+/// Starts an append to `t`. The rows that are written must fit the table's current schema.
+pub fn Appender.new(move t: Table, move options: AppendOptions) -> Appender fails { Error } {
+    if t.metadata.format_version == 1 {
+        fail unsupported("`${t.root}` is a format-version 1 table; Plasma appends to v2 and v3 tables only")
+    }
+    let schema = t.metadata.schema()?
+    let spec = t.metadata.spec()?
+    for pf in spec.fields {
+        let found = schema.field_by_id(pf.source_id) ?? fail damaged("the partition field `${pf.name}` names the source column ${pf.source_id}, which the schema does not have")
+        if !found.1.data_type.is_primitive() {
+            fail unsupported("the partition field `${pf.name}` transforms the column `${found.1.name}` of type ${found.1.data_type}; only a flat column can be partitioned")
+        }
+    }
+    let file_schema = write_columnar_schema(schema)?
+    Appender { table: t, schema, spec, file_schema, options, batches: [], failed: false }
+}
+
+/// Adds rows. The batch must have the columns of the table's current schema, in the same order and
+/// with the same types. After an error the appender cannot commit.
+pub fn Appender.write(mut a: Appender, batch: plasma.columnar.RecordBatch) fails { Error } {
+    if a.failed { fail invalid_request("an earlier part of this append failed; start a new one") }
+    a.failed = true
+    let decoded = plasma.kernels.decode_batch(batch) catch {
+        plasma.columnar.InvalidArray { message } => fail damaged("the rows: $message"),
+        plasma.columnar.InvalidBatch { message } => fail damaged("the rows: $message"),
+    }
+    let given = decoded.schema().fields
+    let want = a.file_schema.fields
+    if given.len() != want.len() {
+        fail invalid_request("the rows have ${given.len()} columns but the table `${a.table.root}` has ${want.len()}")
+    }
+    for i in 0..given.len() {
+        if given[i].name != want[i].name {
+            fail invalid_request("column ${i + 1} of the rows is `${given[i].name}`, but the table has `${want[i].name}`")
+        }
+        if given[i].data_type != want[i].data_type {
+            fail invalid_request("the column `${want[i].name}` of the rows is ${given[i].data_type}, but the table has ${want[i].data_type}; cast it first")
+        }
+        if !want[i].nullable && decoded.column(i).null_count() > 0 {
+            fail invalid_request("the column `${want[i].name}` cannot be null, but a row has a null in it")
+        }
+    }
+    if decoded.rows() > 0 { a.batches.push(move decoded) }
+    a.failed = false
+}
+
+/// Writes the data files, a manifest and a manifest list, then a new metadata file and version hint,
+/// and returns the reopened table. The metadata file is created, never overwritten, so a concurrent
+/// commit that won the race makes this one fail.
+pub fn Appender.commit_local(move a: Appender) -> Table needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let plan = prepare(mut a)?
+    let meta_name = "${pad5(plan.version)}-${a.table.metadata.table_uuid}.metadata.json"
+    let logs = MetadataLogs {
+        snapshot_log: [(s.timestamp_ms, s.id) for s in plan.metadata.snapshots],
+        metadata_log: [(a.table.metadata.last_updated_ms, a.table.metadata_file.clone())],
+        refs: [("main", plan.snapshot.id)],
+    }
+    let text = write_metadata_json(plan.metadata, logs)
+    let key = place_key(a.table.place, "metadata/$meta_name", "the metadata file")?
+    objstore.ObjectStore.put(key, std.bytes.of_str(text), .Create) catch { e => fail storage_error(e) }
+    let hint_key = place_key(a.table.place, "metadata/version-hint.text", "the version hint")?
+    objstore.ObjectStore.put(hint_key, std.bytes.of_str("${plan.version}"), .Overwrite) catch { e => fail storage_error(e) }
+    Table.open(a.table.root)?
+}
+
+/// Writes the data files, a manifest and a manifest list to the store, then commits the new snapshot
+/// through the REST `catalog`: an `assert-table-uuid` and an `assert-ref-snapshot-id` requirement,
+/// and an `add-snapshot` plus a `set-snapshot-ref` update.
+pub fn Appender.commit_rest(move a: Appender, mut catalog: RestCatalog, move identifier: TableIdentifier) -> LoadTableResponse needs { http.Client, objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let plan = prepare(mut a)?
+    let requirements: Vec<std.json.Value> = []
+    requirements.push(json_value("{\"type\":\"assert-table-uuid\",\"uuid\":\"${a.table.metadata.table_uuid}\"}")?)
+    let current = a.table.metadata.current_snapshot_id ?? -1
+    requirements.push(json_value("{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":$current}")?)
+    let updates: Vec<std.json.Value> = [add_snapshot_update(plan.snapshot)?]
+    updates.push(json_value("{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"snapshot-id\":${plan.snapshot.id}}")?)
+    catalog.commit_table(move identifier, CommitTableRequest { requirements, updates })?
+}
+
+// Everything a commit needs, with the data files, manifest and manifest list already in the store.
+priv struct Plan {
+    snapshot: SnapshotMeta,
+    metadata: Metadata,
+    version: u64,
+}
+
+priv fn prepare(mut a: Appender) -> Plan needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    if a.failed { fail invalid_request("an earlier part of this append failed; start a new one") }
+    if a.batches.is_empty() { fail invalid_request("nothing to append; write rows first") }
+    let batches = std.mem.take(mut a.batches)
+    let now = now_milliseconds()
+    let snapshot_id = random_positive_i64()?
+    let seq = a.table.metadata.last_sequence_number + 1
+    let write_uuid = new_uuid()?
+    let written = write_all_files(a, batches, write_uuid)?
+    let manifest_path = table_path(a.table.place, "metadata/${write_uuid}-m0.avro")
+    let manifest_bytes = write_manifest(a.spec, a.schema, snapshot_id, seq, written.files)?
+    let manifest_key = place_key(a.table.place, manifest_path, "the manifest")?
+    objstore.ObjectStore.put(manifest_key, manifest_bytes, .Create) catch { e => fail storage_error(e) }
+    let entries: Vec<ManifestFile> = match a.table.metadata.current_snapshot_id {
+        .Some(id) => (Table.snapshot(a.table, id)?).manifests,
+        .None => [],
+    }
+    entries.push(ManifestFile {
+        path: manifest_path,
+        length: manifest_bytes.len(),
+        partition_spec_id: a.spec.id,
+        content: 0,
+        sequence_number: .Some(seq),
+        min_sequence_number: .Some(seq),
+        added_snapshot_id: snapshot_id,
+        added_files: written.files.len().to_i64(),
+        existing_files: 0,
+        deleted_files: 0,
+        added_rows: written.rows.to_i64(),
+        existing_rows: 0,
+        deleted_rows: 0,
+        partitions: .None,
+        key_metadata: .None,
+    })
+    let list_path = table_path(a.table.place, "metadata/snap-${snapshot_id}-${write_uuid}.avro")
+    let list_bytes = write_manifest_list(entries)?
+    let list_key = place_key(a.table.place, list_path, "the manifest list")?
+    objstore.ObjectStore.put(list_key, list_bytes, .Create) catch { e => fail storage_error(e) }
+    let (parent_files, parent_rows, parent_bytes) = match a.table.metadata.current_snapshot_id {
+        .Some(id) => {
+            let s = Table.snapshot(a.table, id)?
+            let rows: u64 = 0
+            let size: u64 = 0
+            for f in s.files { rows += f.record_count; size += f.size }
+            (s.files.len(), rows, size)
+        },
+        .None => (0u64, 0u64, 0u64),
+    }
+    let summary: Vec<(str, str)> = [
+        ("operation", "append"),
+        ("added-data-files", "${written.files.len()}"),
+        ("added-records", "${written.rows}"),
+        ("added-files-size", "${written.bytes}"),
+        ("total-data-files", "${parent_files + written.files.len()}"),
+        ("total-records", "${parent_rows + written.rows}"),
+        ("total-files-size", "${parent_bytes + written.bytes}"),
+    ]
+    let snapshot = SnapshotMeta {
+        id: snapshot_id,
+        parent_id: a.table.metadata.current_snapshot_id,
+        sequence_number: seq,
+        timestamp_ms: now,
+        manifest_list: list_path,
+        summary,
+        schema_id: .Some(a.table.metadata.current_schema_id),
+    }
+    let metadata = a.table.metadata.clone()
+    metadata.last_updated_ms = now
+    metadata.last_sequence_number = seq
+    metadata.snapshots.push(snapshot.clone())
+    metadata.current_snapshot_id = .Some(snapshot_id)
+    let version = (version_of_name(a.table.metadata_file) ?? fail unsupported("the metadata file `${a.table.metadata_file}` has no version number in its name")) + 1
+    Plan { snapshot, metadata, version }
+}
+
+priv struct WrittenFiles {
+    files: Vec<NewDataFile>,
+    rows: u64,
+    bytes: u64,
+}
+
+// Writes every batch as data files: one file per batch when the table is unpartitioned, one file per
+// set of partition values within a batch when it is partitioned.
+priv fn write_all_files(a: Appender, move batches: Vec<plasma.columnar.RecordBatch>, write_uuid: str) -> WrittenFiles needs { objstore.ObjectStore } fails { Error } {
+    let files: Vec<NewDataFile> = []
+    let rows: u64 = 0
+    let bytes: u64 = 0
+    let counter: u64 = 0
+    for batch in move batches {
+        if a.spec.fields.is_empty() {
+            let path = table_path(a.table.place, "data/${write_uuid}-${counter}.parquet")
+            counter += 1
+            let file = write_one_file(a, batch, path, [])?
+            rows += file.rows
+            bytes += file.size
+            files.push(file)
+            continue
+        }
+        let groups = partition_groups(a, batch)?
+        for (indices, partition) in move groups {
+            let dir = "data"
+            for pf in a.spec.fields {
+                let v = partition_value_of(partition, pf.field_id)
+                dir.push("/")
+                dir.push(partition_path_segment(pf, v))
+            }
+            let path = table_path(a.table.place, "$dir/${write_uuid}-${counter}.parquet")
+            counter += 1
+            let taken = plasma.kernels.take_batch(batch, indices) catch {
+                plasma.columnar.InvalidArray { message } => fail damaged("the rows: $message"),
+                plasma.columnar.InvalidBatch { message } => fail damaged("the rows: $message"),
+            }
+            let file = write_one_file(a, taken, path, move partition)?
+            rows += file.rows
+            bytes += file.size
+            files.push(file)
+        }
+    }
+    WrittenFiles { files, rows, bytes }
+}
+
+// Writes one Parquet data file with the table's field ids and returns its manifest entry.
+priv fn write_one_file(a: Appender, batch: plasma.columnar.RecordBatch, move path: str, move partition: Vec<(i32, Option<Value>)>) -> NewDataFile needs { objstore.ObjectStore } fails { Error } {
+    let w = plasma.formats.parquet.Writer.new(a.file_schema.clone(), plasma.formats.parquet.WriteOptions { compression: a.options.compression }) catch { e => fail parquet_error(path, e) }
+    w.write(batch) catch { e => fail parquet_error(path, e) }
+    let bytes = w.take_output()
+    bytes.push_bytes(w.finish() catch { e => fail parquet_error(path, e) })
+    let key = place_key(a.table.place, path, "the data file")?
+    objstore.ObjectStore.put(key, bytes, .Create) catch { e => fail storage_error(e) }
+    let facts = gather_facts(a.schema, batch)
+    NewDataFile {
+        path,
+        partition,
+        rows: batch.rows(),
+        size: bytes.len(),
+        value_counts: facts.value_counts,
+        null_counts: facts.null_counts,
+        nan_counts: facts.nan_counts,
+        lower_bounds: facts.lower,
+        upper_bounds: facts.upper,
+    }
+}
+
+priv struct Facts {
+    value_counts: Vec<(i32, u64)>,
+    null_counts: Vec<(i32, u64)>,
+    nan_counts: Vec<(i32, u64)>,
+    lower: Vec<(i32, Vec<u8>)>,
+    upper: Vec<(i32, Vec<u8>)>,
+}
+
+// The statistics of one data file, keyed by the field id of the schema: every field's row count and
+// null count, the NaN count of float columns, and the lower and upper bound of every column.
+priv fn gather_facts(schema: Schema, batch: plasma.columnar.RecordBatch) -> Facts {
+    let rows = batch.rows()
+    let facts = Facts { value_counts: [], null_counts: [], nan_counts: [], lower: [], upper: [] }
+    for k in 0..schema.fields.len() {
+        let field = schema.fields[k]
+        if !field.data_type.is_primitive() { continue }
+        let col = batch.column(k)
+        facts.value_counts.push((field.id, rows))
+        facts.null_counts.push((field.id, col.null_count()))
+        let nan: u64 = 0
+        let low: Option<Value> = .None
+        let high: Option<Value> = .None
+        for i in 0..rows {
+            if !plasma.columnar.Array.is_valid(col, i) { continue }
+            let v = value_at(col, i)
+            match v {
+                .Float(x) => if std.f32.is_nan(x) { nan += 1; continue },
+                .Double(x) => if std.f64.is_nan(x) { nan += 1; continue },
+                _ => {},
+            }
+            match low {
+                .Some(l) => if compare_values(v, l) is .Some(.Less) { low = .Some(v.clone()) },
+                .None => low = .Some(v.clone()),
+            }
+            match high {
+                .Some(h) => if compare_values(v, h) is .Some(.Greater) { high = .Some(v.clone()) },
+                .None => high = .Some(v.clone()),
+            }
+        }
+        if nan > 0 { facts.nan_counts.push((field.id, nan)) }
+        match low {
+            .Some(v) => if bytes_of_value(field.data_type, v) is .Some(b) { facts.lower.push((field.id, b)) },
+            .None => {},
+        }
+        match high {
+            .Some(v) => if bytes_of_value(field.data_type, v) is .Some(b) { facts.upper.push((field.id, b)) },
+            .None => {},
+        }
+    }
+    facts
+}
+
+// Groups the rows of one batch by their partition values: each group is the row indices, in order,
+// and the partition values of its first row.
+priv fn partition_groups(a: Appender, batch: plasma.columnar.RecordBatch) -> Vec<(Vec<u32>, Vec<(i32, Option<Value>)>)> fails { Error } {
+    let rows = batch.rows()
+    let results: Vec<Type> = [partition_result_type(pf, a.schema)? for pf in a.spec.fields]
+    let at = std.Map.new<str, u64>()
+    let out: Vec<(Vec<u32>, Vec<(i32, Option<Value>)>)> = []
+    for i in 0..rows {
+        let partition = partition_of_row(a.schema, a.spec, batch, i)?
+        let key = ""
+        for j in 0..a.spec.fields.len() {
+            let v = partition_value_of(partition, a.spec.fields[j].field_id)
+            key.push("${a.spec.fields[j].field_id}=")
+            match v {
+                .Some(x) => match bytes_of_value(results[j], x) {
+                    .Some(b) => key.push(std.enc.hex_str(b)),
+                    .None => key.push("null"),
+                },
+                .None => key.push("null"),
+            }
+            key.push(";")
+        }
+        match at.lookup_str(key) {
+            .Some(g) => out[g].0.push(i.to_u32()),
+            .None => {
+                at.insert(key, out.len())
+                out.push(([i.to_u32()], partition))
+            },
+        }
+    }
+    out
+}
+
+// The partition values of row `i`, keyed by the partition field id, in the order of the spec.
+priv fn partition_of_row(schema: Schema, spec: PartitionSpec, batch: plasma.columnar.RecordBatch, i: u64) -> Vec<(i32, Option<Value>)> fails { Error } {
+    let out: Vec<(i32, Option<Value>)> = []
+    for pf in spec.fields {
+        let found = schema.field_by_id(pf.source_id) ?? fail damaged("the partition field `${pf.name}` names the source column ${pf.source_id}, which the schema does not have")
+        let k = schema.fields.find_index({ f => f.id == pf.source_id }) ?? fail damaged("the partition field `${pf.name}` names the source column ${pf.source_id}, which the schema does not have")
+        let v: Option<Value> = if plasma.columnar.Array.is_valid(batch.column(k), i) { .Some(value_at(batch.column(k), i)) } else { .None }
+        out.push((pf.field_id, transform_value(pf, found.1.data_type, v)?))
+    }
+    out
+}
+
+// The columnar schema that writes Parquet with the Iceberg field ids of `s`.
+priv fn write_columnar_schema(s: Schema) -> plasma.columnar.Schema fails { Error } {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(s.fields.len())
+    for f in s.fields {
+        let data_type = columnar_type(f.data_type) ?? fail unsupported("the column `${f.name}` has type ${f.data_type}, which Plasma cannot write yet")
+        fields.push(plasma.columnar.Field { name: f.name.clone(), data_type, nullable: !f.required, metadata: [("PARQUET:field_id", "${f.id}")] })
+    }
+    plasma.columnar.Schema { fields }
+}
+
+// The path a metadata or manifest writes: under the table's `location` when it has one, else
+// relative to the table folder. `place_key` reads both back to the same store key.
+priv fn table_path(p: Place, rel: str) -> str {
+    let loc = folder_of(p.location)
+    if loc.is_empty() { rel } else { "$loc/$rel" }
+}
+
+priv fn now_milliseconds() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000)
+}
+
+priv fn random_positive_i64() -> i64 needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(8) catch {
+        std.os.Errno { .. } => fail Error { kind: .Storage, message: "the system gave no random bytes, which a snapshot id needs" },
+    }
+    (std.bytes.load_u64_le(bytes, 0) & 0x7fff_ffff_ffff_ffff).to_i64()
+}
+
+// A random version-4 UUID text.
+priv fn new_uuid() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail Error { kind: .Storage, message: "the system gave no random bytes, which the name of a file needs" },
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if i == 6 { b = b & 0x0f | 0x40 }
+        if i == 8 { b = b & 0x3f | 0x80 }
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+        i += 1
+    }
+    out
+}
+
+priv fn pad5(v: u64) -> str {
+    let s = "$v"
+    let out = ""
+    while out.len() + s.len() < 5 { out.push("0") }
+    "$out$s"
+}
+
+priv fn json_value(text: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(text) catch { b => fail damaged("the commit document is not valid JSON: ${std.json.Bad.format_in(b, std.bytes.of_str(text))}") }
+}

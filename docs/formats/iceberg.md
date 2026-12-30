@@ -1,10 +1,12 @@
 # Apache Iceberg
 
 :::{note}
-Status: `pkg/formats/iceberg` reads v1 and v2 tables written by other engines: the metadata JSON, the
-Avro manifest lists and manifests, position/equality/deletion-vector deletes, and it prunes data files
-with their partition values and column statistics. Tables are found through a [REST catalog](#rest-catalog).
-It cannot write tables or scan from SQL and Python yet.
+Status: `pkg/formats/iceberg` reads v1, v2 and v3 tables written by other engines: the metadata JSON,
+the Avro manifest lists and manifests, row-level deletes (position deletes, equality deletes and
+deletion vectors), and it prunes data files with their partition values and column statistics. It
+appends to v2 and v3 tables (see [Writing](#writing-append)); tables are found through a
+[REST catalog](#rest-catalog). It cannot do row-level changes (UPDATE, DELETE, MERGE) or scan from
+SQL and Python yet.
 :::
 
 ## REST catalog
@@ -78,12 +80,6 @@ expected JSON.
 :::{warning}
 `https://` endpoints go over Blood's unaudited TLS and are **not for production** until Blood's TLS
 is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)).
-=======
-Status: `pkg/formats/iceberg` reads v1, v2 and v3 tables written by other engines: the metadata JSON,
-the Avro manifest lists and manifests, row-level deletes (position deletes, equality deletes and
-deletion vectors), and it prunes data files with their partition values and column statistics. It
-cannot write tables or scan from SQL and Python yet.
->>>>>>> a299253 (docs(iceberg): document deletes on the formats page)
 :::
 
 ## Open a table
@@ -229,6 +225,60 @@ Texts compare byte by byte. A value that cannot be ordered, such as NaN, never p
 | `timestamp`, `timestamptz` | `.Timestamp`, microseconds since 1970-01-01 |
 | `string` | `.Text` |
 | `uuid`, `fixed[n]`, `binary` | `.Binary` |
+
+## Writing (append)
+
+A v2 or v3 table in an object store is created empty with `Table.create`, and rows are appended with
+an `Appender` that one commit makes visible as a new snapshot:
+
+```text
+provide { objstore.Local(objstore.LocalRoot.open("/data/warehouse")?) } {
+    let schema = plasma.formats.iceberg.Schema { id: 0, fields: [
+        plasma.formats.iceberg.Field { id: 1, name: "id", required: true, data_type: .Long },
+        plasma.formats.iceberg.Field { id: 2, name: "name", required: false, data_type: .String },
+    ]}
+    let spec = plasma.formats.iceberg.PartitionSpec { id: 0, fields: [
+        plasma.formats.iceberg.PartitionField { name: "name", source_id: 2, field_id: 1000, transform: .Identity },
+    ]}
+    let table = plasma.formats.iceberg.Table.create("db/events", schema, spec, .{ format_version: 2 })?
+
+    let a = plasma.formats.iceberg.Appender.new(table, .{})?
+    a.write(batch)?                       // a RecordBatch with the columns of the current schema
+    let table = a.commit_local()?         // or: a.commit_rest(catalog, identifier)?
+    let snapshot = table.current()?
+}
+```
+
+`Appender.write(batch)` checks the batch against the table's current schema: same columns, in the
+same order and with the same types, and no null in a required column. `commit_local()` writes a new
+metadata file and `version-hint.text` into the table's `metadata/` folder and returns the reopened
+table; the metadata file is created, never overwritten, so a concurrent commit that won the race
+makes this one fail. `commit_rest(catalog, identifier)` commits through a [REST catalog](#rest-catalog)
+instead: it sends an `assert-table-uuid` and an `assert-ref-snapshot-id` requirement and an
+`add-snapshot` plus a `set-snapshot-ref` update, and returns the catalog's `LoadTableResponse`.
+
+A commit writes, in order:
+
+- one Parquet data file per `write` batch per set of partition values, under `data/`, in a folder
+  per partition field (`data/name=eu/...`, a null value as `null`, the value percent-encoded). The
+  files carry the Iceberg field ids (`PARQUET:field_id`), so other engines map columns by id.
+- a manifest (Avro) with one `added` entry per data file: its path, its partition values keyed by
+  the partition field id, its record count and size, and per field id the value, null and NaN counts
+  and the lower and upper bounds, serialized as the spec's appendix on single values writes them.
+- a manifest list (Avro) naming the new manifest plus every manifest of the parent snapshot, so the
+  new snapshot keeps the files and deletes of the old ones.
+- the snapshot: a random id, the next sequence number, a timestamp, the manifest list, and a summary
+  (`operation` `append`, `added-data-files`, `added-records`, `added-files-size`, and the totals).
+
+Partition values come from the spec's transforms: `identity`, `void`, `year`, `month`, `day`, `hour`,
+`bucket[N]` (Murmur3 x86 32-bit of the value, positive, modulo N) and `truncate[N]` on the flat types
+they apply to. Only flat columns can be partition sources and can be written; a v1 table, or a batch
+that does not fit the schema, is an error that says what is wrong.
+
+What is not there yet: overwrite commits, row-level changes (UPDATE, DELETE, MERGE — tracked in
+[#126](https://github.com/frivol-io/plasma/issues/126)), v1 tables, nested columns, and schema
+evolution on write. A batch's rows all land in one file per partition value, so very large appends
+should be split into several `write` calls.
 
 ## How the fixtures are made
 
