@@ -1,16 +1,17 @@
-"""The `plasma` command: `plasma mcp` runs the MCP server over stdio."""
+"""The `plasma` command: `plasma mcp` runs the MCP server over stdio or Streamable HTTP."""
 
 import sys
 
 USAGE = """usage: plasma <command> [arguments]
 
 commands:
-  mcp    run the MCP server over stdio (needs the mcp extra: pip install 'blood-plasma[mcp]')
+  mcp    run the MCP server: over stdio, or over Streamable HTTP with --http
+         (needs the mcp extra: pip install 'blood-plasma[mcp]')
 """
 
 
 def main(argv=None) -> int:
-    """Run one `plasma` command; today the only command is `mcp`, the MCP server over stdio.
+    """Run one `plasma` command; today the only command is `mcp`, the MCP server.
 
     Unknown or missing commands print the usage to stderr and exit with status 2:
 

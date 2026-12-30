@@ -1,8 +1,9 @@
-"""The MCP server over stdio: a read-only `sql` tool and a `list_tables` tool over the registered files.
+"""The MCP server: a read-only `sql` tool and a `list_tables` tool over the registered files.
 
-Run it with ``plasma mcp`` (or ``python -m plasma.mcp``); it speaks newline-delimited JSON-RPC on
-stdin/stdout, so any MCP client can start it as a stdio server. It needs the ``mcp`` extra:
-``pip install 'blood-plasma[mcp]'``.
+Run it with ``plasma mcp`` (or ``python -m plasma.mcp``) for the stdio transport: newline-delimited
+JSON-RPC on stdin/stdout, so any MCP client can start it as a stdio server. Run it with
+``plasma mcp --http [ADDR]`` for the Streamable HTTP transport served at ``/mcp`` (see
+:mod:`plasma.mcp.http`). It needs the ``mcp`` extra: ``pip install 'blood-plasma[mcp]'``.
 """
 
 import argparse
@@ -16,6 +17,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
 import plasma
+from plasma.mcp.http import DEFAULT_HTTP_ADDR, is_loopback, parse_addr, serve_http
 from plasma.mcp.safety import DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, DEFAULT_MAX_SECONDS, Limits, Refused
 from plasma.mcp.session import Session
 
@@ -118,10 +120,14 @@ def parse_args(argv=None) -> argparse.Namespace:
     >>> args = parse_args(["--max-rows", "5", "orders=data/orders.parquet"])
     >>> args.max_rows, args.sources
     (5, ['orders=data/orders.parquet'])
+    >>> parse_args(["--http"]).http
+    '127.0.0.1:8000'
+    >>> parse_args(["--http=0.0.0.0:9000", "--token", "t"]).http
+    '0.0.0.0:9000'
     """
     parser = argparse.ArgumentParser(
         prog="plasma mcp",
-        description="Run the Plasma MCP server over stdio: read-only SQL tools over the given files.",
+        description="Run the Plasma MCP server: read-only SQL tools over the given files, over stdio or, with --http, over Streamable HTTP.",
     )
     parser.add_argument(
         "sources",
@@ -139,6 +145,20 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS, help=f"row limit of one query result (default: {DEFAULT_MAX_ROWS})")
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help=f"byte limit of one query result (default: {DEFAULT_MAX_BYTES})")
     parser.add_argument("--max-seconds", type=float, default=DEFAULT_MAX_SECONDS, help=f"time limit of one query result (default: {DEFAULT_MAX_SECONDS})")
+    parser.add_argument(
+        "--http",
+        nargs="?",
+        const=DEFAULT_HTTP_ADDR,
+        default=None,
+        metavar="ADDR",
+        help=f"serve MCP over Streamable HTTP at ADDR (`[host]:port`, default: {DEFAULT_HTTP_ADDR}) instead of stdio; sources belong before --http, or write --http=ADDR",
+    )
+    parser.add_argument(
+        "--token",
+        default=None,
+        metavar="TOKEN",
+        help="with --http: require `Authorization: Bearer TOKEN` on every request",
+    )
     return parser.parse_args(argv)
 
 
@@ -182,11 +202,16 @@ def session_from_args(args: argparse.Namespace) -> Session:
 
 
 def main(argv=None) -> int:
-    """Run the MCP server over stdio until the client closes stdin.
+    """Run the MCP server: over stdio, or over Streamable HTTP with ``--http``, until the client stops.
 
-    Sources outside the allowed roots are refused before the server starts:
+    Sources outside the allowed roots are refused before the server starts, on either transport,
+    as are a bad ``--http`` address and a ``--token`` without ``--http``:
 
     >>> main(["--allow", "/definitely/not/allowed", "/also/not/here.parquet"])
+    2
+    >>> main(["--http", "not an address"])
+    2
+    >>> main(["--token", "x"])
     2
     """
     args = parse_args(argv)
@@ -194,6 +219,22 @@ def main(argv=None) -> int:
         session = session_from_args(args)
     except Refused as e:
         print(f"plasma mcp: {e}", file=sys.stderr)
+        return 2
+    if args.http is not None:
+        try:
+            host, port = parse_addr(args.http)
+        except ValueError as e:
+            print(f"plasma mcp: {e}", file=sys.stderr)
+            return 2
+        if args.token is None and not is_loopback(host):
+            print(
+                f"plasma mcp: listening on {host}:{port} without --token; anyone who can reach it can run queries on the allowed files",
+                file=sys.stderr,
+            )
+        anyio.run(serve_http, session, host, port, args.token)
+        return 0
+    if args.token is not None:
+        print("plasma mcp: --token only applies with --http", file=sys.stderr)
         return 2
     anyio.run(_serve, create_server(session))
     return 0
