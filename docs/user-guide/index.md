@@ -10,6 +10,7 @@ a doctest in CI, so the examples are what runs today.
 
 quickstart
 sql-from-python
+agents
 dataframes
 reading-data
 writing-data
