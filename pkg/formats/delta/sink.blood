@@ -1,0 +1,211 @@
+namespace plasma.formats.delta
+
+// Writes the data files of one commit: every row goes to the file of its partition values, and a file that
+// is full goes to the store. TableWriter and DmlWriter both write their new files through one of these.
+priv struct Sink {
+    folder: str,
+    schema: plasma.columnar.Schema,
+    // Which columns of the schema are partition columns, in the order of the log, and which are in the files.
+    partitions: Vec<u64>,
+    stored: Vec<u64>,
+    // Gives rows with the same partition values the same number, which is a position in `places`.
+    groups: Option<plasma.kernels.GroupTable>,
+    places: Vec<Place>,
+    codec: plasma.formats.parquet.Compression,
+    // The name of the codec in file names.
+    codec_name: str,
+    // How many columns get statistics.
+    indexed: u64,
+    file_bytes: u64,
+    memory_bytes: u64,
+    added: str,
+    totals: Totals,
+}
+
+@derive(Copy)
+priv struct Totals {
+    files: u64 = 0,
+    rows: u64 = 0,
+    bytes: u64 = 0,
+}
+
+// The files with one set of partition values.
+priv struct Place {
+    values: Vec<(str, Option<str>)>,
+    file: Option<OpenFile>,
+}
+
+priv struct OpenFile {
+    writer: plasma.formats.parquet.Writer,
+    // The row groups that are done.
+    ready: Vec<u8>,
+    facts: Gathered,
+}
+
+priv fn new_sink(s: Snapshot, rules: WriteRules, options: WriteOptions) -> Sink fails { Error } {
+    let partitions: Vec<u64> = []
+    let types: Vec<plasma.columnar.DataType> = []
+    for name in s.partition_columns {
+        let i = s.schema.index_of(name) ?? fail damaged("the partition column `$name` is not in the table schema")
+        partitions.push(i)
+        types.push(s.schema.fields[i].data_type.clone())
+    }
+    let stored = [i for i in 0..s.schema.fields.len() if !partitions.contains(i)]
+    if stored.is_empty() { fail cannot_write(table_name(s.table), "only partition columns") }
+    let groups: Option<plasma.kernels.GroupTable> = if types.is_empty() { .None } else { .Some(plasma.kernels.GroupTable.new(types) catch { plasma.kernels.GroupError { message } => fail unsupported(message) }) }
+    let places: Vec<Place> = if groups.is_none() { [Place { values: [], file: .None }] } else { [] }
+    Sink {
+        folder: s.table.clone(),
+        schema: s.schema.clone(),
+        partitions,
+        stored,
+        groups,
+        places,
+        codec: rules.codec,
+        codec_name: rules.codec_name.clone(),
+        indexed: rules.indexed,
+        file_bytes: options.file_bytes,
+        memory_bytes: options.memory_bytes,
+        added: "",
+        totals: Totals {},
+    }
+}
+
+// Adds rows with all columns of the table, in the same order, already in the types of the table.
+priv fn sink_add_batch(mut k: Sink, move columns: Vec<plasma.columnar.Array>) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let rows = columns[0].len()
+    if rows > 0 {
+        let stored = [columns[i].clone() for i in k.stored]
+        if k.partitions.is_empty() {
+            sink_add_rows(mut k, 0, stored, rows)?
+        } else {
+            sink_split(mut k, [columns[i].clone() for i in k.partitions], stored, rows)?
+        }
+        sink_save_memory(mut k)?
+    }
+}
+
+// Adds rows of one partition to the file of its partition values. `columns` are the stored columns, in the
+// order of `stored`, and `values` has one entry for each partition column of the table.
+priv fn sink_add_placed(mut k: Sink, move values: Vec<(str, Option<str>)>, move columns: Vec<plasma.columnar.Array>, rows: u64) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    if rows == 0 { return }
+    let at: Option<u64> = .None
+    for j in 0..k.places.len() {
+        if same_values(k.places[j].values, values) { at = .Some(j) }
+    }
+    let j = at ?? {
+        k.places.push(Place { values, file: .None })
+        k.places.len() - 1
+    }
+    sink_add_rows(mut k, j, move columns, rows)?
+    sink_save_memory(mut k)?
+}
+
+// Writes the files that are still open and gives the add actions and the totals of the commit.
+priv fn sink_finish(mut k: Sink) -> (str, Totals) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    for j in 0..k.places.len() { sink_end_file(mut k, j)? }
+    (k.added.clone(), k.totals)
+}
+
+priv fn same_values(a: [(str, Option<str>)], b: [(str, Option<str>)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 { return false }
+        if a[i].1.is_some() != b[i].1.is_some() { return false }
+        if a[i].1 is .Some(x) && b[i].1 is .Some(y) && x != y { return false }
+    }
+    true
+}
+
+// Sends every row to the file of its partition values.
+priv fn sink_split(mut k: Sink, keys: [plasma.columnar.Array], stored: [plasma.columnar.Array], rows: u64) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let groups = std.mem.replace(mut k.groups, .None) ?? return
+    let ids: Vec<u64> = []
+    groups.insert(keys, mut ids) catch { plasma.kernels.GroupError { message } => fail invalid_request(message) }
+    let of_place: Vec<Vec<u32>> = [[] for _ in 0..groups.len()]
+    k.groups = .Some(groups)
+    for row in 0..rows { of_place[ids[row]].push(row.to_u32()) }
+    for j in 0..of_place.len() {
+        if of_place[j].is_empty() { continue }
+        if j == k.places.len() { k.places.push(Place { values: sink_partition_texts(k, keys, of_place[j][0].to_u64())?, file: .None }) }
+        let part = Vec.with_capacity<plasma.columnar.Array>(stored.len())
+        for a in stored { part.push(plasma.kernels.take(a, of_place[j]) catch { e => fail array_error(e) }) }
+        sink_add_rows(mut k, j, part, of_place[j].len())?
+    }
+}
+
+priv fn sink_partition_texts(k: Sink, keys: [plasma.columnar.Array], row: u64) -> Vec<(str, Option<str>)> fails { Error } {
+    let out: Vec<(str, Option<str>)> = []
+    for j in 0..keys.len() {
+        let field = k.schema.fields[k.partitions[j]]
+        let v = value_at(keys[j], row) ?? {
+            out.push((field.name.clone(), .None))
+            continue
+        }
+        if v == .Text("") || v == .Binary([]) { fail invalid_request("the partition column `${field.name}` has an empty value; Delta Lake would read it as null") }
+        let text = text_of_value(v, field.data_type) ?? fail invalid_request("the partition column `${field.name}` has the value $v, which a Delta table cannot hold")
+        out.push((field.name.clone(), .Some(text)))
+    }
+    out
+}
+
+priv fn sink_add_rows(mut k: Sink, j: u64, move columns: Vec<plasma.columnar.Array>, rows: u64) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let schema = sink_file_schema(k)
+    let batch = plasma.columnar.RecordBatch.with_rows(schema.clone(), move columns, rows) catch { plasma.columnar.InvalidBatch { message } => fail invalid_request(message) }
+    let file = match std.mem.replace(mut k.places[j].file, .None) {
+        .Some(f) => f,
+        .None => {
+            let options = plasma.formats.parquet.WriteOptions { compression: k.codec, row_group_bytes: std.num.min(k.file_bytes, 134_217_728) }
+            OpenFile { writer: plasma.formats.parquet.Writer.new(schema, options) catch { e => fail write_error(e) }, ready: [], facts: Gathered { most: k.indexed } }
+        },
+    }
+    file.writer.write(batch) catch { e => fail write_error(e) }
+    file.ready.push_bytes(file.writer.take_output())
+    let observed = batch.into_columns()
+    observe(mut file.facts, observed, rows)
+    let full = file.ready.len() + file.writer.buffered_bytes() >= k.file_bytes
+    k.places[j].file = .Some(file)
+    if full { sink_end_file(mut k, j)? }
+}
+
+priv fn sink_file_schema(k: Sink) -> plasma.columnar.Schema {
+    plasma.columnar.Schema { fields: [k.schema.fields[i].clone() for i in k.stored] }
+}
+
+priv fn sink_save_memory(mut k: Sink) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    while true {
+        let total: u64 = 0
+        let largest: (u64, u64) = (0, 0)
+        for j in 0..k.places.len() {
+            let size = open_bytes(k.places[j])
+            total += size
+            if size > largest.0 { largest = (size, j) }
+        }
+        if total <= k.memory_bytes { return }
+        sink_end_file(mut k, largest.1)?
+    }
+}
+
+priv fn open_bytes(p: Place) -> u64 {
+    if p.file is .Some(f) { f.ready.len() + f.writer.buffered_bytes() } else { 0 }
+}
+
+// Stores the open file of a place, if it has one, and notes it for the commit.
+priv fn sink_end_file(mut k: Sink, j: u64) needs { objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let OpenFile { writer, ready, facts } = std.mem.replace(mut k.places[j].file, .None) ?? return
+    ready.push_bytes(writer.finish() catch { e => fail write_error(e) })
+    let codec = if k.codec_name.is_empty() { "" } else { ".${k.codec_name}" }
+    let path = "part-${new_uuid()?}$codec.parquet"
+    objstore.ObjectStore.put(in_folder(k.folder, path), ready, .Create) catch { e => fail storage_error(e) }
+    let out = "{\"add\":{\"path\":${quoted(path)},\"partitionValues\":"
+    push_text_map(mut out, k.places[j].values)
+    let rows = facts.rows
+    out.push(",\"size\":${ready.len()},\"modificationTime\":${now_milliseconds()},\"dataChange\":true,\"stats\":${quoted(gathered_text(facts, sink_file_schema(k).fields))}}}\n")
+    k.added.push(out)
+    k.totals = Totals { files: k.totals.files + 1, rows: k.totals.rows + rows, bytes: k.totals.bytes + ready.len() }
+}
+
+priv fn write_error(e: plasma.formats.parquet.Error) -> Error {
+    let kind: ErrorKind = if e.kind is .InvalidRequest { .InvalidRequest } else { .Unsupported }
+    Error { kind, message: e.message.clone() }
+}
