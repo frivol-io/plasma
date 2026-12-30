@@ -1,0 +1,72 @@
+namespace plasma.exec.operators
+
+priv const NDJSON_CHUNK_BYTES: u64 = 1 << 20
+
+priv struct LinesJob {
+    source: str,
+    data: [u8],
+    chunks: [(u64, u64)],
+    schema: view plasma.columnar.Schema,
+    options: view plasma.formats.json.ReadOptions,
+}
+
+priv struct LinesState {
+    pieces: Vec<(u64, Vec<plasma.columnar.RecordBatch>)>,
+    error: Option<(u64, plasma.formats.json.Error)>,
+}
+
+impl plasma.exec.scheduler.MorselWork<LinesState> for LinesJob {
+    fn start(job: LinesJob, worker: u64) -> LinesState {
+        LinesState { pieces: Vec.new<(u64, Vec<plasma.columnar.RecordBatch>)>(), error: .None }
+    }
+
+    fn step(job: LinesJob, mut state: LinesState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let (from, to) = job.chunks[m.index]
+        let batches = plasma.formats.json.read_lines(job.source, job.data, from, to, job.schema, job.options) catch {
+            e => {
+                state.error = .Some((m.index, e))
+                return .Stop
+            },
+        }
+        state.pieces.push((m.index, batches))
+        .Continue
+    }
+}
+
+/// Reads JSON `data`. NDJSON is cut where lines end into pieces of about 1 MiB that every worker parses,
+/// and the batches come back in the order of the file; a batch never spans two pieces, so the batches do not
+/// depend on the number of workers. A JSON array is read on one worker.
+pub fn read_json(source: str, move data: Vec<u8>, move options: plasma.formats.json.ReadOptions, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.json.Error, plasma.exec.scheduler.SettingsError } {
+    read_json_in(source, move data, move options, settings, NDJSON_CHUNK_BYTES)?
+}
+
+priv fn read_json_in(source: str, move data: Vec<u8>, move options: plasma.formats.json.ReadOptions, settings: plasma.exec.scheduler.Settings, chunk_bytes: u64) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.json.Error, plasma.exec.scheduler.SettingsError } {
+    if options.format == .Array {
+        let r = plasma.formats.json.Reader.new(source.clone(), move data, move options)?
+        let out: Vec<plasma.columnar.RecordBatch> = []
+        while r.next_batch()? is .Some(b) { out.push(b) }
+        return out
+    }
+    let schema = plasma.formats.json.schema_of(source, data, options)?
+    let chunks = plasma.formats.json.ndjson_chunks(data, chunk_bytes)
+    let job = LinesJob { source: source.clone(), data: data.view_of(), chunks: chunks.view_of(), schema, options }
+    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, chunks.len())?
+    let slots: Vec<Vec<plasma.columnar.RecordBatch>> = []
+    for _ in 0..chunks.len() { slots.push(Vec.new<plasma.columnar.RecordBatch>()) }
+    let first_error: Option<(u64, plasma.formats.json.Error)> = .None
+    for s in move states {
+        let LinesState { pieces, error } = move s
+        if error is .Some((index, e)) {
+            let earlier = if first_error is .Some((other, _)) { index < other } else { true }
+            if earlier { first_error = .Some((index, e)) }
+        }
+        for p in move pieces {
+            let (index, batches) = move p
+            slots[index] = move batches
+        }
+    }
+    if first_error is .Some((_, e)) { fail e }
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    for batches in move slots { out.append_move(move batches) }
+    out
+}
