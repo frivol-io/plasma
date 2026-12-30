@@ -141,6 +141,14 @@ The functions that only work with `OVER`, such as `rank` and `lag`, are on the p
 | Function | Result | Null if |
 |---|---|---|
 | `coalesce(x, ...)` | the first value that is not null | every input is null |
+| `fill_null(a, b)` | the same as `coalesce(a, b)` | both are null |
+| `fill_nan(a, b)` | `b` where `a` is NaN, otherwise `a`; nulls stay null | `a` is null |
+| `clip(x, lo, hi)` | `x` clamped into `[lo, hi]` | `x` is null |
+| `is_between(x, lo, hi)` | the same as `x BETWEEN lo AND hi` | any of the three is null |
+| `is_in(x, a, ...)` | the same as `x IN (a, ...)` | as `IN` gives |
+| `now()`, `current_timestamp`, `localtimestamp` | the time the statement started, as a `timestamp`; see [current date and time](date-functions.md#current-date-and-time) | never |
+| `current_date` | the day the statement started, as a `date` | never |
+| `localtime` | the time of day the statement started, as a `time` | never |
 | `extract(field FROM value)` | one part of a [date or timestamp](date-functions.md), as a decimal | the value is null |
 | `greatest(x, ...)`, `least(x, ...)` | the largest or smallest value; nulls are skipped | every input is null |
 | `length(text)` | the number of characters, as `integer` | the input is null |
@@ -159,6 +167,14 @@ The functions that only work with `OVER`, such as `rank` and `lag`, are on the p
 ...         nullif(1, 2) AS b
 ... """).to_arrow().to_pydict()
 {'v': ['x'], 'g': [3], 'l': [1], 'a': [None], 'b': [1]}
+>>> pm.sql("""
+...     SELECT
+...         fill_null(NULL, 7) AS a,
+...         fill_nan(CAST('NaN' AS double precision), 0) AS b,
+...         clip(5, 0, 2) AS c, clip(-3, 0, 2) AS d,
+...         is_between(5, 1, 10) AS e, is_in(2, 1, 2, 3) AS f
+... """).to_arrow().to_pydict()
+{'a': [7], 'b': [0.0], 'c': [2], 'd': [0], 'e': [True], 'f': [True]}
 >>> pm.sql("""
 ...     SELECT
 ...         pg_typeof(1) AS a, pg_typeof(1.5) AS b,

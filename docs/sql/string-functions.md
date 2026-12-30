@@ -36,6 +36,9 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `split_part(s, delim, n)` | the `n`-th part of `s` split at `delim`, counting from 1, or from the end when `n` is negative; out of range gives an empty string |
 | `overlay(s placing repl from start [for count])` | `repl` in place of `count` characters of `s` at the 1-based character `start`; without `for`, the length of `repl`; also written `overlay(s, repl, start [, count])` |
 | `starts_with(s, prefix)` | whether `s` starts with `prefix` |
+| `ends_with(s, suffix)` | whether `s` ends with `suffix` |
+| `strip_prefix(s, prefix)` | `s` without `prefix` at the start, when it starts with it |
+| `strip_suffix(s, suffix)` | `s` without `suffix` at the end, when it ends with it |
 | `ascii(s)` | the code point of the first character of `s`, as `integer`; 0 for an empty string |
 | `chr(n)` | the character with code point `n`; outside 1 to 1114111, or a surrogate, is an error |
 | `to_hex(n)` | `n` in lowercase hexadecimal; 8 digits, or 16 for a `bigint` |
@@ -122,10 +125,17 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 >>> pm.sql("""
 ...     SELECT
 ...         position('b' IN 'abc') AS a, strpos('abc', 'b') AS b,
-...         starts_with('abc', 'ab') AS c, ascii('A') AS d,
-...         chr(65) AS e
+...         starts_with('abc', 'ab') AS c, ends_with('abc', 'bc') AS d,
+...         ascii('A') AS e, chr(65) AS f
 ... """).to_arrow().to_pydict()
-{'a': [2], 'b': [2], 'c': [True], 'd': [65], 'e': ['A']}
+{'a': [2], 'b': [2], 'c': [True], 'd': [True], 'e': [65], 'f': ['A']}
+>>> pm.sql("""
+...     SELECT
+...         strip_prefix('apple', 'app') AS a,
+...         strip_suffix('apple', 'ple') AS b,
+...         strip_prefix('xple', 'app') AS c
+... """).to_arrow().to_pydict()
+{'a': ['le'], 'b': ['ap'], 'c': ['xple']}
 >>> pm.sql("""
 ...     SELECT
 ...         quote_ident('Foo Bar') AS a,
@@ -242,6 +252,7 @@ This is the syntax of Blood's `regex` package, which follows Rust's `regex` crat
 | Function | Result |
 |---|---|
 | `regexp_like(s, pattern [, flags])` | the same as `s ~ pattern`; the flag `i` ignores case |
+| `contains(s, pattern)` | the same as `s ~ pattern`, under another name |
 | `regexp_count(s, pattern [, start])` | how often `pattern` matches in `s`, from the 1-based character `start`, as `integer` |
 | `regexp_substr(s, pattern [, start])` | the first match in `s` from `start`, or null when there is none |
 | `regexp_replace(s, pattern, replacement [, flags])` | `s` with the first match of `pattern` replaced; the flag `g` replaces every match. In `replacement`, `\1` to `\9` name capture groups and `\\` is a backslash |
