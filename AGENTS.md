@@ -61,6 +61,7 @@ Every task also has a [`just`](https://github.com/casey/just) recipe: run `just`
 | `pkg/bindings/` | `capi`: the stable C API (`libplasma`, `plasma.h`) |
 | `pkg/libs/` | Generic Blood libraries: `thrift`, `avro`, `objstore`, `golden` (golden-file tests). **Must not depend on any `plasma.*` package**; each moves to a `frivol-io/blood-*` repo once its API settles |
 | `python/` | The `blood-plasma` Python package, its `ctypes` binding to `libplasma` and tests |
+| `dbt/` | The `dbt-plasma` adapter skeleton (dbt-core over `python/`'s API; dbt-core is a dev/CI dependency only, see `dbt/README.md`) |
 | `tests/sqllogictest`, `tests/golden`, `tests/delta`, `tests/data` | Integration tests and fixtures |
 | `bench/` | Benchmarks against other engines |
 | `docs/` | Documentation; `docs/internals/design.md` explains the design choices. List a new page in the `toctree` of its folder's `index.md`, and it appears on the website |
