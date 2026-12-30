@@ -48,8 +48,8 @@ pm.sql("SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id")
 ## Object storage and TLS
 
 S3, GCS, Azure and HTTPS access will use Blood's TLS implementation, which is **unaudited and
-not for production** ([design notes](docs/internals/design.md#remote-storage-and-tls)). Plasma prints
-a warning the first time it opens a remote connection until this changes.
+not for production** ([design notes](docs/internals/design.md#remote-storage-and-tls)). Until
+this changes, Plasma will print a warning when it opens its first remote connection.
 
 ## Building from source
 
