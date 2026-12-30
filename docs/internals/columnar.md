@@ -100,6 +100,14 @@ non-nullable columns have no nulls. `RecordBatch.with_rows` also takes the
 number of rows, so a batch without columns can still have rows. `RecordBatch.project` moves the
 chosen columns into a new batch without copying them.
 
+## Borrowed views of arrays
+
+`Array.views_of` returns an `ArrayView`: the array as a borrowed tree of buffer slices in Arrow
+buffer order (validity bitmap first, then the data buffers, then the children), and
+`RecordBatch.views_of` returns a `BatchView` of its columns. Every slice has the layout the Arrow C
+Data Interface expects, so a caller can hand the buffer addresses to C and share the memory instead
+of copying it; `BufferView` keeps the element type of each slice so its address can be taken.
+
 ## Spilling batches
 
 `spill_batch` appends the buffers of a batch to bytes: the row count, then for each array its buffers in

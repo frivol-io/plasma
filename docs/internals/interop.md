@@ -111,10 +111,15 @@ ctypes releases the GIL during every call, so Python threads can run engine call
 
 ## Limits
 
-Data is copied in both directions, because Blood can't yet hand its own memory to C
-([#179](https://github.com/frivol-io/plasma/issues/179), anomalyco/blood#9104). State that lives
-across calls, such as an open result, sits in a `std.hot` box behind a `u64` handle. The C API has no
-`ArrowArrayStream` of its own: the Python package builds one with pyarrow from `plasma_result_next`.
+Export shares buffers: the data buffers written into an `ArrowArray` are the addresses of plasma's
+own memory, and the array (or batch) that owns them sits in a `std.hot` box whose handle is in the
+struct's `private_data`, so the release callback frees it — the consumer reads the same memory
+plasma holds instead of a copy. Only what has no plasma counterpart is materialized, such as the
+sizes buffer of a view array. Import still copies, because Blood can't yet view foreign memory as a
+slice ([#179](https://github.com/frivol-io/plasma/issues/179), anomalyco/blood#9104). State that
+lives across calls, such as an open result, also sits in a `std.hot` box behind a `u64` handle. The
+C API has no `ArrowArrayStream` of its own: the Python package builds one with pyarrow from
+`plasma_result_next`.
 
 `plasma_arrow_roundtrip` imports a value and exports it again. The pytest suite uses it to check
 every type against pyarrow, and to check that repeated round trips don't leak.

@@ -104,9 +104,12 @@ version. `ctypes` releases the GIL during each call, and a call that traps raise
 `plasma._native.EngineError`. Data crosses as Arrow C Data Interface. The same C API will serve ADBC, R, Node and
 Java bindings. Tier-1 platforms: Linux x86_64 and arm64, macOS arm64.
 
-For now, data is copied at the boundary and every C API call is self-contained, because Blood can't
-yet lend its memory to C ([#179](https://github.com/frivol-io/plasma/issues/179)) or keep values
-between calls ([#222](https://github.com/frivol-io/plasma/issues/222)). See [interop](interop.md).
+Exports cross as Arrow C Data Interface and share plasma's buffers: the release callback drops the
+box that keeps the exported value alive, so the consumer reads plasma's memory directly. Imports
+still copy, because Blood can't yet view foreign memory as slices
+([#179](https://github.com/frivol-io/plasma/issues/179), anomalyco/blood#9104). Values that live
+between calls, such as an open result, sit in a `std.hot` box behind a `u64` handle
+([#222](https://github.com/frivol-io/plasma/issues/222)). See [interop](interop.md).
 
 (design-sql)=
 ## SQL dialect
