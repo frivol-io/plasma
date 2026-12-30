@@ -132,7 +132,7 @@ against those of pyarrow.
 
 **The `hits` table.** `run.py` also downloads the queries of ClickBench to `bench/data/clickbench/queries.sql` and
 runs them unchanged. Like the `CREATE VIEW` of ClickBench's Parquet entries, the harness puts a `WITH hits AS (...)`
-in front of each query that reads the files and gives the columns the names and types of the original table:
+in front of each query that reads the table and gives the columns the names and types of the original table:
 
 - The column names are in lower case, since unquoted names such as `UserID` fold to lower case.
 - Texts are stored as bytes without a UTF-8 annotation, so they are read as `bytea` and converted with
@@ -140,9 +140,9 @@ in front of each query that reads the files and gives the columns the names and 
 - `EventDate` is stored as days since 1970 and becomes `DATE '1970-01-01' + EventDate`; `EventTime` is stored as
   seconds and becomes `TIMESTAMP '1970-01-01 00:00:00' + make_interval(0, 0, 0, 0, 0, 0, EventTime)`.
 
-A Plasma table is one file, so with `--files` above 1 the files are joined with `UNION ALL`, which collects what
-each file gives before the query goes on. The times of several files include that step; those of one file and of
-`--single` do not.
+The harness registers the files with `--files` as one table (`Tables.add_parquet_files`), so the scans read them as a
+single source — one stream of row groups across the files, with the footers of all of them for the row count and
+the bounds — and the queries go straight at `hits` instead of joining the files with `UNION ALL` (#500).
 
 **Results.** On an Apple M4 (4 performance and 6 efficiency cores, 16 GiB), macOS 15, Plasma at `bb55715`, on the
 default first file of 1M rows with every core, 42 of the 43 queries run. Their first runs take 3.0 s together, and
