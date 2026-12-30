@@ -50,7 +50,9 @@ UTF-8 types validate every value when the array is built. `to_view` and `to_offs
 between the two layouts. `slice_to_view` turns a range of an offsets array into views.
 `ViewArray.slice` and `ViewArray.take` copy a range or a list of views: a short value moves with its
 16-byte view, and a long one is also copied into a new data buffer. All three skip validation,
-because their source is already valid, and copy each value once.
+because their source is already valid, and copy each value once. `ViewArray.new_unchecked` builds an
+array from views that a reader made from text it checked already, such as the strings of a Parquet
+dictionary, without checking them again.
 
 ## Nested arrays
 
