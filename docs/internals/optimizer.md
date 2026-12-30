@@ -18,17 +18,20 @@ A rule is a name and a function. The function gets a node and returns `Unchanged
 | `Rule.expr` | one expression and its arguments | simplifying expressions |
 | `Rule.node` | one plan node and everything below it | replacing a node, alone or together with its inputs |
 | `Rule.whole` | the whole plan | decisions that depend on the nodes above, such as which columns are used |
+| `Rule.stats` | the whole plan and what the caller knows about the tables | answering a node from the tables' own statistics, such as a Parquet footer |
 
 A rule must:
 
 - return the same rows, and the same number and types of columns. The optimizer checks the columns,
   and that the names the query returns stay the same. It cannot check the rows.
 - return `Changed` only if it changed something, and `Unchanged` only with the node it was given.
-- look only at what it was given. The result may not depend on anything else.
+- look only at what it was given. The result may not depend on anything else. A `Rule.stats` may read the
+  statistics it is given, but only those that a source marked as exact, because a caller's guess may be wrong.
 - not call itself for each level of the plan, because plans can be very deep. Use `walk`, `contains`
   and `rewrite`.
 - take a bounded number of steps down the plan per call if it is a `Rule.node` or `Rule.expr`. They run
-  on every node, so searching the whole subtree each time makes deep plans slow.
+  on every node, so searching the whole subtree each time makes deep plans slow. `Rule.whole` and
+  `Rule.stats` run once per round on the whole plan, so they may walk all of it.
 
 The function cannot capture variables or use `fails`. It returns a `Result`, which `try` makes from a
 function that can fail: `Rule.node("merge_limits", { move p => try merge_limit(move p) })`.
@@ -294,13 +297,32 @@ can be far off, because the middle row group holds only a part of its values. Ch
 while the query runs, from the first rows of both inputs, would also cover joins of joins; the pipelines are fixed
 before the query starts, so this does not.
 
+## Answering aggregates from statistics
+
+`answer_from_statistics` is a `Rule.stats`. It replaces an `Aggregate` without groups over a bare `Scan` — or
+over a `Filter` above one — with a `Values` of one row, when every aggregate call can be answered from what the
+source's own storage says: `min` and `max` from the exact bounds of the column, `count(*)` from the number of
+rows, and `count(x)` from that minus the counted nulls. No page of the file is read.
+
+Only statistics that a source marked as exact are used (`TableStatistics.exact`), which in practice means the
+footer of a Parquet file that was read for this query, so the answer cannot rest on stale numbers. A bound is
+only used when the file says it is the value itself (`is_min_value_exact` / `is_max_value_exact`), which for
+text means the flag is set, because a string bound may otherwise be cut short. A float column with NaN gives
+no bound.
+
+A `Filter` above the scan is answered too, when the statistics can say what it keeps: a comparison against the
+column's bounds that is true for every row or for none, `IS NULL` / `IS NOT NULL` against the counted nulls,
+and `AND`, `OR`, `NOT` of those. If the filter keeps every row the aggregate is answered as without it; if it
+keeps none, the aggregate is over no rows: `count` is 0 and `min` and `max` are null. Anything else leaves the
+plan alone.
+
 ## Ordering joins
 
 `order_joins` chooses the order of inner joins and which side of a join gets the hash table. It is not a `Rule`,
-because a rule may not look at statistics. `optimize_with` runs it after the rules, and then the rules again,
-because the new joins return columns that nothing uses. The first round of rules leaves out `push_semi_joins`, so
-semi joins stay above the inner joins they filter and those are ordered first. When the second round of rules
-changes what `order_joins` sees, it runs once more.
+because it searches whole join trees rather than changing one node. `optimize_with` runs it after the rules, and
+then the rules again, because the new joins return columns that nothing uses. The first round of rules leaves out
+`push_semi_joins`, so semi joins stay above the inner joins they filter and those are ordered first. When the second
+round of rules changes what `order_joins` sees, it runs once more.
 
 Inner joins directly above each other are taken apart into their inputs and the parts of their conditions.
 Projections of plain columns between them do not matter. Each part goes to the lowest join that has all its

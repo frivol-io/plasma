@@ -462,6 +462,8 @@ All rows are in memory, at most 2^32.
 after the data to the end, and keeps only those in memory. It decodes no data. Each scan in a query reads its row
 groups from disk again, decodes its own columns, and hands the reader its filter as a condition. A query that scans
 a file twice reads it twice. A scan without columns, as in `count(*)`, takes the number of rows from the footer.
+An aggregate without groups over such a scan goes further: the [optimizer](../internals/optimizer.md#answering-aggregates-from-statistics)
+answers `min`, `max` and `count` from the footer's row-group statistics and reads no page at all.
 
 Before a pipeline runs, `footer_answer` checks whether its result is in the footer: an aggregate without groups
 on an unfiltered scan of a flat Parquet file, through projections that only pick columns, where every call is
