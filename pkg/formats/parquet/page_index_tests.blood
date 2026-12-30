@@ -274,3 +274,91 @@ test "reading with random conditions loses no row that meets them" {
         assert skipped.row_groups_skipped_by_page_index > 0 && skipped.pages_skipped > 1000
     }
 }
+
+/// Reads rows `range` of row group 0, one row per entry, with the batches that the reader cut.
+priv fn ranged_rows(file: [u8], metadata: FileMetadata, columns: [str], range: RowRange, batch_rows: u64) -> (str, u64, ReadCounts) fails { Error } {
+    let r = Reader.new(file, metadata, ReadOptions { columns: .Some(columns.to_vec()), row_groups: .Some([0u64]), row_range: .Some(range), batch_rows })?
+    let out = ""
+    let batches = 0u64
+    while r.next_batch()? is .Some(batch) {
+        batches += 1
+        assert batch.rows() <= batch_rows
+        for i in 0..batch.rows() {
+            for c in 0..batch.column_count() {
+                out.push(cell(batch.column(c), i))
+                out.push(if c + 1 < batch.column_count() { "," } else { ";" })
+            }
+        }
+    }
+    (out, batches, r.counts())
+}
+
+test "a column chunk splits into ranges of rows at page boundaries" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let bytes = FileBytes.whole(file)
+        assert metadata.row_groups[0].rows == 250
+        // Pages start every 40 rows, so the marks 100 and 200 cut at the page rows 80 and 200, both
+        // multiples of the 8-row batches.
+        let ranges = metadata.row_groups[0].chunks[0].row_ranges(bytes, 250, 100, 8, DEFAULT_MAX_MEMORY)
+        assert ranges == [RowRange { start: 0, end: 80 }, RowRange { start: 80, end: 200 }, RowRange { start: 200, end: 250 }]
+        // Without an offset index the marks themselves cut, snapped to multiples of the batch rows.
+        metadata.row_groups[0].chunks[0].offset_index = Stored {}
+        let ranges = metadata.row_groups[0].chunks[0].row_ranges(bytes, 250, 100, 8, DEFAULT_MAX_MEMORY)
+        assert ranges == [RowRange { start: 0, end: 96 }, RowRange { start: 96, end: 200 }, RowRange { start: 200, end: 250 }]
+        // A target of at least the row count leaves the chunk whole.
+        let ranges = metadata.row_groups[0].chunks[0].row_ranges(bytes, 250, 250, 8, DEFAULT_MAX_MEMORY)
+        assert ranges == [RowRange { start: 0, end: 250 }]
+    }
+}
+
+test "a reader reads only the rows of a row range" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let rows = all_rows(file, metadata)?
+        for range in [RowRange { start: 0, end: 250 }, RowRange { start: 80, end: 200 }, RowRange { start: 240, end: 250 }] {
+            for batch_rows in [1u64, 8, 2_048] {
+                let (got, batches, counts) = ranged_rows(file, metadata, FLAT, range, batch_rows)?
+                assert got == joined(rows, range.start, range.end)
+                assert batches == (range.end - range.start + batch_rows - 1) / batch_rows
+                assert counts.row_groups_read == 1
+            }
+        }
+        // The pages outside the range are skipped, the ones inside are decoded.
+        let (_, _, counts) = ranged_rows(file, metadata, ["id"], RowRange { start: 80, end: 200 }, 2_048)?
+        assert counts.pages_read == 3 && counts.pages_skipped == 4
+    }
+}
+
+test "a row range past the end of a row group is refused" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let message = try {
+            let r = Reader.new(file, metadata, ReadOptions { row_groups: .Some([0u64]), row_range: .Some(RowRange { start: 0, end: 251 }) })?
+            while r.next_batch()? is .Some(_) {}
+            "read"
+        } catch { Error { message, .. } => message }
+        assert message == "the row range ends at 251 but row group 0 has 250 rows"
+        let message = try {
+            let _ = Reader.new(file, metadata, ReadOptions { row_range: .Some(RowRange { start: 9, end: 4 }) })?
+            "made"
+        } catch { Error { message, .. } => message }
+        assert message == "the row range starts at 9 but ends at 4; the start must not be after the end"
+    }
+}
+
+test "a row range that does not start at the first row needs flat columns" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let message = try {
+            let r = Reader.new(file, metadata, ReadOptions { columns: .Some(["tags"]), row_groups: .Some([0u64]), row_range: .Some(RowRange { start: 40, end: 80 }) })?
+            while r.next_batch()? is .Some(_) {}
+            "read"
+        } catch { Error { message, .. } => message }
+        std.test.assert_eq("nested range message", message, "a row range that does not start at the first row of a row group needs flat columns, and this read has nested ones")
+    }
+}

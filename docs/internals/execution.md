@@ -516,6 +516,8 @@ row group would, starting from the rows kept before the range. So the pieces of 
 batches of one reader: `join_ranges` concatenates the two pieces of the batch in which a range starts and passes
 the others on unchanged. A page is counted by the reader of the range in which it starts, and a reader whose range
 the condition rules out still counts the pages of its range as skipped, so the summed counts match one reader's.
+`ReadOptions.row_range` with `ColumnChunk.row_ranges` offers the same ranges planned at multiples of `batch_rows`
+instead, so that pieces cut the same batches without any copying.
 
 The Parquet reader itself reuses its read buffers across row groups: when a row group ends, the reader returns the
 decompression buffers of its column cursors (the decompressed page, the decoded values and the unpacked definition
