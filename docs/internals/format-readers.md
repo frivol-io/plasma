@@ -67,6 +67,9 @@ damaged input: [Fuzzing](fuzzing.md).
   middle of a byte, and the last few values of a page, take the one-value-at-a-time path. Codes are checked
   against the size of the dictionary once per page, so a corrupt code is an error and never an index out of
   bounds.
+- A PLAIN page of INT32, INT64, FLOAT or DOUBLE values gets room for all its values at once, and they are
+  written in place. Blood has no copy of little-endian bytes into a typed buffer, so this loop is the
+  closest to a single copy; INT96 and FIXED_LEN_BYTE_ARRAY pages are one byte copy.
 
 ## Tests
 
