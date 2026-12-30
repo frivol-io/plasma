@@ -133,3 +133,150 @@ def test_query_reads_the_metadata_tables(connection):
     table = read(handle)
     assert table.to_pylist() == [{"n": 3, "last": "z"}]
     statement.close()
+
+
+def test_bind_parameterized_query(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    # $n placeholders: a 3-row bound batch makes the query answer one row per bound row
+    statement.set_sql_query("SELECT $1 AS a, $2 AS b ORDER BY a")
+    statement.bind(pa.record_batch(
+        [pa.array([10, 20, 30], type=pa.int64()), pa.array(["x", "y", "z"])], names=["a", "b"]))
+    handle, _ = statement.execute_query()
+    assert read(handle).to_pylist() == [{"a": 10, "b": "x"}, {"a": 20, "b": "y"}, {"a": 30, "b": "z"}]
+    # ? placeholders, against a table of the uri directory
+    statement.set_sql_query("SELECT tag FROM items WHERE id = ?")
+    statement.bind(pa.record_batch([pa.array([2], type=pa.int64())], names=["id"]))
+    handle, _ = statement.execute_query()
+    assert read(handle).to_pylist() == [{"tag": "y"}]
+    # a null parameter stays a typed null
+    statement.set_sql_query("SELECT $1 + 1 AS v")
+    statement.bind(pa.record_batch([pa.array([None], type=pa.int64())], names=["v"]))
+    handle, _ = statement.execute_query()
+    assert read(handle).to_pylist() == [{"v": None}]
+    statement.close()
+
+
+def test_bind_param_count_mismatch_fails(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    statement.set_sql_query("SELECT $1, $2")
+    statement.bind(pa.record_batch([pa.array([1], type=pa.int64())], names=["a"]))
+    with pytest.raises(Exception, match="parameter \\$2"):
+        statement.execute_query()
+    statement.close()
+
+
+def test_bind_stream_query(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    statement.set_sql_query("SELECT $1 AS a ORDER BY a")
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema([pa.field("a", pa.int64())]),
+        [pa.record_batch([pa.array([5, 6, 7], type=pa.int64())], names=["a"])],
+    )
+    statement.bind_stream(reader)
+    handle, _ = statement.execute_query()
+    assert read(handle).column("a").to_pylist() == [5, 6, 7]
+    statement.close()
+
+
+def test_get_parameter_schema(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    statement.set_sql_query("SELECT $1, $2, ?")
+    handle = statement.get_parameter_schema()
+    schema = pa.Schema._import_from_c(handle.address)
+    assert schema.names == ["param1", "param2"]
+    assert all(str(field.type) == "string" and field.nullable for field in schema)
+    statement.close()
+
+
+def test_execute_update_runs_ddl_and_dml(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    statement.set_sql_query("CREATE TABLE report AS SELECT id * 10 AS ten FROM items ORDER BY id")
+    assert statement.execute_update() == 3
+    statement.set_sql_query("INSERT INTO report VALUES (100)")
+    assert statement.execute_update() == 1
+    statement.set_sql_query("SELECT ten FROM report ORDER BY ten")
+    handle, _ = statement.execute_query()
+    assert read(handle).column("ten").to_pylist() == [10, 20, 30, 100]
+    statement.close()
+
+
+def test_ingest_bind_create_and_append(connection):
+    ingest = adbc_driver_manager.AdbcStatement(connection)
+    ingest.set_options(**{"adbc.ingest.target_table": "ing"})
+    ingest.bind(pa.record_batch([pa.array([1, 2, 3], type=pa.int64())], names=["n"]))
+    assert ingest.execute_update() == 3
+    ingest.close()
+
+    # create again fails with ALREADY_EXISTS
+    again = adbc_driver_manager.AdbcStatement(connection)
+    again.set_options(**{"adbc.ingest.target_table": "ing"})
+    again.bind(pa.record_batch([pa.array([9], type=pa.int64())], names=["n"]))
+    with pytest.raises(Exception, match="ALREADY_EXISTS"):
+        again.execute_update()
+    again.close()
+
+    # append adds rows
+    append = adbc_driver_manager.AdbcStatement(connection)
+    append.set_options(**{"adbc.ingest.target_table": "ing", "adbc.ingest.mode": "adbc.ingest.mode.append"})
+    append.bind(pa.record_batch([pa.array([4, 5], type=pa.int64())], names=["n"]))
+    assert append.execute_update() == 2
+    append.close()
+
+    # append to a missing table fails with NOT_FOUND
+    missing = adbc_driver_manager.AdbcStatement(connection)
+    missing.set_options(**{"adbc.ingest.target_table": "no_such_ing", "adbc.ingest.mode": "adbc.ingest.mode.append"})
+    missing.bind(pa.record_batch([pa.array([1], type=pa.int64())], names=["n"]))
+    with pytest.raises(Exception, match="NOT_FOUND"):
+        missing.execute_update()
+    missing.close()
+
+    check = adbc_driver_manager.AdbcStatement(connection)
+    check.set_sql_query("SELECT n FROM ing ORDER BY n")
+    handle, _ = check.execute_query()
+    assert read(handle).column("n").to_pylist() == [1, 2, 3, 4, 5]
+    check.close()
+
+
+def test_ingest_bind_stream(connection):
+    ingest = adbc_driver_manager.AdbcStatement(connection)
+    ingest.set_options(**{"adbc.ingest.target_table": "ing_stream"})
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema([pa.field("n", pa.int64())]),
+        [pa.record_batch([pa.array([7], type=pa.int64())], names=["n"]),
+         pa.record_batch([pa.array([8, 9], type=pa.int64())], names=["n"])],
+    )
+    ingest.bind_stream(reader)
+    assert ingest.execute_update() == 3
+    ingest.set_sql_query("SELECT n FROM ing_stream ORDER BY n")
+    handle, _ = ingest.execute_query()
+    assert read(handle).column("n").to_pylist() == [7, 8, 9]
+    ingest.close()
+
+
+def test_ingest_empty_stream_creates_empty_table(connection):
+    ingest = adbc_driver_manager.AdbcStatement(connection)
+    ingest.set_options(**{"adbc.ingest.target_table": "ing_empty"})
+    ingest.bind_stream(pa.RecordBatchReader.from_batches(pa.schema([pa.field("e", pa.int32())]), []))
+    assert ingest.execute_update() == 0
+    ingest.set_sql_query("SELECT count(*) AS n FROM ing_empty")
+    handle, _ = ingest.execute_query()
+    assert read(handle).to_pylist() == [{"n": 0}]
+    ingest.close()
+
+
+def test_insert_with_bound_stream_appends_all_rows(connection):
+    ins = adbc_driver_manager.AdbcStatement(connection)
+    ins.set_sql_query("INSERT INTO items VALUES ($1, $2)")
+    reader = pa.RecordBatchReader.from_batches(
+        pa.schema([pa.field("id", pa.int64()), pa.field("tag", pa.string())]),
+        [pa.record_batch([pa.array([9, 10], type=pa.int64()), pa.array(["p", "q"])], names=["id", "tag"])],
+    )
+    ins.bind_stream(reader)
+    assert ins.execute_update() == 2
+    ins.set_sql_query("SELECT id, tag FROM items ORDER BY id")
+    handle, _ = ins.execute_query()
+    assert read(handle).to_pylist() == [
+        {"id": 1, "tag": "x"}, {"id": 2, "tag": "y"}, {"id": 3, "tag": "z"},
+        {"id": 9, "tag": "p"}, {"id": 10, "tag": "q"},
+    ]
+    ins.close()

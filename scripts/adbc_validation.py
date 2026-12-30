@@ -217,28 +217,137 @@ def main() -> None:
         results.append(("statement", "SetSqlQuery + Prepare", *probe(statement.set_sql_query, "SELECT 1"), ))
         results.append(("statement", "Prepare", *probe(statement.prepare)))
         results.append(("statement", "ExecuteQuery (SELECT)", *probe(lambda: consume(statement.execute_query()[0]))))
-        statement.set_sql_query("CREATE TABLE probe_t AS SELECT 1 AS x")
-        results.append(("statement", "ExecuteUpdate (CREATE TABLE AS)", *probe(statement.execute_update)))
-        statement.set_sql_query("INSERT INTO probe_t VALUES (2)")
-        results.append(("statement", "ExecuteUpdate (INSERT)", *probe(statement.execute_update)))
-        results.append(("statement", "GetParameterSchema", *probe(statement.get_parameter_schema)))
+
+        def update_probe():
+            statement.set_sql_query("CREATE TABLE probe_ctas AS SELECT id * 10 AS ten FROM probe_t ORDER BY id")
+            n = statement.execute_update()
+            assert n == 2, n
+            statement.set_sql_query("INSERT INTO probe_ctas VALUES (100)")
+            n = statement.execute_update()
+            assert n == 1, n
+            statement.set_sql_query("SELECT ten FROM probe_ctas ORDER BY ten")
+            table = read_table(statement.execute_query()[0])
+            assert table.column("ten").to_pylist() == [10, 20, 100], table.to_pylist()
+            return f"rows_affected 2 then 1, table reads back {[10, 20, 100]}"
+
+        results.append(("statement", "ExecuteUpdate (CREATE TABLE AS / INSERT)", *probe(update_probe)))
+
+        def param_schema_probe():
+            statement.set_sql_query("SELECT $1, $2, ?")
+            handle = statement.get_parameter_schema()
+            schema = pa.Schema._import_from_c(handle.address)
+            assert len(schema) == 2 and schema.names == ["param1", "param2"], schema
+            return f"{len(schema)} fields, {schema.names}"
+
+        results.append(("statement", "GetParameterSchema", *probe(param_schema_probe)))
 
         def bind_probe():
-            statement.set_sql_query("SELECT ? + 1 AS v")
-            statement.bind(pa.record_batch([pa.array([1], type=pa.int64())], names=["v"]))
-            consume(statement.execute_query()[0])
+            statement.set_sql_query("SELECT $1 AS a, $2 AS b ORDER BY a")
+            statement.bind(pa.record_batch(
+                [pa.array([10, 20, 30], type=pa.int64()), pa.array(["x", "y", "z"])],
+                names=["a", "b"],
+            ))
+            table = read_table(statement.execute_query()[0])
+            assert table.to_pylist() == [{"a": 10, "b": "x"}, {"a": 20, "b": "y"}, {"a": 30, "b": "z"}], table.to_pylist()
+            # ? style, against a table of the uri directory
+            statement.set_sql_query("SELECT tag FROM probe_t WHERE id = ?")
+            statement.bind(pa.record_batch([pa.array([2], type=pa.int64())], names=["id"]))
+            assert read_table(statement.execute_query()[0]).to_pylist() == [{"tag": "y"}]
+            return "3-row bind gives 3 rows; ? works in WHERE"
 
         results.append(("statement", "Bind + ExecuteQuery (parameters)", *probe(bind_probe)))
 
+        def bind_mismatch_probe():
+            statement.set_sql_query("SELECT $1, $2")
+            statement.bind(pa.record_batch([pa.array([1], type=pa.int64())], names=["a"]))
+            try:
+                statement.execute_query()
+            except Exception as error:
+                assert "parameter $2" in str(error), error
+                return f"NOT_IMPLEMENTED-free error: {str(error)[:70]}"
+            raise AssertionError("a parameter count mismatch must fail")
+
+        results.append(("statement", "Bind param-count mismatch errors", *probe(bind_mismatch_probe)))
+
         def bind_stream_probe():
-            statement.set_sql_query("SELECT ? + 1 AS v")
+            statement.set_sql_query("SELECT $1 AS a ORDER BY a")
             reader = pa.RecordBatchReader.from_batches(
-                pa.schema([pa.field("v", pa.int64())]), [pa.record_batch([pa.array([1])], names=["v"])]
+                pa.schema([pa.field("a", pa.int64())]),
+                [pa.record_batch([pa.array([5, 6, 7], type=pa.int64())], names=["a"])],
             )
             statement.bind_stream(reader)
-            consume(statement.execute_query()[0])
+            table = read_table(statement.execute_query()[0])
+            assert table.column("a").to_pylist() == [5, 6, 7], table.to_pylist()
+            return "stream of 3 rows gives 3 rows"
 
-        results.append(("statement", "BindStream + ExecuteQuery (ingest)", *probe(bind_stream_probe)))
+        results.append(("statement", "BindStream + ExecuteQuery (parameters)", *probe(bind_stream_probe)))
+
+        def ingest_probe():
+            ingest = adbc_driver_manager.AdbcStatement(connection)
+            ingest.set_options(**{"adbc.ingest.target_table": "probe_ing"})
+            ingest.bind(pa.record_batch([pa.array([1, 2, 3], type=pa.int64())], names=["n"]))
+            n = ingest.execute_update()
+            assert n == 3, n
+            ingest.set_sql_query("SELECT n FROM probe_ing ORDER BY n")
+            assert read_table(ingest.execute_query()[0]).column("n").to_pylist() == [1, 2, 3]
+            ingest.close()
+            return "create mode: 3 rows, table reads back"
+
+        results.append(("statement", "Ingest: Bind + ExecuteUpdate (create)", *probe(ingest_probe)))
+
+        def ingest_append_probe():
+            ingest = adbc_driver_manager.AdbcStatement(connection)
+            ingest.set_options(**{"adbc.ingest.target_table": "probe_ing", "adbc.ingest.mode": "adbc.ingest.mode.append"})
+            ingest.bind(pa.record_batch([pa.array([4, 5], type=pa.int64())], names=["n"]))
+            assert ingest.execute_update() == 2
+            ingest.set_sql_query("SELECT n FROM probe_ing ORDER BY n")
+            assert read_table(ingest.execute_query()[0]).column("n").to_pylist() == [1, 2, 3, 4, 5]
+            ingest.close()
+            return "append mode: 5 rows total"
+
+        results.append(("statement", "Ingest: append mode", *probe(ingest_append_probe)))
+
+        def ingest_stream_probe():
+            ingest = adbc_driver_manager.AdbcStatement(connection)
+            ingest.set_options(**{"adbc.ingest.target_table": "probe_ing_stream"})
+            reader = pa.RecordBatchReader.from_batches(
+                pa.schema([pa.field("n", pa.int64())]),
+                [pa.record_batch([pa.array([7], type=pa.int64())], names=["n"]),
+                 pa.record_batch([pa.array([8, 9], type=pa.int64())], names=["n"])],
+            )
+            ingest.bind_stream(reader)
+            assert ingest.execute_update() == 3
+            ingest.set_sql_query("SELECT n FROM probe_ing_stream ORDER BY n")
+            assert read_table(ingest.execute_query()[0]).column("n").to_pylist() == [7, 8, 9]
+            ingest.close()
+            # a stream with no batches still creates the table with its schema
+            empty = adbc_driver_manager.AdbcStatement(connection)
+            empty.set_options(**{"adbc.ingest.target_table": "probe_empty"})
+            empty.bind_stream(pa.RecordBatchReader.from_batches(pa.schema([pa.field("e", pa.int32())]), []))
+            assert empty.execute_update() == 0
+            empty.set_sql_query("SELECT count(*) AS n FROM probe_empty")
+            assert read_table(empty.execute_query()[0]).to_pylist() == [{"n": 0}]
+            empty.close()
+            return "stream of 2 batches ingests 3 rows; empty stream creates an empty table"
+
+        results.append(("statement", "Ingest: BindStream + ExecuteUpdate", *probe(ingest_stream_probe)))
+
+        def insert_stream_probe():
+            ins = adbc_driver_manager.AdbcStatement(connection)
+            ins.set_sql_query("INSERT INTO probe_ing VALUES ($1)")
+            reader = pa.RecordBatchReader.from_batches(
+                pa.schema([pa.field("n", pa.int64())]),
+                [pa.record_batch([pa.array([50, 60], type=pa.int64())], names=["n"])],
+            )
+            ins.bind_stream(reader)
+            assert ins.execute_update() == 2
+            ins.set_sql_query("SELECT n FROM probe_ing ORDER BY n")
+            assert read_table(ins.execute_query()[0]).column("n").to_pylist() == [1, 2, 3, 4, 5, 50, 60]
+            ins.close()
+            return "INSERT ... VALUES ($1) with a bound stream appends all its rows"
+
+        results.append(("statement", "ExecuteUpdate (INSERT with BindStream)", *probe(insert_stream_probe)))
+
         results.append(("statement", "ExecutePartitions", *probe(statement.execute_partitions)))
         results.append(("statement", "SetSubstraitPlan", *probe(statement.set_substrait_plan, b"\x00")))
         results.append(("statement", "SetOption(unknown) -> NOT_FOUND", *probe(statement.set_options, expect_not_found=True, **{"adbc.fake.option": "1"})))
