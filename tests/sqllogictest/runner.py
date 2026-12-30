@@ -13,7 +13,11 @@ in ``skip.list``. The exit status is 1 when any record fails.
 Value formatting and comparison follow the reference harness (src/sqllogictest.c of the
 sqllogictest repository): NULL prints as ``NULL``, ``I`` columns print as a 32-bit
 integer, ``R`` columns as ``%.3f``, ``T`` columns as text with control characters
-replaced by ``@`` and the empty string as ``(empty)``.
+replaced by ``@`` and the empty string as ``(empty)``, and ``B`` (blob) columns as
+``X'`` + uppercase hex + ``'``. Column types are given as a type string of letters
+(``T``/``I``/``R``/``B``) or full words (``text``/``integer``/``real``/``blob``), e.g.
+``query IT rowsort`` or ``query integer text rowsort``. Sort modes are ``nosort``,
+``rowsort`` and ``valuesort``.
 
 >>> [(r.kind, r.sql) for r in parse("query I rowsort\\nSELECT 1\\n----\\n1\\n")]
 [('query', 'SELECT 1')]
@@ -28,8 +32,31 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-QUERY_TYPES = set("TIR")
 SORT_MODES = {"nosort", "rowsort", "valuesort"}
+TYPE_LETTERS = set("TIRB")
+TYPE_WORDS = {"text": "T", "integer": "I", "real": "R", "blob": "B"}
+
+
+def type_token(token: str) -> str | None:
+    """One column type of a query's type string: a letter run or a full word.
+
+    >>> type_token("IT")
+    'IT'
+    >>> type_token("text")
+    'T'
+    >>> type_token("Integer")
+    'I'
+    >>> type_token("blob")
+    'B'
+    >>> type_token("rowsort") is None
+    True
+    """
+    word = TYPE_WORDS.get(token.lower())
+    if word is not None:
+        return word
+    if token and set(token.upper()) <= TYPE_LETTERS:
+        return token.upper()
+    return None
 HERE = Path(__file__).resolve().parent
 SKIP_LIST = HERE / "skip.list"
 HASH_LINE = re.compile(r"^(\d+) values hashing to ([0-9a-f]{32})$")
@@ -65,6 +92,8 @@ def parse(text: str, name: str = "<string>") -> list[Record]:
     ['skipif', 'onlyif', 'statement']
     >>> parse("halt\\n")[0].kind
     'halt'
+    >>> parse("query integer text rowsort\\nSELECT 1, 'a'\\n----\\n1\\na\\n")[0].types
+    'IT'
     """
     records: list[Record] = []
     text = text.replace("\r\n", "\n")
@@ -112,13 +141,18 @@ def parse(text: str, name: str = "<string>") -> list[Record]:
                 sql, i = _read_block(lines, i + 1)
                 records.append(Record("query", lineno, sql, expect_error=True))
                 continue
-            types = words[1]
-            if not set(types) <= QUERY_TYPES:
-                raise ParseError(f"{name}:{lineno}: unknown column types {types!r} (use T, I, R)")
-            sort = words[2] if len(words) > 2 else "nosort"
+            types_parts: list[str] = []
+            j = 1
+            while j < len(words) and (t := type_token(words[j])) is not None:
+                types_parts.append(t)
+                j += 1
+            if not types_parts:
+                raise ParseError(f"{name}:{lineno}: query needs a type string such as 'I', 'IT' or 'integer text'")
+            types = "".join(types_parts)
+            sort = words[j] if j < len(words) else "nosort"
             if sort not in SORT_MODES:
                 raise ParseError(f"{name}:{lineno}: unknown sort mode {sort!r}")
-            label = " ".join(words[3:])
+            label = " ".join(words[j + 1 :])
             sql_lines: list[str] = []
             i += 1
             while i < len(lines) and lines[i].strip() != "----":
@@ -181,6 +215,8 @@ def format_value(value, type_char: str, profile: str = "sqlite") -> str:
     '(empty)'
     >>> format_value(3.14159, "R", "plasma")
     '3.14159'
+    >>> format_value(bytes.fromhex("dead"), "B")
+    "X'DEAD'"
     """
     if value is None:
         return "NULL"
@@ -194,6 +230,8 @@ def format_value(value, type_char: str, profile: str = "sqlite") -> str:
     if type_char == "R":
         x = _as_float(value)
         return f"{x:.3f}" if profile == "sqlite" else _real_text(x)
+    if type_char == "B" and isinstance(value, (bytes, bytearray)):
+        return "X'" + bytes(value).hex().upper() + "'"
     text = _as_text(value)
     if profile == "sqlite":
         if text == "":
@@ -857,8 +895,11 @@ def run_files(files: list[Path], session_factory=PlasmaSession, root: Path = HER
     return reports
 
 
-def print_report(reports: list[FileReport], out=sys.stdout) -> int:
-    """Print per-file failures and a per-directory summary; return the process exit code."""
+def print_report(reports: list[FileReport], out=sys.stdout, verbose: bool = False) -> int:
+    """Print per-file failures and a per-directory summary; return the process exit code.
+
+    With ``verbose``, every record is printed as pass/fail/skip with its file and line.
+    """
     failures = 0
     for rep in reports:
         if rep.skip_reason:
@@ -873,6 +914,8 @@ def print_report(reports: list[FileReport], out=sys.stdout) -> int:
             if o.status == "fail":
                 sql = " ".join(o.sql.split())[:80]
                 print(f"  FAIL {rep.path}:{o.line} {o.kind}: {o.detail} [sql: {sql}]", file=out)
+            elif verbose:
+                print(f"  {o.status.upper()} {rep.path}:{o.line} {o.kind} {o.detail}", file=out)
     directories: dict[str, list[int]] = {}
     for rep in reports:
         directory = rep.path.rsplit("/", 1)[0] if "/" in rep.path else "."
@@ -916,6 +959,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("paths", nargs="*", type=Path, default=[HERE], help=".test files or directories (default: this directory)")
     parser.add_argument("--skip-list", type=Path, default=SKIP_LIST, help="file with skipped paths and reasons")
     parser.add_argument("--parse-only", action="store_true", help="only parse, do not execute")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print every record's pass/fail/skip with file and line")
     args = parser.parse_args(argv[1:])
     files = collect_files(args.paths)
     if args.parse_only:
@@ -924,7 +968,7 @@ def main(argv: list[str]) -> int:
         return 0
     skips = load_skip_list(args.skip_list)
     reports = run_files(files, skip_list=skips)
-    code = print_report(reports)
+    code = print_report(reports, verbose=args.verbose)
     print_skip_list(skips, files, out=sys.stdout)
     return code
 
