@@ -100,7 +100,11 @@ morsel and stops the round; the driver thread spills, then resumes with the next
 `pkg/bindings/capi` exports a C API (`libplasma` plus a generated `plasma.h`). The Python package
 loads `libplasma` with `ctypes` instead of a compiled extension module: building a wheel needs only
 Blood, not a C compiler, and the wheel (`py3-none-<platform>`) works on every supported Python
-version. `ctypes` releases the GIL during each call, and a call that traps raises
+version, CPython 3.11+ including the free-threaded no-GIL builds (3.13t, 3.14t). `ctypes` releases the
+GIL during each call (a free-threaded build has none to release), so calls from several Python
+threads run concurrently, and the C API is built for that: every thread registers with
+`blood_thread_enter` once, trap records are per thread, and a result handle is claimed by one thread
+at a time, so the binding needs no lock. A call that traps raises
 `plasma._native.EngineError`. Data crosses as Arrow C Data Interface. The same C API will serve ADBC, R, Node and
 Java bindings. Tier-1 platforms: Linux x86_64 and arm64, macOS arm64.
 

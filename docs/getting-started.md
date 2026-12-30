@@ -16,6 +16,13 @@ and import it as `plasma`:
 import plasma as pm
 ```
 
+## Supported Pythons
+
+CPython 3.11 or newer, including the free-threaded (no-GIL) builds `3.13t` and `3.14t`. The wheel is
+`py3-none-<platform>`: it bundles `libplasma` and loads it with `ctypes`, so the same wheel works on
+every supported Python, and the C API is safe to call from several Python threads at once — see the
+[design notes](internals/design.md#design-python).
+
 Run SQL over pyarrow tables, pandas DataFrames or files:
 
 ```{doctest}
