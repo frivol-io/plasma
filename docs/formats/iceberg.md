@@ -5,8 +5,8 @@ Status: `pkg/formats/iceberg` reads v1, v2 and v3 tables written by other engine
 the Avro manifest lists and manifests, row-level deletes (position deletes, equality deletes and
 deletion vectors), and it prunes data files with their partition values and column statistics. It
 appends to v2 and v3 tables (see [Writing](#writing-append)); tables are found through a
-[REST catalog](#rest-catalog). It cannot do row-level changes (UPDATE, DELETE, MERGE) or scan from
-SQL and Python yet.
+[REST catalog](#rest-catalog) or an [AWS Glue catalog](#glue-catalog). It cannot do row-level
+changes (UPDATE, DELETE, MERGE) or scan from SQL and Python yet.
 :::
 
 ## REST catalog
@@ -82,6 +82,77 @@ expected JSON.
 :::{warning}
 `https://` endpoints go over Blood's unaudited TLS and are **not for production** until Blood's TLS
 is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)).
+:::
+
+## Glue catalog
+
+`GlueCatalog` in `pkg/formats/iceberg/glue.blood` is a client for the
+[AWS Glue](https://docs.aws.amazon.com/glue/latest/dg/aws-glue-api.html) API as an Iceberg catalog
+(the [Glue catalog](https://iceberg.apache.org/docs/latest/aws/#glue-catalog)): a Glue database is
+one namespace, a Glue table is a table. It lists namespaces (databases) and tables, and loads a
+table by identifier. It speaks Glue's JSON 1.1 protocol over an `http.Client` (any layer stack over
+a transport; in tests `http.Client.Stub`, an in-process fake, stands in for the network): a `POST`
+to the endpoint with `Content-Type: application/x-amz-json-1.1`, `X-Amz-Target: AWSGlue.<operation>`
+and a JSON body, every request signed with [Signature Version 4](sigv4.blood) (the `glue` service)
+using a `std.sys.Clock` for the signing time:
+
+```text
+provide { http.Client.Stub(...) /* or a live transport */ } {
+    let catalog = plasma.formats.iceberg.GlueCatalog.new(.{
+        region: "us-east-1",
+        credentials: .{ access_key: "...", secret_key: "...", session_token: .None },
+    })?
+    let namespaces = catalog.list_namespaces(.None, .None)?
+    let ns = plasma.formats.iceberg.Namespace.single("db")
+    let tables = catalog.list_tables(ns, .None, .None)?
+    let loaded = catalog.load_table(.{ r#namespace: ns, name: "events" })?
+    // loaded.table is the opened Table: current(), snapshot(id), read_file(i) work on it
+}
+```
+
+`GlueConfig` names the catalog: `region` (for example `us-east-1`), `endpoint` (default
+`https://glue.{region}.amazonaws.com`; override for a VPC endpoint or a fake), `catalog_id` (the
+Glue catalog or account id, sent as `CatalogId` with every call when set), `credentials`, and extra
+`headers` sent and signed with every request. `GlueConfig.from_env()` reads the same from the
+environment:
+
+| Variable | Meaning |
+|---|---|
+| `AWS_REGION` or `AWS_DEFAULT_REGION` | the region, required |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | the credentials, required |
+| `AWS_SESSION_TOKEN` | session token for temporary credentials |
+| `GLUE_ENDPOINT` | optional service URL override |
+| `GLUE_CATALOG_ID` | optional Glue catalog (account) id |
+
+The calls and their Glue operations:
+
+| Call | Glue operation |
+|---|---|
+| `list_namespaces(page_token, max_results)` | `GetDatabases` |
+| `list_tables(ns, page_token, max_results)` | `GetTables` (`DatabaseName` = the one namespace level) |
+| `load_table(identifier)` | `GetTable` (`DatabaseName`, `Name`) |
+
+`list_namespaces` and `list_tables` return the same `ListNamespacesResponse` / `ListTablesResponse`
+as the REST catalog, with `next_page_token` for pagination. A Glue database is one namespace level,
+so a multi-level namespace is an error before any request is sent.
+
+`load_table` reads the Glue table's `Parameters` and takes its `metadata_location` (a Glue table
+without one is not an Iceberg table and is a `.Catalog` error), fetches that `*.metadata.json`
+from the object store — the store key is the location's path without its scheme and authority, so
+a store rooted at the bucket reads `s3://bucket/wh/db/t/metadata/00001-....metadata.json` as
+`wh/db/t/metadata/00001-....metadata.json` — parses it into a `Metadata`, and returns a `GlueTable`
+with the identifier, the `metadata_location` and the opened `Table`, so the
+[snapshot and read path](#snapshots-and-time-travel) works unchanged.
+
+Every failure is an `Error` of kind `.Catalog` whose message says what happened: an invalid
+config, a request that failed before a response arrived, Glue's own error (the `x-amzn-ErrorType`
+header, or the `__type` and `message` of the JSON body) with its HTTP status, or a response that is
+not the expected JSON. The SigV4 signer in `sigv4.blood` is verified against the
+[AWS documentation example](https://docs.aws.amazon.com/general/latest/gr/sigv4-signed-request-examples.html).
+
+:::{warning}
+The default endpoint is `https://` and goes over Blood's unaudited TLS: **not for production**
+until Blood's TLS is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)).
 :::
 
 ## Open a table

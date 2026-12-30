@@ -1,0 +1,347 @@
+namespace plasma.formats.iceberg
+
+priv const GLUE_ENDPOINT: str = "https://glue.test"
+
+priv const GLUE_TABLE_DIR: str = "pkg/formats/iceberg/testdata/tables"
+
+priv fn glue_catalog() -> GlueCatalog fails { Error } {
+    GlueCatalog.new(GlueConfig {
+        r#region: "us-east-1",
+        endpoint: GLUE_ENDPOINT,
+        credentials: AwsCredentials { access_key: "AKIDEXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" },
+    })?
+}
+
+priv fn glue_one_request() -> http.ClientRequest needs { http.ClientStubCtrl } {
+    let reqs = http.ClientStubCtrl.requests()
+    assert reqs.len() == 1u64
+    reqs[0u64].clone()
+}
+
+priv fn glue_body_text(move r: http.ClientRequest) -> str {
+    let http.ClientRequest { body, .. } = move r
+    match body {
+        http.ClientBody.Json { data } => data,
+        http.ClientBody.Text { data } => data,
+        _ => "",
+    }
+}
+
+priv fn glue_err<T>(move r: Result<T, Error>) -> Error {
+    match r {
+        .Err(e) => e,
+        .Ok(_) => Error { kind: .Damaged, message: "expected an error, got a value" },
+    }
+}
+
+// The Authorization header the catalog must send for `body` at the Unix epoch (the fixed clock).
+priv fn expected_auth(target: str, body: str) -> str needs { std.sys.Clock } fails { Error } {
+    sign_v4(
+        AwsCredentials { access_key: "AKIDEXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" },
+        SignTarget { r#region: "us-east-1", service: "glue", method: "POST", url: GLUE_ENDPOINT },
+        [("Content-Type", "application/x-amz-json-1.1"), ("X-Amz-Target", "AWSGlue.$target")],
+        std.bytes.of_str(body),
+        std.sys.Clock.wall(),
+    )?.authorization
+}
+
+priv fn get_table_body(move metadata_location: str) -> str {
+    "{\"Table\":{\"Name\":\"events\",\"DatabaseName\":\"db\",\"StorageDescriptor\":{\"Location\":\"handmade_v2\"},\"Parameters\":{\"EXTERNAL\":\"TRUE\",\"table_type\":\"ICEBERG\",\"metadata_location\":\"${metadata_location}\"}}}"
+}
+
+test "glue: config validation: region, credentials and endpoint" {
+    let e = glue_err(try GlueCatalog.new(GlueConfig { r#region: "", credentials: AwsCredentials { access_key: "a", secret_key: "b" } }))
+    assert e.kind == .Catalog && e.message.contains("region")
+    let e = glue_err(try GlueCatalog.new(GlueConfig { r#region: "us-east-1", credentials: AwsCredentials { access_key: "", secret_key: "b" } }))
+    assert e.kind == .Catalog && e.message.contains("credentials")
+    let e = glue_err(try GlueCatalog.new(GlueConfig { r#region: "us-east-1", endpoint: "ftp://x", credentials: AwsCredentials { access_key: "a", secret_key: "b" } }))
+    assert e.kind == .Catalog && e.message.contains("http://")
+    let e = glue_err(try GlueCatalog.new(GlueConfig { r#region: "us-east-1", endpoint: "not a url", credentials: AwsCredentials { access_key: "a", secret_key: "b" } }))
+    assert e.kind == .Catalog && e.message.contains("not a valid URL")
+}
+
+test "glue: the default endpoint is glue.<region>.amazonaws.com" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/", 200u16, r#"{"DatabaseList":[]}"#)
+            let c = GlueCatalog.new(GlueConfig {
+                r#region: "eu-west-1",
+                credentials: AwsCredentials { access_key: "AKIDEXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" },
+            })?
+            let r = c.list_namespaces(.None, .None)?
+            assert r.namespaces.is_empty() && r.next_page_token is .None
+            assert glue_one_request().url == "https://glue.eu-west-1.amazonaws.com"
+        }
+    }
+}
+
+test "glue: list namespaces calls GetDatabases, signed, and parses the databases" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/", 200u16, r#"{"DatabaseList":[{"Name":"db1"},{"Name":"db2","LocationUri":"s3://wh/db2","Parameters":{"owner":"team"}}],"NextToken":"tok2"}"#)
+            let c = glue_catalog()?
+            let r = c.list_namespaces(.Some("tok1"), .Some(2u32))?
+            assert r.namespaces.len() == 2u64
+            assert r.namespaces[0u64].levels == ["db1"]
+            assert r.namespaces[1u64].levels == ["db2"]
+            assert r.next_page_token == .Some("tok2")
+            let req = glue_one_request()
+            assert req.url == GLUE_ENDPOINT
+            assert req.method == http.Method.Post
+            assert req.headers.get("Content-Type") == .Some("application/x-amz-json-1.1")
+            assert req.headers.get("X-Amz-Target") == .Some("AWSGlue.GetDatabases")
+            assert req.headers.get("X-Amz-Date") == .Some("19700101T000000Z")
+            assert req.headers.get("X-Amz-Security-Token") is .None
+            let body = glue_body_text(req.clone())
+            assert body == r#"{"NextToken":"tok1","MaxResults":2}"#
+            assert req.headers.get("Authorization") == .Some(expected_auth("GetDatabases", body)?)
+            let auth = req.headers.get("Authorization") ?? ""
+            assert auth.contains("Credential=AKIDEXAMPLE/19700101/us-east-1/glue/aws4_request")
+            assert auth.contains("SignedHeaders=content-type;host;x-amz-date;x-amz-target")
+        }
+    }
+}
+
+test "glue: list namespaces sends the catalog id" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/", 200u16, r#"{"DatabaseList":[{"Name":"db1"}]}"#)
+            let c = GlueCatalog.new(GlueConfig {
+                r#region: "us-east-1",
+                endpoint: GLUE_ENDPOINT,
+                catalog_id: "111122223333",
+                credentials: AwsCredentials { access_key: "AKIDEXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" },
+            })?
+            let r = c.list_namespaces(.None, .None)?
+            assert r.namespaces.len() == 1u64
+            assert glue_body_text(glue_one_request()) == r#"{"CatalogId":"111122223333"}"#
+        }
+    }
+}
+
+test "glue: list tables calls GetTables and parses the identifiers" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/", 200u16, r#"{"TableList":[{"Name":"events","DatabaseName":"db"},{"Name":"metrics"}],"NextToken":"t9"}"#)
+            let c = glue_catalog()?
+            let r = c.list_tables(Namespace.single("db"), .None, .None)?
+            assert r.identifiers.len() == 2u64
+            assert r.identifiers[0u64].r#namespace.levels == ["db"] && r.identifiers[0u64].name == "events"
+            assert r.identifiers[1u64].name == "metrics"
+            assert r.next_page_token == .Some("t9")
+            let req = glue_one_request()
+            assert req.headers.get("X-Amz-Target") == .Some("AWSGlue.GetTables")
+            assert glue_body_text(req) == r#"{"DatabaseName":"db"}"#
+        }
+    }
+}
+
+test "glue: list tables refuses a multi-level namespace without a request" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let c = glue_catalog()?
+            let e = glue_err(try c.list_tables(Namespace.of(["a", "b"])?, .None, .None))
+            assert e.kind == .Catalog && e.message.contains("one namespace level")
+            assert http.ClientStubCtrl.requests().is_empty()
+        }
+    }
+}
+
+test "glue: load table reads the metadata file the Glue table points at and opens the snapshot path" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(GLUE_TABLE_DIR)?) } {
+            provide { std.sys.Clock.Fixed } {
+                provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    http.ClientStubCtrl.on_post("/", 200u16, get_table_body("handmade_v2/metadata/00000-handmade.metadata.json"))
+                    let c = glue_catalog()?
+                    let gt = c.load_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "events" })?
+                    assert gt.identifier.name == "events"
+                    assert gt.metadata_location == "handmade_v2/metadata/00000-handmade.metadata.json"
+                    assert gt.table.root == "handmade_v2"
+                    assert gt.table.metadata.format_version == 2
+                    assert gt.table.metadata.table_uuid == "9c2f0b6a-1111-4a2b-8c3d-0123456789ab"
+                    assert gt.table.metadata.location == "handmade_v2"
+                    // the existing Metadata/Snapshot path works on the Glue-loaded table
+                    let s = gt.table.current()?
+                    assert s is .Some(_)
+                    let s3 = gt.table.snapshot(3)?
+                    assert s3.id == 3 && s3.files.len() == 2
+                    assert s3.files[0u64].path == "data/f4.parquet"
+                    assert s3.file_key(0u64)? == "handmade_v2/data/f4.parquet"
+                    let req = glue_one_request()
+                    assert req.headers.get("X-Amz-Target") == .Some("AWSGlue.GetTable")
+                    assert glue_body_text(req.clone()) == r#"{"DatabaseName":"db","Name":"events"}"#
+                    assert req.headers.get("Authorization") == .Some(expected_auth("GetTable", glue_body_text(req))?)
+                }
+            }
+        }
+    }
+}
+
+test "glue: load table maps an s3:// metadata location onto the store rooted at the bucket" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(GLUE_TABLE_DIR)?) } {
+            provide { std.sys.Clock.Fixed } {
+                provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    http.ClientStubCtrl.on_post("/", 200u16, get_table_body("s3://wh/handmade_v2/metadata/00000-handmade.metadata.json"))
+                    let c = glue_catalog()?
+                    let gt = c.load_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "events" })?
+                    assert gt.table.root == "handmade_v2"
+                    assert gt.table.metadata.table_uuid == "9c2f0b6a-1111-4a2b-8c3d-0123456789ab"
+                    assert gt.table.snapshot(1)?.files.len() == 2u64
+                }
+            }
+        }
+    }
+}
+
+test "glue: load table without a metadata_location parameter is a catalog error" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(GLUE_TABLE_DIR)?) } {
+            provide { std.sys.Clock.Fixed } {
+                provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    http.ClientStubCtrl.on_post("/", 200u16, r#"{"Table":{"Name":"events","DatabaseName":"db","Parameters":{"EXTERNAL":"TRUE"}}}"#)
+                    let c = glue_catalog()?
+                    let e = glue_err(try c.load_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "events" }))
+                    assert e.kind == .Catalog && e.message.contains("metadata_location") && e.message.contains("db.events")
+                }
+            }
+        }
+    }
+}
+
+test "glue: a missing Glue table is a catalog error with the Glue error type and message" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(GLUE_TABLE_DIR)?) } {
+            provide { std.sys.Clock.Fixed } {
+                provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    http.ClientStubCtrl.on_post("/", 400u16, r#"{"__type":"com.amazonaws.glue#EntityNotFoundException","message":"Table db.nope not found"}"#)
+                    let c = glue_catalog()?
+                    let e = glue_err(try c.load_table(TableIdentifier { r#namespace: Namespace.single("db"), name: "nope" }))
+                    assert e.kind == .Catalog
+                    assert e.message.contains("HTTP 400") && e.message.contains("EntityNotFoundException") && e.message.contains("Table db.nope not found")
+                }
+            }
+        }
+    }
+}
+
+test "glue: the error type can come from the x-amzn-ErrorType header" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let headers = http.ClientHeaders.new()
+            headers.set("x-amzn-ErrorType", "AccessDeniedException: caller is not allowed")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/" },
+                403u16,
+                move headers,
+                std.bytes.of_str(r#"{"message":"forbidden"}"#),
+            ))
+            let c = glue_catalog()?
+            let e = glue_err(try c.list_namespaces(.None, .None))
+            assert e.kind == .Catalog
+            assert e.message.contains("HTTP 403") && e.message.contains("AccessDeniedException")
+        }
+    }
+}
+
+test "glue: a transport failure is a catalog error" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let c = glue_catalog()?
+            let e = glue_err(try c.list_namespaces(.None, .None))
+            assert e.kind == .Catalog && e.message.contains("failed before a response arrived")
+        }
+    }
+}
+
+test "glue: a 2xx response that is not the expected JSON is a catalog error" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/", 200u16, "not json")
+            let c = glue_catalog()?
+            let e = glue_err(try c.list_namespaces(.None, .None))
+            assert e.kind == .Catalog && e.message.contains("not the expected JSON")
+        }
+    }
+}
+
+test "glue: a session token is sent and signed" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/", 200u16, r#"{"DatabaseList":[]}"#)
+            let c = GlueCatalog.new(GlueConfig {
+                r#region: "us-east-1",
+                endpoint: GLUE_ENDPOINT,
+                credentials: AwsCredentials {
+                    access_key: "ASIAEXAMPLE",
+                    secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+                    session_token: .Some("session/tok"),
+                },
+            })?
+            let _ = c.list_namespaces(.None, .None)?
+            let req = glue_one_request()
+            assert req.headers.get("X-Amz-Security-Token") == .Some("session/tok")
+            let auth = req.headers.get("Authorization") ?? ""
+            assert auth.contains("SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target")
+            assert auth.contains("Credential=ASIAEXAMPLE/19700101/us-east-1/glue/aws4_request")
+        }
+    }
+}
+
+test "glue: extra config headers are sent and signed" {
+    provide { std.sys.Clock.Fixed } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/", 200u16, r#"{"DatabaseList":[]}"#)
+            let c = GlueCatalog.new(GlueConfig {
+                r#region: "us-east-1",
+                endpoint: GLUE_ENDPOINT,
+                credentials: AwsCredentials { access_key: "AKIDEXAMPLE", secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" },
+                headers: [("X-Team", "data")],
+            })?
+            let _ = c.list_namespaces(.None, .None)?
+            let req = glue_one_request()
+            assert req.headers.get("X-Team") == .Some("data")
+            let auth = req.headers.get("Authorization") ?? ""
+            assert auth.contains("x-team")
+        }
+    }
+}
+
+test "glue: config from the environment" {
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("AWS_REGION", "ap-south-1"),
+        ("AWS_ACCESS_KEY_ID", "AKIAENV"),
+        ("AWS_SECRET_ACCESS_KEY", "envsecret"),
+        ("AWS_SESSION_TOKEN", "envtoken"),
+        ("GLUE_ENDPOINT", GLUE_ENDPOINT),
+        ("GLUE_CATALOG_ID", "999988887777"),
+    ])?
+    provide { std.sys.Env.Fixed(move env) } {
+        provide { std.sys.Clock.Fixed } {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                http.ClientStubCtrl.on_post("/", 200u16, r#"{"DatabaseList":[{"Name":"db"}]}"#)
+                let c = GlueCatalog.from_env()?
+                let r = c.list_namespaces(.None, .None)?
+                assert r.namespaces.len() == 1u64
+                let req = glue_one_request()
+                assert req.url == GLUE_ENDPOINT
+                assert glue_body_text(req.clone()) == r#"{"CatalogId":"999988887777"}"#
+                assert req.headers.get("X-Amz-Security-Token") == .Some("envtoken")
+                let auth = req.headers.get("Authorization") ?? ""
+                assert auth.contains("Credential=AKIAENV/19700101/ap-south-1/glue/aws4_request")
+            }
+        }
+        let missing = std.sys.EnvMap.from_in(.Exact, [("AWS_REGION", "us-east-1")])?
+        provide { std.sys.Env.Fixed(move missing) } {
+            let e = glue_err(try GlueCatalog.from_env())
+            assert e.kind == .Catalog && e.message.contains("AWS_ACCESS_KEY_ID")
+        }
+        let no_region = std.sys.EnvMap.from_in(.Exact, [("AWS_ACCESS_KEY_ID", "a"), ("AWS_SECRET_ACCESS_KEY", "b")])?
+        provide { std.sys.Env.Fixed(move no_region) } {
+            let e = glue_err(try GlueCatalog.from_env())
+            assert e.kind == .Catalog && e.message.contains("AWS_REGION")
+        }
+    }
+}
