@@ -118,6 +118,12 @@ UPDATE/DELETE/MERGE on Delta and Iceberg tables. Not planned: multi-statement tr
 and grants, stored procedures, triggers, MATCH_RECOGNIZE, temporal tables. Where the standard leaves
 behaviour open, Plasma follows PostgreSQL. Conformance is measured with sqllogictest.
 
+An `interval` is stored as one Arrow `Duration`, a single integer in its unit, so it holds days to
+seconds but not years or months, whose length in days varies; `INTERVAL '2' MONTH` is refused with
+an error that says so. Reading and writing interval text the way PostgreSQL does lives in
+`plasma.types` (`interval.blood`), shared by `INTERVAL '...'` literals, casts and plan printing,
+so all three read and write the same text.
+
 (design-tls)=
 ## Remote storage and TLS
 
