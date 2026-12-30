@@ -65,6 +65,6 @@ repository without changes (see [the design notes](design.md#generic-blood-libra
 |---|---|
 | `python/` | the `blood-plasma` Python package, its `ctypes` binding to `libplasma` and tests |
 | `tests/` | sqllogictest files, golden files and test data. `tests/delta` is a Blood package that may use any layer; nothing depends on it |
-| `bench/` | benchmark harness. `bench/tpch`, `bench/scaling`, `bench/clickbench` and `bench/h2o` are Blood packages that may use any layer; nothing depends on them |
+| `bench/` | benchmark harness. `bench/tpch`, `bench/scaling`, `bench/clickbench` and `bench/h2o` are Blood packages that may use any layer, and `bench/compare` runs the same suites on other engines from Python; nothing depends on them |
 | `docs/` | this documentation |
 | `skills/plasma/` | Agent Skill for Plasma users |
