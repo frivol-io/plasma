@@ -169,8 +169,9 @@ tested against a fake in-memory backend that records every `get_range`.
 (design-libraries)=
 ## Generic Blood libraries
 
-`pkg/libs/` holds libraries useful to any Blood program: `thrift` (Parquet metadata), `avro`
-(Iceberg manifests) and `objstore` (remote storage). They must not depend on any `plasma.*`
+`pkg/libs/` holds libraries useful to any Blood program: `thrift` (Parquet metadata, plus the
+RPC message layer and `Transport` service a Thrift client like the Iceberg Hive catalog needs),
+`avro` (Iceberg manifests) and `objstore` (remote storage). They must not depend on any `plasma.*`
 package, and each moves to its own `frivol-io/blood-*` repository once its API settles.
 Table formats (Delta Lake, Iceberg) live in `pkg/formats/` with the file formats, because they
 build on Plasma's Parquet and JSON readers.

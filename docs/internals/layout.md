@@ -43,7 +43,7 @@ path a query takes through the engine.
 | `json/` | `plasma.formats.json` | JSON and NDJSON files |
 | `parquet/` | `plasma.formats.parquet` | Parquet files |
 | `delta/` | `plasma.formats.delta` | Delta Lake tables (Parquet checkpoints, JSON log) |
-| `iceberg/` | `plasma.formats.iceberg` | Apache Iceberg tables (Parquet data, Avro manifests) |
+| `iceberg/` | `plasma.formats.iceberg` | Apache Iceberg tables (Parquet data, Avro manifests, REST/Glue/Hive catalogs) |
 
 **`pkg/bindings/`**: how other languages reach the engine
 
@@ -56,7 +56,7 @@ path a query takes through the engine.
 
 | Folder | Package | What it holds |
 |---|---|---|
-| `thrift/` | `thrift` | Thrift compact protocol (Parquet metadata) |
+| `thrift/` | `thrift` | Thrift compact protocol, RPC message framing and the `Transport` service (Parquet metadata, Hive Metastore) |
 | `avro/` | `avro` | Avro container files (Iceberg manifests) |
 | `golden/` | `golden` | compares test output with the files in tests/golden/ |
 | `protobuf/` | `protobuf` | minimal protobuf wire format (varint, tags, length-delimited) |
@@ -86,12 +86,12 @@ pkg/
 │   ├── json/        plasma.formats.json
 │   ├── parquet/     plasma.formats.parquet
 │   ├── delta/       plasma.formats.delta     Delta Lake tables (Parquet checkpoints, JSON log)
-│   └── iceberg/     plasma.formats.iceberg   Apache Iceberg tables (Parquet data, Avro manifests)
+│   └── iceberg/     plasma.formats.iceberg   Apache Iceberg tables (Parquet data, Avro manifests, catalogs)
 ├── bindings/        how other languages reach the engine
 │   ├── capi/        plasma.capi          stable C API: libplasma and plasma.h
 │   └── adbc/        plasma.adbc          ADBC driver: libplasma_adbc and AdbcDriverInit, over the C API
 └── libs/            generic Blood libraries, no Plasma dependencies
-    ├── thrift/      thrift               Thrift compact protocol (Parquet metadata)
+    ├── thrift/      thrift               Thrift compact protocol, RPC framing, Transport
     ├── avro/        avro                 Avro container files (Iceberg manifests)
     ├── golden/      golden               compares test output with the files in tests/golden/
     ├── protobuf/    protobuf             minimal protobuf wire format (Substrait plans)

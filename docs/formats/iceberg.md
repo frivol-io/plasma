@@ -5,7 +5,8 @@ Status: `pkg/formats/iceberg` reads v1, v2 and v3 tables written by other engine
 the Avro manifest lists and manifests, row-level deletes (position deletes, equality deletes and
 deletion vectors), and it prunes data files with their partition values and column statistics. It
 appends to v2 and v3 tables (see [Writing](#writing-append)); tables are found through a
-[REST catalog](#rest-catalog) or an [AWS Glue catalog](#glue-catalog). It cannot do row-level
+[REST catalog](#rest-catalog), an [AWS Glue catalog](#glue-catalog) or a
+[Hive Metastore catalog](#hive-metastore-catalog). It cannot do row-level
 changes (UPDATE, DELETE, MERGE) or scan from SQL and Python yet.
 :::
 
@@ -153,6 +154,90 @@ not the expected JSON. The SigV4 signer in `sigv4.blood` is verified against the
 :::{warning}
 The default endpoint is `https://` and goes over Blood's unaudited TLS: **not for production**
 until Blood's TLS is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)).
+:::
+
+## Hive Metastore catalog
+
+`HiveCatalog` in `pkg/formats/iceberg/hive.blood` is a client for a
+[Hive Metastore](https://cwiki.apache.org/confluence/display/Hive/Design#Design-Metastore)
+as an Iceberg catalog (the [Hive catalog](https://iceberg.apache.org/docs/latest/hive/)): a
+metastore database is one namespace, a metastore table is a table. It speaks the metastore's
+Thrift API (`ThriftHMSHandler` of `hive_metastore.thrift`) with the compact protocol over
+TFramedTransport framing (the RPC layer of `pkg/libs/thrift`) over a `thrift.Transport` — any
+layer; in tests `thrift.Transport.Stub`, an in-process fake, stands in for the network, and
+`HiveHttpTransport` posts the framed messages to the metastore's HTTP endpoint (a metastore in
+HTTP mode serves Thrift on its usual port) with `Content-Type: application/x-thrift`:
+
+```text
+provide {
+    http.Client.Live, // or any layer stack over a transport
+    plasma.formats.iceberg.HiveHttpTransport(.{
+        endpoint: "http://metastore:9083", // catalog.http_config() of a thrift:// uri maps thrift://host:9083 to http://host:9083
+    }),
+} {
+    let catalog = plasma.formats.iceberg.HiveCatalog.new(.{
+        uri: "thrift://metastore:9083",
+        warehouse: "s3://bucket/warehouse",
+    })?
+    let namespaces = catalog.list_namespaces()?
+    let ns = plasma.formats.iceberg.Namespace.single("db")
+    let tables = catalog.list_tables(ns)?
+    let loaded = catalog.load_table(.{ r#namespace: ns, name: "events" })?
+    // loaded.table is the opened Table: current(), snapshot(id), read_file(i) work on it
+}
+```
+
+`HiveConfig` names the catalog from catalog properties, as a table engine passes them:
+`HiveConfig.from_properties` reads `uri` (required, for example `thrift://metastore:9083` or
+`http://metastore:9083`) and `warehouse` (for example `s3://bucket/warehouse` or
+`/data/warehouse`; the table `db.t` lives at `{warehouse}/db.db/t`). `HiveConfig.from_env()`
+reads the same from the environment:
+
+| Variable | Meaning |
+|---|---|
+| `HIVE_METASTORE_URI` or `ICEBERG_HIVE_URI` | the metastore URI, required |
+| `HIVE_WAREHOUSE` or `ICEBERG_WAREHOUSE` | the warehouse folder |
+
+The calls and their metastore operations:
+
+| Call | Metastore operation |
+|---|---|
+| `list_namespaces()` | `get_all_databases` |
+| `list_tables(ns)` | `get_all_tables(db_name)` (the one namespace level) |
+| `table_exists(identifier)` | `table_exists(db_name, table_name)` |
+| `load_table(identifier)` | `get_table(db_name, table_name)` |
+| `create_table(identifier, schema, spec, options)` | `create_table(table)` |
+| `commit_table(identifier, new_metadata_location)` | `alter_table(db_name, table_name, new_table)` |
+
+`list_namespaces` and `list_tables` return the same `ListNamespacesResponse` /
+`ListTablesResponse` as the REST catalog; the metastore has no pagination, so `next_page_token` is
+always `.None`. A metastore database is one namespace level, so a multi-level namespace is an error
+before any request is sent.
+
+`load_table` reads the metastore table's `parameters` and takes its `metadata_location` (a table
+without one is not an Iceberg table and is a `.Catalog` error), fetches that `*.metadata.json`
+from the object store — the store key is the location's path without its scheme and authority, so
+a store rooted at the bucket reads `s3://bucket/wh/db/t/metadata/00001-....metadata.json` as
+`wh/db/t/metadata/00001-....metadata.json` — parses it into a `Metadata`, and returns a `HiveTable`
+with the identifier, the `metadata_location` and the opened `Table`, so the
+[snapshot and read path](#snapshots-and-time-travel) works unchanged.
+
+`create_table` writes the initial `*.metadata.json` (and `version-hint.text`) into
+`{warehouse}/{db}.db/{table}/metadata/` in the object store, then registers the table in the
+metastore as an external Parquet table (`EXTERNAL_TABLE`, `table_type=ICEBERG`) whose parameters
+carry the `metadata_location`. `commit_table` re-points an existing table at a new metadata file
+you wrote to the store: `alter_table` replaces the `metadata_location` parameter (keeping the old one
+in `previous_metadata_location`, as the Iceberg Hive catalog does) and the table is reloaded from
+the new location.
+
+Every failure is an `Error` of kind `.Catalog` whose message says what happened: an invalid
+config, a transport failure, a reply that is not valid Thrift, a declared metastore exception
+(`MetaException`, `UnknownTableException`, `AlreadyExistsException`, ...) with its message, or
+an application exception for the call.
+
+:::{warning}
+An `https://` endpoint goes over Blood's unaudited TLS: **not for production** until Blood's
+TLS is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)).
 :::
 
 ## Open a table
