@@ -1,0 +1,356 @@
+namespace plasma.kernels
+
+// With few groups, consecutive rows of one group would each wait for the store of the row before. Each group's
+// state is spread over the lanes of `LANE_SLOTS` slots instead: lane `l` of group `g` is slot `g + l * stride`, and
+// row `r` goes to the lane at offset `(r * stride) % LANE_SLOTS`. With `stride == LANE_SLOTS` there is one lane
+// and the slots are the groups themselves.
+priv const LANE_SLOTS: u64 = 64
+priv const RUN_PROBE: u64 = 256
+
+@derive(Copy)
+priv struct Spread {
+    stride: u64,
+    lanes: bool,
+    runs: bool,
+}
+
+priv fn spread_of(groups: [u64], group_count: u64) -> Spread {
+    if group_count >= 2 && 2 * group_count <= LANE_SLOTS {
+        let stride: u64 = 1
+        while stride < group_count { stride = 2 * stride }
+        return Spread { stride, lanes: true, runs: false }
+    }
+    Spread { stride: LANE_SLOTS, lanes: false, runs: group_count == 1 || long_runs(groups) }
+}
+
+// Whether rows of one group mostly follow each other: fewer runs than an eighth of the rows. Short runs make the
+// end of a run hard to predict, so their rows are better added one by one.
+priv fn long_runs(groups: [u64]) -> bool {
+    let n = groups.len()
+    if n < 16 { return false }
+    let probe = std.num.min(n, RUN_PROBE)
+    if 8 * run_count(groups[0..probe]) >= probe { return false }
+    8 * run_count(groups) < n
+}
+
+priv fn run_count(groups: [u64]) -> u64 {
+    let runs: u64 = 1
+    for r in 1..groups.len() { runs += if groups[r] != groups[r - 1] { 1 } else { 0 } }
+    runs
+}
+
+priv fn present(validity: Option<plasma.columnar.BitmapView>) -> Option<plasma.columnar.BitmapView> {
+    if validity is .Some(bits) && bits.count_unset() > 0 { .Some(bits) } else { .None }
+}
+
+priv fn reset<T: Copy>(mut lanes: Vec<T>, zero: T) {
+    lanes.clear()
+    lanes.reserve(LANE_SLOTS)
+    for _ in 0..LANE_SLOTS { lanes.push(zero) }
+}
+
+priv fn add_counts(mut counts: Vec<i64>, mut lanes: Vec<i64>, groups: [u64], validity: Option<plasma.columnar.BitmapView>, spread: Spread) {
+    if spread.runs {
+        run_counts(mut counts, groups, validity)
+    } else if spread.lanes {
+        reset(mut lanes, 0i64)
+        spread_counts(mut lanes, groups, validity, spread.stride)
+        for g in 0..std.num.min(spread.stride, counts.len()) {
+            let l = g
+            while l < LANE_SLOTS {
+                counts[g] += lanes[l]
+                l += spread.stride
+            }
+        }
+    } else {
+        spread_counts(mut counts, groups, validity, LANE_SLOTS)
+    }
+}
+
+priv fn spread_counts(mut slots: Vec<i64>, groups: [u64], validity: Option<plasma.columnar.BitmapView>, stride: u64) {
+    let at: u64 = 0
+    if validity is .Some(bits) {
+        for r in 0..groups.len() {
+            let s = groups[r] + (at & (LANE_SLOTS - 1))
+            slots[s] += if bits.get(r) { 1 } else { 0 }
+            at += stride
+        }
+    } else {
+        for r in 0..groups.len() {
+            let s = groups[r] + (at & (LANE_SLOTS - 1))
+            slots[s] += 1
+            at += stride
+        }
+    }
+}
+
+priv fn run_counts(mut counts: Vec<i64>, groups: [u64], validity: Option<plasma.columnar.BitmapView>) {
+    if groups.is_empty() { return }
+    let g = groups[0]
+    let run: i64 = 0
+    for r in 0..groups.len() {
+        let h = groups[r]
+        if h != g {
+            counts[g] += run
+            g = h
+            run = 0
+        }
+        run += if validity is .Some(bits) { if bits.get(r) { 1 } else { 0 } } else { 1 }
+    }
+    counts[g] += run
+}
+
+@inline(always)
+priv fn int_of<T: CastNative>(x: T) -> i64 {
+    if CastNative.widen(x) is .Signed(i) { i } else { 0 }
+}
+
+@inline(always)
+priv fn uint_of<T: CastNative>(x: T) -> u64 {
+    if CastNative.widen(x) is .Unsigned(u) { u } else { 0 }
+}
+
+@inline(always)
+priv fn float_of<T: CastNative>(x: T) -> f64 {
+    match CastNative.widen(x) {
+        .Float(f) => f,
+        .Signed(i) => i.to_f64(),
+        .Unsigned(u) => u.to_f64(),
+    }
+}
+
+// Sums of signed integers. Each addition wraps, and the overflows are collected without a branch and reported
+// once at the end, as `checked_add` per row would.
+priv fn add_ints<T: CastNative + Copy>(mut sums: Vec<i64>, mut lanes: Vec<i64>, groups: [u64], v: plasma.columnar.PrimitiveView<T>, spread: Spread) -> bool {
+    let validity = present(v.validity())
+    if spread.runs { return run_ints(mut sums, groups, v.values(), validity) }
+    if !spread.lanes { return spread_ints(mut sums, groups, v.values(), validity, LANE_SLOTS) }
+    reset(mut lanes, 0i64)
+    let over = spread_ints(mut lanes, groups, v.values(), validity, spread.stride)
+    for g in 0..std.num.min(spread.stride, sums.len()) {
+        let l = g
+        while l < LANE_SLOTS {
+            let (s, o) = wrapped_add(sums[g], lanes[l])
+            sums[g] = s
+            over = over || o
+            l += spread.stride
+        }
+    }
+    over
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wrapped_add(a: i64, x: i64) -> (i64, bool) {
+    let s = a + x
+    (s, ((a ^ s) & (x ^ s)) < 0)
+}
+
+@overflow(wrap)
+priv fn spread_ints<T: CastNative + Copy>(mut slots: Vec<i64>, groups: [u64], xs: [T], validity: Option<plasma.columnar.BitmapView>, stride: u64) -> bool {
+    let over: i64 = 0
+    let at: u64 = 0
+    if validity is .Some(bits) {
+        for r in 0..groups.len() {
+            let s = groups[r] + (at & (LANE_SLOTS - 1))
+            let x = if bits.get(r) { int_of(xs[r]) } else { 0 }
+            let a = slots[s]
+            let sum = a + x
+            over = over | ((a ^ sum) & (x ^ sum))
+            slots[s] = sum
+            at += stride
+        }
+    } else {
+        for r in 0..groups.len() {
+            let s = groups[r] + (at & (LANE_SLOTS - 1))
+            let x = int_of(xs[r])
+            let a = slots[s]
+            let sum = a + x
+            over = over | ((a ^ sum) & (x ^ sum))
+            slots[s] = sum
+            at += stride
+        }
+    }
+    over < 0
+}
+
+@overflow(wrap)
+priv fn run_ints<T: CastNative + Copy>(mut sums: Vec<i64>, groups: [u64], xs: [T], validity: Option<plasma.columnar.BitmapView>) -> bool {
+    if groups.is_empty() { return false }
+    let over: i64 = 0
+    let g = groups[0]
+    let run: i64 = 0
+    for r in 0..groups.len() {
+        let h = groups[r]
+        if h != g {
+            let a = sums[g]
+            let sum = a + run
+            over = over | ((a ^ sum) & (run ^ sum))
+            sums[g] = sum
+            g = h
+            run = 0
+        }
+        let x = if validity is .Some(bits) { if bits.get(r) { int_of(xs[r]) } else { 0 } } else { int_of(xs[r]) }
+        let next = run + x
+        over = over | ((run ^ next) & (x ^ next))
+        run = next
+    }
+    let a = sums[g]
+    let sum = a + run
+    over = over | ((a ^ sum) & (run ^ sum))
+    sums[g] = sum
+    over < 0
+}
+
+priv fn add_uints<T: CastNative + Copy>(mut sums: Vec<u64>, mut lanes: Vec<u64>, groups: [u64], v: plasma.columnar.PrimitiveView<T>, spread: Spread) -> bool {
+    let validity = present(v.validity())
+    if spread.runs { return run_uints(mut sums, groups, v.values(), validity) }
+    if !spread.lanes { return spread_uints(mut sums, groups, v.values(), validity, LANE_SLOTS) }
+    reset(mut lanes, 0u64)
+    let over = spread_uints(mut lanes, groups, v.values(), validity, spread.stride)
+    for g in 0..std.num.min(spread.stride, sums.len()) {
+        let l = g
+        while l < LANE_SLOTS {
+            let (s, o) = std.u64.carrying_add(sums[g], lanes[l], false)
+            sums[g] = s
+            over = over || o
+            l += spread.stride
+        }
+    }
+    over
+}
+
+priv fn spread_uints<T: CastNative + Copy>(mut slots: Vec<u64>, groups: [u64], xs: [T], validity: Option<plasma.columnar.BitmapView>, stride: u64) -> bool {
+    let over = false
+    let at: u64 = 0
+    for r in 0..groups.len() {
+        let s = groups[r] + (at & (LANE_SLOTS - 1))
+        let x = if validity is .Some(bits) { if bits.get(r) { uint_of(xs[r]) } else { 0 } } else { uint_of(xs[r]) }
+        let (sum, o) = std.u64.carrying_add(slots[s], x, false)
+        over = over || o
+        slots[s] = sum
+        at += stride
+    }
+    over
+}
+
+priv fn run_uints<T: CastNative + Copy>(mut sums: Vec<u64>, groups: [u64], xs: [T], validity: Option<plasma.columnar.BitmapView>) -> bool {
+    if groups.is_empty() { return false }
+    let over = false
+    let g = groups[0]
+    let run: u64 = 0
+    for r in 0..groups.len() {
+        let h = groups[r]
+        if h != g {
+            let (sum, o) = std.u64.carrying_add(sums[g], run, false)
+            over = over || o
+            sums[g] = sum
+            g = h
+            run = 0
+        }
+        let x = if validity is .Some(bits) { if bits.get(r) { uint_of(xs[r]) } else { 0 } } else { uint_of(xs[r]) }
+        let (next, o) = std.u64.carrying_add(run, x, false)
+        over = over || o
+        run = next
+    }
+    let (sum, o) = std.u64.carrying_add(sums[g], run, false)
+    sums[g] = sum
+    over || o
+}
+
+// Float sums start at -0.0 and add -0.0 for a null, which leaves every sum as it is, so that a sum of only -0.0
+// stays -0.0.
+priv fn add_floats<T: CastNative + Copy>(mut sums: Vec<f64>, mut lanes: Vec<f64>, groups: [u64], v: plasma.columnar.PrimitiveView<T>, spread: Spread) {
+    let validity = present(v.validity())
+    if spread.runs {
+        run_floats(mut sums, groups, v.values(), validity)
+        return
+    }
+    if !spread.lanes {
+        spread_floats(mut sums, groups, v.values(), validity, LANE_SLOTS)
+        return
+    }
+    reset(mut lanes, -0.0)
+    spread_floats(mut lanes, groups, v.values(), validity, spread.stride)
+    for g in 0..std.num.min(spread.stride, sums.len()) {
+        let l = g
+        while l < LANE_SLOTS {
+            sums[g] = sums[g] + lanes[l]
+            l += spread.stride
+        }
+    }
+}
+
+priv fn spread_floats<T: CastNative + Copy>(mut slots: Vec<f64>, groups: [u64], xs: [T], validity: Option<plasma.columnar.BitmapView>, stride: u64) {
+    let at: u64 = 0
+    if validity is .Some(bits) {
+        for r in 0..groups.len() {
+            let s = groups[r] + (at & (LANE_SLOTS - 1))
+            slots[s] = slots[s] + if bits.get(r) { float_of(xs[r]) } else { -0.0 }
+            at += stride
+        }
+    } else {
+        for r in 0..groups.len() {
+            let s = groups[r] + (at & (LANE_SLOTS - 1))
+            slots[s] = slots[s] + float_of(xs[r])
+            at += stride
+        }
+    }
+}
+
+priv fn run_floats<T: CastNative + Copy>(mut sums: Vec<f64>, groups: [u64], xs: [T], validity: Option<plasma.columnar.BitmapView>) {
+    if groups.is_empty() { return }
+    let g = groups[0]
+    let run: f64 = -0.0
+    for r in 0..groups.len() {
+        let h = groups[r]
+        if h != g {
+            sums[g] = sums[g] + run
+            g = h
+            run = -0.0
+        }
+        run = run + if validity is .Some(bits) { if bits.get(r) { float_of(xs[r]) } else { -0.0 } } else { float_of(xs[r]) }
+    }
+    sums[g] = sums[g] + run
+}
+
+// Minimums and maximums start at the value that loses every comparison, so a row needs no check whether its
+// group has a value yet; `counts` says whether it has.
+priv fn extreme_ints<T: CastNative + Copy>(mut best: Vec<i64>, groups: [u64], v: plasma.columnar.PrimitiveView<T>, min: bool) {
+    let xs = v.values()
+    let validity = present(v.validity())
+    for r in 0..groups.len() {
+        let g = groups[r]
+        let x = int_of(xs[r])
+        let cur = best[g]
+        let wins = if min { x < cur } else { x > cur }
+        let valid = if validity is .Some(bits) { bits.get(r) } else { true }
+        best[g] = if wins && valid { x } else { cur }
+    }
+}
+
+priv fn extreme_uints<T: CastNative + Copy>(mut best: Vec<u64>, groups: [u64], v: plasma.columnar.PrimitiveView<T>, min: bool) {
+    let xs = v.values()
+    let validity = present(v.validity())
+    for r in 0..groups.len() {
+        let g = groups[r]
+        let x = uint_of(xs[r])
+        let cur = best[g]
+        let wins = if min { x < cur } else { x > cur }
+        let valid = if validity is .Some(bits) { bits.get(r) } else { true }
+        best[g] = if wins && valid { x } else { cur }
+    }
+}
+
+priv fn extreme_floats<T: CastNative + Copy>(mut best: Vec<f64>, groups: [u64], v: plasma.columnar.PrimitiveView<T>, min: bool) {
+    let xs = v.values()
+    let validity = present(v.validity())
+    for r in 0..groups.len() {
+        let g = groups[r]
+        let x = float_of(xs[r])
+        let cur = best[g]
+        let wins = if min { float_less(x, cur) } else { float_less(cur, x) }
+        let valid = if validity is .Some(bits) { bits.get(r) } else { true }
+        best[g] = if wins && valid { x } else { cur }
+    }
+}

@@ -157,6 +157,24 @@ where each key starts. All tables of one aggregate get the same ranges, because 
 spill each other's keys; `merge` refuses tables with other ranges. Joins don't pack their keys; a join on
 one integer key takes the path described under hash join instead.
 
+`insert` works on blocks of 256 rows. It hashes every key of the block first, then grows the slots once
+so that the whole block fits with the table at most half full, then finds or adds each key. The lookups
+don't wait on a hash, and the table doesn't move under them. Each shape of key has its own path:
+
+- One integer, date or float key: the hash and the comparison read the key's bits from the column, and
+  nothing is encoded. A new group stores the same 9 bytes as the general encoding, and the hash is the
+  one those bytes give, so these groups merge, scatter and spill like any other.
+- One packed key: the same, with its 8-byte word.
+- One string key: each row is appended to the encoded keys whole.
+- Several keys: the general encoding above.
+- Dictionary-coded keys: when every key column is dictionary-coded, as Parquet string columns are
+  scanned, and the product of the dictionary sizes (each plus one for null) is at most 2^16, the
+  row's combined code `c1 * (|d2| + 1) + c2` indexes an array that holds the group of each code met
+  in the batch. Only the codes met for the first time are decoded and looked up in the table, so
+  dictionaries that change between batches still agree on the groups. TPC-H Q1 groups by two such
+  columns. Otherwise the dictionaries are decoded first. The aggregate passes a dictionary column of
+  the key's type to the table as it is.
+
 An encoding of 8 to 16 bytes, such as one or two
 fixed-width keys, hashes from two 8-byte loads without a call. The table hashes and compares these encodings in
 an open-addressing table that doubles when it is half full. Each slot keeps the top 31 bits of its
@@ -237,12 +255,28 @@ that leaves the range and comes back is correct, and one that ends outside it is
 the exact sum by the count and rounds once, half away from zero, so it can succeed where `SUM` of the same
 rows is an error. A merge adds the 192-bit sums, so the number of workers changes neither.
 
+`update` runs one loop per aggregate and kind of state (signed, unsigned, float) over the
+group ids, chosen once per batch, with a variant for columns without nulls; counts have a loop of
+their own. Minimums and maximums start at the value that loses every comparison, so a row needs no
+check whether its group has a value yet: the count says whether it has. Integer sums wrap and collect
+the overflows without a branch, then fail once for the batch. The rows of a batch reach the states in
+one of three layouts:
+
+- Up to 32 groups: each group's state is spread over the lanes of 64 slots. Lane `l` of group `g` is
+  slot `g + l * stride`, with `stride` the number of groups rounded up to a power of two, and row `r`
+  goes to the lane at `(r * stride) % 64`. Consecutive rows of one group then don't wait on each
+  other's stores. The lanes are added into the groups at the end of the batch.
+- One group, or long runs: when the rows of one group mostly follow each other (fewer runs than an
+  eighth of the rows, judged from the first 256 rows and then all of them), each run is reduced into
+  a local value and added to its group once.
+- Otherwise each row updates its group's state.
+
 `merge(other, ids, group_count)` folds another worker's accumulator into this one, using the ids
 from `GroupTable.merge`, and skips groups that are `NOT_IN_PARTITION`. `merge_groups(other, groups,
 ids, group_count)` folds only the listed groups, using the ids from `GroupTable.merge_groups`. Counts
 and sums add, minimums and maximums compare, and `COUNT(DISTINCT)` inserts the other worker's
 (group, value) pairs, so a value counted by two workers counts once. Float sums can differ in the
-last bits between 1 and N workers, because the additions happen in a different order.
+last bits between 1 and N workers, or between layouts, because the additions happen in a different order.
 
 `SUM`, `MIN` and `MAX` of an `Int64` column without nulls into a single group (an aggregate
 without `GROUP BY`) skip the per-row work. `SUM` adds the high and low 32 bits of each value in two

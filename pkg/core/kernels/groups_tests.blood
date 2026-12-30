@@ -447,3 +447,144 @@ test "a group table's growth bounds what an insert allocates" {
     }
     std.test.assert_eq("growth: $r", r, "")
 }
+
+priv fn coded(codes: [Option<i32>], values: [Option<str>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let keys = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(codes.len())
+    for c in codes { keys.push_option(c) }
+    .Dictionary(plasma.columnar.DictionaryArray.new(.I32(keys.finish(.Int32)?), str_keys(values)?)?)
+}
+
+priv fn plain(a: plasma.columnar.Array) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    if a is .Dictionary(d) { decode_dictionary(d)? } else { a }
+}
+
+// The ids that a table gives the dictionary-coded batches, and those that another table gives their decoded values.
+priv fn coded_and_plain(types: [plasma.columnar.DataType], batches: [Vec<plasma.columnar.Array>]) -> (Vec<u64>, Vec<u64>) fails { GroupError, plasma.columnar.InvalidArray } {
+    let codes = GroupTable.new(types.to_vec())?
+    let values = GroupTable.new(types.to_vec())?
+    let (a, b) = (Vec.new<u64>(), Vec.new<u64>())
+    for keys in batches {
+        for id in ids_of(mut codes, keys.view_of())? { a.push(id) }
+        let decoded = Vec.new<plasma.columnar.Array>()
+        for k in keys { decoded.push(plain(k)?) }
+        for id in ids_of(mut values, decoded.view_of())? { b.push(id) }
+    }
+    assert codes.len() == values.len()
+    (a, b)
+}
+
+test "dictionary-coded keys get the groups of their values" {
+    let r = try {
+        let flags = coded([.Some(0), .Some(1), .None, .Some(2), .Some(0), .Some(1)], [.Some("A"), .Some("N"), .Some("A")])?
+        let status = coded([.Some(1), .Some(0), .Some(0), .None, .Some(1), .Some(0)], [.Some("F"), .Some("O")])?
+        let again = coded([.Some(1), .Some(0), .Some(2), .None], [.Some("R"), .Some("A"), .None])?
+        let other = coded([.Some(0), .Some(0), .Some(1), .Some(1)], [.Some("O"), .Some("F")])?
+        let types: Vec<plasma.columnar.DataType> = [.Utf8View, .Utf8View]
+        let batches: Vec<Vec<plasma.columnar.Array>> = [[flags, status], [again, other]]
+        let (a, b) = coded_and_plain(types.view_of(), batches.view_of())?
+        assert a == [0, 1, 2, 3, 0, 1, 0, 4, 2, 2]
+        a == b
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "dictionary keys beside plain keys or with too many codes are decoded first" {
+    let r = try {
+        let n: u64 = 700
+        let wide_values = Vec.new<Option<str>>()
+        for i in 0..300u64 { wide_values.push(.Some("value ${i % 290}")) }
+        let codes_a: Vec<Option<i32>> = [Option.Some((i * 7 % 300).to_i32()) for i in 0..n]
+        let codes_b: Vec<Option<i32>> = [if i % 9 == 0 { Option.None } else { Option.Some((i * 11 % 300).to_i32()) } for i in 0..n]
+        let a = coded(codes_a.view_of(), wide_values.view_of())?
+        let b = coded(codes_b.view_of(), wide_values.view_of())?
+        let ints = i64_keys([Option.Some((i % 5).to_i64()) for i in 0..n].view_of())?
+        let many: Vec<Vec<plasma.columnar.Array>> = [[a.clone(), b.clone()]]
+        let two: Vec<plasma.columnar.DataType> = [.Utf8View, .Utf8View]
+        let (x, y) = coded_and_plain(two.view_of(), many.view_of())?
+        let mixed: Vec<Vec<plasma.columnar.Array>> = [[a, ints]]
+        let both: Vec<plasma.columnar.DataType> = [.Utf8View, .Int64]
+        let (p, q) = coded_and_plain(both.view_of(), mixed.view_of())?
+        x == y && p == q
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "dictionary-coded keys scatter as their values" {
+    let r = try {
+        let k = coded([.Some(2), .Some(0), .None, .Some(1), .Some(2)], [.Some("x"), .Some("y"), .Some("z")])?
+        let t = GroupTable.new([.Utf8View])?
+        let parts: Vec<KeyRows> = [KeyRows.new(), KeyRows.new()]
+        let rows: Vec<Vec<u32>> = [Vec.new<u32>(), Vec.new<u32>()]
+        t.scatter(plasma.columnar.Array.views_of([k.clone()]), mut parts, mut rows)?
+        let plain_parts: Vec<KeyRows> = [KeyRows.new(), KeyRows.new()]
+        let plain_rows: Vec<Vec<u32>> = [Vec.new<u32>(), Vec.new<u32>()]
+        t.scatter(plasma.columnar.Array.views_of([plain(k)?]), mut plain_parts, mut plain_rows)?
+        rows == plain_rows && parts[0].rows == plain_parts[0].rows && parts[1].hashes == plain_parts[1].hashes
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+// The ids in order of first appearance, from the rows' printed keys.
+priv fn first_seen(cells: [str]) -> Vec<u64> {
+    let seen = Map.new<str, u64>()
+    let out = Vec.with_capacity<u64>(cells.len())
+    for c in cells {
+        if seen.lookup(c) is .Some(id) {
+            out.push(id)
+        } else {
+            let id = seen.len()
+            seen.insert(c.clone(), id)
+            out.push(id)
+        }
+    }
+    out
+}
+
+test "every key shape gives the same ids across blocks, with and without nulls" {
+    let r = try {
+        let n: u64 = 1300
+        let out = Vec.new<str>()
+        for nulls in [false, true] {
+            let ints = Vec.with_capacity<Option<i64>>(n)
+            let words = Vec.with_capacity<Option<str>>(n)
+            let cells = Vec.with_capacity<str>(n)
+            for i in 0..n {
+                let k = (i * 7919 % 613).to_i64() - 300
+                let null = nulls && i % 10 == 3
+                ints.push(if null { .None } else { .Some(k) })
+                words.push(if null { .None } else { .Some("key number $k") })
+                cells.push(if null { "null" } else { "$k" })
+            }
+            let want = first_seen(cells.view_of())
+            let int_keys = i64_keys(ints.view_of())?
+            let word_keys = str_keys(words.view_of())?
+            let ranges: Vec<Option<KeyRange>> = [.Some(KeyRange { low: -300, high: 312 })]
+            let shapes: Vec<(str, GroupTable, Vec<plasma.columnar.Array>)> = [
+                ("integer", GroupTable.new([.Int64])?, [int_keys.clone()]),
+                ("packed", GroupTable.with_ranges([.Int64], ranges.view_of())?, [int_keys.clone()]),
+                ("string", GroupTable.new([.Utf8View])?, [word_keys.clone()]),
+                ("several", GroupTable.new([.Int64, .Utf8View])?, [int_keys.clone(), word_keys.clone()]),
+            ]
+            for (name, t, keys) in mut shapes {
+                let batch = keys.clone()
+                let got = ids_of(mut t, batch.view_of())?
+                let again = ids_of(mut t, batch.view_of())?
+                if got != want || again != want { out.push("$name with nulls $nulls") }
+            }
+        }
+        std.text.join(out, ", ")
+    } catch {
+        GroupError { message } => message,
+        plasma.columnar.InvalidArray { message } => message,
+    }
+    std.test.assert_eq("shapes: $r", r, "")
+}
