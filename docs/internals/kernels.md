@@ -185,15 +185,25 @@ partition `p`'s keys of every builder into one `GroupTable` and stores each key'
 contiguously. Each build row is hashed once and inserted into a hash table once, and building all
 partitions reads each row once in total, not once per partition.
 
-`probe(parts, keys, matches)` encodes the probe keys like `GroupTable` does, picks the partition
-from the key's hash, and writes one `(probe row, build row)` pair to `JoinMatches` for every match.
-The probe side must have the same key types as the build side. `JoinMatches` holds the buffers and
-is reused across batches, so each probe worker keeps its own.
+`probe(parts, keys, matches)` works on blocks of 256 probe rows. It first hashes every key of the
+block and works out each key's partition from its hash, then looks each key up in its partition and
+writes one `(probe row, build row)` pair to `JoinMatches` for every match. Hashing a whole block
+before the lookups lets the lookups of one block overlap instead of each waiting on the hash before
+it. The probe side must have the same key types as the build side. `JoinMatches` holds the two row
+vectors and the block's hashes and partitions, and is reused across batches, so each probe worker
+keeps its own. The join operator gathers each output column once per probe batch from the two row
+vectors.
 
-A join on a single integer or date key that never matches null (most foreign keys) skips the
-encoding. `insert` hashes the key's 64 bits directly, and `JoinTable.build` puts the keys into an
-integer table with the same slots as `GroupTable`. `probe` reads each probe key's bits from the
-column, hashes them and compares them as one integer. It encodes nothing and copies nothing per row.
+Each key shape has its own table, so that neither side encodes keys it does not need to:
+
+| Keys | Table | Hash of |
+|---|---|---|
+| One or two integer or date keys that never match null (most foreign keys) | integer table (`join_ints.blood`) with the key words in the slots | the keys' 64-bit values |
+| One string or binary key that never matches null | `GroupTable` keyed by the value's own bytes | the bytes |
+| Anything else, and keys that match null to null | `GroupTable` keyed by the encoded row | the encoded row |
+
+The integer and string tables take their keys straight from the columns on both sides: `insert`
+and `probe` copy and encode nothing per row. A null key finds nothing.
 
 ## Aggregate functions
 
