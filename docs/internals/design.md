@@ -149,7 +149,10 @@ build on Plasma's Parquet and JSON readers.
 ## Plan inspection
 
 `EXPLAIN [ANALYZE]` and `df.explain(analyze=True)` show the logical, optimized and physical plans,
-and for ANALYZE the rows, time, memory and spill of every operator, as text and JSON. Operators
+and for ANALYZE the rows, time, memory and spill of every operator, as text and JSON. In SQL the
+parser reads `EXPLAIN ANALYZE` as `Statement.ExplainAnalyze`, lowering gives `StatementPlan.Explain`
+with `analyze: true`, and `plasma.exec.explain.analyze` runs the physical plan with
+`execute_with_counts` and renders the plans plus the `Execution` part. Operators
 report to a metrics bus and the JSON plan has a versioned schema, so visual plans, live progress
 and a profiler can be added later without changing operators. The hash aggregate already reports
 what each of its workers holds — rows, groups, scattered chunks, bytes and reservations

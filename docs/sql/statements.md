@@ -39,8 +39,9 @@ The only statements that return rows are queries:
 
 ## EXPLAIN
 
-`EXPLAIN query` shows the plans of a query instead of running it; see [EXPLAIN](explain.md). A
-plan has no rows, so `pm.sql` refuses it:
+`EXPLAIN query` shows the plans of a query instead of running it, and `EXPLAIN ANALYZE query`
+also runs the query and reports what the run produced; see [EXPLAIN](explain.md). A plan has no
+rows, so `pm.sql` refuses both:
 
 ```{doctest}
 >>> pm.sql("EXPLAIN SELECT 1")
