@@ -1,0 +1,150 @@
+namespace plasma.formats.iceberg
+
+/// The rows of the data file `i` of the snapshot that no delete leaves out, as record batches of the
+/// snapshot's schema. Position deletes and deletion vectors filter rows by their position in the
+/// file; equality deletes by the values of their columns. A column the file does not have comes
+/// back as null when the schema allows it.
+pub fn Snapshot.read_file(s: Snapshot, i: u64) -> Vec<plasma.columnar.RecordBatch> needs { objstore.ObjectStore } fails { Error } requires i < s.files.len() {
+    let f = s.files[i]
+    if f.format != "PARQUET" { fail unsupported("the data file `${f.path}` is ${f.format}; Plasma reads PARQUET") }
+    let key = s.file_key(i)?
+    let data = objstore.ObjectStore.get(key, MAX_OBJECT) catch { e => fail storage_error(e) }
+    let metadata = plasma.formats.parquet.read_metadata(data, plasma.formats.parquet.DEFAULT_MAX_MEMORY) catch { e => fail parquet_error(f.path, e) }
+    let deletes = s.load_deletes()?
+    let data_seq = f.sequence_number ?? 0
+    for v in deletes.vectors {
+        if v.data_file == f.path && v.vector.last() is .Some(last) && last >= metadata.rows {
+            fail damaged("the deletion vector of `${f.path}` deletes row $last, but the file has ${metadata.rows} rows")
+        }
+    }
+    for p in deletes.positions {
+        for (target, positions) in p.targets {
+            if target == f.path {
+                for pos in positions {
+                    if pos >= metadata.rows { fail damaged("a position delete of `${f.path}` deletes row $pos, but the file has ${metadata.rows} rows") }
+                }
+            }
+        }
+    }
+    let schema = columnar_schema(s.schema)?
+    // The file column of every schema field, by the field id the file stores it under.
+    let names: Vec<str> = []
+    let sources: Vec<Option<u64>> = []  // per schema field: its position in `names`
+    for k in 0..s.schema.fields.len() {
+        let field = s.schema.fields[k]
+        let at: Option<u64> = .None
+        for j in 0..metadata.columns.len() {
+            if metadata.columns[j].field_id == .Some(field.id) { at = .Some(j) }
+        }
+        if at is .None {
+            for j in 0..metadata.columns.len() {
+                if metadata.columns[j].name == field.name { at = .Some(j) }
+            }
+        }
+        match at {
+            .Some(j) => {
+                sources.push(.Some(names.len()))
+                names.push(metadata.columns[j].name.clone())
+            },
+            .None => {
+                if field.required { fail damaged("`${f.path}` has no column `${field.name}`, which cannot be null") }
+                sources.push(.None)
+            },
+        }
+    }
+    if names.is_empty() { fail damaged("`${f.path}` has none of the columns of the table schema") }
+    let options = plasma.formats.parquet.ReadOptions { columns: .Some(names.clone()), wide_timestamp_unit: .Some(.Microsecond) }
+    let r = plasma.formats.parquet.Reader.new(data, metadata, options) catch { e => fail parquet_error(f.path, e) }
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    let done: u64 = 0
+    while (r.next_batch() catch { e => fail parquet_error(f.path, e) }) is .Some(batch) {
+        let rows = batch.rows()
+        let cols = batch.into_columns()
+        let stored: Vec<Option<plasma.columnar.Array>> = []
+        for col in move cols { stored.push(.Some(move col)) }
+        let columns: Vec<plasma.columnar.Array> = []
+        let eq_columns: Vec<(i32, plasma.columnar.Array)> = []
+        for k in 0..s.schema.fields.len() {
+            let field = s.schema.fields[k]
+            match sources[k] {
+                .Some(p) => {
+                    let col = std.mem.replace(mut stored[p], .None) ?? fail damaged("${f.path}: the column `${field.name}` is read twice")
+                    let want = schema.fields[k].data_type.clone()
+                    // A dictionary column stands for a plain column of its value type.
+                    if col.data_type() != want && plasma.columnar.DataType.dictionary_value(col.data_type()) != .Some(want.clone()) {
+                        fail unsupported("`${f.path}`: the column `${field.name}` is ${col.data_type()}, but the schema says $want")
+                    }
+                    eq_columns.push((field.id, col.clone()))
+                    columns.push(move col)
+                },
+                .None => {
+                    columns.push(null_column(schema.fields[k].data_type.clone(), rows, f.path)?)
+                },
+            }
+        }
+        let part = plasma.columnar.RecordBatch.with_rows(schema.clone(), move columns, rows) catch { e => fail damaged("${f.path}: ${e.message}") }
+        let kept = deletes.kept_rows(f.path, data_seq, eq_columns, done, rows)
+        if kept.len() < rows {
+            part = plasma.kernels.take_batch(part, kept) catch {
+                plasma.columnar.InvalidArray { message } => fail damaged("${f.path}: $message"),
+                plasma.columnar.InvalidBatch { message } => fail damaged("${f.path}: $message"),
+            }
+        }
+        done += rows
+        if part.rows() > 0 { out.push(move part) }
+    }
+    out
+}
+
+// The columnar schema of an Iceberg schema, for the batches a read gives back.
+priv fn columnar_schema(s: Schema) -> plasma.columnar.Schema fails { Error } {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(s.fields.len())
+    for f in s.fields {
+        let data_type = columnar_type(f.data_type) ?? fail unsupported("the column `${f.name}` has type ${f.data_type}, which Plasma cannot read yet")
+        fields.push(plasma.columnar.Field { name: f.name.clone(), data_type, nullable: !f.required })
+    }
+    plasma.columnar.Schema { fields }
+}
+
+priv fn columnar_type(t: Type) -> Option<plasma.columnar.DataType> {
+    match t {
+        .Boolean => .Some(.Boolean),
+        .Int => .Some(.Int32),
+        .Long => .Some(.Int64),
+        .Float => .Some(.Float32),
+        .Double => .Some(.Float64),
+        .Decimal { precision, scale } => .Some(.Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }),
+        .Date => .Some(.Date32),
+        .Time => .Some(.Time64 { unit: .Microsecond }),
+        .Timestamp => .Some(.Timestamp { unit: .Microsecond, timezone: .None }),
+        .TimestampTz => .Some(.Timestamp { unit: .Microsecond, timezone: .Some("UTC") }),
+        .String => .Some(.Utf8),
+        .Uuid | .Fixed(_) | .Binary => .Some(.Binary),
+        .Struct { .. } | .List { .. } | .Map { .. } => .None,
+    }
+}
+
+// A column of `rows` nulls of a flat type.
+priv fn null_column(t: plasma.columnar.DataType, rows: u64, place: str) -> plasma.columnar.Array fails { Error } {
+    let array = match t {
+        .Boolean => .Boolean(plasma.columnar.BooleanArray.new(plasma.columnar.Bitmap.filled(rows, false), .Some(plasma.columnar.Bitmap.filled(rows, false))) catch { e => fail damaged("$place: ${e.message}") }),
+        .Int8 => .I8(null_primitive(t.clone(), rows, place)?),
+        .Int16 => .I16(null_primitive(t.clone(), rows, place)?),
+        .Int32 | .Date32 | .Time32 { .. } => .I32(null_primitive(t.clone(), rows, place)?),
+        .Int64 | .Time64 { .. } | .Timestamp { .. } => .I64(null_primitive(t.clone(), rows, place)?),
+        .Float32 => .F32(null_primitive(t.clone(), rows, place)?),
+        .Float64 => .F64(null_primitive(t.clone(), rows, place)?),
+        .Decimal128 { .. } => .I128(null_primitive(t.clone(), rows, place)?),
+        .Utf8 | .Binary => {
+            let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(rows)
+            for _ in 0..rows { b.push_null() }
+            .Offsets32(b.finish(t.clone()) catch { e => fail damaged("$place: ${e.message}") })
+        },
+        other => fail unsupported("$place: a null column of type $other"),
+    }
+    array
+}
+
+priv fn null_primitive<T: plasma.columnar.Native + Copy>(move t: plasma.columnar.DataType, rows: u64, place: str) -> plasma.columnar.PrimitiveArray<T> fails { Error } {
+    plasma.columnar.PrimitiveArray.new(move t, plasma.columnar.Buffer.from_vec(Vec.filled<T>(rows, plasma.columnar.Native.zero<T>())), .Some(plasma.columnar.Bitmap.filled(rows, false))) catch { e => fail damaged("$place: ${e.message}") }
+}
