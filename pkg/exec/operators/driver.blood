@@ -1260,32 +1260,57 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
     } else {
         .None
     }
+    // A filter records which rows pass instead of gathering them; the first operator that needs
+    // rows materializes the window once, through the selection.
+    let sel: Vec<u32> = []
+    let filtered = false
     let i = from
     while i < operators.len() && owned is .None {
         match operators[i] {
             .Filter { condition } => {
                 let mask = evaluate_view(condition, view)?
                 if mask is .Boolean(m) {
-                    owned = .Some(plasma.kernels.filter_batch_view(view, m.view()) catch {
-                        plasma.columnar.InvalidArray { message } => fail Error { message },
-                        plasma.columnar.InvalidBatch { message } => fail Error { message },
-                    })
+                    let rows = plasma.kernels.SelectionVector.from_mask(m.view())
+                    filtered = true
+                    if sel.len() > 0 {
+                        let kept = Vec.with_capacity<u32>(rows.len())
+                        for r in rows.rows() {
+                            kept.push(sel[r.to_u64()])
+                        }
+                        sel.clear()
+                        for r in kept { sel.push(r) }
+                    } else {
+                        for r in rows.rows() {
+                            sel.push(r)
+                        }
+                    }
                 } else {
                     fail Error { message: "WHERE needs a boolean condition" }
                 }
             },
-            .Project { exprs } => owned = .Some(project_batch_view(exprs, view)?),
+            .Project { exprs } => {
+                let batch = if filtered {
+                    plasma.kernels.take_batch_view(view, sel.view_of()) catch {
+                        plasma.columnar.InvalidArray { message } => fail Error { message },
+                        plasma.columnar.InvalidBatch { message } => fail Error { message },
+                    }
+                } else {
+                    plasma.kernels.materialize_view(view) catch {
+                        plasma.columnar.InvalidArray { message } => fail Error { message },
+                        plasma.columnar.InvalidBatch { message } => fail Error { message },
+                    }
+                }
+                owned = .Some(project_batch(exprs, move batch)?)
+            },
             .Limit { .. } => {},
             .NestedLoop(_) | .Copies { .. } => {
-                let batch = if owned is .Some(b) { b } else { plasma.kernels.materialize_view(view) catch {
-                    plasma.columnar.InvalidArray { message } => fail Error { message },
-                    plasma.columnar.InvalidBatch { message } => fail Error { message },
-                } }
+                let batch = collect_view(view, filtered, sel.view_of())?
                 return (batch, i)
             },
             .HashProbe(probe) => {
                 if joins[probe.build] is .Some(built) {
-                    owned = .Some(probe_batch_view(probe, built, view, mut scratch.matches, mut scratch.marks[i])?)
+                    let batch = collect_view(view, filtered, sel.view_of())?
+                    owned = .Some(probe_batch(probe, built, batch, mut scratch.matches, mut scratch.marks[i])?)
                 } else {
                     fail Error { message: "pipeline ${probe.build + 1} has no hash table to probe" }
                 }
@@ -1294,11 +1319,23 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
         i = i + 1
         if owned is .Some(_) { break }
     }
-    let batch = if owned is .Some(b) { b } else { plasma.kernels.materialize_view(view) catch {
-        plasma.columnar.InvalidArray { message } => fail Error { message },
-        plasma.columnar.InvalidBatch { message } => fail Error { message },
-    } }
+    let batch = if owned is .Some(b) { b } else { collect_view(view, filtered, sel.view_of())? }
     run_operators_owned(operators, i, batch, joins, mut scratch)?
+}
+
+// The window gathered through the selection: all rows when `sel` is empty, the selected ones otherwise.
+priv fn collect_view(view: plasma.columnar.BatchView, filtered: bool, sel: [u32]) -> plasma.columnar.RecordBatch fails { Error } {
+    if !filtered || sel.len() == view.rows() {
+        plasma.kernels.materialize_view(view) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+    } else {
+        plasma.kernels.take_batch_view(view, sel) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+    }
 }
 
 priv fn run_operators_owned(operators: [Operator], from: u64, move input: plasma.columnar.RecordBatch, joins: [Option<BuiltJoin>], mut scratch: ProbeScratch) -> (plasma.columnar.RecordBatch, u64) fails { Error } {
