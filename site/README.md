@@ -10,6 +10,7 @@ Every merge to `main` publishes it.
 | The Python API reference | the docstrings in `python/plasma/` |
 | The homepage | `.vitepress/theme/HomePage.vue` |
 | Colours and fonts | `.vitepress/theme/docs.css` |
+| The versions dropdown | `versions.json`, regenerated from the git tags by `build-versions.mjs` |
 
 To see your changes while you edit, with Node.js 20 or later:
 
@@ -26,6 +27,27 @@ This leaves out the Python API reference. `just docs-serve` builds the whole sit
 
 `convert.mjs` copies `docs/` to `pages/` and rewrites the Sphinx directives, so never edit `pages/`. The build fails
 on a dead link and on a directive that `convert.mjs` does not know.
+
+## Versions
+
+`main` is published as `latest` at `/plasma/`, and every `v*` git tag publishes its own docs at `/plasma/<tag>/`.
+The nav bar has a versions dropdown to switch between them. Three pieces make that work:
+
+- `versions.json` is the manifest that `.vitepress/config.mjs` reads to build the dropdown. It is committed with
+  `latest` only, so a plain `npm run build` works on any checkout.
+- `build-versions.mjs` regenerates the manifest from the git tags, then builds this checkout as `latest` into
+  `.vitepress/dist` and each tag (in a temporary git worktree) into `.vitepress/dist/<tag>`, with base
+  `/plasma/<tag>/` and the full manifest, so every version shows the same dropdown. It also copies the Sphinx
+  API reference (`docs/_build/html`) into each version, the files `add-api.sh` copies for a single-version build.
+- `.github/workflows/docs.yml` runs `node site/build-versions.mjs` after the docs hooks on every push to `main`
+  and every `v*` tag, so each tag publishes its docs automatically.
+
+To build all versions locally, after `just docs` (so `docs/_build/html` exists for the API reference):
+
+```sh
+node site/build-versions.mjs
+npm run preview    # http://localhost:4173/plasma/
+```
 
 ## Speed comparison
 

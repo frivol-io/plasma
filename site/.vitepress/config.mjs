@@ -6,6 +6,16 @@ const overview = (folder) => page('Overview', `/${folder}/`)
 const api = { ...page('Python API', '/api/'), target: '_self' }
 const doc = (path) => readFileSync(new URL(`../../docs/${path}.md`, import.meta.url), 'utf8')
 
+// The versions dropdown. `site/versions.json` lists every published version; the deploy
+// job regenerates it from the git tags (see site/build-versions.mjs), so every version's
+// build reads the same list. PLASMA_SITE_VERSION says which one this build is.
+const manifest = JSON.parse(readFileSync(new URL('../versions.json', import.meta.url), 'utf8'))
+const currentVersion = process.env.PLASMA_SITE_VERSION ?? manifest.default
+const versions = {
+  text: manifest.versions.find((v) => v.label === currentVersion)?.label ?? currentVersion,
+  items: manifest.versions.map((v) => page(v.label, v.path)),
+}
+
 // Lets a long line continue at its own indentation.
 function setIndent(node, line) {
   const text = this.source.split('\n')[line - 1]
@@ -38,7 +48,10 @@ function section(text, folder, ...first) {
 
 export default defineConfig({
   srcDir: 'pages',
-  base: '/plasma/',
+  // site/build-versions.mjs overrides these to build one release tag into its own folder
+  // under .vitepress/dist, served at /plasma/<tag>/.
+  base: process.env.PLASMA_SITE_BASE ?? '/plasma/',
+  outDir: process.env.PLASMA_SITE_OUT_DIR ?? '.vitepress/dist',
   lang: 'en',
   title: 'Plasma',
   description: 'SQL and dataframe engine for Python.',
@@ -56,6 +69,7 @@ export default defineConfig({
   },
   themeConfig: {
     nav: [
+      versions,
       page('Guide', '/user-guide/sql-from-python'),
       page('SQL', '/sql/'),
       api,
