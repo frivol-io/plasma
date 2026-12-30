@@ -390,6 +390,27 @@ The time to search if every input is linked to every other one, which is the wor
 - Orders with a join without a condition are not considered if there is another way, also not between two tiny tables.
 - Inner joins do not move past an outer, semi or anti join.
 
+### Later joins filter earlier ones
+
+In `lineitem JOIN supplier ON .. JOIN (nation WHERE n_name = ..) ON s_nationkey = n_nationkey`, written in that
+order, the hash table of the first join holds every supplier, though the nation leaves out most of them. Once
+the order is chosen, `optimize_with` runs `filter_earlier_joins` and then the rules again. It follows the key of
+each inner or semi join, whose condition is one equality of plain columns of the same type, down its left input:
+through filters, sorts, plain columns of projections, group keys, the left side of left, semi and anti joins, and
+either side of inner joins. Where the key comes from the right input of an earlier inner join, that input becomes a
+semi join with the later join's right input, if:
+
+- the later join's right input is filters and projections over one table, and keeps at most 80% of its rows by the
+  estimate;
+- the input it filters has at least 8 times as many rows as that whole table, so the lookup is worth it.
+
+A filter that nothing is known about counts as keeping half, as in the [cost](#cost) of an order. The later join
+still runs, and the rows the semi join leaves out would be gone after it, so the result is the same. The rules
+that run afterwards move the semi join further down and give its table only the key column. A key that comes from
+the left input of the earliest join needs nothing: the [scan under a hash join](hash-joins.md#a-built-table-saves-reading)
+already skip the keys its table lacks. The rule leaves an input alone that a semi join with the same table and at
+least the same filters already reads, so a plan optimized twice stays the same.
+
 ## Order
 
 Inputs come before the nodes above them, and a node's expressions before the node itself. At each node the
