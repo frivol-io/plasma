@@ -1,12 +1,14 @@
 # User guide
 
 :::{note}
-Status: design only. Pages are added as features land (milestone M1 onward).
+Pages are added as features land (milestone M1 onward). Every Python example on these pages runs as
+a doctest in CI, so the examples are what runs today.
 :::
 
 ```{toctree}
 :maxdepth: 1
 
+quickstart
 sql-from-python
 dataframes
 data-types
@@ -16,9 +18,3 @@ memory
 errors
 inspecting-queries
 ```
-
-Planned chapters:
-
-- Expressions: `pm.col`, arithmetic, strings, dates, window expressions
-- Joins, aggregations and sorting
-- Interoperability with Arrow and pandas
