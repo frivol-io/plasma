@@ -35,7 +35,19 @@ take the `DecimalType` of each operand and get the result type from `plasma.type
 the function the planner uses, so the two cannot disagree ([rules](../sql/data-types.md#decimal)).
 The operands may have different scales. Results are exact; only `/` rounds, half away from zero, to
 the declared scale. Intermediate values use up to 256 bits, and a result with more digits than its
-type holds is an error. Operands that fit in 64 bits take a shorter path.
+type holds is an error.
+
+`+`, `-` and `*` work in blocks of 1024 rows. A first loop computes each row of the block from the
+low 64 bits of its operands into a 128-bit result, which cannot overflow, with no branch per row:
+the sum or difference of two i64, or their product, and for operands of different scales the
+products with `10^k` (`k` up to 18) first. It ORs into one word `hi ^ (lo >> 63)` of each operand,
+which is zero only when the operand fits an i64, and a bit set when the result's magnitude reaches
+`10^precision`. When the word is zero the block is done. Otherwise that block and the rest of the
+batch are computed on the 128-bit path, which skips null rows and raises the error if there is one,
+so a batch with wide values computes at most one block twice. A constant operand is written out
+once per call as a block of copies, so the loop reads both operands the same way. Rows that are
+null are set to zero afterwards. `/` and `%` always take the 128-bit path, where operands that fit
+in 64 bits still take a shorter path.
 
 `decimal_negate` and `decimal_abs` are unary minus and `abs` for decimals. The result has the type of the
 operand, and both signs hold the same digits, so a valid decimal never overflows.

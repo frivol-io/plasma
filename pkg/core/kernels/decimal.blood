@@ -1,5 +1,7 @@
 namespace plasma.kernels
 
+priv const DECIMAL_BLOCK: u64 = 1024
+
 priv const POW10: [u64; 20] = [
     1,
     10,
@@ -95,13 +97,81 @@ priv fn decimal_rows(op: ArithOp, a: DecimalOperand, a_type: plasma.types.Decima
     let plan = decimal_plan(op, a_type, b_type, result)
     let nulls = nulls_in(if validity is .Some(bits) { .Some(bits.view()) } else { .None })
     let values = match op {
-        .Add => decimal_range(.Add, a, b, 0, len, nulls, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_add(plan, x, y) }?,
-        .Sub => decimal_range(.Sub, a, b, 0, len, nulls, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_sub(plan, x, y) }?,
-        .Mul => decimal_range(.Mul, a, b, 0, len, nulls, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_mul(plan, x, y) }?,
+        .Add => add_rows(plan, a, b, len, nulls, result)?,
+        .Sub => sub_rows(plan, a, b, len, nulls, result)?,
+        .Mul => narrow_decimals(.Mul, plan, a, b, len, nulls, result, { (x: i64, y: i64) -> plasma.columnar.Int128 => multiply_i64(x, y) }) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_mul(plan, x, y) }?,
         .Div => decimal_range(.Div, a, b, 0, len, nulls, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_div(plan, x, y) }?,
         .Rem => decimal_range(.Rem, a, b, 0, len, nulls, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_rem(plan, x, y) }?,
     }
     finish(move values, move validity, decimal_data_type(result))?
+}
+
+priv fn add_rows(plan: DecimalPlan, a: DecimalOperand, b: DecimalOperand, len: u64, nulls: Option<plasma.columnar.BitmapView>, result: plasma.types.DecimalType) -> Vec<plasma.columnar.Int128> fails { ArithmeticError } {
+    if plan.left == 0 && plan.right == 0 {
+        return narrow_decimals(.Add, plan, a, b, len, nulls, result, { (x: i64, y: i64) -> plasma.columnar.Int128 => sum_i64(x, y) }) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_add(plan, x, y) }?
+    }
+    if plan.left <= 18 && plan.right <= 18 {
+        let px = POW10[plan.left].to_i64()
+        let py = POW10[plan.right].to_i64()
+        return narrow_decimals(.Add, plan, a, b, len, nulls, result, { (x: i64, y: i64) -> plasma.columnar.Int128 => sum_128(multiply_i64(x, px), multiply_i64(y, py)) }) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_add(plan, x, y) }?
+    }
+    decimal_range(.Add, a, b, 0, len, nulls, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_add(plan, x, y) }?
+}
+
+priv fn sub_rows(plan: DecimalPlan, a: DecimalOperand, b: DecimalOperand, len: u64, nulls: Option<plasma.columnar.BitmapView>, result: plasma.types.DecimalType) -> Vec<plasma.columnar.Int128> fails { ArithmeticError } {
+    if plan.left == 0 && plan.right == 0 {
+        return narrow_decimals(.Sub, plan, a, b, len, nulls, result, { (x: i64, y: i64) -> plasma.columnar.Int128 => difference_i64(x, y) }) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_sub(plan, x, y) }?
+    }
+    if plan.left <= 18 && plan.right <= 18 {
+        let px = POW10[plan.left].to_i64()
+        let py = POW10[plan.right].to_i64()
+        return narrow_decimals(.Sub, plan, a, b, len, nulls, result, { (x: i64, y: i64) -> plasma.columnar.Int128 => difference_128(multiply_i64(x, px), multiply_i64(y, py)) }) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_sub(plan, x, y) }?
+    }
+    decimal_range(.Sub, a, b, 0, len, nulls, result) { (x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> Option<plasma.columnar.Int128> => decimal_sub(plan, x, y) }?
+}
+
+// Each block of rows is computed in 64 bits first, with no branch per row. From the first block
+// where an operand does not fit an i64 or a result exceeds the precision, the rows are computed
+// again on the 128-bit path, which raises the error if there is one.
+@inline(always)
+priv fn narrow_decimals(op: ArithOp, plan: DecimalPlan, a: DecimalOperand, b: DecimalOperand, len: u64, nulls: Option<plasma.columnar.BitmapView>, result: plasma.types.DecimalType, narrow: (i64, i64) -> plasma.columnar.Int128, wide: (plasma.columnar.Int128, plasma.columnar.Int128) -> Option<plasma.columnar.Int128>) -> Vec<plasma.columnar.Int128> fails { ArithmeticError } {
+    let out = Vec.filled<plasma.columnar.Int128>(len, plasma.columnar.Int128 { lo: 0, hi: 0 })
+    let a_block = constant_block(a, len)
+    let b_block = constant_block(b, len)
+    let shift = minus(plan.bound, .{ hi: 0, lo: 1 })
+    let limit = minus(.{ hi: (plan.bound.hi << 1) | (plan.bound.lo >> 63), lo: plan.bound.lo << 1 }, .{ hi: 0, lo: 1 })
+    let start: u64 = 0
+    while start < len {
+        let end = std.num.min(start + DECIMAL_BLOCK, len)
+        let xs = if a.step == 0 { a_block[0..end - start] } else { a.values[start..end] }
+        let ys = if b.step == 0 { b_block[0..end - start] } else { b.values[start..end] }
+        let spill: u64 = 0
+        for j in 0..end - start {
+            let x = xs[j]
+            let y = ys[j]
+            let r = narrow(x.lo.to_i64(), y.lo.to_i64())
+            spill = spill | outside_i64(x) | outside_i64(y) | outside_bound(r, shift, limit)
+            out[start + j].lo = r.lo
+            out[start + j].hi = r.hi
+        }
+        if spill != 0 {
+            let rest = decimal_range(op, a, b, start, len, nulls, result, wide)?
+            for i in start..len {
+                out[i] = rest[i - start]
+            }
+            end = len
+        }
+        if nulls is .Some(valid) {
+            clear_nulls(valid, start, end, mut out)
+        }
+        start = end
+    }
+    out
+}
+
+// Writing a constant out per block lets the loop read both operands the same way.
+priv fn constant_block(operand: DecimalOperand, len: u64) -> Vec<plasma.columnar.Int128> {
+    if operand.step == 0 { Vec.filled<plasma.columnar.Int128>(std.num.min(DECIMAL_BLOCK, len), operand.values[0]) } else { Vec.new<plasma.columnar.Int128>() }
 }
 
 // The operands are read into locals so that writing a row does not make the loop read them again.
@@ -125,6 +195,67 @@ priv fn decimal_range(op: ArithOp, a: DecimalOperand, b: DecimalOperand, start: 
         at = to
     }
     out
+}
+
+priv fn clear_nulls(valid: plasma.columnar.BitmapView, start: u64, end: u64, mut out: Vec<plasma.columnar.Int128>) {
+    let at = start
+    while at < end {
+        let n = std.num.min(64u64, end - at)
+        let word = valid.word(at, n)
+        if word != low_bits(n) {
+            for j in 0..n {
+                if (word >> j) & 1 == 0 {
+                    out[at + j].lo = 0
+                    out[at + j].hi = 0
+                }
+            }
+        }
+        at = at + n
+    }
+}
+
+/// Zero when `x` fits an i64.
+@inline(always)
+@overflow(wrap)
+priv fn outside_i64(x: plasma.columnar.Int128) -> u64 {
+    (x.hi ^ (x.lo.to_i64() >> 63)).to_u64()
+}
+
+/// One when `|x|` reaches the bound `b`, else zero: `x + (b - 1)` read unsigned is below `2b - 1`
+/// exactly when `-b < x < b`.
+@inline(always)
+@overflow(wrap)
+priv fn outside_bound(x: plasma.columnar.Int128, shift: std.u64.Wide, limit: std.u64.Wide) -> u64 {
+    let lo = x.lo + shift.lo
+    let hi = x.hi.to_u64() + shift.hi + if lo < shift.lo { 1 } else { 0 }
+    if hi < limit.hi || (hi == limit.hi && lo < limit.lo) { 0 } else { 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_i64(x: i64, y: i64) -> plasma.columnar.Int128 {
+    let lo = x.to_u64() + y.to_u64()
+    plasma.columnar.Int128 { lo, hi: (x >> 63) + (y >> 63) + if lo < x.to_u64() { 1 } else { 0 } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn difference_i64(x: i64, y: i64) -> plasma.columnar.Int128 {
+    let lo = x.to_u64() - y.to_u64()
+    plasma.columnar.Int128 { lo, hi: (x >> 63) - (y >> 63) - if x.to_u64() < y.to_u64() { 1 } else { 0 } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_128(x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> plasma.columnar.Int128 {
+    let lo = x.lo + y.lo
+    plasma.columnar.Int128 { lo, hi: x.hi + y.hi + if lo < x.lo { 1 } else { 0 } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn difference_128(x: plasma.columnar.Int128, y: plasma.columnar.Int128) -> plasma.columnar.Int128 {
+    plasma.columnar.Int128 { lo: x.lo - y.lo, hi: x.hi - y.hi - if x.lo < y.lo { 1 } else { 0 } }
 }
 
 @cold
