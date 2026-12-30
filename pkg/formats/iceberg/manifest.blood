@@ -1,0 +1,175 @@
+namespace plasma.formats.iceberg
+
+/// One data file of a snapshot, as a manifest entry says it. The statistics are keyed by the
+/// field id of the schema they were written for, so a renamed or dropped column still matches.
+pub struct DataFile {
+    /// The path of the file, as the manifest writes it.
+    pub path: str,
+    pub format: str,
+    /// 0 for a data file, 1 for position deletes, 2 for equality deletes.
+    pub content: i32,
+    pub snapshot_id: Option<i64>,
+    pub sequence_number: Option<i64>,
+    pub file_sequence_number: Option<i64>,
+    /// The partition values, keyed by the field id of the partition spec field they belong to.
+    /// `None` when the manifest's record has a null value for the field.
+    pub partition: Vec<(i32, Option<Value>)>,
+    pub record_count: u64,
+    pub size: u64,
+    pub column_sizes: Vec<(i32, u64)>,
+    /// How many rows the file has per field id, nulls and NaNs included.
+    pub value_counts: Vec<(i32, u64)>,
+    pub null_counts: Vec<(i32, u64)>,
+    pub nan_counts: Vec<(i32, u64)>,
+    pub lower_bounds: Vec<(i32, Value)>,
+    pub upper_bounds: Vec<(i32, Value)>,
+    pub split_offsets: Vec<i64>,
+    pub equality_ids: Vec<i32>,
+    pub sort_order_id: Option<i32>,
+}
+
+/// One entry of a manifest: `status` is 0 for an existing file, 1 for an added one and 2 for a
+/// deleted one that the entry only records.
+pub struct ManifestEntry {
+    pub status: i32,
+    pub file: DataFile,
+}
+
+/// Reads a manifest: the Avro file a manifest list names. `spec` is the partition spec the
+/// manifest list says the manifest uses. Partition values are decoded with the schema's type of
+/// their source column when the transform is the identity, and bounds with the type of the field
+/// they are keyed by; statistics of fields the schema no longer has are left out.
+pub fn read_manifest(data: [u8], place: str, schema: Schema, spec: PartitionSpec) -> Vec<ManifestEntry> fails { Error } {
+    let r = open_avro(data, place)?
+    let out: Vec<ManifestEntry> = []
+    while r.next_block() catch { e => fail avro_error(place, e) } {
+        for i in 0..r.len() {
+            let row = r.row(i)
+            let where = "$place, entry $i"
+            let status = int_field(r, row, "status", -1)
+            if status < 0 { fail damaged("$where: `status` is missing") }
+            let df = record_field(r, row, "data_file") ?? fail damaged("$where: `data_file` is missing")
+            let path = text_field(r, df, "file_path", where)?
+            let format = match record_field(r, df, "file_format") {
+                .Some(f) => if f.is_null() { "PARQUET" } else { f.as_str() ?? fail damaged("$where: `file_format` is not a string") },
+                .None => "PARQUET",
+            }
+            let sort_id = opt_int_field(r, df, "sort_order_id")
+            out.push(ManifestEntry {
+                status: status.to_i32(),
+                file: DataFile {
+                    path,
+                    format,
+                    content: int_field(r, df, "content", 0).to_i32(),
+                    snapshot_id: opt_int_field(r, row, "snapshot_id"),
+                    sequence_number: opt_int_field(r, row, "sequence_number"),
+                    file_sequence_number: opt_int_field(r, row, "file_sequence_number"),
+                    partition: read_partition(r, df, schema, spec),
+                    record_count: count_field(r, df, "record_count", where)?,
+                    size: count_field(r, df, "file_size_in_bytes", where)?,
+                    column_sizes: count_map(r, df, "column_sizes"),
+                    value_counts: count_map(r, df, "value_counts"),
+                    null_counts: count_map(r, df, "null_value_counts"),
+                    nan_counts: count_map(r, df, "nan_value_counts"),
+                    lower_bounds: bound_map(r, df, "lower_bounds", schema),
+                    upper_bounds: bound_map(r, df, "upper_bounds", schema),
+                    split_offsets: int_array(r, df, "split_offsets"),
+                    equality_ids: int32_array(r, df, "equality_ids"),
+                    sort_order_id: sort_id.map({ move x => x.to_i32() }),
+                },
+            })
+        }
+    }
+    out
+}
+
+// The partition record of an entry, aligned by the field-id attribute of its fields.
+priv fn read_partition(r: avro.Reader, data: avro.Value, schema: Schema, spec: PartitionSpec) -> Vec<(i32, Option<Value>)> {
+    let out: Vec<(i32, Option<Value>)> = []
+    let pv = record_field(r, data, "partition") ?? return out
+    if pv.kind() != .Record { return out }
+    for j in 0..pv.len() {
+        let field_id = partition_field_id(r, pv, j) ?? continue
+        let raw = pv.at(j)
+        let value: Option<Value> = match spec_field_of(spec, field_id) {
+            .Some(f) => if f.transform is .Identity {
+                match schema.field_by_id(f.source_id) {
+                    .Some(found) => .Some(value_of_avro(found.1.data_type, raw) ?? value_of_avro_any(raw)),
+                    .None => .Some(value_of_avro_any(raw)),
+                }
+            } else {
+                .Some(value_of_avro_any(raw))
+            },
+            .None => .Some(value_of_avro_any(raw)),
+        }
+        out.push((field_id, value))
+    }
+    out
+}
+
+priv fn spec_field_of(spec: PartitionSpec, field_id: i32) -> Option<PartitionField> {
+    for f in spec.fields {
+        if f.field_id == field_id { return .Some(f.clone()) }
+    }
+    .None
+}
+
+// A partition value whose type the manifest does not say: taken from the Avro value itself.
+priv fn value_of_avro_any(v: avro.Value) -> Value {
+    if v.is_null() { return .Null }
+    match v.kind() {
+        .Boolean => .Boolean(v.as_bool() ?? false),
+        .Int | .Long => .Integer(v.as_i64() ?? 0),
+        .Float => .Float(v.as_f64().map({ move x => x.to_f32() }) ?? 0.0),
+        .Double => .Double(v.as_f64() ?? 0.0),
+        .String => .Text(v.as_str() ?? ""),
+        .Bytes | .Fixed => .Binary(v.as_bytes().map({ move b => b.to_vec() }) ?? []),
+        _ => .Null,
+    }
+}
+
+priv fn count_map(r: avro.Reader, data: avro.Value, name: str) -> Vec<(i32, u64)> {
+    let out: Vec<(i32, u64)> = []
+    let f = record_field(r, data, name) ?? return out
+    if f.is_null() { return out }
+    each_map_entry(r, f, { id, v =>
+        if !v.is_null() {
+            if v.as_i64() is .Some(n) && n >= 0 { out.push((id, n.to_u64())) }
+        }
+    })
+    out
+}
+
+priv fn bound_map(r: avro.Reader, data: avro.Value, name: str, schema: Schema) -> Vec<(i32, Value)> {
+    let out: Vec<(i32, Value)> = []
+    let f = record_field(r, data, name) ?? return out
+    if f.is_null() { return out }
+    each_map_entry(r, f, { id, v =>
+        if v.is_null() { return }
+        let bytes = v.as_bytes() ?? return
+        if schema.field_by_id(id) is .Some(found) {
+            if bound_of_bytes(found.1.data_type, bytes) is .Some(bound) { out.push((id, bound)) }
+        }
+    })
+    out
+}
+
+priv fn int_array(r: avro.Reader, data: avro.Value, name: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let items = array_field(r, data, name) ?? return out
+    for v in items {
+        if v.is_null() { continue }
+        if v.as_i64() is .Some(n) { out.push(n) }
+    }
+    out
+}
+
+priv fn int32_array(r: avro.Reader, data: avro.Value, name: str) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let items = array_field(r, data, name) ?? return out
+    for v in items {
+        if v.is_null() { continue }
+        if v.as_i64() is .Some(n) { out.push(n.to_i32()) }
+    }
+    out
+}
