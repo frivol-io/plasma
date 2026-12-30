@@ -54,6 +54,13 @@ when there are no rows. An optional `"memory_limit"` in the request caps the byt
 to 80% of the machine's memory. The call returns 0, or the length of the message it wrote into `error` for a
 syntax error, an unknown table, an unreadable file or a malformed request.
 
+## Plans as Substrait
+
+A logical plan also crosses engine boundaries as a [Substrait](https://substrait.io) protobuf `Plan`:
+`plasma.substrait.to_substrait` exports the supported subset (scan, filter, project, aggregate, sort,
+limit, join and their expressions) and `from_substrait` imports it back. See [Substrait](substrait.md)
+for the mapping and its limits.
+
 ## Dataframe queries and their plans
 
 `plasma_frame` runs one dataframe query — `{"source": "orders", "ops": [...], "files": [...], "tables": [...]}` —

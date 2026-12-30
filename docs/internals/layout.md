@@ -24,6 +24,7 @@ path a query takes through the engine.
 | Folder | Package | What it holds |
 |---|---|---|
 | `plan/` | `plasma.plan` | logical plan, expressions, binder (names and types), plan JSON |
+| `substrait/` | `plasma.substrait` | Substrait protobuf import/export of logical plans |
 | `optimizer/` | `plasma.optimizer` | rewrites: pushdowns, folding, decorrelation, join order |
 
 **`pkg/exec/`**: how to compute it
@@ -58,6 +59,7 @@ path a query takes through the engine.
 | `thrift/` | `thrift` | Thrift compact protocol (Parquet metadata) |
 | `avro/` | `avro` | Avro container files (Iceberg manifests) |
 | `golden/` | `golden` | compares test output with the files in tests/golden/ |
+| `protobuf/` | `protobuf` | minimal protobuf wire format (varint, tags, length-delimited) |
 | `objstore/` | `objstore` | local, S3, GCS, Azure and HTTP storage |
 =======
 ```text
@@ -73,6 +75,7 @@ pkg/
 │   └── dataframe/   plasma.dataframe     expression API core used by the Python package
 ├── planner/         what to compute
 │   ├── plan/        plasma.plan          logical plan, expressions, binder, plan JSON
+│   ├── substrait/   plasma.substrait     Substrait protobuf import/export of logical plans
 │   └── optimizer/   plasma.optimizer     rewrites: pushdowns, folding, decorrelation, join order
 ├── exec/            how to compute it
 │   ├── operators/   plasma.exec.operators  physical planner, pipelines, operators, metrics
@@ -91,6 +94,7 @@ pkg/
     ├── thrift/      thrift               Thrift compact protocol (Parquet metadata)
     ├── avro/        avro                 Avro container files (Iceberg manifests)
     ├── golden/      golden               compares test output with the files in tests/golden/
+    ├── protobuf/    protobuf             minimal protobuf wire format (Substrait plans)
     └── objstore/    objstore             local, S3, GCS, Azure and HTTP storage
 ```
 

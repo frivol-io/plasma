@@ -195,7 +195,8 @@ core stays observable; see [spilling a grouped aggregate](execution.md#spilling-
 
 Multi-node execution is out of scope for now, but nothing blocks it: logical plans and their
 expression trees serialize to versioned JSON ([plan JSON](plan-json.md)), so a fragment can be sent
-to another process and rebuilt there, and physical plans split into serializable fragments, and
+to another process and rebuilt there, and the supported subset also exports to Substrait
+([substrait](substrait.md)) for interchange with other engines, and physical plans split into serializable fragments, and
 the executor has an Exchange (repartition) operator. Batches would cross the network as Arrow IPC.
 
 (design-ai)=
