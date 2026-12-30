@@ -27,7 +27,7 @@ test "unsupported formats name the format" {
 }
 
 test "arrays and batches survive export and import" {
-    provide { std.Unsafe, Heap } {
+    provide { std.Unsafe, Heap, Raw } {
         let ok = try {
             let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(3)
             ids.push(1)
@@ -103,7 +103,7 @@ test "nested types map to formats" {
 }
 
 test "nested arrays survive export and import" {
-    provide { std.Unsafe, Heap } {
+    provide { std.Unsafe, Heap, Raw } {
         let ok = try {
             let ints = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(4)
             ints.push(1)
@@ -149,6 +149,144 @@ test "nested arrays survive export and import" {
         } catch {
             CDataError { .. } => false,
             plasma.columnar.InvalidArray { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "an exported array's buffers are the array's own memory" {
+    provide { std.Unsafe, Heap, Raw } {
+        let ok = try {
+            let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(3)
+            ids.push(1)
+            ids.push_null()
+            ids.push(3)
+            let built = ids.finish(.Int64)?
+            let values = built.values()
+            let expect_values = Raw.addr_i64(values)
+            let validity = built.validity()
+            let expect_validity = if validity is .Some(bits) { Raw.addr_bytes(bits.bytes()) } else { 0 }
+            let array = plasma.columnar.Array.I64(move built)
+            let s = Heap.malloc(SCHEMA_BYTES)
+            let a = Heap.malloc(ARRAY_BYTES)
+            let cb = Callbacks { release_schema: 1, release_array: 1 }
+            export_field("id", .Int64, true, s, cb)?
+            export_array(move array, a, cb)?
+            let buffers = get(a, A_BUFFERS)
+            assert get(a, A_N_BUFFERS) == 2
+            assert get(buffers, 0) == expect_validity
+            assert get(buffers, 1) == expect_values
+            let private = get(a, A_PRIVATE)
+            assert private != 0
+            let back = import_array(s, a)?
+            if back is .I64(x) {
+                assert x.view().get(0) == .Some(1)
+                assert x.view().get(1) == .None
+                assert x.view().get(2) == .Some(3)
+            } else {
+                assert false
+            }
+            release_array(a)
+            release_schema(s)
+            Heap.free(a)
+            Heap.free(s)
+            assert std.hot.try_box_into_inner<ExportOwner>(private) is .None
+            true
+        } catch {
+            CDataError { .. } => false,
+            plasma.columnar.InvalidArray { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "a view array shares its views and data buffers and only materializes the sizes" {
+    provide { std.Unsafe, Heap, Raw } {
+        let ok = try {
+            let names = plasma.columnar.ViewBuilder.with_capacity(3)
+            names.push(std.bytes.of_str("a").view_of())
+            names.push(std.bytes.of_str("a string longer than twelve").view_of())
+            names.push_null()
+            let built = names.finish(.Utf8View)?
+            let views = built.views()
+            let expect_views = Raw.addr_bytes(views)
+            let expect_data = Raw.addr_bytes(built.buffer(0))
+            let array = plasma.columnar.Array.Views(move built)
+            let s = Heap.malloc(SCHEMA_BYTES)
+            let a = Heap.malloc(ARRAY_BYTES)
+            let cb = Callbacks { release_schema: 1, release_array: 1 }
+            export_field("name", .Utf8View, true, s, cb)?
+            export_array(move array, a, cb)?
+            let buffers = get(a, A_BUFFERS)
+            assert get(a, A_N_BUFFERS) == 4
+            assert get(buffers, 0) != 0
+            assert get(buffers, 1) == expect_views
+            assert get(buffers, 2) == expect_data
+            let sizes = get(buffers, 3)
+            assert sizes != 0 && sizes != expect_data
+            let size_ptr = std.ffi.Ptr.from_raw<i64>(sizes)
+            assert size_ptr.read_at(0) == 27
+            let back = import_array(s, a)?
+            if back is .Views(x) {
+                assert x.len() == 3
+                assert x.get(0) == .Some(std.bytes.of_str("a").view_of())
+                assert x.get(1) == .Some(std.bytes.of_str("a string longer than twelve").view_of())
+                assert x.get(2) == .None
+            } else {
+                assert false
+            }
+            release_array(a)
+            release_schema(s)
+            Heap.free(a)
+            Heap.free(s)
+            true
+        } catch {
+            CDataError { .. } => false,
+            plasma.columnar.InvalidArray { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "a batch shares every column's buffers and releases them together" {
+    provide { std.Unsafe, Heap, Raw } {
+        let ok = try {
+            let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(2)
+            ids.push(7)
+            ids.push(8)
+            let built = ids.finish(.Int64)?
+            let values = built.values()
+            let expect_values = Raw.addr_i64(values)
+            let schema = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "id", data_type: .Int64 }] }
+            let columns: Vec<plasma.columnar.Array> = [.I64(move built)]
+            let batch = plasma.columnar.RecordBatch.new(move schema, move columns)?
+            let s = Heap.malloc(SCHEMA_BYTES)
+            let a = Heap.malloc(ARRAY_BYTES)
+            let cb = Callbacks { release_schema: 1, release_array: 1 }
+            export_batch_schema(batch.schema(), s, cb)?
+            export_batch(move batch, a, cb)?
+            let child = get(get(a, A_CHILDREN), 0)
+            let child_buffers = get(child, A_BUFFERS)
+            assert get(child_buffers, 1) == expect_values
+            assert get(child, A_PRIVATE) == get(a, A_PRIVATE)
+            let back = import_batch(s, a)?
+            assert back.rows() == 2
+            if back.column(0) is .I64(x) {
+                assert x.view().get(1) == .Some(8)
+            } else {
+                assert false
+            }
+            let private = get(a, A_PRIVATE)
+            release_array(a)
+            release_schema(s)
+            Heap.free(a)
+            Heap.free(s)
+            assert std.hot.try_box_into_inner<ExportOwner>(private) is .None
+            true
+        } catch {
+            CDataError { .. } => false,
+            plasma.columnar.InvalidArray { .. } => false,
+            plasma.columnar.InvalidBatch { .. } => false,
         }
         assert ok
     }

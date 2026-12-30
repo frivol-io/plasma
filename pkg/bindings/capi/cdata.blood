@@ -5,6 +5,22 @@ extern service Heap {
     fn free(p: u64) = "free"
 }
 
+// The address of a slice's storage, for handing buffer memory to C without copying. Blood passes a
+// `[T]` argument as `(ptr, size_t)`, so every element type maps to the same C symbol.
+extern service Raw {
+    fn addr_bytes(x: [u8]) -> u64 = "plasma_capi_addr"
+    fn addr_i8(x: [i8]) -> u64 = "plasma_capi_addr"
+    fn addr_i16(x: [i16]) -> u64 = "plasma_capi_addr"
+    fn addr_i32(x: [i32]) -> u64 = "plasma_capi_addr"
+    fn addr_i64(x: [i64]) -> u64 = "plasma_capi_addr"
+    fn addr_u16(x: [u16]) -> u64 = "plasma_capi_addr"
+    fn addr_u32(x: [u32]) -> u64 = "plasma_capi_addr"
+    fn addr_u64(x: [u64]) -> u64 = "plasma_capi_addr"
+    fn addr_f32(x: [f32]) -> u64 = "plasma_capi_addr"
+    fn addr_f64(x: [f64]) -> u64 = "plasma_capi_addr"
+    fn addr_i128(x: [plasma.columnar.Int128]) -> u64 = "plasma_capi_addr"
+}
+
 pub struct CDataError {
     message: str,
 }
@@ -200,24 +216,6 @@ priv fn alloc(n: u64) -> u64 needs { Heap } {
     Heap.malloc(if n == 0 { 8 } else { n })
 }
 
-priv fn copy_out(bytes: [u8]) -> u64 needs { std.Unsafe, Heap } {
-    let p = alloc(bytes.len())
-    let out = std.ffi.MutPtr.from_raw<u8>(p)
-    for i in 0..bytes.len() {
-        out.write_at(i, bytes[i])
-    }
-    p
-}
-
-priv fn copy_values_out<T: Copy>(values: [T], width: u64) -> u64 needs { std.Unsafe, Heap } {
-    let p = alloc(values.len() * width)
-    let out = std.ffi.MutPtr.from_raw<T>(p)
-    for i in 0..values.len() {
-        out.write_at(i, values[i].clone())
-    }
-    p
-}
-
 priv fn copy_in(addr: u64, from: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
     let src = std.ffi.Ptr.from_raw<u8>(addr)
     let out = Vec.with_capacity<u8>(n)
@@ -225,6 +223,22 @@ priv fn copy_in(addr: u64, from: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
         out.push(src.read_at(from + i))
     }
     out
+}
+
+priv fn buffer_addr(b: plasma.columnar.BufferView) -> u64 needs { Raw } {
+    match b {
+        .Bytes { bytes } => Raw.addr_bytes(bytes),
+        .I8 { values } => Raw.addr_i8(values),
+        .I16 { values } => Raw.addr_i16(values),
+        .I32 { values } => Raw.addr_i32(values),
+        .I64 { values } => Raw.addr_i64(values),
+        .U16 { values } => Raw.addr_u16(values),
+        .U32 { values } => Raw.addr_u32(values),
+        .U64 { values } => Raw.addr_u64(values),
+        .F32 { values } => Raw.addr_f32(values),
+        .F64 { values } => Raw.addr_f64(values),
+        .I128 { values } => Raw.addr_i128(values),
+    }
 }
 
 priv fn c_string(s: str) -> u64 needs { std.Unsafe, Heap } {
@@ -304,117 +318,126 @@ priv fn write_schema(out: u64, format: str, name: str, flags: u64, n_children: u
     put(out, S_PRIVATE, 0)
 }
 
-pub fn export_array(a: plasma.columnar.Array, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
-    let a = if a is .Dictionary(d) {
-        plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail CDataError { message } }
-    } else {
-        a
-    }
-    check_exportable(a.data_type())?
-    write_array_of(a, out, cb)
+// What an exported array or batch keeps alive until its release callback runs: the value whose
+// buffers were shared with C, plus the buffers that had to be materialized because they do not exist
+// in plasma (the sizes buffer of a view array), which the release callback frees.
+priv enum Exported {
+    Arr { array: plasma.columnar.Array },
+    Batch { batch: plasma.columnar.RecordBatch },
 }
 
-priv fn write_array_of(a: plasma.columnar.Array, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } {
-    let buffers = Vec.new<u64>()
-    let kids = Vec.new<view plasma.columnar.Array>()
-    match a {
-        .Boolean(x) => {
-            let v = x.view()
-            buffers.push(validity_out(v.validity, v.len()))
-            buffers.push(bits_out(v.values))
-        },
-        .I8(x) => primitive_out(x, 1, mut buffers),
-        .I16(x) => primitive_out(x, 2, mut buffers),
-        .I32(x) => primitive_out(x, 4, mut buffers),
-        .I64(x) => primitive_out(x, 8, mut buffers),
-        .U8(x) => primitive_out(x, 1, mut buffers),
-        .U16(x) => primitive_out(x, 2, mut buffers),
-        .U32(x) => primitive_out(x, 4, mut buffers),
-        .U64(x) => primitive_out(x, 8, mut buffers),
-        .F32(x) => primitive_out(x, 4, mut buffers),
-        .F64(x) => primitive_out(x, 8, mut buffers),
-        .I128(x) => {
-            buffers.push(validity_out(x.validity(), x.len()))
-            buffers.push(decimals_out(x.values()))
-        },
-        .Dictionary(_) => {},
-        .Offsets32(x) => {
-            buffers.push(validity_out(x.validity(), x.len()))
-            buffers.push(copy_values_out(x.offsets(), 4))
-            buffers.push(copy_out(x.data()))
-        },
-        .Offsets64(x) => {
-            buffers.push(validity_out(x.validity(), x.len()))
-            buffers.push(copy_values_out(x.offsets(), 8))
-            buffers.push(copy_out(x.data()))
-        },
-        .Views(x) => {
-            buffers.push(validity_out(x.validity(), x.len()))
-            buffers.push(copy_out(x.views()))
-            let sizes = Vec.with_capacity<i64>(x.buffer_count())
-            for i in 0..x.buffer_count() {
-                buffers.push(copy_out(x.buffer(i)))
-                sizes.push(x.buffer(i).len().to_i64())
-            }
-            buffers.push(copy_values_out(sizes.view_of(), 8))
-        },
-        .List(x) => {
-            buffers.push(validity_out(x.validity(), x.len()))
-            buffers.push(copy_values_out(x.offsets(), 4))
-            kids.push(x.values())
-        },
-        .LargeList(x) => {
-            buffers.push(validity_out(x.validity(), x.len()))
-            buffers.push(copy_values_out(x.offsets(), 8))
-            kids.push(x.values())
-        },
-        .Map(x) => {
-            buffers.push(validity_out(x.validity(), x.len()))
-            buffers.push(copy_values_out(x.offsets(), 4))
-            kids.push(x.values())
-        },
-        .FixedSizeList(x) => {
-            buffers.push(validity_out(x.validity(), x.len()))
-            kids.push(x.values())
-        },
-        .Struct(x) => {
-            buffers.push(validity_out(x.validity(), x.len()))
-            for i in 0..x.child_count() {
-                kids.push(x.child(i))
-            }
-        },
+priv struct ExportOwner {
+    value: Exported,
+    aux: Vec<u64>,
+}
+
+pub fn export_array(move a: plasma.columnar.Array, out: u64, cb: Callbacks) needs { std.Unsafe, Heap, Raw } fails { CDataError } {
+    let plain = if a is .Dictionary(d) {
+        plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail CDataError { message } }
+    } else {
+        move a
     }
-    let n = kids.len()
+    check_exportable(plain.data_type())?
+    export_owned(.Arr { array: move plain }, out, cb)?
+}
+
+pub fn export_batch(move b: plasma.columnar.RecordBatch, out: u64, cb: Callbacks) needs { std.Unsafe, Heap, Raw } fails { CDataError } {
+    let n = b.column_count()
+    let fields = Vec.with_capacity<plasma.columnar.Field>(n)
+    for i in 0..n {
+        let f = b.schema().fields[i]
+        let t = plasma.columnar.DataType.dictionary_value(f.data_type) ?? f.data_type.clone()
+        fields.push(plasma.columnar.Field { name: f.name.clone(), data_type: t, nullable: f.nullable })
+    }
+    let rows = b.rows()
+    let columns = plasma.columnar.RecordBatch.into_columns(move b)
+    let plain = Vec.with_capacity<plasma.columnar.Array>(n)
+    for c in move columns {
+        let p = if c is .Dictionary(d) {
+            plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail CDataError { message } }
+        } else {
+            move c
+        }
+        check_exportable(p.data_type())?
+        plain.push(move p)
+    }
+    let batch = plasma.columnar.RecordBatch.with_rows(plasma.columnar.Schema { fields: move fields }, move plain, rows) catch {
+        plasma.columnar.InvalidBatch { message } => fail CDataError { message },
+    }
+    export_owned(.Batch { batch: move batch }, out, cb)?
+}
+
+// Shares the value's buffers with `out` and keeps the value alive in a box until the release callback
+// drops it, so the consumer reads the same memory plasma holds instead of a copy.
+priv fn export_owned(move value: Exported, out: u64, cb: Callbacks) needs { std.Unsafe, Heap, Raw } fails { CDataError } {
+    let handle = std.hot.try_box_new_shared(ExportOwner { value: move value, aux: Vec.new() }) catch {
+        _ => fail CDataError { message: "cannot keep an exported array alive; too many exports are waiting for their release callback" },
+    }
+    let owner = std.hot.try_box_take<ExportOwner>(handle) ?? fail CDataError { message: "the export handle is gone" }
+    let ExportOwner { value: held, aux } = move owner
+    let back = match move held {
+        .Arr(a) => {
+            write_view(a.views_of(), out, cb, handle, mut aux)
+            Exported.Arr(move a)
+        }
+        .Batch(b) => {
+            write_batch_view(b.views_of(), out, cb, handle, mut aux)
+            Exported.Batch(move b)
+        }
+    }
+    let _ = std.hot.try_box_put(handle, ExportOwner { value: move back, aux: move aux })
+}
+
+// Writes one array as a struct whose buffers are the addresses of the view's own slices. `handle`
+// goes into private_data so the release callback can drop the box that keeps the memory alive.
+priv fn write_view(v: plasma.columnar.ArrayView, out: u64, cb: Callbacks, handle: u64, mut aux: Vec<u64>) needs { std.Unsafe, Heap, Raw } {
+    let ptrs = Vec.with_capacity<u64>(v.buffer_count() + 2)
+    match v.validity() {
+        .Some(bits) => ptrs.push(Raw.addr_bytes(bits)),
+        .None => ptrs.push(0),
+    }
+    for i in 0..v.buffer_count() {
+        ptrs.push(buffer_addr(v.buffer(i)))
+    }
+    match v.data_type() {
+        .Utf8View | .BinaryView => ptrs.push(sizes_out(v, mut aux)),
+        _ => {},
+    }
+    let n = v.child_count()
     let children = if n == 0 { 0 } else { alloc(8 * n) }
     for i in 0..n {
         let child = alloc(ARRAY_BYTES)
         put(children, i, child)
-        write_array_of(kids[i], child, cb)
+        write_view(v.child(i), child, cb, handle, mut aux)
     }
-    write_array(out, a.len(), a.null_count(), buffers.view_of(), n, children, cb)
+    write_array(out, v.len(), v.null_count(), ptrs.view_of(), n, children, cb)
+    put(out, A_PRIVATE, handle)
 }
 
-pub fn export_batch(b: plasma.columnar.RecordBatch, out: u64, cb: Callbacks) needs { std.Unsafe, Heap } fails { CDataError } {
+priv fn write_batch_view(b: plasma.columnar.BatchView, out: u64, cb: Callbacks, handle: u64, mut aux: Vec<u64>) needs { std.Unsafe, Heap, Raw } {
     let n = b.column_count()
-    let columns = Vec.with_capacity<plasma.columnar.Array>(n)
-    for i in 0..n {
-        let c = b.column(i)
-        let plain = if c is .Dictionary(d) {
-            plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail CDataError { message } }
-        } else {
-            c.to_owned()
-        }
-        check_exportable(plain.data_type())?
-        columns.push(move plain)
-    }
     let children = alloc(8 * n)
     for i in 0..n {
         let child = alloc(ARRAY_BYTES)
         put(children, i, child)
-        write_array_of(columns[i].clone(), child, cb)
+        write_view(b.column(i), child, cb, handle, mut aux)
     }
     let no_validity: Vec<u64> = [0]
     write_array(out, b.rows(), 0, no_validity.view_of(), n, children, cb)
+    put(out, A_PRIVATE, handle)
+}
+
+// The i64 sizes of a view array's variadic data buffers, which Arrow expects as its last buffer. The
+// buffer does not exist in plasma, so it is materialized here and freed by the release callback.
+priv fn sizes_out(v: plasma.columnar.ArrayView, mut aux: Vec<u64>) -> u64 needs { std.Unsafe, Heap } {
+    let n = v.buffer_count() - 1
+    let p = alloc(8 * n)
+    let out = std.ffi.MutPtr.from_raw<i64>(p)
+    for i in 0..n {
+        out.write_at(i, v.buffer(i + 1).byte_len().to_i64())
+    }
+    aux.push(p)
+    p
 }
 
 priv fn write_array(out: u64, length: u64, null_count: u64, buffers: [u64], n_children: u64, children: u64, cb: Callbacks) needs { std.Unsafe, Heap } {
@@ -432,41 +455,6 @@ priv fn write_array(out: u64, length: u64, null_count: u64, buffers: [u64], n_ch
     put(out, A_DICTIONARY, 0)
     put(out, A_RELEASE, cb.release_array)
     put(out, A_PRIVATE, 0)
-}
-
-// Each value is written as its low then its high 64 bits, little-endian, as Arrow lays out Decimal128.
-priv fn decimals_out(values: [plasma.columnar.Int128]) -> u64 needs { std.Unsafe, Heap } {
-    let p = alloc(16 * values.len())
-    let out = std.ffi.MutPtr.from_raw<u64>(p)
-    for i in 0..values.len() {
-        out.write_at(2 * i, values[i].lo)
-        out.write_at(2 * i + 1, values[i].hi.to_u64())
-    }
-    p
-}
-
-priv fn primitive_out<T: plasma.columnar.Native + Copy>(a: plasma.columnar.PrimitiveArray<T>, width: u64, mut buffers: Vec<u64>) needs { std.Unsafe, Heap } {
-    buffers.push(validity_out(a.validity(), a.len()))
-    buffers.push(copy_values_out(a.values(), width))
-}
-
-priv fn validity_out(v: Option<plasma.columnar.BitmapView>, len: u64) -> u64 needs { std.Unsafe, Heap } {
-    if v is .Some(bits) {
-        if bits.count_unset() > 0 {
-            return bits_out(bits)
-        }
-    }
-    0
-}
-
-priv fn bits_out(bits: plasma.columnar.BitmapView) -> u64 needs { std.Unsafe, Heap } {
-    let bytes = Vec.filled<u8>(plasma.columnar.byte_len(bits.len), 0)
-    for i in 0..bits.len {
-        if bits.get(i) {
-            bytes[i / 8] = bytes[i / 8] | (1u8 << (i % 8).to_u8())
-        }
-    }
-    copy_out(bytes.view_of())
 }
 
 pub fn release_schema(s: u64) needs { std.Unsafe, Heap } {
@@ -487,17 +475,32 @@ pub fn release_schema(s: u64) needs { std.Unsafe, Heap } {
     put(s, S_RELEASE, 0)
 }
 
+// Releases an exported array. When its private_data names an export box, the data buffers belong to
+// the boxed value, so dropping the box frees them along with the buffers that were materialized for
+// the export; otherwise every buffer was copied out and is freed here.
 pub fn release_array(a: u64) needs { std.Unsafe, Heap } {
     if a == 0 || get(a, A_RELEASE) == 0 {
         return
     }
-    let buffers = get(a, A_BUFFERS)
-    for i in 0..get(a, A_N_BUFFERS) {
-        let b = get(buffers, i)
-        if b != 0 {
-            Heap.free(b)
+    let private = get(a, A_PRIVATE)
+    if private != 0 {
+        if std.hot.try_box_into_inner<ExportOwner>(private) is .Some(owner) {
+            for p in owner.aux {
+                if p != 0 {
+                    Heap.free(p)
+                }
+            }
+        }
+    } else {
+        let buffers = get(a, A_BUFFERS)
+        for i in 0..get(a, A_N_BUFFERS) {
+            let b = get(buffers, i)
+            if b != 0 {
+                Heap.free(b)
+            }
         }
     }
+    let buffers = get(a, A_BUFFERS)
     Heap.free(buffers)
     let children = get(a, A_CHILDREN)
     for i in 0..get(a, A_N_CHILDREN) {
@@ -508,6 +511,7 @@ pub fn release_array(a: u64) needs { std.Unsafe, Heap } {
     if children != 0 {
         Heap.free(children)
     }
+    put(a, A_PRIVATE, 0)
     put(a, A_RELEASE, 0)
 }
 
