@@ -217,6 +217,19 @@ in the order you get them. `finish()` returns the rest of the file, which cannot
 
 Brotli, LZO and the deprecated LZ4 codec cannot be chosen.
 
+### Writing on all cores
+
+`w.encode_field(field, batches, parts)` encodes one column of a row group, the rows that `parts` pick from
+`batches`, without changing the writer, so several columns and row groups can be encoded at the same time.
+`w.add_group(fields)` then adds the row group, one encoded field per column in order. The file has the
+bytes that `write` gives for the same row groups. A file takes row groups from `write` or from `add_group`,
+not both.
+
+`plasma.exec.operators.write_parquet(path, schema, options, batches, settings)` writes a file that way on
+all workers. It ends a row group after `row_group_rows` rows, or once its rows take `row_group_bytes` in
+memory as Arrow arrays, so the bytes do not depend on the number of workers. The Python sinks
+write through it.
+
 ### Memory
 
 Parquet stores a row group column by column, so the writer keeps the encoded pages and dictionaries of

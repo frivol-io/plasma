@@ -27,6 +27,8 @@ pub struct Writer {
     priv items: Vec<SchemaItem>,
     /// One for each leaf of the schema.
     priv columns: Vec<ColumnWriter>,
+    /// The first leaf of each field, and the number of leaves at the end.
+    priv first_leaf: Vec<u64>,
     priv scratch: Scratch,
     priv output: Vec<u8>,
     /// Position in the file of the start of `output`.
@@ -58,10 +60,16 @@ pub fn Writer.new(move schema: plasma.columnar.Schema, options: WriteOptions) ->
     }
     let plan = FilePlan { interning: options.dictionary_bytes > 0 }
     plan_fields(schema.fields, [], 0, 0, mut plan)?
+    let first_leaf: Vec<u64> = [0]
+    for i in 0..schema.fields.len() {
+        let one = FilePlan { interning: plan.interning }
+        plan_fields(schema.fields[i..i + 1], [], 0, 0, mut one)?
+        first_leaf.push(first_leaf[i] + one.columns.len())
+    }
     let scratch = Scratch { compressor: Compressor { codec: options.compression } }
     let output: Vec<u8> = []
     output.push_bytes(MAGIC)
-    Writer { schema, options, items: plan.items, columns: plan.columns, scratch, output, taken: 0, group_rows: 0, groups: [], failed: false }
+    Writer { schema, options, items: plan.items, columns: plan.columns, first_leaf, scratch, output, taken: 0, group_rows: 0, groups: [], failed: false }
 }
 
 /// Adds the rows of `batch`, whose columns must have the names and types of the schema. After a
@@ -347,4 +355,91 @@ priv fn write_page_counts(mut t: thrift.Writer, c: ChunkSummary) fails { thrift.
         t.write_i32(count.to_i32())?
         t.end_struct()?
     }
+}
+
+/// The column chunks of one field in one row group, from `Writer.encode_field`.
+pub struct EncodedField {
+    priv rows: u64,
+    priv chunks: Vec<EncodedChunk>,
+}
+
+priv struct EncodedChunk {
+    bytes: Vec<u8>,
+    summary: ChunkSummary,
+}
+
+/// Rows `from..to` of one batch.
+@derive(Copy)
+pub struct BatchRows {
+    pub batch: u64,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// Encodes field `field` of the rows `parts` pick from `batches` as the column chunks of one row group. It
+/// only reads `w`, so the fields of a row group can be encoded at the same time; `add_group` then adds them
+/// to the file. Gives the same bytes as `write` would for a row group of those rows.
+pub fn Writer.encode_field(w: Writer, field: u64, batches: [plasma.columnar.RecordBatch], parts: [BatchRows]) -> EncodedField fails { Error } {
+    w.check_usable()?
+    if field >= w.schema.fields.len() { fail invalid_request("field $field does not exist; the file has ${w.schema.fields.len()} columns") }
+    let columns = w.columns[w.first_leaf[field]..w.first_leaf[field + 1]].to_vec()
+    let scratch = Scratch { compressor: Compressor { codec: w.options.compression } }
+    let limits = page_limits(w.options)
+    let rows: u64 = 0
+    for part in parts {
+        if part.batch >= batches.len() || part.from > part.to || part.to > batches[part.batch].rows() {
+            fail invalid_request("rows ${part.from}..${part.to} of batch ${part.batch} do not exist")
+        }
+        let batch = batches[part.batch]
+        w.check_batch(batch)?
+        let array = batch.column(field)
+        let at = part.from
+        while at < part.to {
+            let n = std.num.min(STEP_ROWS, part.to - at)
+            let leaf: u64 = 0
+            try {
+                if !columns[0].nesting.nested {
+                    append_rows(mut columns[0], array, at, at + n, limits, mut scratch)?
+                } else {
+                    let entries: Vec<Entry> = [Entry { def: 0, rep: 0, slot: row } for row in at..at + n]
+                    append_entries(mut columns, mut leaf, array, w.schema.fields[field], entries, 0, limits, mut scratch)?
+                }
+            } catch {
+                Error { kind, message } => fail Error { kind, message: "column `${w.schema.fields[field].name}`: $message" }
+            }
+            at += n
+        }
+        rows += part.to - part.from
+    }
+    let chunks = Vec.with_capacity<EncodedChunk>(columns.len())
+    for i in 0..columns.len() {
+        let bytes: Vec<u8> = []
+        let summary = finish_chunk(mut columns[i], 0, w.options.dictionary_bytes > 0, limits, w.options.statistics_bytes, mut scratch, mut bytes)?
+        chunks.push(EncodedChunk { bytes, summary })
+    }
+    EncodedField { rows, chunks }
+}
+
+/// Adds a row group of `fields`, one for each column of the file in order, all from the same rows. A file
+/// takes row groups either from `write` or from `add_group`, not from both.
+pub fn Writer.add_group(mut w: Writer, move fields: Vec<EncodedField>) fails { Error } {
+    w.check_usable()?
+    if w.group_rows > 0 { fail invalid_request("rows given to `write` are still waiting; call `flush` before `add_group`") }
+    if fields.len() != w.schema.fields.len() { fail invalid_request("the row group has ${fields.len()} columns but the file has ${w.schema.fields.len()}") }
+    let rows = fields[0].rows
+    for i in 0..fields.len() {
+        if fields[i].rows != rows { fail invalid_request("column `${w.schema.fields[i].name}` has ${fields[i].rows} rows but column `${w.schema.fields[0].name}` has $rows") }
+        if fields[i].chunks.len() != w.first_leaf[i + 1] - w.first_leaf[i] { fail invalid_request("column `${w.schema.fields[i].name}` was encoded for another file") }
+    }
+    if rows == 0 { return }
+    let chunks = Vec.with_capacity<ChunkSummary>(w.columns.len())
+    for f in move fields {
+        for c in move f.chunks {
+            let EncodedChunk { bytes, summary } = move c
+            summary.offset = w.taken + w.output.len()
+            w.output.push_bytes(bytes)
+            chunks.push(summary)
+        }
+    }
+    w.groups.push(GroupSummary { rows, chunks })
 }

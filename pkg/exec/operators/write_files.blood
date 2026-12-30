@@ -1,0 +1,234 @@
+namespace plasma.exec.operators
+
+priv struct Encoded<T> {
+    pieces: Vec<(u64, T)>,
+    error: Option<str>,
+}
+
+@derive(Copy)
+priv struct CsvJob {
+    writer: view plasma.formats.csv.Writer,
+    batches: [plasma.columnar.RecordBatch],
+    rows_before: [u64],
+    first: u64,
+}
+
+impl plasma.exec.scheduler.MorselWork<Encoded<Vec<u8>>> for CsvJob {
+    fn start(job: CsvJob, worker: u64) -> Encoded<Vec<u8>> {
+        Encoded { pieces: Vec.new<(u64, Vec<u8>)>(), error: .None }
+    }
+
+    fn step(job: CsvJob, mut state: Encoded<Vec<u8>>, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let i = job.first + m.index
+        let w = job.writer.at_row(job.rows_before[i])
+        let out = std.bytes.Bytes.new()
+        w.write_batch(job.batches[i], mut out) catch {
+            plasma.formats.csv.WriteError { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        state.pieces.push((m.index, out.into_vec()))
+        .Continue
+    }
+}
+
+@derive(Copy)
+priv struct JsonJob {
+    writer: view plasma.formats.json.Writer,
+    batches: [plasma.columnar.RecordBatch],
+    rows_before: [u64],
+    first: u64,
+}
+
+impl plasma.exec.scheduler.MorselWork<Encoded<Vec<u8>>> for JsonJob {
+    fn start(job: JsonJob, worker: u64) -> Encoded<Vec<u8>> {
+        Encoded { pieces: Vec.new<(u64, Vec<u8>)>(), error: .None }
+    }
+
+    fn step(job: JsonJob, mut state: Encoded<Vec<u8>>, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let i = job.first + m.index
+        let w = job.writer.at_row(job.rows_before[i])
+        let out = std.bytes.Bytes.new()
+        w.write_batch(job.batches[i], mut out) catch {
+            plasma.formats.json.WriteError { message } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        state.pieces.push((m.index, out.into_vec()))
+        .Continue
+    }
+}
+
+@derive(Copy)
+priv struct ParquetJob {
+    writer: view plasma.formats.parquet.Writer,
+    batches: [plasma.columnar.RecordBatch],
+    groups: [Vec<plasma.formats.parquet.BatchRows>],
+    fields: u64,
+}
+
+impl plasma.exec.scheduler.MorselWork<Encoded<plasma.formats.parquet.EncodedField>> for ParquetJob {
+    fn start(job: ParquetJob, worker: u64) -> Encoded<plasma.formats.parquet.EncodedField> {
+        Encoded { pieces: Vec.new<(u64, plasma.formats.parquet.EncodedField)>(), error: .None }
+    }
+
+    fn step(job: ParquetJob, mut state: Encoded<plasma.formats.parquet.EncodedField>, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
+        let field = job.writer.encode_field(m.index % job.fields, job.batches, job.groups[m.index / job.fields]) catch {
+            plasma.formats.parquet.Error { message, .. } => {
+                state.error = .Some(message)
+                return .Stop
+            },
+        }
+        state.pieces.push((m.index, field))
+        .Continue
+    }
+}
+
+/// Writes `batches` to a new CSV file at `path`, encoding them on all workers. The file has the bytes one
+/// `plasma.formats.csv.Writer` gives. Returns the number of rows.
+pub fn write_csv(path: str, move schema: plasma.columnar.Schema, move dialect: plasma.formats.csv.Dialect, batches: [plasma.columnar.RecordBatch], settings: plasma.exec.scheduler.Settings) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let fd = create(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let w = plasma.formats.csv.Writer.new(move schema, move dialect, mut out) catch { plasma.formats.csv.InvalidOptions { message } => fail Error { message } }
+    write_out(fd, path, out.view_of())?
+    let rows_before = rows_before(batches)
+    let window = window_of(settings, batches.len())?
+    let first: u64 = 0
+    while first < batches.len() {
+        let n = std.num.min(window, batches.len() - first)
+        let job = CsvJob { writer: w, batches, rows_before: rows_before.view_of(), first }
+        let states = plasma.exec.scheduler.run(job, one_per_morsel(settings), n) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+        for part in move in_order(move states, n, path)? { write_out(fd, path, part.view_of())? }
+        first += n
+    }
+    rows_before[batches.len()]
+}
+
+/// Writes `batches` to a new JSON file at `path` like `write_csv`, with the bytes one
+/// `plasma.formats.json.Writer` gives.
+pub fn write_json(path: str, move schema: plasma.columnar.Schema, format: plasma.formats.json.Format, batches: [plasma.columnar.RecordBatch], settings: plasma.exec.scheduler.Settings) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let w = plasma.formats.json.Writer.new(move schema, format) catch { plasma.formats.json.WriteError { message } => fail Error { message } }
+    let fd = create(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let rows_before = rows_before(batches)
+    let window = window_of(settings, batches.len())?
+    let first: u64 = 0
+    while first < batches.len() {
+        let n = std.num.min(window, batches.len() - first)
+        let job = JsonJob { writer: w, batches, rows_before: rows_before.view_of(), first }
+        let states = plasma.exec.scheduler.run(job, one_per_morsel(settings), n) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+        for part in move in_order(move states, n, path)? { write_out(fd, path, part.view_of())? }
+        first += n
+    }
+    let end = std.bytes.Bytes.new()
+    w.at_row(rows_before[batches.len()]).finish(mut end)
+    write_out(fd, path, end.view_of())?
+    rows_before[batches.len()]
+}
+
+/// Writes `batches` to a new Parquet file at `path`. Row groups end after `options.row_group_rows` rows, or
+/// once their rows take `options.row_group_bytes` in memory, and the columns of several row groups are
+/// encoded on all workers at once. The bytes do not depend on the number of workers. Returns the number of rows.
+pub fn write_parquet(path: str, move schema: plasma.columnar.Schema, options: plasma.formats.parquet.WriteOptions, batches: [plasma.columnar.RecordBatch], settings: plasma.exec.scheduler.Settings) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let fields = schema.fields.len()
+    let w = plasma.formats.parquet.Writer.new(move schema, options) catch { plasma.formats.parquet.Error { message, .. } => fail Error { message } }
+    let fd = create(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let groups = row_groups(batches, options)
+    let window = std.num.max(window_of(settings, groups.len() * fields)? / fields, 1)
+    let first: u64 = 0
+    while first < groups.len() {
+        let n = std.num.min(window, groups.len() - first)
+        let job = ParquetJob { writer: w, batches, groups: groups[first..first + n], fields }
+        let states = plasma.exec.scheduler.run(job, one_per_morsel(settings), n * fields) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+        let encoded = in_order(move states, n * fields, path)?
+        let group: Vec<plasma.formats.parquet.EncodedField> = []
+        for f in move encoded {
+            group.push(move f)
+            if group.len() == fields {
+                w.add_group(std.mem.take(mut group)) catch { plasma.formats.parquet.Error { message, .. } => fail Error { message: "$message while writing $path" } }
+            }
+        }
+        write_out(fd, path, w.take_output().view_of())?
+        first += n
+    }
+    let rest = plasma.formats.parquet.Writer.finish(move w) catch { plasma.formats.parquet.Error { message, .. } => fail Error { message: "$message while writing $path" } }
+    write_out(fd, path, rest.view_of())?
+    let rows: u64 = 0
+    for b in batches { rows += b.rows() }
+    rows
+}
+
+priv fn row_groups(batches: [plasma.columnar.RecordBatch], options: plasma.formats.parquet.WriteOptions) -> Vec<Vec<plasma.formats.parquet.BatchRows>> {
+    let groups: Vec<Vec<plasma.formats.parquet.BatchRows>> = []
+    let parts: Vec<plasma.formats.parquet.BatchRows> = []
+    let rows: u64 = 0
+    let bytes: u64 = 0
+    for b in 0..batches.len() {
+        let total = batches[b].rows()
+        let row_bytes = std.num.max(batches[b].byte_size() / std.num.max(total, 1), 1)
+        let at: u64 = 0
+        while at < total {
+            let room = std.num.max((options.row_group_bytes - std.num.min(bytes, options.row_group_bytes)) / row_bytes, 1)
+            let n = std.num.min(std.num.min(total - at, options.row_group_rows - rows), room)
+            parts.push(plasma.formats.parquet.BatchRows { batch: b, from: at, to: at + n })
+            rows += n
+            bytes += n * row_bytes
+            at += n
+            if rows == options.row_group_rows || bytes >= options.row_group_bytes {
+                groups.push(std.mem.take(mut parts))
+                rows = 0
+                bytes = 0
+            }
+        }
+    }
+    if !parts.is_empty() { groups.push(move parts) }
+    groups
+}
+
+priv fn in_order<T: std.Portable + std.Storable>(move states: Vec<Encoded<T>>, n: u64, path: str) -> Vec<T> fails { Error } {
+    let slots: Vec<Option<T>> = []
+    for _ in 0..n { slots.push(.None) }
+    for s in move states {
+        let Encoded { pieces, error } = move s
+        if error is .Some(message) { fail Error { message: "$message while writing $path" } }
+        for p in move pieces {
+            let (index, value) = move p
+            slots[index] = .Some(move value)
+        }
+    }
+    let out = Vec.with_capacity<T>(n)
+    for slot in move slots {
+        match move slot {
+            .Some(v) => out.push(move v),
+            .None => fail Error { message: "a worker stopped before encoding its part of $path" },
+        }
+    }
+    out
+}
+
+priv fn rows_before(batches: [plasma.columnar.RecordBatch]) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for b in batches { out.push(out[out.len() - 1] + b.rows()) }
+    out
+}
+
+priv fn window_of(settings: plasma.exec.scheduler.Settings, parts: u64) -> u64 needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let workers = plasma.exec.scheduler.worker_count(settings, std.num.max(parts, 1)) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    4 * workers
+}
+
+priv fn one_per_morsel(settings: plasma.exec.scheduler.Settings) -> plasma.exec.scheduler.Settings {
+    plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }
+}
+
+priv fn create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.open(path, .Truncate) catch { std.sys.IoError { .. } => fail Error { message: "cannot create $path; check that the directory exists and is writable" } }
+}
+
+priv fn write_out(fd: std.os.Fd, path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_all(fd, bytes) catch { std.sys.IoError { .. } => fail Error { message: "cannot write to $path; check that the disk is not full" } }
+}

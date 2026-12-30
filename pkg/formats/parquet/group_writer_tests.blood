@@ -1,0 +1,85 @@
+namespace plasma.formats.parquet
+
+priv fn batches_of(file: [u8]) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    let r = Reader.new(file, metadata, ReadOptions { batch_rows: 37 })?
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    while r.next_batch()? is .Some(b) { out.push(b) }
+    out
+}
+
+priv fn written_whole(batches: [plasma.columnar.RecordBatch], options: WriteOptions) -> Vec<u8> fails { Error } {
+    let w = Writer.new(batches[0].schema().to_owned(), options)?
+    for b in batches { w.write(b)? }
+    let out = w.take_output()
+    out.push_bytes(w.finish()?)
+    out
+}
+
+/// Cuts the rows into row groups of `options.row_group_rows`, as `write` does, and encodes each field apart.
+priv fn written_by_field(batches: [plasma.columnar.RecordBatch], options: WriteOptions) -> Vec<u8> fails { Error } {
+    let w = Writer.new(batches[0].schema().to_owned(), options)?
+    let parts: Vec<BatchRows> = []
+    let rows: u64 = 0
+    for b in 0..batches.len() {
+        let at: u64 = 0
+        while at < batches[b].rows() {
+            let n = std.num.min(batches[b].rows() - at, options.row_group_rows - rows)
+            parts.push(BatchRows { batch: b, from: at, to: at + n })
+            rows += n
+            at += n
+            if rows == options.row_group_rows {
+                add_parts(mut w, batches, parts)?
+                parts.clear()
+                rows = 0
+            }
+        }
+    }
+    add_parts(mut w, batches, parts)?
+    let out = w.take_output()
+    out.push_bytes(w.finish()?)
+    out
+}
+
+priv fn add_parts(mut w: Writer, batches: [plasma.columnar.RecordBatch], parts: [BatchRows]) fails { Error } {
+    if parts.is_empty() { return }
+    let fields = Vec.with_capacity<EncodedField>(batches[0].column_count())
+    let n = batches[0].column_count()
+    for k in 0..n {
+        fields.push(w.encode_field(n - 1 - k, batches, parts)?)
+    }
+    fields.reverse()
+    w.add_group(move fields)?
+}
+
+test "fields encoded apart make the same file as writing the rows" {
+    provide { std.sys.Host } {
+        for name in ["dictionary_snappy", "page_index", "nested_v10", "maps_v10", "nested_batches"] {
+            let batches = batches_of(std.sys.Fs.read("pkg/formats/parquet/testdata/$name.parquet")?)?
+            for (page_rows, dictionary_bytes, row_group_rows) in [(20_480u64, 1u64 << 20, 1u64 << 20), (7, 0, 50), (1, 30, 3)] {
+                let options = WriteOptions { page_rows, dictionary_bytes, row_group_rows }
+                std.test.assert_eq(name, written_by_field(batches, options)?, written_whole(batches, options)?)
+            }
+        }
+    }
+}
+
+test "a row group must have every field, all from the same rows" {
+    provide { std.sys.Host } {
+        let batches = batches_of(std.sys.Fs.read("pkg/formats/parquet/testdata/nested_v10.parquet")?)?
+        let w = Writer.new(batches[0].schema().to_owned(), WriteOptions {})?
+        let first = [BatchRows { batch: 0, from: 0, to: 2 }]
+        let fewer = [BatchRows { batch: 0, from: 0, to: 1 }]
+        let fields: Vec<EncodedField> = [w.encode_field(0, batches, first)?]
+        for f in 1..batches[0].column_count() { fields.push(w.encode_field(f, batches, fewer)?) }
+        if batches[0].column_count() > 1 {
+            let message = try { w.add_group(move fields)?; "" } catch { Error { message, .. } => message }
+            assert message.contains("rows but column")
+        }
+        let missing = try { w.encode_field(0, batches, [BatchRows { batch: 0, from: 0, to: 1_000_000 }])?; "" } catch { Error { message, .. } => message }
+        assert missing.contains("do not exist")
+        w.write(batches[0])?
+        let waiting = try { w.add_group([])?; "" } catch { Error { message, .. } => message }
+        assert waiting.contains("call `flush`")
+    }
+}

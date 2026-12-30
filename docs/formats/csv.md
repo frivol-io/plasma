@@ -176,6 +176,10 @@ appends the rows of a batch, which must have the writer's column names and types
 the buffer: send its bytes to a file or socket and clear it between batches to keep memory flat.
 If a batch fails, the buffer goes back to its length from before that batch.
 
+`w.at_row(rows)` returns a writer for the same file that goes on after `rows` rows, so that batches can be
+encoded apart and their bytes joined in order. `plasma.exec.operators.write_csv(path, schema, dialect,
+batches, settings)` writes a file that way on all workers, with the same bytes as one writer. The Python sinks write through it.
+
 Reading the output with the same schema and dialect gives the same values and nulls. The writer
 refuses anything that would not read back, with the row and column in the error.
 

@@ -1,0 +1,96 @@
+namespace plasma.exec.operators
+
+priv fn writer_batches() -> Vec<plasma.columnar.RecordBatch> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let schema = plasma.columnar.Schema {
+        fields: [
+            plasma.columnar.Field { name: "id", data_type: .Int64, nullable: false },
+            plasma.columnar.Field { name: "name", data_type: .Utf8, nullable: true },
+        ],
+    }
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    let start: i64 = 0
+    for rows in [1000u64, 0, 1, 2500, 999, 4096, 7] {
+        let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+        let names = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(rows)
+        for i in 0..rows.to_i64() {
+            ids.push(start + i)
+            if (start + i) % 5 == 0 { names.push_null() } else { names.push("n,${(start + i) % 97}")? }
+        }
+        out.push(plasma.columnar.RecordBatch.new(schema.clone(), [.I64(ids.finish(.Int64)?), .Offsets32(names.finish(.Utf8)?)])?)
+        start += rows.to_i64()
+    }
+    out
+}
+
+priv fn csv_text(batches: [plasma.columnar.RecordBatch]) -> Vec<u8> fails { plasma.formats.csv.InvalidOptions, plasma.formats.csv.WriteError } {
+    let out = std.bytes.Bytes.new()
+    let w = plasma.formats.csv.Writer.new(batches[0].schema().to_owned(), plasma.formats.csv.Dialect {}, mut out)?
+    for b in batches { w.write_batch(b, mut out)? }
+    out.into_vec()
+}
+
+priv fn on(workers: u64) -> plasma.exec.scheduler.Settings {
+    plasma.exec.scheduler.Settings { workers }
+}
+
+test "CSV and JSON files written on many workers have the bytes of one writer" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-write")?
+        defer tmp.close_quiet()
+        let batches = writer_batches()?
+        let schema = batches[0].schema().to_owned()
+        let path = tmp.join("t.out")?
+        for workers in [1u64, 4] {
+            assert write_csv(path, schema.clone(), plasma.formats.csv.Dialect {}, batches, on(workers))? == 8603
+            std.test.assert_eq("csv on $workers", std.sys.Fs.read(path)?, csv_text(batches)?)
+            for format in [plasma.formats.json.Format.Ndjson, plasma.formats.json.Format.Array] {
+                let one = plasma.formats.json.Writer.new(schema.clone(), format)?
+                let want = std.bytes.Bytes.new()
+                for b in batches { one.write_batch(b, mut want)? }
+                one.finish(mut want)
+                assert write_json(path, schema.clone(), format, batches, on(workers))? == 8603
+                std.test.assert_eq("json on $workers", std.sys.Fs.read(path)?, want.into_vec())
+            }
+        }
+    }
+}
+
+test "Parquet files written on many workers do not depend on the number of workers" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-write")?
+        defer tmp.close_quiet()
+        let batches = writer_batches()?
+        let schema = batches[0].schema().to_owned()
+        for (options, groups) in [
+            (plasma.formats.parquet.WriteOptions {}, 1u64),
+            (plasma.formats.parquet.WriteOptions { row_group_rows: 1000 }, 9),
+            (plasma.formats.parquet.WriteOptions { row_group_bytes: 20_000, page_rows: 100 }, 0),
+        ] {
+            let files: Vec<Vec<u8>> = []
+            for workers in [1u64, 4] {
+                let path = tmp.join("t$workers.parquet")?
+                assert write_parquet(path, schema.clone(), options, batches, on(workers))? == 8603
+                files.push(std.sys.Fs.read(path)?)
+            }
+            assert files[0] == files[1]
+            let metadata = plasma.formats.parquet.read_metadata(files[0], plasma.formats.parquet.DEFAULT_MAX_MEMORY)?
+            if groups > 0 { std.test.assert_eq("row groups", metadata.row_groups.len(), groups) } else { assert metadata.row_groups.len() > 1 }
+            let r = plasma.formats.parquet.Reader.new(files[0], metadata, plasma.formats.parquet.ReadOptions {})?
+            let back: Vec<plasma.columnar.RecordBatch> = []
+            while r.next_batch()? is .Some(b) { back.push(b) }
+            assert csv_text(back)? == csv_text(batches)?
+        }
+    }
+}
+
+test "a write that cannot encode a batch fails with the path" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-write")?
+        defer tmp.close_quiet()
+        let batches = writer_batches()?
+        let other = plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "id", data_type: .Int64, nullable: false }] }
+        let path = tmp.join("t.parquet")?
+        let message = try { write_parquet(path, move other, plasma.formats.parquet.WriteOptions {}, batches, on(4))?; "" } catch { Error { message } => message }
+        assert message.contains("t.parquet")
+    }
+}
