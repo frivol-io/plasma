@@ -120,7 +120,7 @@ def main() -> int:
     program = ROOT / "build" / "clickbench"
     program.parent.mkdir(exist_ok=True)
     subprocess.run(
-        ["blood", "build", "plasma.bench.clickbench.main", "--release", "-o", program],
+        ["blood", "build", "plasma.bench.clickbench.main", "--release", "--lto", "full", "-o", program],
         cwd=ROOT, check=True, stdout=sys.stderr,
     )
 
@@ -138,7 +138,7 @@ def main() -> int:
     print(f"- Machine: {machine}")
     print(f"- OS: {platform.platform()}")
     print(f"- Plasma: {commit}{changed}")
-    print(f"- Compiler: {output('blood', '-V')}, --release")
+    print(f"- Compiler: {output('blood', '-V')}, --release --lto full")
     print(f"- Data: ClickBench hits, {data_text}, {size / 2**30:.2f} GiB of Parquet")
     print(f"- Runs: {arguments.runs} per query in a new process, workers: {workers}; run 1 is {first}")
     if arguments.memory_limit:

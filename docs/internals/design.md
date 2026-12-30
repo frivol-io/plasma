@@ -116,6 +116,19 @@ still copy, because Blood can't yet view foreign memory as slices
 between calls, such as an open result, sit in a `std.hot` box behind a `u64` handle
 ([#222](https://github.com/frivol-io/plasma/issues/222)). See [interop](interop.md).
 
+(design-release-builds)=
+## Release builds
+
+Everything that is measured or shipped is built with `--release --lto full`: the benchmark runners
+(`bench/tpch`, `bench/clickbench`, `bench/h2o`, `bench/scaling`), `just build-capi` and the wheel.
+Full link-time optimization lets LLVM inline across packages, so a kernel in `plasma.kernels` and the
+array accessors of `plasma.columnar` it calls compile as one function; it ran TPC-H Q1, Q6, Q9 and
+Q18 at scale factor 10 about 10–15% faster. The per-value accessors (`Array.len`, `Array.is_valid`,
+`Buffer.len`, `BitmapView.get`, `PrimitiveView.is_valid`, `ViewArray.value`, `BitmapBuilder.push`
+and their siblings) are also marked `@inline(always)`, so they inline in builds without LTO too.
+An editable install (`uv sync`) and the tests build `libplasma` without these flags, because a full
+LTO link takes much longer and the tests check results, not speed.
+
 (design-sql)=
 ## SQL dialect
 

@@ -26,8 +26,9 @@ class BloodBuildHook(BuildHookInterface):
             )
         out = package / "plasma" / "_lib" / LIBRARY
         out.parent.mkdir(parents=True, exist_ok=True)
+        optimize = [] if version == "editable" else ["--release", "--lto", "full"]
         subprocess.run(
-            [blood, "build", "plasma.capi", "--emit", "cdylib", "-o", str(out)],
+            [blood, "build", "plasma.capi", *optimize, "--emit", "cdylib", "-o", str(out)],
             cwd=workspace,
             check=True,
         )

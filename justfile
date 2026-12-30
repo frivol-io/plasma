@@ -67,7 +67,7 @@ ci:
 [doc('Build libplasma and plasma.h into build/')]
 build-capi:
     mkdir -p build
-    blood build plasma.capi --emit cdylib --emit-header build/plasma.h -o build/libplasma.{{lib_ext}}
+    blood build plasma.capi --release --lto full --emit cdylib --emit-header build/plasma.h -o build/libplasma.{{lib_ext}}
 
 [group('build')]
 [doc('Build the ADBC driver (libplasma_adbc) into build/')]

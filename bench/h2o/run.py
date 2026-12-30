@@ -60,7 +60,7 @@ def main() -> int:
     program = ROOT / "build" / "h2o"
     program.parent.mkdir(exist_ok=True)
     subprocess.run(
-        ["blood", "build", "plasma.bench.h2o.main", "--release", "-o", program],
+        ["blood", "build", "plasma.bench.h2o.main", "--release", "--lto", "full", "-o", program],
         cwd=ROOT, check=True, stdout=sys.stderr,
     )
 
@@ -84,7 +84,7 @@ def main() -> int:
         f"- Machine: {context['machine']}",
         f"- OS: {context['os']}",
         f"- Plasma: {context['plasma']}",
-        f"- Compiler: {context['compiler']}, --release",
+        f"- Compiler: {context['compiler']}, --release --lto full",
         f"- Data: H2O db-benchmark {arguments.size}, {arguments.format}",
         f"- Runs: {arguments.runs} per question, each timed, workers: {workers}",
         f"- Tables: {source}",
