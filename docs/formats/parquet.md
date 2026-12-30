@@ -21,7 +21,9 @@ while r.next_batch()? is .Some(batch) {
 
 `read_metadata` reads the footer: the columns, the row groups and where their data is.
 `Reader.schema()` gives the schema of the batches. `next_batch()` returns `.None` after the last
-row. Several readers can share one `FileMetadata`.
+row. Several readers can share one `FileMetadata`. A reader that reads several row groups keeps
+one set of read buffers: it returns the decompression buffers of a row group to a pool keyed by
+their size and takes them back for the next, instead of allocating new ones per row group.
 
 | `ReadOptions` | Default | Meaning |
 |---|---|---|
