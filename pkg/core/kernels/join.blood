@@ -15,22 +15,29 @@ pub struct JoinBuilder {
     priv bits: Vec<u64>,
 }
 
+// One table per key shape: `ints` for one or two integer keys, `groups` keyed by the raw bytes of a single
+// string key when `bytes` is set, and by the encoded row of the keys otherwise.
 pub struct JoinTable {
     priv groups: GroupTable,
     priv ints: Option<IntGroups>,
     priv int_w: u64,
+    priv bytes: bool,
     priv offsets: Vec<u64>,
-    priv rows: Vec<u64>,
+    priv rows: Vec<u32>,
     priv nulls_equal: Vec<bool>,
 }
 
 pub struct JoinMatches {
     pub probe_rows: Vec<u32>,
-    pub build_rows: Vec<u64>,
+    pub build_rows: Vec<u32>,
     priv offsets: Vec<u64>,
     priv scratch: Vec<u8>,
     priv bits: Vec<u64>,
+    priv hashes: Vec<u64>,
+    priv parts: Vec<u64>,
 }
+
+priv const PROBE_BLOCK: u64 = 256
 
 /// A key with `nulls_equal` set matches null to null, as `IS NOT DISTINCT FROM` does. Rows are
 /// filed by hash partition as they come in, so building partition `p` reads only its own share.
@@ -85,19 +92,45 @@ pub fn JoinBuilder.insert(mut b: JoinBuilder, keys: [view plasma.columnar.Array]
         }
         return
     }
-    encode(keys, n, mut b.offsets, mut b.scratch)
+    if bytes_key(b.types, b.nulls_equal) {
+        match keys[0] {
+            .Offsets32(x) => file_bytes(mut b, n, first_row) { i => x.get(i) },
+            .Offsets64(x) => file_bytes(mut b, n, first_row) { i => x.get(i) },
+            .Views(x) => file_bytes(mut b, n, first_row) { i => x.get(i) },
+            _ => {},
+        }
+        return
+    }
+    let offsets = std.mem.take(mut b.offsets)
+    let scratch = std.mem.take(mut b.scratch)
+    encode(keys, n, mut offsets, mut scratch)
     for r in 0..n {
         if check && has_null_key(keys, b.nulls_equal, r) {
             continue
         }
-        let key = b.scratch[b.offsets[r]..b.offsets[r + 1]]
-        let h = hash_bytes(key)
-        let p = partition_of(h, b.partitions)
-        b.keys[p].rows.push_bytes(key)
-        b.keys[p].starts.push(b.keys[p].rows.len())
-        b.keys[p].hashes.push(h)
-        b.rows[p].push(first_row + r)
+        file_key(mut b, scratch[offsets[r]..offsets[r + 1]], first_row + r)
     }
+    b.offsets = move offsets
+    b.scratch = move scratch
+}
+
+// Files the value of each row that is not null under the hash of its own bytes, without encoding it.
+priv fn file_bytes(mut b: JoinBuilder, n: u64, first_row: u64, value: u64 -> Option<[u8]>) {
+    for r in 0..n {
+        if value(r) is .Some(key) {
+            file_key(mut b, key, first_row + r)
+        }
+    }
+}
+
+@inline(always)
+priv fn file_key(mut b: JoinBuilder, key: [u8], row: u64) {
+    let h = hash_bytes(key)
+    let p = partition_of(h, b.partitions)
+    b.keys[p].rows.push_bytes(key)
+    b.keys[p].starts.push(b.keys[p].rows.len())
+    b.keys[p].hashes.push(h)
+    b.rows[p].push(row)
 }
 
 pub fn JoinTable.build(builders: [JoinBuilder], partition: u64, partitions: u64) -> JoinTable fails { JoinError } requires builders.len() > 0 && partition < partitions && partitions <= 0xffffffff {
@@ -119,6 +152,9 @@ pub fn JoinTable.build(builders: [JoinBuilder], partition: u64, partitions: u64)
     let pair_groups = Vec.with_capacity<u64>(row_count)
     let pair_rows = Vec.with_capacity<u64>(row_count)
     for b in builders {
+        if b.rows[partition].len() > 0 && b.rows[partition][b.rows[partition].len() - 1] > 0xffffffff {
+            fail JoinError { message: "a hash table numbers its rows up to 4294967295; filter the side it is built from first" }
+        }
         let k = b.keys[partition]
         if std.mem.take(mut ints) is .Some(t) {
             ids.clear()
@@ -157,13 +193,13 @@ pub fn JoinTable.build(builders: [JoinBuilder], partition: u64, partitions: u64)
     for g in 0..count {
         fill.push(offsets[g])
     }
-    let rows = Vec.filled<u64>(pair_rows.len(), 0)
+    let rows = Vec.filled<u32>(pair_rows.len(), 0)
     for i in 0..pair_rows.len() {
         let g = pair_groups[i]
-        rows[fill[g]] = pair_rows[i]
+        rows[fill[g]] = pair_rows[i].to_u32()
         fill[g] = fill[g] + 1
     }
-    JoinTable { groups, ints, int_w, offsets, rows, nulls_equal: builders[0].nulls_equal.clone() }
+    JoinTable { groups, ints, int_w, bytes: bytes_key(builders[0].types, builders[0].nulls_equal), offsets, rows, nulls_equal: builders[0].nulls_equal.clone() }
 }
 
 // Which of `parts` partitions the key of each row falls in when a join spills: the same for equal keys on either
@@ -189,9 +225,19 @@ pub fn JoinTable.row_count(t: JoinTable) -> u64 {
 }
 
 pub fn JoinMatches.new() -> JoinMatches {
-    JoinMatches { probe_rows: Vec.new<u32>(), build_rows: Vec.new<u64>(), offsets: Vec.new<u64>(), scratch: Vec.new<u8>(), bits: Vec.new<u64>() }
+    JoinMatches {
+        probe_rows: Vec.new<u32>(),
+        build_rows: Vec.new<u32>(),
+        offsets: Vec.new<u64>(),
+        scratch: Vec.new<u8>(),
+        bits: Vec.new<u64>(),
+        hashes: Vec.filled<u64>(PROBE_BLOCK, 0),
+        parts: Vec.filled<u64>(PROBE_BLOCK, 0),
+    }
 }
 
+/// Looks the keys up a block of rows at a time: the hashes and partitions of the whole block first, then each key in
+/// its partition, so the lookups of one block run without waiting on the hashing of the next key.
 pub fn probe(parts: [JoinTable], keys: [view plasma.columnar.Array], mut out: JoinMatches) fails { JoinError } requires parts.len() > 0 && parts.len() <= 0xffffffff {
     let types = parts[0].groups.types
     if keys.len() != types.len() {
@@ -211,47 +257,99 @@ pub fn probe(parts: [JoinTable], keys: [view plasma.columnar.Array], mut out: Jo
     }
     out.probe_rows.clear()
     out.build_rows.clear()
-    let count = parts.len()
     let check = may_have_null_key(keys, parts[0].nulls_equal)
-    let width = parts[0].int_w
     if parts[0].ints is .Some(_) {
+        let width = parts[0].int_w
         int_bits_n(keys, width, mut out.bits)
-        for r in 0..n {
-            if check && has_null_key(keys, parts[0].nulls_equal, r) {
-                continue
+        let start: u64 = 0
+        while start < n {
+            let end = std.num.min(start + PROBE_BLOCK, n)
+            for r in start..end {
+                let h = if width == 1 { hash_value(out.bits[r]) } else { combine(hash_value(out.bits[r]), hash_value(out.bits[n + r])) }
+                out.hashes[r - start] = h
+                out.parts[r - start] = partition_of(h, parts.len())
             }
-            let key: [u64] = if width == 1 {
-                [out.bits[r]]
-            } else {
-                [out.bits[r], out.bits[n + r]]
-            }
-            let h = int_hash(key)
-            let part = parts[partition_of(h, count)]
-            let .Some(t) = part.ints else { continue }
-            if int_group(t, key, h) is .Some(g) {
-                for i in part.offsets[g]..part.offsets[g + 1] {
-                    out.probe_rows.push(r.to_u32())
-                    out.build_rows.push(part.rows[i])
+            for r in start..end {
+                if check && has_null_key(keys, parts[0].nulls_equal, r) {
+                    continue
+                }
+                let part = parts[out.parts[r - start]]
+                let .Some(t) = part.ints else { continue }
+                let key: [u64] = if width == 1 { [out.bits[r]] } else { [out.bits[r], out.bits[n + r]] }
+                if int_group(t, key, out.hashes[r - start]) is .Some(g) {
+                    emit(mut out, part, g, r)
                 }
             }
+            start = end
         }
         return
     }
-    encode(keys, n, mut out.offsets, mut out.scratch)
-    for r in 0..n {
-        if check && has_null_key(keys, parts[0].nulls_equal, r) {
-            continue
+    if parts[0].bytes {
+        match keys[0] {
+            .Offsets32(x) => probe_bytes(parts, n, mut out) { i => x.get(i) },
+            .Offsets64(x) => probe_bytes(parts, n, mut out) { i => x.get(i) },
+            .Views(x) => probe_bytes(parts, n, mut out) { i => x.get(i) },
+            _ => {},
         }
-        let key = out.scratch[out.offsets[r]..out.offsets[r + 1]]
-        let h = hash_bytes(key)
-        let part = parts[partition_of(h, count)]
-        if find_group(part.groups, key, h) is .Some(g) {
-            for i in part.offsets[g]..part.offsets[g + 1] {
-                out.probe_rows.push(r.to_u32())
-                out.build_rows.push(part.rows[i])
+        return
+    }
+    let offsets = std.mem.take(mut out.offsets)
+    let scratch = std.mem.take(mut out.scratch)
+    encode(keys, n, mut offsets, mut scratch)
+    let start: u64 = 0
+    while start < n {
+        let end = std.num.min(start + PROBE_BLOCK, n)
+        for r in start..end {
+            let h = hash_bytes(scratch[offsets[r]..offsets[r + 1]])
+            out.hashes[r - start] = h
+            out.parts[r - start] = partition_of(h, parts.len())
+        }
+        for r in start..end {
+            if check && has_null_key(keys, parts[0].nulls_equal, r) {
+                continue
+            }
+            let part = parts[out.parts[r - start]]
+            if find_group(part.groups, scratch[offsets[r]..offsets[r + 1]], out.hashes[r - start]) is .Some(g) {
+                emit(mut out, part, g, r)
             }
         }
+        start = end
     }
+    out.offsets = move offsets
+    out.scratch = move scratch
+}
+
+// Like the encoded path of `probe`, for a single string key looked up by its own bytes. A null finds nothing.
+priv fn probe_bytes(parts: [JoinTable], n: u64, mut out: JoinMatches, value: u64 -> Option<[u8]>) {
+    let start: u64 = 0
+    while start < n {
+        let end = std.num.min(start + PROBE_BLOCK, n)
+        for r in start..end {
+            let h = if value(r) is .Some(key) { hash_bytes(key) } else { 0 }
+            out.hashes[r - start] = h
+            out.parts[r - start] = partition_of(h, parts.len())
+        }
+        for r in start..end {
+            let .Some(key) = value(r) else { continue }
+            let part = parts[out.parts[r - start]]
+            if find_group(part.groups, key, out.hashes[r - start]) is .Some(g) {
+                emit(mut out, part, g, r)
+            }
+        }
+        start = end
+    }
+}
+
+@inline(always)
+priv fn emit(mut out: JoinMatches, part: JoinTable, g: u64, r: u64) {
+    for i in part.offsets[g]..part.offsets[g + 1] {
+        out.probe_rows.push(r.to_u32())
+        out.build_rows.push(part.rows[i])
+    }
+}
+
+priv fn bytes_key(types: [plasma.columnar.DataType], nulls_equal: [bool]) -> bool {
+    types.len() == 1 && !nulls_equal[0] && is_bytes(types[0])
 }
 
 priv fn may_have_null_key(keys: [view plasma.columnar.Array], nulls_equal: [bool]) -> bool {

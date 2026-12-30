@@ -29,9 +29,10 @@ at a time.
   left, right, full, semi, anti and their right mirrors
   ([running pipelines](execution.md#running-pipelines)). A full join also marks the build rows that
   matched, and an `Unmatched` source then returns the rest.
-- A join on a single integer or date key that never matches null skips the key encoding entirely:
-  `insert` hashes the key's 64 bits directly and `JoinTable.build` uses an integer table
-  (`join_ints.blood`; [kernels](kernels.md#hash-join)).
+- `probe` hashes a block of 256 keys and works out their partitions before it looks any of them
+  up. One or two integer or date keys that never match null use an integer table
+  (`join_ints.blood`), and a single string key a table of its raw bytes; neither side encodes those
+  keys ([kernels](kernels.md#hash-join)).
 
 ## Spilling
 
