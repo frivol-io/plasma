@@ -7,6 +7,9 @@ priv struct GroupValues {
     distinct: Option<u64>,
     low: Option<Key>,
     high: Option<Key>,
+    // Whether `low` and `high` are the smallest and largest value, not just bounds. NaNs make a float bound unusable.
+    low_exact: bool,
+    high_exact: bool,
 }
 
 /// Puts together what the footer and the headers of the dictionary pages say about each column. Anything the
@@ -20,7 +23,7 @@ pub fn table_statistics_from(file: FileBytes, metadata: FileMetadata) -> plasma.
     for c in metadata.columns {
         if c.shape is .Flat { leaf } { columns.push(column_statistics(file, metadata.row_groups, c, leaf)) }
     }
-    plasma.types.TableStatistics { rows: metadata.rows, columns }
+    plasma.types.TableStatistics { rows: metadata.rows, columns, exact: true }
 }
 
 priv fn column_statistics(file: FileBytes, groups: [RowGroup], column: Column, leaf: Leaf) -> plasma.types.ColumnStatistics {
@@ -40,10 +43,77 @@ priv fn column_statistics(file: FileBytes, groups: [RowGroup], column: Column, l
         if values == 0 { continue }
         let f = facts(file, leaf, g.rows, s)
         let distinct: Option<u64> = if trusted { distinct_values(file, chunk, s, values) } else { .None }
-        known.push(GroupValues { values, distinct, low: move f.low, high: move f.high })
+        known.push(GroupValues {
+            values,
+            distinct,
+            low: move f.low,
+            high: move f.high,
+            low_exact: f.low_exact && !f.nans,
+            high_exact: f.high_exact && !f.nans,
+        })
     }
     let (low, high) = number_range(known)
-    plasma.types.ColumnStatistics { name: column.name.clone(), nulls, low, high, distinct: total_distinct(move known) }
+    let (min, max) = exact_range(known, leaf)
+    plasma.types.ColumnStatistics { name: column.name.clone(), nulls, low, high, distinct: total_distinct(move known), min, max }
+}
+
+// The smallest and largest value of the whole column, from the row groups that say theirs exactly. A row
+// group that says nothing exact, or nothing at all, leaves the whole bound unknown.
+priv fn exact_range(groups: [GroupValues], leaf: Leaf) -> (Option<plasma.types.Bound>, Option<plasma.types.Bound>) {
+    let low: Option<Key> = .None
+    let high: Option<Key> = .None
+    let low_ok = true
+    let high_ok = true
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if low_ok {
+            if g.low is .Some(k) && g.low_exact {
+                let k = k.clone()
+                low = .Some(if low is .Some(c) && compare_keys(c, k) == .Some(.Less) { c } else { k })
+            } else {
+                low_ok = false
+            }
+        }
+        if high_ok {
+            if g.high is .Some(k) && g.high_exact {
+                let k = k.clone()
+                high = .Some(if high is .Some(c) && compare_keys(c, k) == .Some(.Greater) { c } else { k })
+            } else {
+                high_ok = false
+            }
+        }
+    }
+    if !low_ok { low = .None }
+    if !high_ok { high = .None }
+    (bound_of(move low, leaf), bound_of(move high, leaf))
+}
+
+// A key of one column as a value of its SQL type, or `.None` if the key does not fit the type.
+priv fn bound_of(move key: Option<Key>, leaf: Leaf) -> Option<plasma.types.Bound> {
+    let own = key ?? return .None
+    match move own {
+        .Exact { unscaled, scale } => match leaf.logical {
+            .Some(.Date) => {
+                let days = whole_of(unscaled)?
+                if days < std.i32.MIN.to_i64() || days > std.i32.MAX.to_i64() { return .None }
+                .Some(.Date(days.to_i32()))
+            },
+            .Some(.Time { unit }) => .Some(.Time { value: whole_of(unscaled)?, unit }),
+            .Some(.Timestamp { unit, utc }) => .Some(.Timestamp { value: whole_of(unscaled)?, unit, utc }),
+            _ => .Some(.Exact { unscaled, scale }),
+        },
+        .Real(v) => if is_float(leaf) { .Some(.Real(v)) } else { .None },
+        .Bytes(b) => match leaf.logical {
+            .Some(.String | .Enum | .Json) => .Some(.Text(std.text.from_utf8_slice(b) catch { std.Malformed { .. } => return .None })),
+            _ => .Some(.Bytea(b.clone())),
+        },
+    }
+}
+
+priv fn whole_of(v: plasma.columnar.Int128) -> Option<i64> {
+    if v.hi == 0 && v.lo <= std.i64.MAX.to_u64() { return .Some(v.lo.to_i64()) }
+    if v.hi == -1 && v.lo >= std.i64.MIN.to_u64() { return .Some(v.lo.to_i64()) }
+    .None
 }
 
 priv fn number_range(groups: [GroupValues]) -> (Option<f64>, Option<f64>) {
