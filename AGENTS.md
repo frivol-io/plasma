@@ -58,7 +58,7 @@ Every task also has a [`just`](https://github.com/casey/just) recipe: run `just`
 | `pkg/planner/` | `plan` (logical plan, expressions, binder) and `optimizer` |
 | `pkg/exec/` | `operators` (physical planner, pipelines, operators), `scheduler` (morsel-driven workers), `explain` (metrics, EXPLAIN ANALYZE) |
 | `pkg/formats/` | `csv`, `json`, `parquet`, `delta`, `iceberg` |
-| `pkg/bindings/` | `capi`: the stable C API (`libplasma`, `plasma.h`) |
+| `pkg/bindings/` | `capi`: the stable C API (`libplasma`, `plasma.h`); `adbc`: the ADBC driver (`libplasma_adbc`, `AdbcDriverInit`) built on it |
 | `pkg/libs/` | Generic Blood libraries: `thrift`, `avro`, `objstore`, `golden` (golden-file tests). **Must not depend on any `plasma.*` package**; each moves to a `frivol-io/blood-*` repo once its API settles |
 | `python/` | The `blood-plasma` Python package, its `ctypes` binding to `libplasma` and tests |
 | `tests/sqllogictest`, `tests/golden`, `tests/delta`, `tests/data` | Integration tests and fixtures |

@@ -1,0 +1,70 @@
+# plasma.adbc — the ADBC driver for Plasma
+
+`plasma.adbc` builds `libplasma_adbc` (`.dylib`/`.so`), a self-contained ADBC driver: it links the
+whole engine in through `plasma.capi` and exports `AdbcDriverInit`, the entry point an
+[ADBC](https://arrow.apache.org/adbc/) driver manager looks up after loading the library. Any ADBC
+client — dbt Fusion, `adbc_driver_manager` in Python, the Go/Java/.NET bindings — can then run SQL
+against Plasma.
+
+Status: **skeleton** (issue #131). Supported today:
+
+- database/connection/statement init and release (`AdbcDatabase*`, `AdbcConnection*`, `AdbcStatement*`)
+- `AdbcStatementSetSqlQuery` + `AdbcStatementExecuteQuery` for `SELECT`, run via `plasma_sql_open`
+- results as an `ArrowArrayStream` (Arrow C Stream Interface), one record batch per `get_next`
+- errors as `AdbcError` messages; ADBC API versions 1.0.0 and 1.1.0
+
+Not yet: parameter binding, ingestion (`StatementBind*`), metadata (`ConnectionGetInfo`,
+`ConnectionGetObjects`, `ConnectionGetTableSchema`), partitions, Substrait, non-SELECT statements
+beyond running them for their side effects with `out = NULL`. Autocommit is always on;
+`ConnectionCommit`/`ConnectionRollback` are no-ops. Database options: `uri` is stored, `username`/
+`password` are accepted and ignored; connection options `adbc.connection.autocommit` and
+`adbc.connection.readonly` are accepted; anything else returns `ADBC_STATUS_NOT_FOUND`.
+
+## Build
+
+```sh
+just build-adbc
+# or directly:
+blood build plasma.adbc --emit cdylib -o build/libplasma_adbc.dylib   # .so on Linux
+```
+
+## Use
+
+Point a driver manager at the library; the entry point defaults to `AdbcDriverInit`:
+
+```python
+from adbc_driver_manager import dbapi
+
+with dbapi.connect(driver="build/libplasma_adbc.dylib") as conn:
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 + 1 AS two")
+        print(cur.fetchall())            # [(2,)]
+        cur.execute("SELECT ...")
+        table = cur.fetch_record_batch().read_all()   # pyarrow.Table
+```
+
+## Smoke test
+
+```sh
+just adbc-smoke          # builds, then drives AdbcDriverInit through ctypes and reads the stream
+# with the real driver manager as well:
+uv run --no-sync --with adbc-driver-manager python scripts/adbc_smoke.py
+```
+
+## Layout
+
+- `package.blood` — package manifest; the `Ffi` block compiles `driver.c` and exports `AdbcDriverInit`.
+- `lib.blood` — the `plasma_adbc_*` C ABI the driver shim calls: `AdbcDriverInit` (forwards to C), driver
+  and engine versions, `plasma_adbc_open` (one SQL query via `plasma.capi.open_result`),
+  `plasma_adbc_result_schema` / `plasma_adbc_result_next` / `plasma_adbc_result_close`, and the
+  `plasma_adbc_release_schema` / `plasma_adbc_release_array` callbacks that exported Arrow structs
+  carry.
+- `driver.c` — the ADBC driver itself: the `AdbcDriver` table, database/connection/statement state, and
+  the `ArrowArrayStream` over an open result handle.
+- `adbc.h` — vendored from
+  [apache/arrow-adbc](https://github.com/apache/arrow-adbc), tag `apache-arrow-adbc-25`, commit
+  `1f9f5540dbcb695c540dfcdafeea421c7d94adb1`, file `c/include/arrow-adbc/adbc.h` (Apache-2.0). To
+  update, replace the file from that repo at the new pin and record the pin here.
+
+Queries cross into C only as opaque `u64` handles, `[u8]` slices and out-params; all ADBC and Arrow
+structs live in `driver.c`, and everything the engine does stays in Blood.

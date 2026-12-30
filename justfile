@@ -70,6 +70,17 @@ build-capi:
     blood build plasma.capi --emit cdylib --emit-header build/plasma.h -o build/libplasma.{{lib_ext}}
 
 [group('build')]
+[doc('Build the ADBC driver (libplasma_adbc) into build/')]
+build-adbc:
+    mkdir -p build
+    blood build plasma.adbc --emit cdylib -o build/libplasma_adbc.{{lib_ext}}
+
+[group('check')]
+[doc('Build the ADBC driver and smoke-test it through AdbcDriverInit (add adbc-driver-manager with uv --with for the driver-manager path)')]
+adbc-smoke:
+    uv run --locked python scripts/adbc_smoke.py
+
+[group('build')]
 [doc('Remove build outputs')]
 clean:
     rm -rf build docs/_build site/.vitepress/dist site/pages .pytest_cache
