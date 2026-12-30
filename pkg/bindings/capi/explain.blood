@@ -1,0 +1,83 @@
+namespace plasma.capi
+
+/// Explains one dataframe query instead of running it: the logical, optimized and physical plan, the same
+/// output as SQL `EXPLAIN` of the same query. `request` is the `plasma_frame` request plus
+/// `{"explain": {"analyze": false, "format": "text"}}`; `format` is `"text"` or `"json"`, and with `analyze`
+/// the query also runs and the output says what the run produced. Returns the length of the explanation and
+/// writes min(length, `out.len()`) of it into `out`, so a call with an empty `out` only reports the length.
+/// Returns 0, or the length of the message written into `error`, when the query is refused.
+@export("plasma_frame_explain")
+pub fn frame_explain(request: [u8], schemas: [u64], arrays: [u64], mut out: [u8], mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let result = try {
+            let text = explain_request(request, schemas, arrays)?
+            write_out(text, mut out)
+        } catch {
+            QueryError { message } => {
+                write_error(message, mut error)
+                0u64
+            },
+            CDataError { message } => {
+                write_error(message, mut error)
+                0u64
+            },
+        }
+        result
+    }
+}
+
+priv fn write_out(text: str, mut out: [u8]) -> u64 {
+    let n = if text.len() < out.len() { text.len() } else { out.len() }
+    for i in 0..n {
+        out[i] = text.byte(i)
+    }
+    text.len()
+}
+
+priv fn explain_request(request: [u8], schemas: [u64], arrays: [u64]) -> str needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
+    let r = parse_frame(request)?
+    let options = match r.explain.clone() {
+        .Some(e) => e,
+        .None => fail QueryError { message: "the request has no `explain`; add {\"explain\": {\"analyze\": false, \"format\": \"text\"}}" },
+    }
+    if options.format != "text" && options.format != "json" {
+        fail QueryError { message: "unknown explain format `${options.format}`; use \"text\" or \"json\"" }
+    }
+    let pf = frame_of(move r, schemas, arrays)?
+    let statistics = statistics_of(pf.plan, pf.tables, pf.sources.view_of())
+    if !options.analyze {
+        if options.format == "json" {
+            return plasma.exec.explain.explain_json(pf.plan, statistics)
+        }
+        return plasma.exec.explain.explain(pf.plan, statistics)
+    }
+    let parts = plasma.exec.explain.plans(pf.plan, statistics)
+    let physical = std.mem.take(mut parts.physical_plan)
+    let .Some(p) = physical else {
+        // the plans say which stage refused the query; there is nothing to run
+        if options.format == "json" { return plasma.exec.explain.render_json(parts) }
+        return plasma.exec.explain.render_text(parts)
+    }
+    let executed = plasma.exec.operators.execute_with_counts(p, pf.tables, pf.settings) catch {
+        plasma.exec.operators.Error { message } => fail QueryError { message }
+    }
+    let rows = executed.batches.fold(0u64) { n, b => n + b.rows() }
+    let counts = plasma.exec.explain.RunCounts { rows, spilled: executed.spilled, scans: move executed.scans }
+    if options.format == "json" {
+        plasma.exec.explain.analyze_json(parts, counts)
+    } else {
+        plasma.exec.explain.analyze_text(parts, counts)
+    }
+}
+
+// The statistics of the tables the frame scans, sampled like a SQL query's, so that the optimized plan and
+// the join order are the same as for the same query in SQL.
+priv fn statistics_of(plan: plasma.plan.Plan, tables: plasma.exec.operators.Tables, sources: [str]) -> plasma.optimizer.Statistics needs { std.sys.Fs } {
+    let statistics = plasma.optimizer.Statistics.new()
+    for s in sources {
+        if tables.statistics_of(s) is .Some(known) {
+            statistics.add(s, known)
+        }
+    }
+    plasma.exec.operators.sampled_statistics(plan, tables, move statistics)
+}

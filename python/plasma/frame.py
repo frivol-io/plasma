@@ -20,6 +20,7 @@ from plasma._sql import (
     SqlError,
     _ARRAY_RELEASE,
     _ARRAY_SLOTS,
+    _ERROR_BYTES,
     _SCHEMA_CHILD_COUNT,
     _SCHEMA_CHILDREN,
     _SCHEMA_NAME,
@@ -475,7 +476,7 @@ class LazyFrame:
     def _with_op(self, op: dict) -> "LazyFrame":
         return LazyFrame(self._files, self._tables, self._results, self._exported, self._ops + [op], self._blobs, self._owner)
 
-    def _request(self, sink=None) -> bytes:
+    def _request(self, sink=None, explain=None) -> bytes:
         req = {
             "source": _SOURCE,
             "ops": self._ops,
@@ -486,6 +487,8 @@ class LazyFrame:
         }
         if sink is not None:
             req["sink"] = sink
+        if explain is not None:
+            req["explain"] = explain
         return json.dumps(req).encode()
 
     def _call(self, name: str, sink=None):
@@ -595,6 +598,82 @@ class LazyFrame:
         [{'a': 1}]
         """
         return DataFrame(_slots=self._call("plasma_frame"))
+
+    def explain(self, analyze: bool = False, format: str = "text") -> str:
+        """The plans of this frame, without running it: the same output as SQL ``EXPLAIN`` of the same
+        query. ``format`` is ``"text"`` (the default) or ``"json"``, a versioned JSON document with the
+        same parts as fields. With ``analyze=True`` the frame also runs, and the output ends with an
+        ``Execution`` part that says what the run produced: the result rows, the bytes spilled to disk,
+        and what each scan of a Parquet file read and skipped.
+
+        Explaining does not run the frame (unless ``analyze=True``) and does not use it up, so
+        ``collect`` still works afterwards.
+
+        >>> import plasma as pm
+        >>> lf = pm.DataFrame({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]}).lazy().filter(pm.col("qty") > 2)
+        >>> print(lf.explain())
+        Logical plan
+          Filter t.qty > CAST(2 AS bigint)
+            Scan frame_src (city, qty)
+        <BLANKLINE>
+        Optimized plan
+          Filter t.qty > CAST(2 AS bigint) [2 rows]
+            Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint) [3 rows]
+        <BLANKLINE>
+        Physical plan
+          Pipeline 1
+            Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint)
+            Filter t.qty > CAST(2 AS bigint)
+            Result
+        <BLANKLINE>
+        >>> lf.explain(analyze=True).endswith("Execution\\n  Result rows: 2\\n  Spilled bytes: 0\\n")
+        True
+        >>> import json
+        >>> doc = json.loads(lf.explain(format="json"))
+        >>> doc["version"], [p["title"] for p in doc["parts"]]
+        (1, ['Logical plan', 'Optimized plan', 'Physical plan'])
+        >>> lf.explain(format="yaml")
+        Traceback (most recent call last):
+          ...
+        ValueError: format is 'yaml'; use 'text' or 'json'
+        """
+        if format not in ("text", "json"):
+            raise ValueError(f"format is {format!r}; use 'text' or 'json'")
+        if not isinstance(analyze, bool):
+            raise TypeError(f"analyze is {analyze!r}; use True or False")
+        request = self._request(explain={"analyze": analyze, "format": format})
+        exported = self._exported
+        count = len(exported)
+        schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _, _ in exported])
+        arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a, _ in exported])
+        error = ctypes.create_string_buffer(_ERROR_BYTES)
+        try:
+            size = 1 << 20
+            while True:
+                out = ctypes.create_string_buffer(size)
+                needed = _native.call(
+                    "plasma_frame_explain",
+                    request,
+                    len(request),
+                    schemas,
+                    count,
+                    arrays,
+                    count,
+                    out,
+                    size,
+                    error,
+                    len(error),
+                )
+                if needed == 0:
+                    raise SqlError(error.value.decode(errors="replace"))
+                if needed <= size:
+                    return out.raw[:needed].decode()
+                size = needed
+        finally:
+            for schema, array, owned in exported:
+                if owned:
+                    _release(array, _ARRAY_RELEASE)
+                    _release(schema, _SCHEMA_RELEASE)
 
     def sink_csv(self, path) -> None:
         """Write the result to a CSV file with a header, batch by batch.

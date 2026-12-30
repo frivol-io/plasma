@@ -21,5 +21,4 @@ Planned chapters:
 
 - Expressions: `pm.col`, arithmetic, strings, dates, window expressions
 - Joins, aggregations and sorting
-- Measuring queries with `explain(analyze=True)`
 - Interoperability with Arrow and pandas

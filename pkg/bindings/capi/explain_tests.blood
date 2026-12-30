@@ -1,0 +1,182 @@
+namespace plasma.capi
+
+priv fn t_csv() -> str {
+    "id,x,name\n1,10,ann\n2,20,bob\n3,30,cy\n"
+}
+
+priv fn request_of(source: str, ops: str, files: str, explain: str) -> Vec<u8> {
+    std.bytes.of_str("{\"source\": \"$source\", \"ops\": [$ops], \"files\": [$files], \"tables\": [], \"results\": [], \"explain\": $explain}")
+}
+
+priv fn filter_x_over_id() -> str {
+    "{\"filter\": {\"Bin\": {\"op\": \">\", \"args\": [{\"Col\": {\"name\": \"x\"}}, {\"Col\": {\"name\": \"id\"}}]}}}"
+}
+
+priv fn select_id_plus_x() -> str {
+    "{\"select\": [{\"expr\": {\"Bin\": {\"op\": \"+\", \"args\": [{\"Col\": {\"name\": \"id\"}}, {\"Col\": {\"name\": \"x\"}}]}}, \"name\": \"s\"}]}"
+}
+
+priv fn lowered(source: str, catalog: plasma.plan.MemoryCatalog) -> plasma.plan.Plan fails { plasma.sql.SyntaxError, plasma.sql.BindError } {
+    match move plasma.sql.parse_statement(source)? {
+        .Explain(ast) | .Query(ast) => plasma.sql.lower(move ast, catalog)?,
+    }
+}
+
+// The statistics a SQL query over the same file would have, so that the comparison of the two explain
+// outputs is about the plans, not about what is known of the tables.
+priv fn statistics_of_file(plan: plasma.plan.Plan, name: str, path: str) -> plasma.optimizer.Statistics needs { std.sys.Fs } fails { plasma.exec.operators.Error, std.sys.IoError } {
+    let tables = plasma.exec.operators.Tables.new()
+    tables.add_file(name, path)?
+    let statistics = plasma.optimizer.Statistics.new()
+    if tables.statistics_of(name) is .Some(known) {
+        statistics.add(name, known)
+    }
+    plasma.exec.operators.sampled_statistics(plan, tables, move statistics)
+}
+
+priv fn run_explain(request: [u8]) -> str needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
+    explain_request(request, [], [])?
+}
+
+// The explain text, or the error message prefixed with `error: `.
+priv fn run_explain_or_error(request: [u8]) -> str needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    run_explain(request) catch {
+        QueryError { message } => "error: $message",
+        CDataError { message } => "error: $message",
+    }
+}
+
+test "a frame's explain is the EXPLAIN output of the same query in SQL" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-explain")?
+        defer tmp.close_quiet()
+        let csv = tmp.join("t.csv")?
+        std.sys.Fs.write(csv, std.bytes.of_str(t_csv()))?
+
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(plasma.plan.Table {
+            name: ["public", "t"],
+            source: "t",
+            columns: [
+                plasma.plan.TableColumn { name: "id", data_type: .Integer, nullable: true },
+                plasma.plan.TableColumn { name: "x", data_type: .Integer, nullable: true },
+                plasma.plan.TableColumn { name: "name", data_type: .Text, nullable: true },
+            ],
+        })?
+        let plan = lowered("EXPLAIN SELECT id + x AS s FROM t", catalog)?
+        let statistics = statistics_of_file(plan, "t", csv)?
+        let sql_text = plasma.exec.explain.explain(plan, statistics)
+
+        let ops = select_id_plus_x()
+        let frame_text = run_explain(request_of("t", ops, file_source("t", csv), "{\"analyze\": false, \"format\": \"text\"}").view_of())?
+        assert frame_text == sql_text
+        assert frame_text.contains("Logical plan\n")
+        assert frame_text.contains("Physical plan\n")
+    }
+}
+
+test "explain as json has the versioned parts of the text form" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-explain")?
+        defer tmp.close_quiet()
+        let csv = tmp.join("t.csv")?
+        std.sys.Fs.write(csv, std.bytes.of_str(t_csv()))?
+        let ops = "${filter_x_over_id()}, ${select_id_plus_x()}"
+        let files = file_source("t", csv)
+        let text = run_explain(request_of("t", ops, files, "{\"format\": \"text\"}").view_of())?
+        let wire = run_explain(request_of("t", ops, files, "{\"format\": \"json\"}").view_of())?
+        let json = std.json.decode<plasma.exec.explain.JsonExplain>(wire)?
+        assert json.version == plasma.exec.explain.JSON_VERSION
+        assert json.parts.len() == 3
+        assert json.parts[0].title == "Logical plan"
+        assert json.parts[1].title == "Optimized plan"
+        assert json.parts[2].title == "Physical plan"
+        for part in json.parts {
+            for line in part.text.split("\n") {
+                assert text.contains("  $line\n")
+            }
+        }
+    }
+}
+
+test "explain analyze runs the query and says what the run produced" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-explain")?
+        defer tmp.close_quiet()
+        let csv = tmp.join("t.csv")?
+        std.sys.Fs.write(csv, std.bytes.of_str(t_csv()))?
+        let ops = "${filter_x_over_id()}, ${select_id_plus_x()}"
+        let files = file_source("t", csv)
+        let text = run_explain(request_of("t", ops, files, "{\"analyze\": false}").view_of())?
+        let analyzed = run_explain(request_of("t", ops, files, "{\"analyze\": true}").view_of())?
+        assert analyzed.starts_with(text)
+        assert analyzed.contains("\nExecution\n  Result rows: 3\n  Spilled bytes: 0\n")
+        // a CSV table is read whole, so no scan of a file reports what it skipped
+        assert !analyzed.contains("Scan pipeline")
+
+        // over a Parquet file the run also says what its scan read
+        let parquet = tmp.join("t.parquet")?
+        let sink_req = std.bytes.of_str("{\"source\": \"t\", \"ops\": [], \"files\": [$files], \"tables\": [], \"results\": [], \"sink\": {\"kind\": \"parquet\", \"path\": \"$parquet\"}}")
+        let _ = sink_frame(sink_req.view_of(), [], [])?
+        let pfiles = file_source("t", parquet)
+        let panalyzed = run_explain(request_of("t", ops, pfiles, "{\"analyze\": true}").view_of())?
+        assert panalyzed.contains("\nExecution\n  Result rows: 3\n")
+        assert panalyzed.contains("Scan pipeline 1: values read ")
+        let wire = run_explain(request_of("t", ops, pfiles, "{\"analyze\": true, \"format\": \"json\"}").view_of())?
+        let json = std.json.decode<plasma.exec.explain.JsonAnalyze>(wire)?
+        assert json.version == plasma.exec.explain.JSON_VERSION
+        assert json.parts.len() == 3
+        assert json.execution.rows == 3
+        assert json.execution.scans.len() == 1
+        assert json.execution.scans[0].values_read > 0
+        assert json.execution.scans[0].pipeline == 1
+    }
+}
+
+test "explain refuses what it cannot render" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-explain")?
+        defer tmp.close_quiet()
+        let csv = tmp.join("t.csv")?
+        std.sys.Fs.write(csv, std.bytes.of_str(t_csv()))?
+        let files = file_source("t", csv)
+
+        let no_explain = std.bytes.of_str("{\"source\": \"t\", \"ops\": [], \"files\": [$files], \"tables\": [], \"results\": []}")
+        let r = run_explain_or_error(no_explain.view_of())
+        assert r.starts_with("error: ")
+        assert r.contains("no `explain`")
+        let r = run_explain_or_error(request_of("t", "", files, "{\"format\": \"yaml\"}").view_of())
+        assert r.contains("unknown explain format `yaml`")
+        let r = run_explain_or_error(request_of("t", "{\"filter\": {\"Col\": {\"name\": \"nope\"}}}", files, "{}").view_of())
+        assert r.contains("nope")
+    }
+}
+
+test "plasma_frame_explain writes the text into out and returns its length" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-explain")?
+        defer tmp.close_quiet()
+        let csv = tmp.join("t.csv")?
+        std.sys.Fs.write(csv, std.bytes.of_str(t_csv()))?
+        let req = request_of("t", select_id_plus_x(), file_source("t", csv), "{\"format\": \"text\"}")
+
+        let small = std.buf.filled<u8>(8, 0u8)
+        let err = std.buf.filled<u8>(4096, 0u8)
+        let n = frame_explain(req.view_of(), [], [], mut std.buf.slice_u8_mut(mut small, 0, 8), mut std.buf.slice_u8_mut(mut err, 0, 4096))
+        assert n > 8
+        assert std.text.from_utf8_lossy(std.buf.slice_u8(small, 0, 8)) == "Logical "
+
+        let big = std.buf.filled<u8>(n, 0u8)
+        let n2 = frame_explain(req.view_of(), [], [], mut std.buf.slice_u8_mut(mut big, 0, n), mut std.buf.slice_u8_mut(mut err, 0, 4096))
+        assert n2 == n
+        let text = std.text.from_utf8_lossy(std.buf.slice_u8(big, 0, n))
+        assert text.starts_with("Logical plan\n")
+        assert text.ends_with("\n")
+
+        let bad = std.bytes.of_str("{\"source\": \"t\", \"ops\": [], \"files\": [], \"tables\": [], \"results\": []}")
+        let n3 = frame_explain(bad.view_of(), [], [], mut std.buf.slice_u8_mut(mut small, 0, 8), mut std.buf.slice_u8_mut(mut err, 0, 4096))
+        assert n3 == 0
+        let msg = std.text.from_utf8_lossy(std.buf.slice_u8(err, 0, 4096))
+        assert msg.contains("no `explain`")
+    }
+}

@@ -73,6 +73,18 @@ In a `group_by(...).agg(...)` the aggregates are `pm.sum`, `pm.min`, `pm.max`, `
 [{'a': 2}]
 ```
 
+## Inspecting a lazy frame
+
+`explain()` prints the logical, optimized and physical plans of a lazy frame without running it — the
+same output as SQL `EXPLAIN` of the same query — and `explain(analyze=True)` also runs the frame and
+reports what the run produced. See [Inspecting queries](inspecting-queries.md).
+
+```{doctest}
+>>> import plasma as pm
+>>> pm.DataFrame({"a": [1, 2, 3]}).lazy().filter(pm.col("a") > 1).explain().splitlines()[0]
+'Logical plan'
+```
+
 ## Writing files
 
 `sink_csv(path)` and `sink_parquet(path)` write a lazy frame to a file batch by batch;

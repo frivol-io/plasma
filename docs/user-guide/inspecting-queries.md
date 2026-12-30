@@ -1,8 +1,8 @@
 # Inspecting queries
 
 :::{note}
-Status: the engine produces the plans on this page, but Plasma cannot run SQL from Python yet, and there is no
-DataFrame API, so neither [`EXPLAIN`](../sql/explain.md) nor `df.explain()` can be called so far.
+Status: the engine produces the plans on this page. `pm.sql` cannot run [`EXPLAIN`](../sql/explain.md)
+(a plan has no rows), but a lazy frame can print them: `LazyFrame.explain()` below.
 :::
 
 A plan shows what Plasma does to answer a query. Look at it to see which tables and columns are read, how
@@ -59,3 +59,47 @@ nothing links `a` and `b`. Write `FROM a, c, b` instead.
 Long plans are shortened: anything nested more than 100 levels deep prints as `...`, and a line stops
 after 4,000 bytes. Line breaks and other control characters in names and values print as escapes, for
 example `E'a\u000ab'`.
+
+## Explaining a lazy frame from Python
+
+`LazyFrame.explain()` prints the same plans for a lazy frame — the plan is built by the same planner and
+printed by the same renderer as SQL `EXPLAIN` of the same query, so the text matches:
+
+```{doctest}
+>>> import plasma as pm
+>>> lf = pm.DataFrame({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]}).lazy().filter(pm.col("qty") > 2)
+>>> print(lf.explain())
+Logical plan
+  Filter t.qty > CAST(2 AS bigint)
+    Scan frame_src (city, qty)
+<BLANKLINE>
+Optimized plan
+  Filter t.qty > CAST(2 AS bigint) [2 rows]
+    Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint) [3 rows]
+<BLANKLINE>
+Physical plan
+  Pipeline 1
+    Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint)
+    Filter t.qty > CAST(2 AS bigint)
+    Result
+<BLANKLINE>
+```
+
+Explaining does not run the frame and does not use it up, so `collect()` still works afterwards.
+`explain(format="json")` returns the same parts as a versioned JSON document instead of text:
+
+```{doctest}
+>>> import json
+>>> doc = json.loads(lf.explain(format="json"))
+>>> doc["version"], [p["title"] for p in doc["parts"]]
+(1, ['Logical plan', 'Optimized plan', 'Physical plan'])
+```
+
+With `analyze=True` the frame also runs, and the output ends with an `Execution` part that says what
+the run produced: the result rows, the bytes spilled to disk, and — for a scan of a Parquet file —
+what it read and what it skipped:
+
+```{doctest}
+>>> lf.explain(analyze=True).split("Execution")[1]
+'\n  Result rows: 2\n  Spilled bytes: 0\n'
+```

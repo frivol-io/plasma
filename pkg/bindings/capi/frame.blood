@@ -48,9 +48,17 @@ priv struct BlobJson {
     data: str,
 }
 
+/// How `plasma_frame_explain` renders a frame: `{"analyze": false, "format": "text"}`. With `analyze` the
+/// query runs and the output says what the run produced; `format` is `"text"` or `"json"`.
+@derive(std.Json)
+priv struct ExplainJson {
+    analyze: bool = false,
+    format: str = "text",
+}
+
 /// A dataframe query: the table to scan, in `source`, the operations in `ops`, in order. `files`, `tables`
 /// and `results` name the tables the frame may scan, as in a SQL request; `sink` writes the result to a
-/// file instead of returning it.
+/// file instead of returning it; `explain` asks for the plans instead of the rows.
 @derive(std.Json)
 priv struct FrameRequest {
     source: str,
@@ -61,6 +69,7 @@ priv struct FrameRequest {
     memory_limit: u64 = 0,
     sink: Option<SinkJson> = .None,
     blobs: Vec<BlobJson> = [],
+    explain: Option<ExplainJson> = .None,
 }
 
 /// Runs one dataframe query on all cores and writes its rows into `out_schema` and `out_array` as one
@@ -103,7 +112,7 @@ pub fn frame_sink(request: [u8], schemas: [u64], arrays: [u64], mut error: [u8])
 
 priv fn answer_frame(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.columnar.RecordBatch needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
     let r = parse_frame(request)?
-    let (plan, tables, settings) = frame_of(move r, schemas, arrays)?
+    let PreparedFrame { plan, tables, settings, .. } = frame_of(move r, schemas, arrays)?
     let physical = plasma.exec.operators.plan_pipelines(plan) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
     plasma.exec.operators.execute_into_batch(physical, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
 }
@@ -114,7 +123,7 @@ priv fn sink_frame(request: [u8], schemas: [u64], arrays: [u64]) -> u64 needs { 
         .Some(s) => s,
         .None => fail QueryError { message: "the request has no `sink`; add {\"sink\": {\"kind\": \"csv\" | \"parquet\", \"path\": \"...\"}}" },
     }
-    let (plan, tables, settings) = frame_of(move r, schemas, arrays)?
+    let PreparedFrame { plan, tables, settings, .. } = frame_of(move r, schemas, arrays)?
     let plan_schema = plasma.plan.Plan.schema(plan.clone())
     let fields = Vec.with_capacity<plasma.columnar.Field>(plan_schema.fields.len())
     for f in plan_schema.fields {
@@ -138,7 +147,16 @@ priv fn parse_frame(request: [u8]) -> FrameRequest fails { QueryError } {
     }
 }
 
-priv fn frame_of(move r: FrameRequest, schemas: [u64], arrays: [u64]) -> (plasma.plan.Plan, plasma.exec.operators.Tables, plasma.exec.scheduler.Settings) needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
+// A planned frame query with its tables, ready to run or to explain.
+priv struct PreparedFrame {
+    plan: plasma.plan.Plan,
+    tables: plasma.exec.operators.Tables,
+    settings: plasma.exec.scheduler.Settings,
+    // The name of every table the frame may scan, to gather statistics for the optimizer from.
+    sources: Vec<str>,
+}
+
+priv fn frame_of(move r: FrameRequest, schemas: [u64], arrays: [u64]) -> PreparedFrame needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
     if r.tables.len() != schemas.len() || r.tables.len() != arrays.len() {
         fail QueryError { message: "the request names ${r.tables.len()} input batches but passes ${schemas.len()} schemas and ${arrays.len()} arrays; pass one schema and one array for each name in `tables`" }
     }
@@ -159,13 +177,17 @@ priv fn frame_of(move r: FrameRequest, schemas: [u64], arrays: [u64]) -> (plasma
     }
     let catalog = plasma.plan.MemoryCatalog.new()
     let tables = plasma.exec.operators.Tables.new()
+    let sources: Vec<str> = []
     for f in r.files {
+        sources.push(f.name.clone())
         add_file(mut catalog, mut tables, f)?
     }
     for b in move r.blobs {
+        sources.push(b.name.clone())
         add_blob(mut catalog, mut tables, move b)?
     }
     for i in 0..names.len() {
+        sources.push(names[i].clone())
         let table = memory_table(names[i].clone(), [batches[i].clone()])?
         catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
         tables.add(names[i].clone(), [batches[i].clone()])
@@ -183,7 +205,7 @@ priv fn frame_of(move r: FrameRequest, schemas: [u64], arrays: [u64]) -> (plasma
     }
     let plan = plasma.dataframe.Frame.plan(move frame)
     let settings = plasma.exec.scheduler.Settings { memory_limit: r.memory_limit }
-    (plan, tables, settings)
+    PreparedFrame { plan, tables, settings, sources }
 }
 
 priv fn add_blob(mut catalog: plasma.plan.MemoryCatalog, mut tables: plasma.exec.operators.Tables, move b: BlobJson) needs { std.sys.Fs } fails { QueryError } {
