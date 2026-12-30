@@ -205,6 +205,13 @@ Each key shape has its own table, so that neither side encodes keys it does not 
 The integer and string tables take their keys straight from the columns on both sides: `insert`
 and `probe` copy and encode nothing per row. A null key finds nothing.
 
+`KeyFilter.of(column)` (`join_filter.blood`) sums up the integer or date keys of one build column for
+the scan of the probe side: their range, and either a bitset over the range, when it takes at most
+32 bits per key, or a split-block Bloom filter of 16 bits per key, as Parquet defines it. A filter
+over 16 MiB is not made. `holds(x)` is true for every key of the column, so a row it rejects has no
+match; a Bloom filter also lets through about one value in a thousand that is no key.
+`rows(array)` tests a whole column of an integer type and rejects its nulls.
+
 ## Aggregate functions
 
 An `Accumulator` computes one aggregate for every group. `update(groups, group_count, values)`

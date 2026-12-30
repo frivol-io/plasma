@@ -408,8 +408,17 @@ or `RightAnti` that is a column of the scan, through filters, projections and ea
 in, and that does not match nulls. The Parquet reader then skips the row groups outside the range, so a filter on
 the build side also saves reading the probe side. Only integer, date and decimal keys of the same type on both sides
 count, and only hash tables that are in memory; a probe after one that marks build rows or fails on a second match
-gets no range, because the rows it would leave out still count there. Rows inside the kept row groups still reach
-the probe.
+gets no range, because the rows it would leave out still count there.
+
+For the same keys of an integer or date type, the scan also gets a filter of the keys themselves. Before the scan of
+such a pipeline starts, `prepare_key_filters` makes a `KeyFilter` of each key column of the hash table, once per
+table: a bitset over the range when the keys are dense enough, otherwise a split-block Bloom filter
+([kernels](kernels.md#hash-join)). A bitset whose keys fill more than half of their range is dropped, as it would
+keep most of the rows that the range keeps. `scan_filter` hands the others to the scan, and `scan_condition` adds it to the Parquet
+condition as `Member { column, filter }`. That condition skips no row group or page, but with `filter_rows` the
+reader decodes the key column first and drops the rows the filter rejects, so the other columns of the probe side
+are decoded only for rows that can match. The reader stops filtering a row group once its filters keep more than
+half of the rows. A filter never rejects a key of the table, so the probe still gives the same rows.
 
 (spilling-a-hash-join)=
 #### Spilling a hash join

@@ -1,0 +1,152 @@
+namespace plasma.kernels
+
+/// The integer keys of one column of a hash table, in a form the scan of the probe side tests rows with while it
+/// decodes them: the range of the keys, and either one bit for each value in it or a split-block Bloom filter.
+/// `holds` is true for every key of the table, so a row it rejects has no match.
+pub struct KeyFilter {
+    pub low: i64,
+    pub high: i64,
+    priv dense: bool,
+    priv words: Vec<u64>,
+}
+
+// A bitset is exact and needs no hashing, so it is used while it takes at most this many bits per key.
+priv const DENSE_BITS_PER_KEY: u64 = 32
+priv const SMALLEST_DENSE_BITS: u64 = 65536
+// 16 keys in a block of 256 bits, 16 bits per key, let through about one value in 1000 that is no key.
+priv const KEYS_PER_BLOCK: u64 = 16
+priv const MAX_FILTER_WORDS: u64 = 1 << 21
+
+/// A filter of the values of `a` without its nulls, or `.None` when `a` has no values or is not of an integer or
+/// date type that fits in 64 bits signed, or when the filter would take more than 16 MiB.
+pub fn KeyFilter.of(a: plasma.columnar.Array) -> Option<KeyFilter> {
+    match a {
+        .I8(x) => filter_of(x.view()),
+        .I16(x) => filter_of(x.view()),
+        .I32(x) => filter_of(x.view()),
+        .I64(x) => filter_of(x.view()),
+        .U8(x) => filter_of(x.view()),
+        .U16(x) => filter_of(x.view()),
+        .U32(x) => filter_of(x.view()),
+        _ => .None,
+    }
+}
+
+/// Whether a key of the table may equal `x`.
+@inline(always)
+pub fn KeyFilter.holds(f: KeyFilter, x: i64) -> bool {
+    if x < f.low || x > f.high { return false }
+    if f.dense {
+        let at = x.to_u64().wrapping_sub(f.low.to_u64())
+        return (f.words[at >> 6] >> (at & 63)) & 1 == 1
+    }
+    bloom_has(f.words, hash_value(x.to_u64()))
+}
+
+/// Which rows of `a` may have a match: not null, and held by the filter. `.None` when `a` is not of an integer
+/// type, as its values cannot be compared with the keys then.
+pub fn KeyFilter.rows(f: KeyFilter, a: plasma.columnar.Array) -> Option<Vec<bool>> {
+    match a {
+        .I8(x) => .Some(rows_held(f, x.view())),
+        .I16(x) => .Some(rows_held(f, x.view())),
+        .I32(x) => .Some(rows_held(f, x.view())),
+        .I64(x) => .Some(rows_held(f, x.view())),
+        .U8(x) => .Some(rows_held(f, x.view())),
+        .U16(x) => .Some(rows_held(f, x.view())),
+        .U32(x) => .Some(rows_held(f, x.view())),
+        _ => .None,
+    }
+}
+
+pub fn KeyFilter.is_exact(f: KeyFilter) -> bool {
+    f.dense
+}
+
+/// The share of the values in the range that are keys, when the filter is a bitset; 0 for a Bloom filter, whose
+/// keys are much sparser than that.
+pub fn KeyFilter.key_share(f: KeyFilter) -> f64 {
+    if !f.dense { return 0.0 }
+    let keys = f.words.fold(0u64) { n, w => n + std.u64.popcount(w) }
+    keys.to_f64() / (f.high.to_u64().wrapping_sub(f.low.to_u64()).to_f64() + 1.0)
+}
+
+pub fn KeyFilter.byte_size(f: KeyFilter) -> u64 {
+    8 * f.words.len()
+}
+
+priv fn filter_of<T: HashKey + Copy>(v: plasma.columnar.PrimitiveView<T>) -> Option<KeyFilter> {
+    let (low, high, count) = (std.i64.MAX, std.i64.MIN, 0u64)
+    for r in 0..v.len() {
+        if !v.is_valid(r) { continue }
+        let x = HashKey.key_bits<T>(v.values[r]).to_i64()
+        if x < low { low = x }
+        if x > high { high = x }
+        count += 1
+    }
+    if count == 0 { return .None }
+    let span = high.to_u64().wrapping_sub(low.to_u64())
+    if span < std.num.max(DENSE_BITS_PER_KEY * count, SMALLEST_DENSE_BITS) && span < 64 * MAX_FILTER_WORDS {
+        let words = Vec.filled<u64>(span / 64 + 1, 0)
+        for r in 0..v.len() {
+            if !v.is_valid(r) { continue }
+            let at = HashKey.key_bits<T>(v.values[r]).wrapping_sub(low.to_u64())
+            words[at >> 6] = words[at >> 6] | (1u64 << (at & 63))
+        }
+        return .Some(KeyFilter { low, high, dense: true, words })
+    }
+    let blocks = (count + KEYS_PER_BLOCK - 1) / KEYS_PER_BLOCK
+    if 4 * blocks > MAX_FILTER_WORDS { return .None }
+    let words = Vec.filled<u64>(4 * blocks, 0)
+    for r in 0..v.len() {
+        if !v.is_valid(r) { continue }
+        bloom_add(mut words, hash_value(HashKey.key_bits<T>(v.values[r])))
+    }
+    .Some(KeyFilter { low, high, dense: false, words })
+}
+
+priv fn rows_held<T: HashKey + Copy>(f: KeyFilter, v: plasma.columnar.PrimitiveView<T>) -> Vec<bool> {
+    let out = Vec.filled<bool>(v.len(), false)
+    let values = v.values
+    for r in 0..values.len() {
+        out[r] = f.holds(HashKey.key_bits<T>(values[r]).to_i64())
+    }
+    if v.validity is .Some(valid) {
+        for r in 0..values.len() {
+            if !valid.get(r) { out[r] = false }
+        }
+    }
+    out
+}
+
+// A split-block Bloom filter as Parquet defines it: the high half of the hash picks a block of eight 32-bit lanes,
+// and the low half times one odd constant per lane picks one bit in each lane.
+priv fn bloom_add(mut words: Vec<u64>, h: u64) {
+    let base = 4 * (((h >> 32) * (words.len() / 4)) >> 32)
+    let low = h & 0xffffffff
+    for w in 0..4u64 {
+        words[base + w] = words[base + w] | lane_pair(low, w)
+    }
+}
+
+@inline(always)
+priv fn bloom_has(words: [u64], h: u64) -> bool {
+    let base = 4 * (((h >> 32) * (words.len() / 4)) >> 32)
+    let low = h & 0xffffffff
+    for w in 0..4u64 {
+        let want = lane_pair(low, w)
+        if words[base + w] & want != want { return false }
+    }
+    true
+}
+
+// The bits of lanes `2w` and `2w + 1` of a block, the first in the low half of the word.
+@inline(always)
+priv fn lane_pair(low: u64, w: u64) -> u64 {
+    let (a, b) = match w {
+        0 => (0x47b6137bu64, 0x44974d91u64),
+        1 => (0x8824ad5bu64, 0xa2b7289du64),
+        2 => (0x705495c7u64, 0x2df1424bu64),
+        _ => (0x9efc4947u64, 0x5c6bfb31u64),
+    }
+    (1u64 << (((low * a) & 0xffffffff) >> 27)) | (1u64 << (32 + (((low * b) & 0xffffffff) >> 27)))
+}

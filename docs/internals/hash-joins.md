@@ -50,10 +50,13 @@ next level, up to 4 levels. Details and the skip rules for empty partitions:
 ## A built table saves reading
 
 A hash table that is not empty passes the range of its keys to the scan of the probe pipeline:
-`condition_for` (`scan_condition.blood`) adds `key BETWEEN smallest AND largest` to the scan's filter
+`scan_filter` (`key_range.blood`) adds `key BETWEEN smallest AND largest` to the scan's filter
 for each probe key that is a column of the scan, and the Parquet reader then skips the row groups
 outside the range ([running pipelines](execution.md#running-pipelines);
-[filters as Parquet conditions](execution.md#filters-as-parquet-conditions)).
+[filters as Parquet conditions](execution.md#filters-as-parquet-conditions)). For integer and date
+keys it also passes a `KeyFilter` (a bitset or a Bloom filter of the keys), which `scan_condition`
+turns into a `Member` condition: the reader decodes the key column first, drops the rows the filter
+rejects, and decodes the other columns only for the rest.
 
 ## Tests
 

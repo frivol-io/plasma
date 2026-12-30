@@ -1,12 +1,25 @@
 namespace plasma.exec.operators
 
+// What the scan of a Parquet file may leave out: the rows for which `expr` is not true, and those whose column
+// `column` of the table holds a value that `filter` rejects.
+priv struct ScanFilter {
+    expr: Option<plasma.plan.BoundExpr> = .None,
+    members: Vec<ScanMember> = [],
+}
+
+priv struct ScanMember {
+    column: u64,
+    filter: plasma.kernels.KeyFilter,
+}
+
 // The filter of the scan of pipeline `i`, and for each hash table it looks up that drops the rows without a match,
-// the range of its keys. A row of the scan outside that range finds no match, so the scan may skip row groups
-// whose statistics lie outside it.
-priv fn scan_filter(plan: PhysicalPlan, i: u64, joins: [Option<BuiltJoin>]) -> Option<plasma.plan.BoundExpr> {
+// the range of its keys and the filter of its integer keys. A row of the scan outside that range, or rejected by
+// that filter, finds no match, so the scan may skip row groups whose statistics lie outside the range and drop
+// such rows while it decodes them.
+priv fn scan_filter(plan: PhysicalPlan, i: u64, joins: [Option<BuiltJoin>]) -> ScanFilter {
     let p = plan.pipelines[i]
-    let .Scan { table, columns, filter, .. } = p.source else { return .None }
-    let out: Option<plasma.plan.BoundExpr> = filter.clone()
+    let .Scan { table, columns, filter, .. } = p.source else { return ScanFilter {} }
+    let out = ScanFilter { expr: filter.clone() }
     let at: Vec<Option<u64>> = [Option.Some(c) for c in columns]
     for op in p.operators {
         match op {
@@ -16,9 +29,7 @@ priv fn scan_filter(plan: PhysicalPlan, i: u64, joins: [Option<BuiltJoin>]) -> O
             },
             .HashProbe(probe) => {
                 if probe.kind is .Inner | .Semi | .RightSemi | .RightAnti {
-                    for range in key_ranges(probe, at, table, plan, joins) {
-                        out = .Some(if move out is .Some(e) { plasma.plan.BoundExpr.binary(.And, move e, range.clone()) catch { plasma.types.TypeError { .. } => return filter.clone() } } else { range.clone() })
-                    }
+                    add_key_ranges(mut out, probe, at, table, plan, joins, filter)
                 }
                 let width = plan.pipelines[probe.build].output().len()
                 match probe.kind {
@@ -39,26 +50,67 @@ priv fn scan_filter(plan: PhysicalPlan, i: u64, joins: [Option<BuiltJoin>]) -> O
     out
 }
 
-priv fn key_ranges(probe: Probe, at: [Option<u64>], table: [plasma.plan.Field], plan: PhysicalPlan, joins: [Option<BuiltJoin>]) -> Vec<plasma.plan.BoundExpr> {
-    let out: Vec<plasma.plan.BoundExpr> = []
-    let .HashTable { keys } = plan.pipelines[probe.build].sink else { return out }
-    let .Some(built) = joins[probe.build] else { return out }
-    if keys.len() != probe.keys.len() { return out }
+priv fn add_key_ranges(mut out: ScanFilter, probe: Probe, at: [Option<u64>], table: [plasma.plan.Field], plan: PhysicalPlan, joins: [Option<BuiltJoin>], own: Option<plasma.plan.BoundExpr>) {
+    let .HashTable { keys } = plan.pipelines[probe.build].sink else { return }
+    let .Some(built) = joins[probe.build] else { return }
+    if keys.len() != probe.keys.len() { return }
     for k in 0..keys.len() {
-        if probe.keys[k].nulls_equal { continue }
-        let .Column(c) = probe.keys[k].expr.op() else { continue }
-        let .Column(b) = keys[k].expr.op() else { continue }
-        if c.index >= at.len() || b.index >= built.batch.column_count() { continue }
-        let .Some(t) = at[c.index] else { continue }
+        let .Some((t, b)) = scan_key(probe, keys, k, at, table, built) else { continue }
         let field = table[t]
-        if c.data_type != field.data_type || b.data_type != field.data_type { continue }
-        let .Some((low, high)) = value_range(built.batch.column(b.index), field.data_type) else { continue }
+        if built.key_filters.len() == keys.len() && built.key_filters[k] is .Some(f) {
+            out.members.push(ScanMember { column: t, filter: f.clone() })
+        }
+        let .Some((low, high)) = value_range(built.batch.column(b), field.data_type) else { continue }
         let column = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: t, name: field.name.clone(), data_type: field.data_type.clone(), nullable: true })
         let range = plasma.plan.BoundExpr.between(move column, plasma.plan.BoundExpr.literal(move low), plasma.plan.BoundExpr.literal(move high), false) catch { plasma.types.TypeError { .. } => continue }
-        out.push(move range)
+        let joined = if std.mem.take(mut out.expr) is .Some(e) {
+            plasma.plan.BoundExpr.binary(.And, move e, move range) catch { plasma.types.TypeError { .. } => {
+                out.expr = own.clone()
+                return
+            } }
+        } else { move range }
+        out.expr = .Some(move joined)
     }
-    out
 }
+
+// The column of the table that key `k` of the probe reads, and the column of the hash table it is compared with,
+// when both are plain columns of the same type and the key does not match nulls.
+priv fn scan_key(probe: Probe, keys: [JoinKey], k: u64, at: [Option<u64>], table: [plasma.plan.Field], built: BuiltJoin) -> Option<(u64, u64)> {
+    if probe.keys[k].nulls_equal { return .None }
+    let .Column(c) = probe.keys[k].expr.op() else { return .None }
+    let .Column(b) = keys[k].expr.op() else { return .None }
+    if c.index >= at.len() || b.index >= built.batch.column_count() { return .None }
+    let .Some(t) = at[c.index] else { return .None }
+    let field = table[t]
+    if c.data_type != field.data_type || b.data_type != field.data_type { return .None }
+    .Some((t, b.index))
+}
+
+// Works out, once per hash table, the filters of the keys that the scan of pipeline `i` may test its rows with.
+priv fn prepare_key_filters(plan: PhysicalPlan, i: u64, mut joins: Vec<Option<BuiltJoin>>) {
+    for op in plan.pipelines[i].operators {
+        let .HashProbe(probe) = op else { continue }
+        if !(probe.kind is .Inner | .Semi | .RightSemi | .RightAnti) { continue }
+        let .HashTable { keys } = plan.pipelines[probe.build].sink else { continue }
+        let .Some(built) = std.mem.take(mut joins[probe.build]) else { continue }
+        if built.key_filters.len() != keys.len() && !built.swapped {
+            built.key_filters = [key_filter(built, keys[k]) for k in 0..keys.len()]
+        }
+        joins[probe.build] = .Some(move built)
+    }
+}
+
+priv fn key_filter(built: BuiltJoin, key: JoinKey) -> Option<plasma.kernels.KeyFilter> {
+    if key.nulls_equal { return .None }
+    let .Column(b) = key.expr.op() else { return .None }
+    if b.index >= built.batch.column_count() { return .None }
+    if !(b.data_type is .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger | .Date) { return .None }
+    let f = plasma.kernels.KeyFilter.of(built.batch.column(b.index)) ?? return .None
+    // Keys that fill most of their range leave the rows inside it, which the range already keeps, nearly all in.
+    if f.key_share() > MOST_OF_RANGE { .None } else { .Some(f) }
+}
+
+priv const MOST_OF_RANGE: f64 = 0.5
 
 // The smallest and largest value of a column of integers, dates or decimals, without its nulls.
 priv fn value_range(a: plasma.columnar.Array, t: plasma.types.SqlType) -> Option<(plasma.plan.Literal, plasma.plan.Literal)> {
