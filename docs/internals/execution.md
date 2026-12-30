@@ -166,8 +166,10 @@ scope stops the run the same way.
 ### Running pipelines
 
 `execute(plan, tables, settings)` runs a `PhysicalPlan` over `Tables` and returns the
-result batches. A table is either in-memory batches (`Tables.add`) or a file (`Tables.add_file`).
-`file_table` builds the catalog entry of a file from its schema. A CSV file is
+result batches. A table is either in-memory batches (`Tables.add`) or a file (`Tables.add_file`),
+or many Parquet files as one table (`Tables.add_parquet_files`, or `Tables.add_parquet_glob` for a
+glob such as `data/hits_*.parquet`). `file_table` builds the catalog entry of a file from its schema,
+and `file_table_files` of many files, which must all have the same columns. A CSV file is
 [parsed per scan](#scans-of-csv-files), and so is a Parquet file ([per scan](#scans-of-parquet-files)).
 A Delta table is registered by the C API (`plasma.capi`): it opens the snapshot, prunes its files with the
 filters the optimized plan hands the scan, reads the files that are left one per morsel on all workers, and
@@ -493,6 +495,14 @@ a file twice reads it twice. A scan without columns, as in `count(*)`, takes the
 An aggregate without groups over such a scan goes further: the [optimizer](../internals/optimizer.md#answering-aggregates-from-statistics)
 answers `min`, `max` and `count` from the footer's row-group statistics and reads no page at all. The
 reader packages behind these scans are mapped in [format readers](format-readers.md).
+
+`Tables.add_parquet_files` opens many files the same way and lays them out in one address space: file `i` starts at
+`base[i]`, with a gap wider than the 1 MiB that merges byte ranges between files, and the offsets of its row groups
+move by its base (`FileMetadata.rebased`). The table's one `metadata` then holds the row groups of all files, and
+scans, statistics and readers work on it as if the files were one: a streamed scan takes any file's row groups as its
+units and reads their bytes from the file that owns them at the offset minus its base, and the footers of all files
+together answer the row count and the bounds of a column. The files must have the same columns; registering refuses a
+file that differs.
 
 A file with at least two row groups per worker streams, and under a memory limit so does any file with more than
 one row group: a unit of the scan's pipeline is one row group, and the
