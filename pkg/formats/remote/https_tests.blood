@@ -1,0 +1,172 @@
+namespace plasma.formats.remote
+
+// Reads from an HTTPS server that runs in the test.
+
+priv const HOST: str = "localhost"
+
+priv service Requests {
+    /// The `Range` headers of the requests answered so far, "HEAD" for a request without a body.
+    fn seen() -> Vec<str>;
+    /// Answers the next `n` requests with 503.
+    fn fail_next(n: u64);
+}
+
+priv struct ServerState {
+    seen: Vec<str>,
+    failures: u64,
+}
+
+/// Serves `file` at `/data/file.parquet` and answers requests for ranges of it.
+priv layer OneFile(move file: Vec<u8>): http.App, Requests {
+    let state: std.sync.Mutex<ServerState> = std.sync.Mutex.new(ServerState { seen: [], failures: 0 })
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/data/file.parquet", 0u32)?
+        b.add(http.Method.Head, "/data/file.parquet", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let head = req.method() == http.Method.Head
+        let range = req.header("Range") ?? ""
+        let refused = state.with { mut s =>
+            if s.failures > 0 {
+                s.failures -= 1
+                true
+            } else {
+                s.seen.push(if head { "HEAD" } else { range.clone() })
+                false
+            }
+        }
+        if refused { return http.Response.status(503) }
+        if head { return http.Response.bytes(200, file.clone()) }
+        let (start, end) = range_of(range) ?? return http.Response.status(400)
+        let stop = std.num.min(end + 1, file.len())
+        http.Response.bytes(206, file[start..stop].to_vec()).with_header("Content-Range", "bytes $start-${stop - 1}/${file.len()}")
+    }
+
+    fn seen() -> Vec<str> { state.with { mut s => s.seen.clone() } }
+
+    fn fail_next(n: u64) { state.with { mut s => s.failures = n } }
+}
+
+priv fn range_of(header: str) -> Option<(u64, u64)> {
+    let parts = std.text.split(header.replace("bytes=", ""), "-")
+    if parts.len() != 2 { return .None }
+    let start = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let end = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((start, end))
+}
+
+priv struct Certificates {
+    ca: Vec<u8>,
+    leaf: Vec<u8>,
+    key: [u8; 32],
+}
+
+priv fn certificates() -> Certificates needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now = std.sys.Clock.wall().ns
+    let hour: i64 = 3_600_000_000_000
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now - hour }, not_after: std.time.Timestamp { ns: now + 24 * hour } }
+    let ca_key: [u8; 32] = [7u8; 32]
+    let key: [u8; 32] = [8u8; 32]
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "Plasma test CA", key: ca_key, serial: [1u8; 16], validity })?
+    let leaf = tls.cert_leaf_p256(HOST, validity, ca.view_of(), ca_key, key, [2u8; 16])?
+    Certificates { ca, leaf, key }
+}
+
+priv const GROUPS: u64 = 3
+priv const ROWS: u64 = 40_000
+
+priv fn sample() -> Vec<u8> fails { plasma.formats.parquet.Error, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let schema = plasma.columnar.Schema {
+        fields: [
+            plasma.columnar.Field { name: "note", data_type: .Utf8, nullable: false },
+            plasma.columnar.Field { name: "id", data_type: .Int64, nullable: false },
+        ],
+    }
+    let writer = plasma.formats.parquet.Writer.new(schema.clone(), plasma.formats.parquet.WriteOptions { row_group_rows: ROWS })?
+    for g in 0..GROUPS {
+        let notes = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(ROWS)
+        let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(ROWS)
+        for i in g * ROWS..(g + 1) * ROWS {
+            notes.push(std.bytes.of_str("a note about order number $i that is long enough to matter"))?
+            ids.push(i.to_i64())
+        }
+        writer.write(plasma.columnar.RecordBatch.new(schema.clone(), [.Offsets32(notes.finish(.Utf8)?), .I64(ids.finish(.Int64)?)])?)?
+    }
+    writer.finish()?
+}
+
+test "a Parquet file is read over HTTPS with requests for only the needed ranges" {
+    provide {
+        tls.Unaudited, std.sys.TlsRoots.Test, std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live,
+    } {
+        let certificates = certificates()?
+        std.sys.TlsRoots.TestControl.set_der([certificates.ca.clone()])
+        let bytes = sample()?
+        let size = bytes.len()
+        provide { OneFile(bytes.clone()) } {
+            let identity = tls.ServerIdentity { chain: [certificates.leaf.clone()], key: tls.ServerKey.p256(certificates.key)?, names: [HOST] }
+            let certified = tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+            let (server, handle) = try { http.BoundServer.bind(http.ServerConfig {})? } catch { e => {
+                tls.Tls.close_server(move certified)
+                fail e
+            } }
+            defer handle.release()
+            scope {
+                let reading = fork {
+                    defer handle.shutdown()
+                    check_reads("https://$HOST:${handle.port()}/data", size)?
+                }
+                let served: Option<()> = provide { http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    try { server.run_tls(move certified)? }
+                }
+                std.tasks.Task.join(move reading)?
+                assert served is .Some(_)
+            }
+        }
+    }
+}
+
+priv fn check_reads(move base_url: str, size: u64) needs { Requests, tls.Tls, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { Error } {
+    let client = http.ClientReactorConfig.default().with_allow_private_ips(true)
+    let retry = http.RetryConfig.backoff(http.BackoffOptions { base_ms: 1 })
+    let root = objstore.HttpRoot.open(objstore.HttpConfig { base_url }) catch { e => fail .Store(e) }
+    provide { http.DnsLookup, http.Client.Reactor(client), http.Client.Retry(move retry), objstore.Http(move root) } {
+        let limiter = objstore.RangeLimiter.new(1)
+        let file = ParquetFile.open("file.parquet", limiter)?
+        assert file.metadata().rows == GROUPS * ROWS
+        // The two ends of the file are read by tasks, in any order.
+        let opening = Requests.seen()
+        assert opening.len() == 3
+        assert opening[0] == "HEAD"
+        assert opening.contains("bytes=0-3")
+        assert opening.contains("bytes=${size - FIRST_READ}-${size - 1}")
+
+        let ids = plasma.formats.parquet.ReadOptions { columns: .Some(["id"]) }
+        let batches = file.read_group(1, ids, limiter)?
+        let rows: u64 = 0
+        for b in batches { rows += b.rows() }
+        assert rows == ROWS
+        assert Requests.seen().len() == 4
+        let (start, end) = range_of(Requests.seen()[3]) ?? (0, size)
+        let chunk = file.metadata().row_groups[1].chunks[1]
+        assert start == chunk.data_page_offset.to_u64() || start == (chunk.dictionary_page_offset ?? 0).to_u64()
+        assert end - start < chunk.compressed_bytes.to_u64() + 1024
+        assert end - start < size / 4
+
+        // The statistics rule out this row group, so nothing is requested for it.
+        let late = plasma.formats.parquet.ReadOptions { condition: .Some(.Compare { column: "id", comparison: .GreaterOrEqual, value: .Exact { unscaled: plasma.columnar.Int128.from_i64(100_000), scale: 0 } }) }
+        assert file.read_group(0, late, limiter)?.is_empty()
+        assert Requests.seen().len() == 4
+
+        // The connection is kept, also over a server error that is retried.
+        Requests.fail_next(2)
+        assert !file.read_group(2, late, limiter)?.is_empty()
+        assert Requests.seen().len() == 5
+        assert http.ClientReactorCtrl.dials() == 1
+        assert http.ClientReactorCtrl.reuses() == 6
+    }
+}

@@ -43,6 +43,7 @@ path a query takes through the engine.
 | `json/` | `plasma.formats.json` | JSON and NDJSON files |
 | `parquet/` | `plasma.formats.parquet` | Parquet files |
 | `delta/` | `plasma.formats.delta` | Delta Lake tables (Parquet checkpoints, JSON log) |
+| `remote/` | `plasma.formats.remote` | Parquet files in object storage, read with range requests |
 | `iceberg/` | `plasma.formats.iceberg` | Apache Iceberg tables (Parquet data, Avro manifests, REST/Glue/Hive/Unity catalogs) |
 
 **`pkg/bindings/`**: how other languages reach the engine
@@ -86,6 +87,7 @@ pkg/
 │   ├── json/        plasma.formats.json
 │   ├── parquet/     plasma.formats.parquet
 │   ├── delta/       plasma.formats.delta     Delta Lake tables (Parquet checkpoints, JSON log)
+│   ├── remote/      plasma.formats.remote    Parquet files in object storage, read with range requests
 │   └── iceberg/     plasma.formats.iceberg   Apache Iceberg tables (Parquet data, Avro manifests, catalogs)
 ├── bindings/        how other languages reach the engine
 │   ├── capi/        plasma.capi          stable C API: libplasma and plasma.h

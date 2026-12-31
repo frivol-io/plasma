@@ -1,0 +1,103 @@
+namespace plasma.formats.remote
+
+/// How many bytes to read from the end of a file at first. The footer of most files fits in it.
+pub const FIRST_READ: u64 = 64 << 10
+
+pub enum Error {
+    Store(objstore.Error),
+    Parquet { key: str, message: str },
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .Store(cause) => out.push("$cause"),
+            .Parquet { key, message } => out.push("$key: $message"),
+        }
+    }
+}
+
+/// A Parquet file in an `ObjectStore`, of which the footer and the page indexes are in memory.
+///
+/// ```blood
+/// let limiter = objstore.RangeLimiter.new(objstore.REMOTE_IN_FLIGHT)
+/// let file = plasma.formats.remote.ParquetFile.open("sales.parquet", limiter)?
+/// let options = plasma.formats.parquet.ReadOptions { columns: .Some(["price"]) }
+/// for g in 0..file.metadata().row_groups.len() {
+///     let batches = file.read_group(g, options, limiter)?
+/// }
+/// ```
+pub struct ParquetFile {
+    priv key: str,
+    priv len: u64,
+    priv head: Vec<u8>,
+    priv tail: Vec<u8>,
+    priv tail_at: u64,
+    priv metadata: plasma.formats.parquet.FileMetadata,
+}
+
+/// Reads the footer and the page indexes of the file `key`. That takes one request for the size and, unless they
+/// are longer than `FIRST_READ`, one more for each end of the file.
+pub fn ParquetFile.open(key: str, limiter: view objstore.RangeLimiter) -> ParquetFile needs { objstore.ObjectStore, std.tasks.Tasks } fails { Error } {
+    let len = (objstore.ObjectStore.head(key) catch { e => fail .Store(e) }).size
+    let tail_at = len - std.num.min(len, FIRST_READ)
+    let ends = fetch(key, [(0, std.num.min(len, 4)), (tail_at, len - tail_at)], limiter)?
+    let tail = ends.pop() ?? []
+    let head = ends.pop() ?? []
+    try {
+        let footer_at = plasma.formats.parquet.footer_start(tail, len)?
+        if footer_at < tail_at {
+            tail = longer(key, footer_at, tail_at, move tail, limiter)?
+            tail_at = footer_at
+        }
+        let known = plasma.formats.parquet.FileBytes.parts(head, 0, tail, tail_at, len)
+        let metadata = plasma.formats.parquet.read_metadata_from(known, plasma.formats.parquet.DEFAULT_MAX_MEMORY)?
+        let indexes_at = metadata.tail_start(footer_at)
+        if indexes_at < tail_at {
+            tail = longer(key, indexes_at, tail_at, move tail, limiter)?
+            tail_at = indexes_at
+        }
+        ParquetFile { key: key.clone(), len, head, tail, tail_at, metadata }
+    } catch {
+        plasma.formats.parquet.Error { message, .. } => fail .Parquet { key: key.clone(), message },
+        e => fail e,
+    }
+}
+
+pub fn ParquetFile.metadata(f: ParquetFile) -> view plasma.formats.parquet.FileMetadata {
+    f.metadata
+}
+
+/// The rows of row group `g` that `options` selects. Requests only the column chunks that it reads, and nothing if
+/// the statistics rule the row group out for `options.condition`.
+pub fn ParquetFile.read_group(f: ParquetFile, g: u64, options: plasma.formats.parquet.ReadOptions, limiter: view objstore.RangeLimiter) -> Vec<plasma.columnar.RecordBatch> needs { objstore.ObjectStore, std.tasks.Tasks } fails { Error } requires g < f.metadata.row_groups.len() {
+    try {
+        let known = plasma.formats.parquet.FileBytes.parts(f.head, 0, f.tail, f.tail_at, f.len)
+        let needed = f.metadata.needed_ranges(known, g, options)?
+        if needed.is_empty() { return [] }
+        let starts = [start for (start, _) in needed]
+        let parts = fetch(f.key, [(start, end - start) for (start, end) in needed], limiter)?
+        let file = plasma.formats.parquet.FileBytes.ranges(parts, starts, f.tail, f.tail_at, f.len)
+        let one = options.clone()
+        one.row_groups = .Some([g])
+        let reader = plasma.formats.parquet.Reader.over(file, f.metadata, one)?
+        let out: Vec<plasma.columnar.RecordBatch> = []
+        while reader.next_batch()? is .Some(b) { out.push(move b) }
+        out
+    } catch {
+        plasma.formats.parquet.Error { message, .. } => fail .Parquet { key: f.key.clone(), message },
+        e => fail e,
+    }
+}
+
+// `tail`, which starts at `at`, with the bytes from `from` on before it.
+priv fn longer(key: str, from: u64, at: u64, move tail: Vec<u8>, limiter: view objstore.RangeLimiter) -> Vec<u8> needs { objstore.ObjectStore, std.tasks.Tasks } fails { Error } {
+    let parts = fetch(key, [(from, at - from)], limiter)?
+    let out = parts.pop() ?? []
+    out.push_bytes(tail)
+    out
+}
+
+priv fn fetch(key: str, ranges: [(u64, u64)], limiter: view objstore.RangeLimiter) -> Vec<Vec<u8>> needs { objstore.ObjectStore, std.tasks.Tasks } fails { Error } {
+    objstore.get_ranges(key, ranges, objstore.RangeOptions.remote(), limiter) catch { e => fail .Store(e) }
+}
