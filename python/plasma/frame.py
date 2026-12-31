@@ -574,6 +574,87 @@ class LazyFrame:
         """
         return self._with_op({"select": [_named(e) for e in exprs]})
 
+    def with_columns(self, *exprs) -> "LazyFrame":
+        """Keep all columns and add the expressions, each ``expr.alias("name")`` for a name. An
+        expression with the name of a column takes its place.
+
+        >>> import plasma as pm
+        >>> f = pm.DataFrame({"a": [1], "b": [2]}).lazy()
+        >>> f.with_columns((pm.col("a") + 1).alias("a"), pm.lit(0).alias("c")).collect().to_pylist()
+        [{'a': 2, 'b': 2, 'c': 0}]
+        """
+        return self._with_op({"with_columns": [_named(e) for e in exprs]})
+
+    def join(self, other, on=None, how: str = "inner", *, suffix: str = "_right") -> "LazyFrame":
+        """Join the rows of ``other``, a frame, that have equal values in the columns ``on``: a name
+        or a list of names that both frames have.
+
+        ``how`` is ``"inner"``, ``"left"``, ``"right"``, ``"full"``, ``"semi"`` (rows of this frame
+        with a match), ``"anti"`` (rows without one) or ``"cross"`` (every pair of rows, without
+        ``on``). The columns ``on`` come first in the result. ``suffix`` goes behind the name of any
+        other column of ``other`` that this frame also has.
+
+        >>> import plasma as pm
+        >>> orders = pm.DataFrame({"id": [1, 2], "city": ["Oslo", "Lima"]}).lazy()
+        >>> lines = pm.DataFrame({"id": [1, 1], "qty": [5, 3]}).lazy()
+        >>> orders.join(lines, on="id").sort(pm.col("qty")).collect().to_pylist()
+        [{'id': 1, 'city': 'Oslo', 'qty': 3}, {'id': 1, 'city': 'Oslo', 'qty': 5}]
+        >>> orders.join(lines, on="id", how="anti").collect().to_pylist()
+        [{'id': 2, 'city': 'Lima'}]
+        """
+        if isinstance(other, DataFrame):
+            other = other.lazy()
+        if not isinstance(other, LazyFrame):
+            raise TypeError(f"join() needs a LazyFrame or DataFrame, not {type(other).__name__}; wrap the data in pm.DataFrame(...)")
+        on = [] if on is None else [on] if isinstance(on, str) else on
+        if not isinstance(on, (list, tuple)) or not all(isinstance(name, str) for name in on):
+            raise TypeError('join() takes column names in on, like on="id" or on=["id", "day"]')
+        return self._joined(other, {"on": on, "how": how, "suffix": suffix})
+
+    def _joined(self, other: "LazyFrame", join: dict) -> "LazyFrame":
+        # Both frames call their table `frame_src`, so the tables of `other` get new names, except
+        # those that this frame also reads.
+        names = {}
+        taken = {t["name"] for t in self._files + self._results + self._blobs + self._delta} | set(self._tables)
+
+        def _renamed(name):
+            number = 2
+            while f"{_SOURCE}_{number}" in taken:
+                number += 1
+            names[name] = name if name not in taken else f"{_SOURCE}_{number}"
+            taken.add(names[name])
+            return names[name]
+
+        def _merged(mine, theirs):
+            out = list(mine)
+            for table in theirs:
+                same = next((t["name"] for t in mine if {**t, "name": ""} == {**table, "name": ""}), None)
+                if same is None:
+                    out.append({**table, "name": _renamed(table["name"])})
+                else:
+                    names[table["name"]] = same
+            return out
+
+        tables, exported = list(self._tables), list(self._exported)
+        for name, (schema, array) in zip(other._tables, other._exported):
+            same = next((t for t, e in zip(self._tables, self._exported) if e[1] is array), None)
+            if same is None:
+                tables.append(_renamed(name))
+                exported.append((schema, array))
+            else:
+                names[name] = same
+        files, results = _merged(self._files, other._files), _merged(self._results, other._results)
+        blobs, delta = _merged(self._blobs, other._blobs), _merged(self._delta, other._delta)
+
+        def _moved(ops):
+            return [
+                {"join": {**op["join"], "source": names[op["join"]["source"]], "ops": _moved(op["join"]["ops"])}} if "join" in op else op
+                for op in ops
+            ]
+
+        op = {"join": {**join, "source": names[_SOURCE], "ops": _moved(other._ops)}}
+        return LazyFrame(files, tables, results, exported, self._ops + [op], blobs, delta, _owner=(self._owner, other._owner))
+
     def filter(self, condition) -> "LazyFrame":
         """Keep the rows for which the condition is true.
 
