@@ -8,7 +8,7 @@
 | [HTTP and HTTPS](#http-and-https) | Yes | No | Tested against a local test server over aws-lc TLS; the Blood-TLS path with a fake client only |
 | [S3](#s3) | Yes | Yes | Tested end to end over aws-lc TLS against a local test server; unit tests use a fake transport |
 | [Azure Blob and ADLS Gen2](#azure-blob-and-adls-gen2) | Yes | Yes | Tested end to end over aws-lc TLS against a local test server; unit tests use a fake transport. Entra ID tokens are passed through, not acquired |
-| Google Cloud Storage | No | No | Not there yet |
+| [Google Cloud Storage](#google-cloud-storage) | Yes | Yes | Tested with a fake transport only. Multipart uploads are not supported |
 
 :::{note}
 Queries do not use these backends yet. In Python and SQL, Plasma reads and writes local files only. This page
@@ -87,7 +87,8 @@ shorter than the limit and still have one. `list_all(prefix)` reads every page.
 Parts have numbers from 1 to 10000 and can be uploaded in any order. Uploading a number again gives a
 new part. `complete_multipart` takes the parts to use, in ascending order, and only then does the
 object appear. Remote stores set a minimum part size (5 MiB on S3, except for the last part); the
-local store does not.
+local store does not. The GCS backend does not support multipart uploads; `put` writes the whole
+object.
 
 ## Local files
 
@@ -239,6 +240,47 @@ after seven days). On ADLS Gen2, `put` creates the file, appends the body and fl
 Blob, JSON on ADLS Gen2). HTTPS endpoints go over the configured TLS backend (see
 [TLS backends](#tls-backends)): Blood's unaudited TLS by default, aws-lc with certificate verification via
 `pkg/libs/awslc` — both **not for production** until audited.
+
+## Google Cloud Storage
+
+`Gcs` reads, writes and lists the objects of one bucket over the [XML
+API](https://cloud.google.com/storage/docs/xml-api/overview), addressed path-style:
+`<endpoint>/<bucket>/<key>`. Every request is authenticated with an HMAC interoperability key
+([HMAC keys](https://cloud.google.com/storage/docs/authentication/hmackeys)): an HMAC-SHA256 over the
+string-to-sign — the verb, the `Content-MD5`, `Content-Type` and `Date` header values, the sorted `x-goog-*`
+headers, and the request path with its percent-encoding — sent as
+`Authorization: GOOG1 <access ID>:<base64 signature>`.
+
+Like S3, it sends requests through the `objstore.Transport` service; see [TLS backends](#tls-backends) for how to
+provide one. `GcsConfig` carries the same `tls` field as `S3Config` and `AzureConfig`: with the default
+`tls: .Blood` provide `objstore.HttpTransport` and an `http.Client` yourself (there is no `awslc.Gcs`
+wrapper in `pkg/libs/awslc` yet).
+
+`GcsConfig.from_env()` reads the settings from environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `GCS_BUCKET` | The bucket. Required |
+| `GCS_ACCESS_KEY_ID` or `GOOGLE_ACCESS_KEY_ID` | The HMAC access ID. Required |
+| `GCS_SECRET_ACCESS_KEY` or `GOOGLE_SECRET_ACCESS_KEY` | The HMAC secret. Required |
+| `GCS_ENDPOINT` or `STORAGE_EMULATOR_HOST` | The address, such as a GCS emulator `http://localhost:4443`. The default is `https://storage.googleapis.com` |
+| `GCS_PREFIX` | A folder in the bucket. Keys are then relative to it |
+
+```text
+let config = objstore.GcsConfig.from_env()?
+provide { <a Transport transport>, std.sys.Clock.Live, objstore.Gcs(config) } {
+    let bytes = objstore.ObjectStore.get("sales/part-0.parquet", 1 << 30)?
+}
+```
+
+Against a GCS emulator, set `STORAGE_EMULATOR_HOST` (or `GCS_ENDPOINT`) to its address, for example
+`http://localhost:4443`.
+
+`list` is List Objects V2 (`?list-type=2&prefix=…`), `get_range` sends a `Range` header, and `put` is a single
+PUT — the multipart operations fail, because the XML API's resumable uploads are not implemented. `Create`
+mode sends `x-goog-if-generation-match: 0` and maps `412` to `AlreadyExists`. Deleting a missing object
+succeeds. HTTPS endpoints go over the configured TLS backend (see [TLS backends](#tls-backends)): Blood's
+unaudited TLS by default, **not for production** until it is audited or replaced.
 
 ## Reading many ranges
 
