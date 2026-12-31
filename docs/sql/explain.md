@@ -13,7 +13,9 @@ EXPLAIN (option, ...) select_statement
 | `FORMAT JSON` | Plans as [JSON](explain-json.md), for tools |
 
 `EXPLAIN` shows how Plasma would run a [SELECT](select.md), without running it. The statement is
-checked like any other, so an unknown column is an error. A plan has no rows, so from Python
+checked like any other, so an unknown column is an error. The physical plan prints as an indented
+tree, one subtree per pipeline (see [Inspecting queries](../user-guide/inspecting-queries.md#the-physical-plan-tree)).
+A plan has no rows, so from Python
 `pm.sql` refuses it; call `LazyFrame.explain()` on a lazy frame instead — it prints the same plans
 (see [Inspecting queries](../user-guide/inspecting-queries.md#explaining-a-lazy-frame-from-python)):
 

@@ -19,7 +19,15 @@ def test_explain_text_has_the_three_parts():
     assert "\nOptimized plan\n" in text
     assert "\nPhysical plan\n" in text
     assert "  Filter t.qty > CAST(2 AS bigint)\n" in text
-    assert text.endswith("    Result\n")
+    # the physical plan is a tree: the sink on top, the scan at the bottom
+    assert (
+        "\nPhysical plan\n"
+        "  Pipeline 1 [3 rows, 1 morsel]\n"
+        "    Result\n"
+        "      Filter t.qty > CAST(2 AS bigint)\n"
+        "        Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint)\n"
+    ) in text
+    assert text.endswith("        Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint)\n")
 
 
 def test_explain_matches_sql_explain_shape():
@@ -27,7 +35,7 @@ def test_explain_matches_sql_explain_shape():
     text = lazy_orders().explain()
     lines = text.splitlines()
     assert lines[0] == "Logical plan"
-    assert lines[-1] == "    Result"
+    assert lines[-1] == "        Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint)"
     sections = [line for line in lines if line and not line.startswith(" ")]
     assert sections == ["Logical plan", "Optimized plan", "Physical plan"]
 

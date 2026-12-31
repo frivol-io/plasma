@@ -24,9 +24,37 @@ It has three parts:
   the lines indented below it.
 - **Optimized plan**: the same query after Plasma [optimized it](optimizing.md). Here `10 + 5` became `15`, the
   filter moved below the join, and each scan lists only the columns the query uses.
-- **Physical plan**: how it runs. A pipeline passes rows from its first line to its last without
-  waiting for the rest. A line marked `[breaker]` has to see all its rows before a later pipeline can use
-  them, so this is where memory goes. `after 1` means that pipeline 1 must finish first.
+- **Physical plan**: how it runs, as a [tree of pipelines](#the-physical-plan-tree). Each pipeline is a
+  subtree whose top line is what it returns and whose bottom line is where its rows come from, so the
+  rows flow from the bottom up. A line marked `[breaker]` has to see all its rows before a later pipeline
+  can use them, so this is where memory goes. `after 1` means that pipeline 1 must finish first.
+
+## The physical plan tree
+
+Each pipeline is one subtree, counted from 1 in the order they run:
+
+```{literalinclude} ../../tests/golden/explain_tree/breaker_join.txt
+:language: text
+:lines: 13-
+```
+
+Read a subtree from the bottom up: the scan reads its table, the join looks each row up in the hash
+table that pipeline 1 built, the project picks the columns, and `Result` returns them. The sink of a
+pipeline is its top line; when it is a breaker, it carries the `[breaker]` mark, as the hash table
+above does.
+
+The line of a pipeline also says how many rows its source is expected to read and into how many morsels
+the scheduler cuts them — a morsel is the batch of rows one worker takes at a time, at most 100,000
+rows:
+
+```{literalinclude} ../../tests/golden/explain_tree/morsels.txt
+:language: text
+:lines: 12-14
+```
+
+6,001,215 rows are 61 morsels. `[rows unknown]` means that nothing is known about the source, as for
+the groups a pipeline hands to the next one. Without any statistics, the plans have no row notes at
+all.
 
 ## How many rows Plasma expects
 
@@ -44,6 +72,8 @@ If something is known about the tables, each line of the optimized plan ends wit
 - `[rows unknown]` means that nothing is known about a table.
 
 Estimates decide the [order of joins](optimizing.md#joins-run-in-a-good-order), but not which rows the query returns.
+The pipeline lines of the [physical plan tree](#the-physical-plan-tree) carry the same notes for the rows a
+pipeline reads.
 
 ## Details to look for
 
@@ -86,11 +116,11 @@ Optimized plan
         bigint) [3 rows]
 <BLANKLINE>
 Physical plan
-  Pipeline 1
-    Scan frame_src (city, qty), may skip unless qty > CAST(2 AS
-        bigint)
-    Filter t.qty > CAST(2 AS bigint)
+  Pipeline 1 [3 rows, 1 morsel]
     Result
+      Filter t.qty > CAST(2 AS bigint)
+        Scan frame_src (city, qty), may skip unless qty > CAST(2 AS
+            bigint)
 <BLANKLINE>
 ```
 

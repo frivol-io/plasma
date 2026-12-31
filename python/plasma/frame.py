@@ -684,10 +684,10 @@ class LazyFrame:
             Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint) [3 rows]
         <BLANKLINE>
         Physical plan
-          Pipeline 1
-            Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint)
-            Filter t.qty > CAST(2 AS bigint)
+          Pipeline 1 [3 rows, 1 morsel]
             Result
+              Filter t.qty > CAST(2 AS bigint)
+                Scan frame_src (city, qty), may skip unless qty > CAST(2 AS bigint)
         <BLANKLINE>
         >>> lf.explain(analyze=True).endswith("Execution\\n  Result rows: 2\\n  Spilled bytes: 0\\n")
         True
