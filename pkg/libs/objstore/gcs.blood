@@ -1,0 +1,603 @@
+namespace objstore
+
+/// The credentials of a GCS store. Today that is an HMAC interoperability key
+/// (<https://cloud.google.com/storage/docs/authentication/hmackeys>): an access ID and a
+/// secret, used to sign every request as `Authorization: GOOG1 <access ID>:<signature>`
+/// ([`gcs_authorization`]). OAuth 2.0 service-account and application-default credentials
+/// are not supported by this backend yet.
+@derive(Eq)
+pub enum GcsAuth {
+    /// An HMAC interoperability key: the access ID and the secret (used as the raw HMAC key
+    /// bytes, exactly as the console shows it).
+    Hmac { access_key: str, secret_key: str },
+}
+
+impl Show for GcsAuth {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Hmac { .. } => "Hmac(<redacted>)",
+        })
+    }
+}
+
+/// Configuration of a Google Cloud Storage bucket over the XML API: the bucket, the endpoint
+/// (path-style: `<endpoint>/<bucket>/<key>`), the HMAC credentials, plus an optional key
+/// prefix that acts as the store root inside the bucket.
+///
+/// Build it from the environment with [`GcsConfig.from_env`], or fill the fields directly and
+/// validate with [`GcsConfig.new`]:
+///
+/// | Variable | Meaning |
+/// |---|---|
+/// | `GCS_BUCKET` | the bucket, required |
+/// | `GCS_ENDPOINT` | endpoint override, e.g. a GCS emulator `http://localhost:4443`; also `STORAGE_EMULATOR_HOST`. Default `https://storage.googleapis.com` |
+/// | `GCS_ACCESS_KEY_ID` or `GOOGLE_ACCESS_KEY_ID` | the HMAC access ID, required |
+/// | `GCS_SECRET_ACCESS_KEY` or `GOOGLE_SECRET_ACCESS_KEY` | the HMAC secret, required |
+/// | `GCS_PREFIX` | store root inside the bucket, optional, e.g. `warehouse/` |
+///
+/// ```blood
+/// provide { std.sys.Env.Test } {
+///     std.sys.Env.Test.set("GCS_BUCKET", "warehouse")
+///     std.sys.Env.Test.set("GCS_ACCESS_KEY_ID", "GOOGAKIDEXAMPLE")
+///     std.sys.Env.Test.set("GCS_SECRET_ACCESS_KEY", "secret")
+///     std.sys.Env.Test.set("GCS_ENDPOINT", "http://localhost:4443")
+///     std.sys.Env.Test.set("GCS_PREFIX", "lake")
+///     let config = objstore.GcsConfig.from_env()?
+///     assert config.bucket == "warehouse"
+///     assert config.endpoint == "http://localhost:4443"
+///     assert config.prefix == "lake/"
+/// }
+/// ```
+@derive(Eq, Show)
+pub struct GcsConfig {
+    pub bucket: str,
+    /// The endpoint base URL, e.g. `https://storage.googleapis.com` or `http://localhost:4443`.
+    pub endpoint: str = "https://storage.googleapis.com",
+    pub auth: GcsAuth,
+    /// The store root inside the bucket, e.g. `warehouse/`; keys are relative to it. A
+    /// non-empty prefix without a trailing `/` gets one appended.
+    pub prefix: str = "",
+    /// Which TLS library verifies HTTPS endpoints: `.Blood` (Blood's unaudited TLS, the
+    /// default) or `.AwsLc` (AWS-LC through `pkg/libs/awslc`). Honored where the `Transport` is
+    /// provided: `objstore.HttpTransport` for `.Blood`, `awslc.Transport` for `.AwsLc`.
+    pub tls: TlsBackend = .Blood,
+}
+
+/// Validates `config` (endpoint URL, bucket name, credentials) and normalizes `prefix` to end
+/// with `/` when non-empty. The [`Gcs`] layer re-checks everything on every request, so an
+/// invalid configuration fails on the first store operation even without calling this.
+pub fn GcsConfig.new(move config: GcsConfig) -> GcsConfig fails { Error } {
+    let _ = gcs_parse_endpoint(config.endpoint)?
+    check_gcs_bucket(config.bucket)?
+    let auth = match config.auth {
+        .Hmac { access_key, secret_key } => {
+            if access_key.is_empty() || secret_key.is_empty() {
+                fail .Failed {
+                    key: config.bucket.clone(),
+                    reason: "the HMAC credentials have an empty access key or secret key; set GCS_ACCESS_KEY_ID and GCS_SECRET_ACCESS_KEY or fill GcsConfig.auth",
+                }
+            }
+            GcsAuth.Hmac { access_key, secret_key }
+        },
+    }
+    let prefix = if config.prefix.is_empty() || config.prefix.ends_with("/") {
+        config.prefix
+    } else {
+        "${config.prefix}/"
+    }
+    GcsConfig { bucket: config.bucket, endpoint: config.endpoint, auth, prefix, tls: config.tls }
+}
+
+/// Builds a configuration from the `GCS_*` environment variables listed on [`GcsConfig`].
+pub fn GcsConfig.from_env() -> GcsConfig needs { std.sys.Env } fails { Error } {
+    let bucket = gcs_env_required("GCS_BUCKET")?
+    let endpoint = std.sys.Env.var("GCS_ENDPOINT")
+        ?? std.sys.Env.var("STORAGE_EMULATOR_HOST")
+        ?? "https://storage.googleapis.com"
+    let access_key = std.sys.Env.var("GCS_ACCESS_KEY_ID") ?? std.sys.Env.var("GOOGLE_ACCESS_KEY_ID") ?? ""
+    if access_key.is_empty() {
+        fail .Failed {
+            key: "GCS_ACCESS_KEY_ID",
+            reason: "neither GCS_ACCESS_KEY_ID nor GOOGLE_ACCESS_KEY_ID is set; point the GCS backend at them in the environment or fill GcsConfig.auth directly",
+        }
+    }
+    let secret_key = std.sys.Env.var("GCS_SECRET_ACCESS_KEY") ?? std.sys.Env.var("GOOGLE_SECRET_ACCESS_KEY") ?? ""
+    if secret_key.is_empty() {
+        fail .Failed {
+            key: "GCS_SECRET_ACCESS_KEY",
+            reason: "neither GCS_SECRET_ACCESS_KEY nor GOOGLE_SECRET_ACCESS_KEY is set; point the GCS backend at them in the environment or fill GcsConfig.auth directly",
+        }
+    }
+    let prefix = std.sys.Env.var("GCS_PREFIX") ?? ""
+    GcsConfig.new(GcsConfig {
+        bucket,
+        endpoint,
+        auth: GcsAuth.Hmac { access_key, secret_key },
+        prefix,
+    })?
+}
+
+/// One request to sign with a GCS HMAC interoperability key
+/// (<https://cloud.google.com/storage/docs/authentication/hmackeys>). `path` is the request
+/// path exactly as it goes on the wire, percent-encoded, starting with `/`; it doubles as the
+/// canonicalized resource. `date` is the `Date` header value (RFC 1123 GMT); send an
+/// `x-goog-date` header instead and leave this empty to move the date into the extension
+/// headers.
+pub struct GcsSignRequest {
+    /// The method, uppercase: `GET`, `HEAD`, `PUT`, `POST` or `DELETE`.
+    pub method: str,
+    /// The request path as it goes on the wire, e.g. `/bucket/dir/a%20b.txt`.
+    pub path: str,
+    /// The `Date` header value, e.g. `Sun, 30 Aug 2015 12:36:00 GMT`.
+    pub date: str,
+    /// The `Content-MD5` header value, base64, or empty when the request has none.
+    pub content_md5: str,
+    /// The `Content-Type` header value, or empty when the request has none.
+    pub content_type: str,
+    /// The `x-goog-*` headers taking part in the signature, e.g. `("x-goog-if-generation-match", "0")`.
+    pub extension_headers: Vec<(str, str)>,
+    pub access_key: str,
+    /// The HMAC secret, used as the raw key bytes exactly as the console shows it.
+    pub secret_key: str,
+}
+
+/// The string to sign for a GCS HMAC request
+/// (<https://cloud.google.com/storage/docs/access-control/signed-urls-v2>): the verb, the
+/// `Content-MD5`, `Content-Type` and `Date` header values (each on its own line), the
+/// canonicalized `x-goog-*` extension headers (each `name:value` on its own line, sorted) and
+/// the canonicalized resource — the request path copied literally, percent-encoding included.
+/// Query parameters are not part of it unless they name a subresource (`?acl`, `?uploads`, …),
+/// so `list-type`, `prefix` and friends are left out.
+///
+/// ```blood
+/// let r = GcsSignRequest {
+///     method: "HEAD",
+///     path: "/bucket/k",
+///     date: "Sun, 30 Aug 2015 12:36:00 GMT",
+///     content_md5: "",
+///     content_type: "",
+///     extension_headers: [],
+///     access_key: "GOOGAKIDEXAMPLE",
+///     secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+/// }
+/// assert gcs_string_to_sign(r) == "HEAD\n\n\nSun, 30 Aug 2015 12:36:00 GMT\n/bucket/k"
+/// ```
+pub fn gcs_string_to_sign(r: GcsSignRequest) -> str {
+    let out = r.method.clone()
+    out.push("\n")
+    out.push(r.content_md5)
+    out.push("\n")
+    out.push(r.content_type)
+    out.push("\n")
+    out.push(r.date)
+    out.push("\n")
+    out.push(gcs_canonical_extension_headers(r.extension_headers.view_of()))
+    out.push(r.path)
+    out
+}
+
+/// The base64 HMAC-SHA256 signature of the string-to-sign, keyed with the raw secret bytes.
+///
+/// ```blood
+/// let r = GcsSignRequest {
+///     method: "HEAD",
+///     path: "/bucket/k",
+///     date: "Sun, 30 Aug 2015 12:36:00 GMT",
+///     content_md5: "",
+///     content_type: "",
+///     extension_headers: [],
+///     access_key: "GOOGAKIDEXAMPLE",
+///     secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+/// }
+/// // Reference signature computed independently with Python's hmac for these inputs.
+/// assert gcs_signature(r) == "9XYSDCcJfX101rMbGG08YOPOOxw8WOhb2nHjHr1cDJM="
+/// ```
+pub fn gcs_signature(r: GcsSignRequest) -> str {
+    let sts = gcs_string_to_sign(r)
+    let sb: [u8] = sts
+    let kb: [u8] = r.secret_key
+    let m = std.crypto.HmacSha256.new(kb)
+    m.update(sb)
+    let digest: [u8; 32] = m.finish()
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// The value of the `Authorization` header for `r`: `GOOG1 <access key>:<signature>`.
+///
+/// ```blood
+/// let r = GcsSignRequest {
+///     method: "HEAD",
+///     path: "/bucket/k",
+///     date: "Sun, 30 Aug 2015 12:36:00 GMT",
+///     content_md5: "",
+///     content_type: "",
+///     extension_headers: [],
+///     access_key: "GOOGAKIDEXAMPLE",
+///     secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+/// }
+/// // Reference signature computed independently with Python's hmac for these inputs.
+/// assert gcs_authorization(r) == "GOOG1 GOOGAKIDEXAMPLE:9XYSDCcJfX101rMbGG08YOPOOxw8WOhb2nHjHr1cDJM="
+/// ```
+pub fn gcs_authorization(r: GcsSignRequest) -> str {
+    let sig = gcs_signature(r)
+    "GOOG1 ${r.access_key}:${sig}"
+}
+
+/// The canonicalized extension headers of the string-to-sign: every `x-goog-*` header, name
+/// lowercased, value trimmed, sorted by name, duplicate names comma-joined without whitespace,
+/// each as `name:value` followed by a newline.
+priv fn gcs_canonical_extension_headers(headers: [(str, str)]) -> str {
+    let hs: Vec<(str, str)> = []
+    for i in 0..headers.len() {
+        hs.push((std.text.ascii_lower_str(headers[i].0), normalize_header_value(headers[i].1)))
+    }
+    hs.sort_by({ a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) })
+    let out = ""
+    let i = 0u64
+    while i < hs.len() {
+        let name = hs[i].0.clone()
+        let value = hs[i].1.clone()
+        let j = i + 1u64
+        while j < hs.len() && hs[j].0 == name {
+            value.push(",")
+            value.push(hs[j].1.clone())
+            j += 1u64
+        }
+        out.push(name)
+        out.push(":")
+        out.push(value)
+        out.push("\n")
+        i = j
+    }
+    out
+}
+
+/// A Google Cloud Storage bucket over the XML API, addressed path-style
+/// (`<endpoint>/<bucket>/<key>`): bucket `config.bucket` at `config.endpoint`, with every
+/// request signed with an HMAC interoperability key as `Authorization: GOOG1 …`
+/// ([`gcs_authorization`]). `list` is List Objects V2 (`?list-type=2&prefix=…`), `get_range`
+/// sends a `Range` header, so the coalescing reader [`get_ranges`] works on it like on any
+/// remote store. Writes go through `put` as one PUT; the multipart operations fail, because
+/// the XML API's resumable uploads are not implemented. Like every remote backend in this
+/// package it sends requests through a [`Transport`] transport; **HTTPS endpoints go over
+/// Blood's TLS, which is unaudited and not for production until audited or replaced** (see
+/// `docs/internals/design.md`, "Remote storage and TLS").
+///
+/// ```blood
+/// provide { std.sys.Env.Test } {
+///     std.sys.Env.Test.set("GCS_BUCKET", "warehouse")
+///     std.sys.Env.Test.set("GCS_ACCESS_KEY_ID", "GOOGAKIDEXAMPLE")
+///     std.sys.Env.Test.set("GCS_SECRET_ACCESS_KEY", "secret")
+///     let config = objstore.GcsConfig.from_env()?
+///     // provide { <an Transport transport>, std.sys.Clock.Live, objstore.Gcs(config) } { … }
+///     assert config.endpoint == "https://storage.googleapis.com"
+/// }
+/// ```
+pub layer Gcs(move config: GcsConfig): ObjectStore needs { Transport, std.sys.Clock } {
+    fn get(key: str, limit: u64) -> Vec<u8> fails { Error } {
+        let ep = gcs_ready(config)?
+        let meta = gcs_head_via(ep, config, key)?
+        if meta.size > limit {
+            fail .TooLarge { key: key.clone(), size: meta.size, limit }
+        }
+        let resp = gcs_send(config, "GET", gcs_object_target(ep, config, key, [])?, [], Vec.new<u8>())?
+        if resp.status == 200u16 { return resp.body }
+        fail rest_status_error(key, resp)
+    }
+
+    fn get_range(key: str, offset: u64, len: u64) -> Vec<u8> fails { Error } {
+        let ep = gcs_ready(config)?
+        if len == 0u64 {
+            let meta = gcs_head_via(ep, config, key)?
+            if offset > meta.size {
+                fail .InvalidRange { key: key.clone(), offset, len, size: meta.size }
+            }
+            return Vec.new<u8>()
+        }
+        if len - 1u64 > std.u64.MAX - offset {
+            // The range end overflows u64, so no object can hold it.
+            let meta = gcs_head_via(ep, config, key)?
+            fail .InvalidRange { key: key.clone(), offset, len, size: meta.size }
+        }
+        let end = offset + len - 1u64
+        let range = "bytes=${offset}-${end}"
+        let resp = gcs_send(
+            config, "GET", gcs_object_target(ep, config, key, [])?,
+            [("Range", range.clone())], Vec.new<u8>(),
+        )?
+        if resp.status == 206u16 {
+            if resp.body.len() != len {
+                fail .Failed {
+                    key: key.clone(),
+                    reason: "the store returned ${resp.body.len()} bytes for range $range, expected $len",
+                }
+            }
+            return resp.body
+        }
+        if resp.status == 200u16 {
+            // The server ignored the Range header and sent the whole object.
+            if offset + len <= resp.body.len() { return resp.body[offset..offset + len].to_vec() }
+            fail .InvalidRange { key: key.clone(), offset, len, size: resp.body.len() }
+        }
+        if resp.status == 416u16 {
+            let size = match content_range_size(resp.header("Content-Range") ?? "") {
+                .Some(s) => s,
+                .None => gcs_head_via(ep, config, key)?.size,
+            }
+            fail .InvalidRange { key: key.clone(), offset, len, size }
+        }
+        fail rest_status_error(key, resp)
+    }
+
+    fn head(key: str) -> ObjectMeta fails { Error } {
+        let ep = gcs_ready(config)?
+        gcs_head_via(ep, config, key)?
+    }
+
+    fn put(key: str, bytes: [u8], mode: PutMode) fails { Error } {
+        let ep = gcs_ready(config)?
+        let extra: Vec<(str, str)> = [("Content-Type", "application/octet-stream")]
+        // Create only succeeds when no live object has the key: generation 0 means "no object".
+        if mode is .Create { extra.push(("x-goog-if-generation-match", "0")) }
+        let resp = gcs_send(config, "PUT", gcs_object_target(ep, config, key, [])?, move extra, bytes.to_vec())?
+        if resp.status >= 200u16 && resp.status < 300u16 { return }
+        fail rest_status_error(key, resp)
+    }
+
+    fn delete(key: str) fails { Error } {
+        let ep = gcs_ready(config)?
+        let resp = gcs_send(config, "DELETE", gcs_object_target(ep, config, key, [])?, [], Vec.new<u8>())?
+        // Deleting a missing object succeeds; GCS answers 404 NoSuchKey for it.
+        if (resp.status >= 200u16 && resp.status < 300u16) || resp.status == 404u16 { return }
+        fail rest_status_error(key, resp)
+    }
+
+    fn list(prefix: str, depth: Depth, cursor: Option<str>, limit: u64) -> ListPage fails { Error } {
+        let ep = gcs_ready(config)?
+        check_prefix(prefix)?
+        let query: Vec<(str, str)> = [("list-type", "2")]
+        query.push(("prefix", "${gcs_store_prefix(config)}${prefix}"))
+        let max_keys = if limit == 0u64 || limit > 1000u64 { 1000u64 } else { limit }
+        query.push(("max-keys", "${max_keys}"))
+        if depth is .Shallow { query.push(("delimiter", "/")) }
+        match cursor {
+            .Some(c) => query.push(("continuation-token", c.clone())),
+            .None => {},
+        }
+        let resp = gcs_send(config, "GET", gcs_bucket_target(ep, config, move query), [], Vec.new<u8>())?
+        if resp.status == 200u16 {
+            let xml = utf8_or_fail(resp.body, prefix, "the listing answer")?
+            return parse_listing(xml, gcs_store_prefix(config), prefix)?
+        }
+        fail rest_status_error(prefix, resp)
+    }
+
+    fn create_multipart(key: str) -> Upload fails { Error } {
+        gcs_check_key(key)?
+        fail .InvalidUpload {
+            key: key.clone(),
+            reason: "the GCS backend writes whole objects with put; multipart uploads are not supported",
+        }
+    }
+
+    fn put_part(upload: Upload, number: u32, bytes: [u8]) -> Part fails { Error } {
+        let _ = (number, bytes)
+        fail .InvalidUpload {
+            key: upload.key.clone(),
+            reason: "the GCS backend writes whole objects with put; multipart uploads are not supported",
+        }
+    }
+
+    fn complete_multipart(upload: Upload, parts: [Part], mode: PutMode) fails { Error } {
+        let _ = (parts, mode)
+        fail .InvalidUpload {
+            key: upload.key.clone(),
+            reason: "the GCS backend writes whole objects with put; multipart uploads are not supported",
+        }
+    }
+
+    fn abort_multipart(upload: Upload) fails { Error } {
+        fail .InvalidUpload {
+            key: upload.key.clone(),
+            reason: "the GCS backend writes whole objects with put; multipart uploads are not supported",
+        }
+    }
+}
+
+/// Validates the endpoint, bucket and credentials, returning the parsed endpoint.
+priv fn gcs_ready(config: GcsConfig) -> Endpoint fails { Error } {
+    let ep = gcs_parse_endpoint(config.endpoint)?
+    check_gcs_bucket(config.bucket)?
+    match config.auth {
+        .Hmac { access_key, secret_key } => {
+            if access_key.is_empty() || secret_key.is_empty() {
+                fail .Failed {
+                    key: config.bucket.clone(),
+                    reason: "the HMAC credentials have an empty access key or secret key; set GCS_ACCESS_KEY_ID and GCS_SECRET_ACCESS_KEY or fill GcsConfig.auth",
+                }
+            }
+        },
+    }
+    ep
+}
+
+/// Like [`parse_endpoint`], but also rejects endpoints with a path, query or fragment: GCS is
+/// addressed path-style, so the bucket is appended to the host directly.
+priv fn gcs_parse_endpoint(endpoint: str) -> Endpoint fails { Error } {
+    let v = try {
+        std.url.parse_view(endpoint)?
+    } catch {
+        std.Malformed { .. } => fail .Failed {
+            key: endpoint.clone(),
+            reason: "the endpoint `$endpoint` is not a valid URL; use e.g. `https://storage.googleapis.com` or `http://localhost:4443`",
+        },
+    }
+    if !v.path.is_empty() && v.path != "/" {
+        fail .Failed {
+            key: endpoint.clone(),
+            reason: "the endpoint `$endpoint` must not have a path; the bucket is appended to the host directly",
+        }
+    }
+    if endpoint.contains("?") || endpoint.contains("#") {
+        fail .Failed {
+            key: endpoint.clone(),
+            reason: "the endpoint `$endpoint` must not have a query or fragment",
+        }
+    }
+    parse_endpoint(endpoint)?
+}
+
+/// GCS bucket names are 3 to 63 characters of lowercase letters, digits, `-`, `_` and `.`,
+/// starting and ending with a letter or digit, without `..`, and without the reserved `goog`
+/// prefix or a `google` substring.
+priv fn check_gcs_bucket(bucket: str) fails { Error } {
+    let b: [u8] = bucket
+    if b.len() < 3u64 || b.len() > 63u64 {
+        fail .Failed { key: bucket.clone(), reason: "the bucket name `$bucket` must be 3 to 63 characters long" }
+    }
+    for i in 0..b.len() {
+        let c = b[i]
+        if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' {
+            fail .Failed {
+                key: bucket.clone(),
+                reason: "the bucket name `$bucket` may only contain lowercase letters, digits, `-`, `_` and `.`",
+            }
+        }
+    }
+    let first = b[0u64]
+    let last = b[b.len() - 1u64]
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9'))
+        || !((last >= 'a' && last <= 'z') || (last >= '0' && last <= '9'))
+    {
+        fail .Failed {
+            key: bucket.clone(),
+            reason: "the bucket name `$bucket` must start and end with a letter or digit",
+        }
+    }
+    if bucket.contains("..") {
+        fail .Failed { key: bucket.clone(), reason: "the bucket name `$bucket` cannot contain `..`" }
+    }
+    let lower = std.text.ascii_lower_str(bucket)
+    if lower.starts_with("goog") || lower.contains("google") {
+        fail .Failed { key: bucket.clone(), reason: "the bucket name `$bucket` uses a reserved Google prefix" }
+    }
+}
+
+/// The store root inside the bucket, with a trailing `/` when non-empty.
+priv fn gcs_store_prefix(config: GcsConfig) -> str {
+    if config.prefix.is_empty() || config.prefix.ends_with("/") {
+        config.prefix.clone()
+    } else {
+        "${config.prefix}/"
+    }
+}
+
+/// Keys are relative to the store root, valid as in [`check_key`], and at most 1024 bytes (the
+/// GCS object-name limit).
+priv fn gcs_check_key(key: str) fails { Error } {
+    if key.is_empty() {
+        fail .InvalidKey { key: key.clone(), reason: "keys cannot be empty" }
+    }
+    check_key(key)?
+    let b: [u8] = key
+    if b.len() > 1024u64 {
+        fail .InvalidKey { key: key.clone(), reason: "GCS object names are at most 1024 bytes, this key has ${b.len()}" }
+    }
+}
+
+/// The target of an object request: the wire path `/{bucket}/{prefix}{key}`, percent-encoded
+/// per segment.
+priv fn gcs_object_target(ep: Endpoint, config: GcsConfig, key: str, move query: Vec<(str, str)>) -> Target fails { Error } {
+    gcs_check_key(key)?
+    let full = "${gcs_store_prefix(config)}${key}"
+    let path = "/${config.bucket}/"
+    encode_key_into(full, mut path)
+    gcs_target(ep, move path, move query)
+}
+
+/// The target of a bucket-level request (listing): `/{bucket}`.
+priv fn gcs_bucket_target(ep: Endpoint, config: GcsConfig, move query: Vec<(str, str)>) -> Target {
+    gcs_target(ep, "/${config.bucket}", move query)
+}
+
+priv fn gcs_target(ep: Endpoint, move path: str, move query: Vec<(str, str)>) -> Target {
+    let qs = encode_query(query.view_of())
+    let url = if qs.is_empty() { "${ep.origin}${path}" } else { "${ep.origin}${path}?${qs}" }
+    Target { url, path, host: ep.host.clone(), query }
+}
+
+/// Signs and sends one request through `Transport`, stamping the `Date` header, the
+/// `Authorization` header (`GOOG1 …`, over the verb, the `Content-MD5`/`Content-Type`/
+/// `Date` values, every `x-goog-*` header of `extra` and the request path) and the caller's
+/// extra headers. `Range` is a standard header, so it is sent unsigned.
+priv fn gcs_send(
+    config: GcsConfig,
+    method: str,
+    move t: Target,
+    move extra: Vec<(str, str)>,
+    move body: Vec<u8>,
+) -> TransportResponse needs { Transport, std.sys.Clock } fails { Error } {
+    let date = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%a, %d %b %Y %H:%M:%S GMT")
+    let content_type = header_line(extra.view_of(), "Content-Type")
+    let extension: Vec<(str, str)> = []
+    for i in 0..extra.len() {
+        if std.text.ascii_lower_str(extra[i].0).starts_with("x-goog-") {
+            extension.push((extra[i].0.clone(), extra[i].1.clone()))
+        }
+    }
+    let (access_key, secret_key) = match config.auth {
+        .Hmac { access_key, secret_key } => (access_key.clone(), secret_key.clone()),
+    }
+    let auth = gcs_authorization(GcsSignRequest {
+        method: method.clone(),
+        path: t.path.clone(),
+        date: date.clone(),
+        content_md5: "",
+        content_type,
+        extension_headers: extension,
+        access_key,
+        secret_key,
+    })
+    let headers: Vec<(str, str)> = []
+    headers.push(("Date", date))
+    for i in 0..extra.len() {
+        headers.push((extra[i].0.clone(), extra[i].1.clone()))
+    }
+    headers.push(("Authorization", auth))
+    let req = TransportRequest { method: method.clone(), url: t.url.clone(), headers, body }
+    try {
+        Transport.request(req)?
+    } catch {
+        e => fail .Failed { key: t.path.clone(), reason: "the request to ${t.url} failed before a response arrived: $e" },
+    }
+}
+
+priv fn gcs_head_via(ep: Endpoint, config: GcsConfig, key: str) -> ObjectMeta needs { Transport, std.sys.Clock } fails { Error } {
+    let resp = gcs_send(config, "HEAD", gcs_object_target(ep, config, key, [])?, [], Vec.new<u8>())?
+    if resp.status == 200u16 {
+        let size = match resp.header("Content-Length") {
+            .Some(v) => try {
+                std.num.parse_u64(v.trim())?
+            } catch {
+                _ => fail .Failed { key: key.clone(), reason: "the store sent an invalid Content-Length `${v}`" },
+            },
+            .None => fail .Failed { key: key.clone(), reason: "the store's HEAD answer has no Content-Length header" },
+        }
+        let modified: Option<std.time.Timestamp> = match resp.header("Last-Modified") {
+            .Some(v) => parse_http_date(v),
+            .None => .None,
+        }
+        return ObjectMeta { key: key.clone(), size, modified }
+    }
+    fail rest_status_error(key, resp)
+}
+
+priv fn gcs_env_required(name: str) -> str needs { std.sys.Env } fails { Error } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => fail .Failed {
+            key: name.clone(),
+            reason: "$name is not set; point the GCS backend at it in the environment or fill GcsConfig directly",
+        },
+    }
+}
