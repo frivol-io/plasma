@@ -1,0 +1,579 @@
+namespace plasma.formats.iceberg
+
+/// Configuration of a [Unity Catalog](https://www.unitycatalog.org/) used as an Iceberg catalog
+/// (the Iceberg [Unity Catalog](https://iceberg.apache.org/docs/latest/unity/)): a Unity schema
+/// is one namespace (`<catalog>.<schema>`), a Unity table is a table.
+///
+/// `uri` is the Unity Catalog server, for example `https://dbc-1234-abcd.cloud.databricks.com` or
+/// the OSS server `http://localhost:8080`; the API paths are appended to it
+/// (`{uri}/api/1.0/unity-catalog/...`). `token` is the bearer token sent with every request (a
+/// personal access token or an OAuth token). `warehouse` is the folder tables live under, for
+/// example `s3://bucket/warehouse` or `/Volumes/main/default/warehouse`; the table
+/// `main.db.events` is created at `{warehouse}/main/db/events`. `headers` are extra headers sent
+/// with every request.
+pub struct UnityConfig {
+    pub uri: str,
+    pub token: str,
+    pub warehouse: str = "",
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// Builds a configuration from catalog properties, as a table engine passes them: `uri` and `token`
+/// are required, `warehouse` optional.
+pub fn UnityConfig.from_properties(move properties: std.Map<str, str>) -> UnityConfig fails { Error } {
+    let uri = properties.lookup_str("uri") ?? fail catalog_error(
+        "the catalog properties have no `uri`; point it at the Unity Catalog, e.g. `https://dbc-1234-abcd.cloud.databricks.com` or `http://localhost:8080`",
+    )
+    let token = properties.lookup_str("token") ?? fail catalog_error(
+        "the catalog properties have no `token`; a Unity Catalog needs a bearer token (a personal access token or an OAuth token)",
+    )
+    UnityConfig {
+        uri,
+        token,
+        warehouse: properties.lookup_str("warehouse") ?? "",
+        headers: [],
+    }
+}
+
+/// Builds a configuration from the environment:
+///
+/// | Variable | Meaning |
+/// |---|---|
+/// | `UC_URI` or `UNITY_CATALOG_URI` | the server, required, e.g. `https://dbc-1234-abcd.cloud.databricks.com` |
+/// | `UC_TOKEN` or `UNITY_CATALOG_TOKEN` or `DATABRICKS_TOKEN` | the bearer token, required |
+/// | `UC_WAREHOUSE` or `ICEBERG_WAREHOUSE` | the warehouse folder, e.g. `s3://bucket/warehouse` |
+pub fn UnityConfig.from_env() -> UnityConfig needs { std.sys.Env } fails { Error } {
+    let uri = match std.sys.Env.var("UC_URI") {
+        .Some(u) => u,
+        .None => match std.sys.Env.var("UNITY_CATALOG_URI") {
+            .Some(u) => u,
+            .None => fail catalog_error(
+                "neither UC_URI nor UNITY_CATALOG_URI is set; point one at the Unity Catalog, e.g. `https://dbc-1234-abcd.cloud.databricks.com`",
+            ),
+        },
+    }
+    let token = match std.sys.Env.var("UC_TOKEN") {
+        .Some(t) => t,
+        .None => match std.sys.Env.var("UNITY_CATALOG_TOKEN") {
+            .Some(t) => t,
+            .None => match std.sys.Env.var("DATABRICKS_TOKEN") {
+                .Some(t) => t,
+                .None => fail catalog_error(
+                    "neither UC_TOKEN, UNITY_CATALOG_TOKEN nor DATABRICKS_TOKEN is set; a Unity Catalog needs a bearer token",
+                ),
+            },
+        },
+    }
+    UnityConfig {
+        uri,
+        token,
+        warehouse: std.sys.Env.var("UC_WAREHOUSE") ?? std.sys.Env.var("ICEBERG_WAREHOUSE") ?? "",
+        headers: [],
+    }
+}
+
+/// A client for the [Unity Catalog REST API v1](https://docs.unitycatalog.io/api/1.0/overview)
+/// (`{uri}/api/1.0/unity-catalog/...`) as an Iceberg catalog. Every call needs an `objstore.Transport`
+/// (any layer; tests provide an in-process fake) and sends one request through it with
+/// `Authorization: Bearer <token>`; `POST` bodies additionally carry `Content-Type: application/json`.
+///
+/// HTTPS endpoints go over Blood's unaudited TLS: **not for production** until it is audited or
+/// replaced.
+pub struct UnityCatalog {
+    priv uri: str,
+    priv token: str,
+    priv warehouse: str,
+    priv headers: Vec<(str, str)>,
+}
+
+pub fn UnityCatalog.new(move config: UnityConfig) -> UnityCatalog fails { Error } {
+    let view = try {
+        std.url.parse_view(config.uri)?
+    } catch {
+        std.Malformed { .. } => fail catalog_error(
+            "the Unity Catalog uri `${config.uri}` is not a valid URL; use e.g. `https://dbc-1234-abcd.cloud.databricks.com` or `http://localhost:8080`",
+        ),
+    }
+    let is_http = std.text.eq_ignore_ascii_case(view.scheme, "http")
+    let is_https = std.text.eq_ignore_ascii_case(view.scheme, "https")
+    if !is_http && !is_https {
+        fail catalog_error("the Unity Catalog uri `${config.uri}` must be an `http://` or `https://` URL")
+    }
+    if view.host.len == 0u64 {
+        fail catalog_error("the Unity Catalog uri `${config.uri}` has no host; use e.g. `https://dbc-1234-abcd.cloud.databricks.com`")
+    }
+    if config.token.is_empty() {
+        fail catalog_error("the Unity Catalog needs a bearer `token` (a personal access token or an OAuth token)")
+    }
+    UnityCatalog {
+        uri: trim_trailing_slashes(config.uri),
+        token: config.token,
+        warehouse: trim_trailing_slashes(config.warehouse),
+        headers: move config.headers,
+    }
+}
+
+pub fn UnityCatalog.from_env() -> UnityCatalog needs { std.sys.Env } fails { Error } {
+    UnityCatalog.new(UnityConfig.from_env()?)?
+}
+
+/// A table loaded through the Unity Catalog: its identifier, the `metadata_location` its table
+/// properties pointed at (or the newest metadata file under its `storage_location`), and the opened
+/// [`Table`](table.blood) — so `current()`, `snapshot(id)`, `snapshot_at(ms)` and
+/// `Snapshot.read_file(i)` work as for a table opened from the store directly.
+pub struct UnityTable {
+    pub identifier: TableIdentifier,
+    pub metadata_location: str,
+    pub table: Table,
+}
+
+/// `GET /api/1.0/unity-catalog/catalogs?page_token=...&max_results=...`: the catalogs, with the token
+/// of the next page when there is one.
+pub fn UnityCatalog.list_catalogs(mut c: UnityCatalog, move page_token: Option<str>, move max_results: Option<u32>) -> ListCatalogsResponse needs { objstore.Transport } fails { Error } {
+    let params: Vec<(str, str)> = []
+    match page_token {
+        .Some(t) => params.push(("page_token", t)),
+        .None => (),
+    }
+    match max_results {
+        .Some(n) => params.push(("max_results", "${n}")),
+        .None => (),
+    }
+    let url = with_query(uc_catalogs_url(c), params)
+    let resp = uc_call(mut c, "GET", url, .None)?
+    uc_decode_ok(resp, "list catalogs")?
+}
+
+/// `GET /api/1.0/unity-catalog/catalogs/{name}`: one catalog.
+pub fn UnityCatalog.get_catalog(mut c: UnityCatalog, move name: str) -> CatalogInfo needs { objstore.Transport } fails { Error } {
+    let url = uc_catalog_url(c, name)
+    let what = "get catalog $name"
+    let resp = uc_call(mut c, "GET", url, .None)?
+    uc_decode_ok(resp, what)?
+}
+
+/// `POST /api/1.0/unity-catalog/catalogs` with `{"name": ..., "storage_root": ..., "properties": {...}}`.
+pub fn UnityCatalog.create_catalog(mut c: UnityCatalog, move name: str, move storage_root: Option<str>, move properties: std.Map<str, str>) -> CatalogInfo needs { objstore.Transport } fails { Error } {
+    let request = CreateCatalogRequest { name: name.clone(), storage_root: move storage_root, properties }
+    let body = std.json.encode(request)
+    let what = "create catalog $name"
+    let resp = uc_call(mut c, "POST", uc_catalogs_url(c), .Some(body))?
+    uc_decode_ok(resp, what)?
+}
+
+/// `GET /api/1.0/unity-catalog/schemas?catalog_name=...&page_token=...&max_results=...`: the schemas
+/// of the catalog as two-level namespaces (`<catalog>.<schema>`), with the token of the next page.
+pub fn UnityCatalog.list_schemas(mut c: UnityCatalog, move catalog: str, move page_token: Option<str>, move max_results: Option<u32>) -> ListNamespacesResponse needs { objstore.Transport } fails { Error } {
+    let params: Vec<(str, str)> = [("catalog_name", catalog.clone())]
+    match page_token {
+        .Some(t) => params.push(("page_token", t)),
+        .None => (),
+    }
+    match max_results {
+        .Some(n) => params.push(("max_results", "${n}")),
+        .None => (),
+    }
+    let url = with_query(uc_schemas_url(c), params)
+    let resp = uc_call(mut c, "GET", url, .None)?
+    let wire: ListSchemasWire = uc_decode_ok(resp, "list the schemas of $catalog")?
+    let namespaces: Vec<Namespace> = []
+    for s in wire.schemas {
+        namespaces.push(Namespace { levels: [catalog.clone(), s.name.clone()] })
+    }
+    ListNamespacesResponse { namespaces, next_page_token: wire.next_page_token }
+}
+
+/// `GET /api/1.0/unity-catalog/schemas/{catalog}.{schema}`: one schema.
+pub fn UnityCatalog.get_schema(mut c: UnityCatalog, move catalog: str, move schema: str) -> SchemaInfo needs { objstore.Transport } fails { Error } {
+    let url = uc_schema_url(c, catalog.clone(), schema.clone())
+    let what = "get schema ${catalog}.${schema}"
+    let resp = uc_call(mut c, "GET", url, .None)?
+    uc_decode_ok(resp, what)?
+}
+
+/// `POST /api/1.0/unity-catalog/schemas` with `{"name": ..., "catalog_name": ..., "storage_root": ..., "properties": {...}}`.
+pub fn UnityCatalog.create_schema(mut c: UnityCatalog, move catalog: str, move name: str, move storage_root: Option<str>, move properties: std.Map<str, str>) -> SchemaInfo needs { objstore.Transport } fails { Error } {
+    let request = CreateSchemaRequest { name: name.clone(), catalog_name: catalog.clone(), storage_root: move storage_root, properties }
+    let body = std.json.encode(request)
+    let what = "create schema ${catalog}.$name"
+    let resp = uc_call(mut c, "POST", uc_schemas_url(c), .Some(body))?
+    uc_decode_ok(resp, what)?
+}
+
+/// `GET /api/1.0/unity-catalog/tables?catalog_name=...&schema_name=...&page_token=...&max_results=...`:
+/// the tables of the namespace (a `<catalog>.<schema>` pair), with the token of the next page.
+pub fn UnityCatalog.list_tables(mut c: UnityCatalog, move ns: Namespace, move page_token: Option<str>, move max_results: Option<u32>) -> ListTablesResponse needs { objstore.Transport } fails { Error } {
+    let (catalog, schema) = two_levels(ns, "list the tables of")?
+    let params: Vec<(str, str)> = [("catalog_name", catalog.clone()), ("schema_name", schema.clone())]
+    match page_token {
+        .Some(t) => params.push(("page_token", t)),
+        .None => (),
+    }
+    match max_results {
+        .Some(n) => params.push(("max_results", "${n}")),
+        .None => (),
+    }
+    let url = with_query(uc_tables_url(c), params)
+    let resp = uc_call(mut c, "GET", url, .None)?
+    let wire: ListTablesWire = uc_decode_ok(resp, "list the tables of ${catalog}.${schema}")?
+    let identifiers: Vec<TableIdentifier> = []
+    for t in wire.tables {
+        identifiers.push(TableIdentifier { r#namespace: Namespace { levels: [catalog.clone(), schema.clone()] }, name: t.name.clone() })
+    }
+    ListTablesResponse { identifiers, next_page_token: wire.next_page_token }
+}
+
+/// `GET /api/1.0/unity-catalog/tables/{catalog}.{schema}.{table}`: one table's Unity Catalog record.
+pub fn UnityCatalog.get_table(mut c: UnityCatalog, move identifier: TableIdentifier) -> TableInfo needs { objstore.Transport } fails { Error } {
+    let (catalog, schema) = two_levels(identifier.r#namespace, "get")?
+    uc_get_table_wire(mut c, catalog, schema, identifier.name)?
+}
+
+/// `get_table`, then the Iceberg metadata of the table in the volume/warehouse: the table's
+/// `metadata_location` property when it has one, else the newest `*.metadata.json` under its
+/// `storage_location` (or under `{warehouse}/{catalog}/{schema}/{table}` when the record carries
+/// no location). The metadata is read from the object store (the store key is the location's path
+/// without its scheme and authority, so a store rooted at the bucket reads
+/// `s3://bucket/wh/main/db/events/metadata/00001-....metadata.json` as
+/// `wh/main/db/events/metadata/00001-....metadata.json`), parsed into a [`Metadata`](metadata.blood),
+/// and opened as a [`Table`](table.blood).
+pub fn UnityCatalog.load_table(mut c: UnityCatalog, move identifier: TableIdentifier) -> UnityTable needs { objstore.Transport, objstore.ObjectStore } fails { Error } {
+    let (catalog, schema) = two_levels(identifier.r#namespace, "load")?
+    let info = uc_get_table_wire(mut c, catalog.clone(), schema.clone(), identifier.name.clone())?
+    let what = "load table ${catalog}.${schema}.${identifier.name}"
+    let props = match info.properties {
+        .Some(p) => p,
+        .None => std.Map.new<str, str>(),
+    }
+    match props.lookup_str("metadata_location") {
+        .Some(metadata_location) => {
+            let key = store_key_of_location(metadata_location)?
+            let data = read_object(key)?
+            let metadata = parse_metadata(data, metadata_location)?
+            let (root, metadata_file) = table_folder_of(key, metadata_location)?
+            UnityTable {
+                identifier: move identifier,
+                metadata_location,
+                table: Table {
+                    root: root.clone(),
+                    metadata,
+                    place: Place { root, location: metadata.location.clone() },
+                    metadata_file,
+                },
+            }
+        },
+        .None => {
+            let location = match info.storage_location {
+                .Some(l) => l,
+                .None => {
+                    if c.warehouse.is_empty() {
+                        fail catalog_error(
+                            "$what: the Unity Catalog table has neither a `metadata_location` property nor a `storage_location`, and the catalog has no `warehouse`; it is not an Iceberg table in a volume or warehouse"
+                        )
+                    }
+                    "${c.warehouse}/${catalog}/${schema}/${identifier.name}"
+                },
+            }
+            let root = store_key_of_location(location)?
+            let table = Table.open(root)?
+            let metadata_location = "${location}/metadata/${table.metadata_file}"
+            UnityTable { identifier: move identifier, metadata_location, table }
+        },
+    }
+}
+
+/// Creates an Iceberg table: writes the initial `*.metadata.json` (and `version-hint.text`) into
+/// `{warehouse}/{catalog}/{schema}/{table}/metadata/` in the object store (as
+/// [`Table.create`](write.blood) does), then registers the table with
+/// `POST /api/1.0/unity-catalog/tables` as an `EXTERNAL` table at that `storage_location`, its
+/// properties carrying the `metadata_location`. It is an error if the catalog already has the table.
+pub fn UnityCatalog.create_table(mut c: UnityCatalog, move identifier: TableIdentifier, schema: Schema, spec: PartitionSpec, move options: CreateOptions) -> UnityTable needs { objstore.Transport, objstore.ObjectStore, std.sys.Clock, std.sys.Random } fails { Error } {
+    let (catalog, schema_name) = two_levels(identifier.r#namespace, "create")?
+    if c.warehouse.is_empty() {
+        fail catalog_error("creating a table needs the catalog's `warehouse` property, e.g. `s3://bucket/warehouse` or `/Volumes/main/default/warehouse`")
+    }
+    let location = "${c.warehouse}/${catalog}/${schema_name}/${identifier.name}"
+    let root = store_key_of_location(location)?
+    let table = Table.create(root, schema, spec, options)?
+    let metadata_location = "${location}/metadata/${table.metadata_file}"
+    let columns: Vec<ColumnInfo> = []
+    for f in schema.fields {
+        columns.push(uc_column(f)?)
+    }
+    let properties = std.Map.new<str, str>()
+    properties.insert("EXTERNAL", "TRUE")
+    properties.insert("table_type", "ICEBERG")
+    properties.insert("metadata_location", metadata_location.clone())
+    let request = UcCreateTableRequest {
+        name: identifier.name.clone(),
+        catalog_name: catalog.clone(),
+        schema_name: schema_name.clone(),
+        table_type: "EXTERNAL",
+        storage_location: .Some(location),
+        columns,
+        properties,
+    }
+    let body = std.json.encode(request)
+    let what = "create table ${catalog}.${schema_name}.${identifier.name}"
+    let resp = uc_call(mut c, "POST", uc_tables_url(c), .Some(body))?
+    let _info: TableInfo = uc_decode_ok(resp, what)?
+    UnityTable { identifier: move identifier, metadata_location, table }
+}
+
+// --- one request through the objstore Transport seam ---
+
+priv fn uc_api_base(c: UnityCatalog) -> str {
+    "${c.uri}/api/1.0/unity-catalog"
+}
+
+/// One percent-encoded path segment.
+priv fn uc_enc(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+priv fn uc_catalogs_url(c: UnityCatalog) -> str {
+    "${uc_api_base(c)}/catalogs"
+}
+
+priv fn uc_catalog_url(c: UnityCatalog, name: str) -> str {
+    "${uc_catalogs_url(c)}/${uc_enc(name)}"
+}
+
+priv fn uc_schemas_url(c: UnityCatalog) -> str {
+    "${uc_api_base(c)}/schemas"
+}
+
+priv fn uc_schema_url(c: UnityCatalog, move catalog: str, move schema: str) -> str {
+    "${uc_schemas_url(c)}/${uc_enc(catalog)}.${uc_enc(schema)}"
+}
+
+priv fn uc_tables_url(c: UnityCatalog) -> str {
+    "${uc_api_base(c)}/tables"
+}
+
+priv fn uc_table_url(c: UnityCatalog, move catalog: str, move schema: str, move name: str) -> str {
+    "${uc_tables_url(c)}/${uc_enc(catalog)}.${uc_enc(schema)}.${uc_enc(name)}"
+}
+
+/// A Unity Catalog namespace is two levels: `<catalog>.<schema>`.
+priv fn two_levels(ns: Namespace, what: str) -> (str, str) fails { Error } {
+    if ns.levels.len() != 2u64 {
+        fail catalog_error("a Unity Catalog namespace is `<catalog>.<schema>`, two levels, but `${ns.wire()}` has ${ns.levels.len()}; cannot $what it")
+    }
+    (ns.levels[0].clone(), ns.levels[1].clone())
+}
+
+/// One Unity Catalog API call: `method url` through the `objstore.Transport`, with
+/// `Authorization: Bearer <token>` and the configured extra headers (and `Content-Type:
+/// application/json` when there is a body). A non-2xx answer is a catalog error naming the
+/// Unity `error_code` and `message`.
+priv fn uc_call(mut c: UnityCatalog, method: str, move url: str, move body: Option<str>) -> objstore.TransportResponse needs { objstore.Transport } fails { Error } {
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${c.token}")]
+    if body is .Some(_) {
+        headers.push(("Content-Type", "application/json"))
+    }
+    let extra = c.headers.clone()
+    for i in 0..extra.len() {
+        headers.push((extra[i].0.clone(), extra[i].1.clone()))
+    }
+    let bytes = match body {
+        .Some(b) => std.bytes.of_str(b),
+        .None => Vec.new<u8>(),
+    }
+    let req = objstore.TransportRequest { method: method.clone(), url: url.clone(), headers, body: bytes }
+    let resp = try {
+        objstore.Transport.request(req)?
+    } catch {
+        e => fail catalog_error("the $method $url to the Unity Catalog failed before a response arrived: $e"),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail uc_error(resp, method, url)
+    }
+    resp
+}
+
+/// Decodes a 2xx answer into `T`.
+priv fn uc_decode_ok<T: std.Json>(resp: objstore.TransportResponse, what: str) -> T fails { Error } {
+    let v: T = try {
+        std.json.decode_bytes<T>(resp.body)?
+    } catch {
+        b => fail catalog_error("$what: the response is not the expected JSON: ${std.json.Bad.format_in(b, resp.body)}"),
+    }
+    v
+}
+
+/// A non-2xx Unity Catalog answer: `{"error_code": "...", "message": "..."}`.
+priv fn uc_error(resp: objstore.TransportResponse, method: str, url: str) -> Error {
+    match (try std.json.decode_bytes<UcErrorBody>(resp.body)) {
+        .Ok(e) => {
+            let code = e.error_code ?? ""
+            let message = e.message ?? ""
+            if message.is_empty() && code.is_empty() {
+                let n = std.num.min(resp.body.len(), 200u64)
+                let snippet = std.text.from_utf8_lossy(resp.body[..n])
+                catalog_error("the Unity Catalog answered HTTP ${resp.status} to $method $url with a body that is not a Unity error object: $snippet")
+            } else if code.is_empty() {
+                catalog_error("the Unity Catalog answered HTTP ${resp.status} to $method $url: $message")
+            } else if message.is_empty() {
+                catalog_error("the Unity Catalog answered HTTP ${resp.status} to $method $url ($code)")
+            } else {
+                catalog_error("the Unity Catalog answered HTTP ${resp.status} to $method $url ($code): $message")
+            }
+        },
+        .Err(_) => {
+            let n = std.num.min(resp.body.len(), 200u64)
+            let snippet = std.text.from_utf8_lossy(resp.body[..n])
+            catalog_error("the Unity Catalog answered HTTP ${resp.status} to $method $url with a body that is not a Unity error object: $snippet")
+        },
+    }
+}
+
+priv fn uc_get_table_wire(mut c: UnityCatalog, move catalog: str, move schema: str, move name: str) -> TableInfo needs { objstore.Transport } fails { Error } {
+    let what = "get table ${catalog}.${schema}.${name}"
+    let url = uc_table_url(c, catalog.clone(), schema.clone(), name.clone())
+    let resp = uc_call(mut c, "GET", url, .None)?
+    uc_decode_ok(resp, what)?
+}
+
+/// The Unity Catalog column of an Iceberg field: `type_name` is the Unity type, `type_text` the
+/// same as SQL text.
+priv fn uc_column(f: Field) -> ColumnInfo fails { Error } {
+    let ty = uc_type_name(f.data_type)?
+    ColumnInfo { name: f.name.clone(), type_name: ty.clone(), type_text: .Some(ty), nullable: .Some(!f.required) }
+}
+
+/// The Unity Catalog type name of an Iceberg type, as `create_table` writes it in a column.
+priv fn uc_type_name(t: Type) -> str fails { Error } {
+    match t {
+        .Boolean => "BOOLEAN",
+        .Int => "INT",
+        .Long => "LONG",
+        .Float => "FLOAT",
+        .Double => "DOUBLE",
+        .Decimal { precision, scale } => "DECIMAL($precision,$scale)",
+        .Date => "DATE",
+        .Time | .Uuid => fail unsupported("Unity Catalog has no column type for the Iceberg type $t"),
+        .Timestamp => "TIMESTAMP_NTZ",
+        .TimestampTz => "TIMESTAMP",
+        .String => "STRING",
+        .Fixed(_) | .Binary => "BINARY",
+        .Struct { fields } => {
+            let out = "STRUCT<"
+            for i in 0..fields.len() {
+                if i > 0u64 { out.push(",") }
+                out.push("${fields[i].name}:${uc_type_name(fields[i].data_type)?}")
+            }
+            out.push(">")
+            out
+        },
+        .List { element, .. } => "ARRAY<${uc_type_name(element.view().clone())?}>",
+        .Map { key, value, .. } => "MAP<${uc_type_name(key.view().clone())?},${uc_type_name(value.view().clone())?}>",
+    }
+}
+
+// --- wire shapes of the Unity Catalog REST API v1 ---
+
+/// `GET .../catalogs` response: `{"catalogs": [...], "next_page_token": ...}`
+@derive(Eq, Show, std.Json)
+pub struct ListCatalogsResponse {
+    @std.Json(omit_empty) pub catalogs: Vec<CatalogInfo> = [],
+    @std.Json(rename: "next_page_token", omit_empty) pub next_page_token: Option<str> = .None,
+}
+
+/// A catalog of the metastore, as `GET .../catalogs`, `GET .../catalogs/{name}` and
+/// `POST .../catalogs` answer it.
+@derive(Eq, Show, std.Json)
+pub struct CatalogInfo {
+    pub name: str,
+    @std.Json(rename: "storage_root", omit_empty) pub storage_root: Option<str> = .None,
+    @std.Json(omit_empty) pub properties: Option<std.Map<str, str>> = .None,
+    @std.Json(omit_empty) pub owner: Option<str> = .None,
+    @std.Json(omit_empty) pub comment: Option<str> = .None,
+}
+
+/// A schema of a catalog, as `GET .../schemas/...` and `POST .../schemas` answer it.
+@derive(Eq, Show, std.Json)
+pub struct SchemaInfo {
+    pub name: str,
+    @std.Json(rename: "catalog_name", omit_empty) pub catalog_name: Option<str> = .None,
+    @std.Json(rename: "storage_root", omit_empty) pub storage_root: Option<str> = .None,
+    @std.Json(omit_empty) pub properties: Option<std.Map<str, str>> = .None,
+    @std.Json(omit_empty) pub owner: Option<str> = .None,
+    @std.Json(omit_empty) pub comment: Option<str> = .None,
+}
+
+/// A table of a schema, as `GET .../tables/{full_name}` and `POST .../tables` answer it.
+@derive(Eq, Show, std.Json)
+pub struct TableInfo {
+    pub name: str,
+    @std.Json(rename: "catalog_name", omit_empty) pub catalog_name: Option<str> = .None,
+    @std.Json(rename: "schema_name", omit_empty) pub schema_name: Option<str> = .None,
+    @std.Json(rename: "table_type", omit_empty) pub table_type: Option<str> = .None,
+    @std.Json(rename: "storage_location", omit_empty) pub storage_location: Option<str> = .None,
+    @std.Json(rename: "full_name", omit_empty) pub full_name: Option<str> = .None,
+    @std.Json(omit_empty) pub columns: Vec<ColumnInfo> = [],
+    @std.Json(omit_empty) pub properties: Option<std.Map<str, str>> = .None,
+    @std.Json(omit_empty) pub owner: Option<str> = .None,
+    @std.Json(omit_empty) pub comment: Option<str> = .None,
+}
+
+/// A column of a table.
+@derive(Eq, Show, std.Json)
+pub struct ColumnInfo {
+    pub name: str,
+    @std.Json(rename: "type_name") pub type_name: str,
+    @std.Json(rename: "type_text", omit_empty) pub type_text: Option<str> = .None,
+    @std.Json(rename: "type_json", omit_empty) pub type_json: Option<str> = .None,
+    @std.Json(omit_empty) pub nullable: Option<bool> = .None,
+    @std.Json(omit_empty) pub comment: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ListSchemasWire {
+    @std.Json(omit_empty) schemas: Vec<SchemaInfo> = [],
+    @std.Json(rename: "next_page_token", omit_empty) next_page_token: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ListTablesWire {
+    @std.Json(omit_empty) tables: Vec<TableInfo> = [],
+    @std.Json(rename: "next_page_token", omit_empty) next_page_token: Option<str> = .None,
+}
+
+/// `POST .../catalogs` request.
+@derive(Eq, Show, std.Json)
+priv struct CreateCatalogRequest {
+    pub name: str,
+    @std.Json(rename: "storage_root", omit_empty) storage_root: Option<str>,
+    @std.Json(omit_empty) properties: std.Map<str, str>,
+}
+
+/// `POST .../schemas` request.
+@derive(Eq, Show, std.Json)
+priv struct CreateSchemaRequest {
+    pub name: str,
+    @std.Json(rename: "catalog_name") catalog_name: str,
+    @std.Json(rename: "storage_root", omit_empty) storage_root: Option<str>,
+    @std.Json(omit_empty) properties: std.Map<str, str>,
+}
+
+/// `POST .../tables` request.
+@derive(Eq, Show, std.Json)
+priv struct UcCreateTableRequest {
+    pub name: str,
+    @std.Json(rename: "catalog_name") catalog_name: str,
+    @std.Json(rename: "schema_name") schema_name: str,
+    @std.Json(rename: "table_type") table_type: str,
+    @std.Json(rename: "storage_location", omit_empty) storage_location: Option<str>,
+    pub columns: Vec<ColumnInfo>,
+    @std.Json(omit_empty) properties: std.Map<str, str>,
+}
+
+/// A non-2xx Unity Catalog answer.
+@derive(Eq, Show, std.Json)
+priv struct UcErrorBody {
+    @std.Json(rename: "error_code", omit_empty) error_code: Option<str> = .None,
+    @std.Json(omit_empty) message: Option<str> = .None,
+}

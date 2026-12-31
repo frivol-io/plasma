@@ -1,0 +1,544 @@
+namespace plasma.formats.iceberg
+
+priv const UC_URI: str = "https://uc.test"
+priv const UC_TOKEN: str = "dapi123testtoken"
+priv const UC_BASE: str = "https://uc.test/api/1.0/unity-catalog"
+priv const UC_TABLE_DIR: str = "pkg/formats/iceberg/testdata/tables"
+
+priv fn unity_catalog() -> UnityCatalog fails { Error } {
+    UnityCatalog.new(UnityConfig { uri: UC_URI, token: UC_TOKEN, warehouse: "wh" })?
+}
+
+priv fn unity_err<T>(move r: Result<T, Error>) -> Error {
+    match r {
+        .Err(e) => e,
+        .Ok(_) => Error { kind: .Damaged, message: "expected an error, got a value" },
+    }
+}
+
+priv fn unity_ns() -> Namespace fails { Error } {
+    Namespace.of(["main", "db"])?
+}
+
+priv fn unity_ident() -> TableIdentifier fails { Error } {
+    TableIdentifier { r#namespace: unity_ns()?, name: "events" }
+}
+
+priv fn unity_schema() -> Schema {
+    Schema {
+        id: 0,
+        fields: [
+            Field { id: 1, name: "id", required: true, data_type: .Long },
+            Field { id: 2, name: "name", required: false, data_type: .String },
+        ],
+    }
+}
+
+priv fn unity_spec() -> PartitionSpec {
+    PartitionSpec { id: 0, fields: [] }
+}
+
+// --- the fake objstore.Transport: records every request, answers from the scripted routes ---
+
+priv struct UcRoute {
+    method: str,
+    url: str,
+    expect: Vec<(str, str)>,
+    status: u16,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+}
+
+priv fn route(move method: str, move url: str, status: u16, body: str) -> UcRoute {
+    UcRoute { method, url, expect: [], status, headers: [], body: std.bytes.of_str(body) }
+}
+
+/// Like [`route`], but only matches when the request also carries every `expect` header.
+priv fn route_expect(move method: str, move url: str, move expect: Vec<(str, str)>, status: u16, body: str) -> UcRoute {
+    UcRoute { method, url, expect, status, headers: [], body: std.bytes.of_str(body) }
+}
+
+priv shareable service UcFakeCtl {
+    fn requests() -> Vec<objstore.TransportRequest>;
+    fn clear_requests();
+}
+
+priv layer FakeUc(move routes: Vec<UcRoute>): objstore.Transport, UcFakeCtl {
+    let recorded: std.sync.Shared<std.sync.Mutex<Vec<objstore.TransportRequest>>> = std.sync.Shared.new_mutex([])
+
+    fn request(req: objstore.TransportRequest) -> objstore.TransportResponse fails { objstore.TransportError } {
+        std.sync.Shared.with_mutex(recorded, |mut v: Vec<objstore.TransportRequest>| -> () {
+            v.push(objstore.TransportRequest {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                headers: req.headers.clone(),
+                body: req.body.clone(),
+            })
+        })
+        for i in 0..routes.len() {
+            let r = routes[i]
+            if r.method != req.method || r.url != req.url { continue }
+            let ok = true
+            for j in 0..r.expect.len() {
+                if req_header(req, r.expect[j].0) != .Some(r.expect[j].1.clone()) { ok = false }
+            }
+            if !ok { continue }
+            return objstore.TransportResponse { status: r.status, headers: r.headers.clone(), body: r.body.clone() }
+        }
+        fail .MalformedResponse {
+            url: req.url.clone(),
+            reason: "the fake has no route for ${req.method} ${req.url}",
+        }
+    }
+
+    fn requests() -> Vec<objstore.TransportRequest> {
+        std.sync.Shared.with_mutex(recorded, |mut v: Vec<objstore.TransportRequest>| -> Vec<objstore.TransportRequest> { v.clone() })
+    }
+
+    fn clear_requests() {
+        std.sync.Shared.with_mutex(recorded, |mut v: Vec<objstore.TransportRequest>| -> () { v.clear() })
+    }
+}
+
+priv fn req_header(req: objstore.TransportRequest, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    for i in 0..req.headers.len() {
+        if std.text.ascii_lower_str(req.headers[i].0) == lower { return .Some(req.headers[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn uc_one_request() -> objstore.TransportRequest needs { UcFakeCtl } {
+    let reqs = UcFakeCtl.requests()
+    assert reqs.len() == 1u64
+    reqs[0u64].clone()
+}
+
+priv fn uc_body_text(req: objstore.TransportRequest) -> str {
+    std.text.from_utf8_lossy(req.body[..])
+}
+
+priv fn bearer() -> str {
+    "Bearer ${UC_TOKEN}"
+}
+
+// --- canned Unity Catalog replies ---
+
+priv fn table_body(move metadata_location: Option<str>, move storage_location: str) -> str {
+    let props = match metadata_location {
+        .Some(ml) => "\"EXTERNAL\":\"TRUE\",\"table_type\":\"ICEBERG\",\"metadata_location\":\"${ml}\"",
+        .None => "\"EXTERNAL\":\"TRUE\"",
+    }
+    "{\"name\":\"events\",\"catalog_name\":\"main\",\"schema_name\":\"db\",\"table_type\":\"EXTERNAL\",\"storage_location\":\"${storage_location}\",\"columns\":[{\"name\":\"id\",\"type_name\":\"LONG\",\"type_text\":\"LONG\",\"nullable\":false}],\"properties\":{${props}}}"
+}
+
+test "unity: config validation: uri scheme and host, bearer token, from_properties" {
+    let e = unity_err(try UnityCatalog.new(UnityConfig { uri: "ftp://x", token: "t" }))
+    assert e.kind == .Catalog && e.message.contains("http://")
+    let e = unity_err(try UnityCatalog.new(UnityConfig { uri: "not a url", token: "t" }))
+    assert e.kind == .Catalog && e.message.contains("not a valid URL")
+    let e = unity_err(try UnityCatalog.new(UnityConfig { uri: "https://", token: "t" }))
+    assert e.kind == .Catalog && e.message.contains("no host")
+    let e = unity_err(try UnityCatalog.new(UnityConfig { uri: UC_URI, token: "" }))
+    assert e.kind == .Catalog && e.message.contains("token")
+    let e = unity_err(try UnityConfig.from_properties(std.Map.new<str, str>()))
+    assert e.kind == .Catalog && e.message.contains("uri")
+    let only_uri = std.Map.new<str, str>()
+    only_uri.insert("uri", UC_URI.clone())
+    let e = unity_err(try UnityConfig.from_properties(only_uri))
+    assert e.kind == .Catalog && e.message.contains("token")
+    let props = std.Map.new<str, str>()
+    props.insert("uri", UC_URI.clone())
+    props.insert("token", UC_TOKEN.clone())
+    props.insert("warehouse", "s3://bucket/wh/")
+    let config = UnityConfig.from_properties(props)?
+    assert config.uri == UC_URI && config.token == UC_TOKEN && config.warehouse == "s3://bucket/wh/"
+    let c = UnityCatalog.new(UnityConfig { uri: "${UC_URI}/", token: UC_TOKEN.clone(), warehouse: "wh/" })?
+    assert c.uri == UC_URI && c.warehouse == "wh"
+}
+
+test "unity: config from the environment" {
+    let env = std.sys.EnvMap.from_in(.Exact, [
+        ("UC_URI", UC_URI),
+        ("UC_TOKEN", UC_TOKEN),
+        ("UC_WAREHOUSE", "s3://bucket/wh"),
+    ])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let config = UnityConfig.from_env()?
+        assert config.uri == UC_URI && config.token == UC_TOKEN && config.warehouse == "s3://bucket/wh"
+        let c = UnityCatalog.from_env()?
+        assert c.token == UC_TOKEN
+    }
+    let env2 = std.sys.EnvMap.from_in(.Exact, [
+        ("UNITY_CATALOG_URI", UC_URI),
+        ("DATABRICKS_TOKEN", "dbtok"),
+        ("ICEBERG_WAREHOUSE", "/Volumes/main/default/wh"),
+    ])?
+    provide { std.sys.Env.Fixed(move env2) } {
+        let config = UnityConfig.from_env()?
+        assert config.uri == UC_URI && config.token == "dbtok" && config.warehouse == "/Volumes/main/default/wh"
+    }
+    let missing = std.sys.EnvMap.from_in(.Exact, [("UC_TOKEN", "t")])?
+    provide { std.sys.Env.Fixed(move missing) } {
+        let e = unity_err(try UnityCatalog.from_env())
+        assert e.kind == .Catalog && e.message.contains("UC_URI")
+    }
+    let no_token = std.sys.EnvMap.from_in(.Exact, [("UC_URI", UC_URI)])?
+    provide { std.sys.Env.Fixed(move no_token) } {
+        let e = unity_err(try UnityCatalog.from_env())
+        assert e.kind == .Catalog && e.message.contains("UC_TOKEN")
+    }
+}
+
+test "unity: list catalogs sends a GET with the bearer token and parses the catalogs" {
+    provide { FakeUc([
+        route("GET", "${UC_BASE}/catalogs?page_token=tok1&max_results=2", 200u16, r#"{"catalogs":[{"name":"main","storage_root":"s3://bucket/main","properties":{"owner":"data"},"owner":"admin","comment":"the main catalog"},{"name":"dev"}],"next_page_token":"tok2"}"#),
+    ]) } {
+        let c = unity_catalog()?
+        let r = c.list_catalogs(.Some("tok1"), .Some(2u32))?
+        assert r.catalogs.len() == 2u64
+        assert r.catalogs[0u64].name == "main"
+        assert r.catalogs[0u64].storage_root == .Some("s3://bucket/main")
+        assert r.catalogs[0u64].owner == .Some("admin")
+        assert r.catalogs[0u64].comment == .Some("the main catalog")
+        match r.catalogs[0u64].properties {
+            .Some(p) => assert p.lookup_str("owner") == .Some("data"),
+            .None => assert false,
+        }
+        assert r.catalogs[1u64].name == "dev" && r.catalogs[1u64].storage_root is .None
+        assert r.next_page_token == .Some("tok2")
+        let req = uc_one_request()
+        assert req.method == "GET"
+        assert req.url == "${UC_BASE}/catalogs?page_token=tok1&max_results=2"
+        assert req_header(req, "Authorization") == .Some(bearer())
+        assert req_header(req, "Content-Type") is .None
+        assert req.body.is_empty()
+    }
+}
+
+test "unity: list catalogs without pagination params has no query" {
+    provide { FakeUc([route("GET", "${UC_BASE}/catalogs", 200u16, r#"{"catalogs":[{"name":"main"}]}"#)]) } {
+        let c = unity_catalog()?
+        let r = c.list_catalogs(.None, .None)?
+        assert r.catalogs.len() == 1u64 && r.next_page_token is .None
+        assert uc_one_request().url == "${UC_BASE}/catalogs"
+    }
+}
+
+test "unity: get catalog reads one catalog" {
+    provide { FakeUc([route("GET", "${UC_BASE}/catalogs/main", 200u16, r#"{"name":"main","storage_root":"s3://bucket/main","owner":"admin"}"#)]) } {
+        let c = unity_catalog()?
+        let info = c.get_catalog("main")?
+        assert info.name == "main" && info.storage_root == .Some("s3://bucket/main") && info.owner == .Some("admin")
+        let req = uc_one_request()
+        assert req.method == "GET" && req.url == "${UC_BASE}/catalogs/main"
+        assert req_header(req, "Authorization") == .Some(bearer())
+    }
+}
+
+test "unity: create catalog posts the exact JSON body with the bearer token and content type" {
+    provide { FakeUc([
+        route_expect(
+            "POST",
+            "${UC_BASE}/catalogs",
+            [("Authorization", bearer()), ("Content-Type", "application/json")],
+            200u16,
+            r#"{"name":"cat2","storage_root":"s3://bucket/cat2","owner":"plasma"}"#,
+        ),
+    ]) } {
+        let c = unity_catalog()?
+        let props = std.Map.new<str, str>()
+        props.insert("k", "v")
+        let info = c.create_catalog("cat2", .Some("s3://bucket/cat2"), move props)?
+        assert info.name == "cat2" && info.storage_root == .Some("s3://bucket/cat2")
+        let req = uc_one_request()
+        assert req.method == "POST" && req.url == "${UC_BASE}/catalogs"
+        assert req_header(req, "Authorization") == .Some(bearer())
+        assert req_header(req, "Content-Type") == .Some("application/json")
+        assert uc_body_text(req) == r#"{"name":"cat2","storage_root":"s3://bucket/cat2","properties":{"k":"v"}}"#
+    }
+}
+
+test "unity: list schemas maps the schemas of a catalog to two-level namespaces" {
+    provide { FakeUc([
+        route("GET", "${UC_BASE}/schemas?catalog_name=main&page_token=p1&max_results=10", 200u16, r#"{"schemas":[{"name":"default","catalog_name":"main","storage_root":"s3://bucket/main/default"},{"name":"db","catalog_name":"main"}],"next_page_token":"np"}"#),
+    ]) } {
+        let c = unity_catalog()?
+        let r = c.list_schemas("main", .Some("p1"), .Some(10u32))?
+        assert r.namespaces.len() == 2u64
+        assert r.namespaces[0u64].levels == ["main", "default"]
+        assert r.namespaces[1u64].levels == ["main", "db"]
+        assert r.next_page_token == .Some("np")
+        let req = uc_one_request()
+        assert req.method == "GET" && req.url == "${UC_BASE}/schemas?catalog_name=main&page_token=p1&max_results=10"
+        assert req_header(req, "Authorization") == .Some(bearer())
+        assert req.body.is_empty()
+    }
+}
+
+test "unity: get schema and create schema" {
+    provide { FakeUc([
+        route("GET", "${UC_BASE}/schemas/main.db", 200u16, r#"{"name":"db","catalog_name":"main","storage_root":"s3://bucket/main/db","owner":"admin"}"#),
+        route_expect(
+            "POST",
+            "${UC_BASE}/schemas",
+            [("Authorization", bearer()), ("Content-Type", "application/json")],
+            200u16,
+            r#"{"name":"db2","catalog_name":"main"}"#,
+        ),
+    ]) } {
+        let c = unity_catalog()?
+        let info = c.get_schema("main", "db")?
+        assert info.name == "db" && info.catalog_name == .Some("main") && info.storage_root == .Some("s3://bucket/main/db")
+        let req = uc_one_request()
+        assert req.method == "GET" && req.url == "${UC_BASE}/schemas/main.db"
+        UcFakeCtl.clear_requests()
+        let props = std.Map.new<str, str>()
+        props.insert("k", "v")
+        let created = c.create_schema("main", "db2", .None, move props)?
+        assert created.name == "db2" && created.catalog_name == .Some("main")
+        let req = uc_one_request()
+        assert req.method == "POST" && req.url == "${UC_BASE}/schemas"
+        assert uc_body_text(req) == r#"{"name":"db2","catalog_name":"main","properties":{"k":"v"}}"#
+    }
+}
+
+test "unity: list tables sends catalog_name and schema_name and parses the identifiers" {
+    provide { FakeUc([
+        route("GET", "${UC_BASE}/tables?catalog_name=main&schema_name=db&page_token=t9&max_results=5", 200u16, r#"{"tables":[{"name":"events","catalog_name":"main","schema_name":"db","table_type":"EXTERNAL","storage_location":"s3://bucket/wh/main/db/events"},{"name":"metrics"}],"next_page_token":"t10"}"#),
+    ]) } {
+        let c = unity_catalog()?
+        let r = c.list_tables(unity_ns()?, .Some("t9"), .Some(5u32))?
+        assert r.identifiers.len() == 2u64
+        assert r.identifiers[0u64].r#namespace.levels == ["main", "db"] && r.identifiers[0u64].name == "events"
+        assert r.identifiers[1u64].name == "metrics"
+        assert r.next_page_token == .Some("t10")
+        let req = uc_one_request()
+        assert req.method == "GET" && req.url == "${UC_BASE}/tables?catalog_name=main&schema_name=db&page_token=t9&max_results=5"
+        assert req_header(req, "Authorization") == .Some(bearer())
+    }
+}
+
+test "unity: list tables refuses a namespace that is not <catalog>.<schema> without a request" {
+    provide { FakeUc([]) } {
+        let c = unity_catalog()?
+        let e = unity_err(try c.list_tables(Namespace.single("db"), .None, .None))
+        assert e.kind == .Catalog && e.message.contains("two levels") && e.message.contains("main") == false
+        let e = unity_err(try c.list_tables(Namespace.of(["a", "b", "c"])?, .None, .None))
+        assert e.kind == .Catalog && e.message.contains("two levels")
+        assert UcFakeCtl.requests().is_empty()
+    }
+}
+
+test "unity: get table reads the table record" {
+    provide { FakeUc([
+        route("GET", "${UC_BASE}/tables/main.db.events", 200u16, table_body(.Some("handmade_v2/metadata/00000-handmade.metadata.json"), "handmade_v2")),
+    ]) } {
+        let c = unity_catalog()?
+        let info = c.get_table(unity_ident()?)?
+        assert info.name == "events"
+        assert info.catalog_name == .Some("main") && info.schema_name == .Some("db")
+        assert info.table_type == .Some("EXTERNAL")
+        assert info.storage_location == .Some("handmade_v2")
+        assert info.columns.len() == 1u64 && info.columns[0u64].name == "id" && info.columns[0u64].type_name == "LONG" && info.columns[0u64].nullable == .Some(false)
+        match info.properties {
+            .Some(p) => assert p.lookup_str("metadata_location") == .Some("handmade_v2/metadata/00000-handmade.metadata.json"),
+            .None => assert false,
+        }
+        let req = uc_one_request()
+        assert req.method == "GET" && req.url == "${UC_BASE}/tables/main.db.events"
+        assert req_header(req, "Authorization") == .Some(bearer())
+        assert req_header(req, "Content-Type") is .None
+    }
+}
+
+test "unity: the parts of a full name in a path are percent-encoded" {
+    provide { FakeUc([
+        route("GET", "${UC_BASE}/tables/main.db.my%20table", 200u16, r#"{"name":"my table"}"#),
+    ]) } {
+        let c = unity_catalog()?
+        let info = c.get_table(TableIdentifier { r#namespace: unity_ns()?, name: "my table" })?
+        assert info.name == "my table"
+        assert uc_one_request().url == "${UC_BASE}/tables/main.db.my%20table"
+    }
+}
+
+test "unity: load table reads the metadata file the metadata_location property points at and opens the snapshot path" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(UC_TABLE_DIR)?) } {
+            provide { FakeUc([
+                route("GET", "${UC_BASE}/tables/main.db.events", 200u16, table_body(.Some("handmade_v2/metadata/00000-handmade.metadata.json"), "handmade_v2")),
+            ]) } {
+                let c = unity_catalog()?
+                let ut = c.load_table(unity_ident()?)?
+                assert ut.identifier.name == "events"
+                assert ut.identifier.r#namespace.levels == ["main", "db"]
+                assert ut.metadata_location == "handmade_v2/metadata/00000-handmade.metadata.json"
+                assert ut.table.root == "handmade_v2"
+                assert ut.table.metadata.format_version == 2
+                assert ut.table.metadata.table_uuid == "9c2f0b6a-1111-4a2b-8c3d-0123456789ab"
+                assert ut.table.metadata.location == "handmade_v2"
+                // the existing Metadata/Snapshot path works on the Unity-loaded table
+                let s = ut.table.current()?
+                assert s is .Some(_)
+                let s3 = ut.table.snapshot(3)?
+                assert s3.id == 3 && s3.files.len() == 2
+                assert s3.files[0u64].path == "data/f4.parquet"
+                assert s3.file_key(0u64)? == "handmade_v2/data/f4.parquet"
+                let req = uc_one_request()
+                assert req.method == "GET" && req.url == "${UC_BASE}/tables/main.db.events"
+                assert req_header(req, "Authorization") == .Some(bearer())
+                assert req.body.is_empty()
+            }
+        }
+    }
+}
+
+test "unity: load table maps an s3:// storage_location onto the store rooted at the bucket" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(UC_TABLE_DIR)?) } {
+            provide { FakeUc([
+                route("GET", "${UC_BASE}/tables/main.db.events", 200u16, table_body(.None, "s3://wh/handmade_v2")),
+            ]) } {
+                let c = unity_catalog()?
+                let ut = c.load_table(unity_ident()?)?
+                assert ut.table.root == "handmade_v2"
+                assert ut.metadata_location == "s3://wh/handmade_v2/metadata/00000-handmade.metadata.json"
+                assert ut.table.metadata.table_uuid == "9c2f0b6a-1111-4a2b-8c3d-0123456789ab"
+                assert ut.table.snapshot(1)?.files.len() == 2u64
+            }
+        }
+    }
+}
+
+test "unity: load table without a metadata_location property or storage_location is a catalog error without a warehouse" {
+    provide { std.sys.Host } {
+        provide { objstore.Local(objstore.LocalRoot.open(UC_TABLE_DIR)?) } {
+            provide { FakeUc([
+                route("GET", "${UC_BASE}/tables/main.db.events", 200u16, r#"{"name":"events","catalog_name":"main","schema_name":"db","table_type":"MANAGED"}"#),
+            ]) } {
+                let c = UnityCatalog.new(UnityConfig { uri: UC_URI, token: UC_TOKEN })?
+                let e = unity_err(try c.load_table(unity_ident()?))
+                assert e.kind == .Catalog
+                assert e.message.contains("metadata_location") && e.message.contains("storage_location") && e.message.contains("warehouse")
+                assert e.message.contains("main.db.events")
+            }
+        }
+    }
+}
+
+test "unity: create table writes the initial metadata into the warehouse and registers the table, and load falls back to the warehouse" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-unity")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            provide { FakeUc([
+                route_expect(
+                    "POST",
+                    "${UC_BASE}/tables",
+                    [("Authorization", bearer()), ("Content-Type", "application/json")],
+                    200u16,
+                    r#"{"name":"events","catalog_name":"main","schema_name":"db","table_type":"EXTERNAL","storage_location":"wh/main/db/events","columns":[{"name":"id","type_name":"LONG","type_text":"LONG","nullable":false},{"name":"name","type_name":"STRING","type_text":"STRING","nullable":true}],"properties":{"metadata_location":"wh/main/db/events/metadata/00000-x.metadata.json"}}"#,
+                ),
+            ]) } {
+                let c = UnityCatalog.new(UnityConfig { uri: UC_URI, token: UC_TOKEN, warehouse: "wh/" })?
+                let ut = c.create_table(unity_ident()?, unity_schema(), unity_spec(), CreateOptions {})?
+                assert ut.table.root == "wh/main/db/events"
+                assert ut.metadata_location == "wh/main/db/events/metadata/${ut.table.metadata_file}"
+                assert ut.metadata_location.starts_with("wh/main/db/events/metadata/00000-")
+                assert ut.table.metadata.format_version == 2
+                assert ut.table.metadata.location == "wh/main/db/events"
+                // the metadata file and the version hint are in the store
+                let listed = objstore.ObjectStore.list("wh/main/db/events/metadata/", .Recursive, .None, 100)?
+                let names: Vec<str> = [o.key.clone() for o in listed.objects]
+                assert names.any({ n => n.ends_with("metadata/version-hint.text") })
+                assert names.any({ n => n.ends_with(".metadata.json") })
+                // the exact request line, headers and body
+                let req = uc_one_request()
+                assert req.method == "POST" && req.url == "${UC_BASE}/tables"
+                assert req_header(req, "Authorization") == .Some(bearer())
+                assert req_header(req, "Content-Type") == .Some("application/json")
+                let body = uc_body_text(req)
+                assert body.contains(r#"{"name":"events","catalog_name":"main","schema_name":"db","table_type":"EXTERNAL","storage_location":"wh/main/db/events","columns":[{"name":"id","type_name":"LONG","type_text":"LONG","nullable":false},{"name":"name","type_name":"STRING","type_text":"STRING","nullable":true}],"properties":{"#)
+                assert body.contains("\"metadata_location\":\"wh/main/db/events/metadata/")
+                assert body.ends_with("}}")
+                // load without a metadata_location property or storage_location falls back to the warehouse
+                UcFakeCtl.clear_requests()
+            }
+            provide { FakeUc([
+                route("GET", "${UC_BASE}/tables/main.db.events", 200u16, r#"{"name":"events","catalog_name":"main","schema_name":"db","table_type":"EXTERNAL","properties":{"EXTERNAL":"TRUE"}}"#),
+            ]) } {
+                let c = UnityCatalog.new(UnityConfig { uri: UC_URI, token: UC_TOKEN, warehouse: "wh" })?
+                // the table files are in this store from the create above
+                let ut = c.load_table(unity_ident()?)?
+                assert ut.table.root == "wh/main/db/events"
+                assert ut.metadata_location == "wh/main/db/events/metadata/${ut.table.metadata_file}"
+                assert ut.table.metadata.location == "wh/main/db/events"
+                assert (ut.table.current()?) is .None
+                assert uc_one_request().url == "${UC_BASE}/tables/main.db.events"
+            }
+        }
+    }
+}
+
+test "unity: create table without a warehouse fails before any request" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("iceberg-unity")?
+        defer tmp.close_quiet()
+        provide { objstore.Local(objstore.LocalRoot.open(tmp.path())?) } {
+            provide { FakeUc([]) } {
+                let c = UnityCatalog.new(UnityConfig { uri: UC_URI, token: UC_TOKEN })?
+                let e = unity_err(try c.create_table(unity_ident()?, unity_schema(), unity_spec(), CreateOptions {}))
+                assert e.kind == .Catalog && e.message.contains("warehouse")
+                assert UcFakeCtl.requests().is_empty()
+            }
+        }
+    }
+}
+
+test "unity: a missing table is a catalog error with the Unity error code and message" {
+    provide { FakeUc([
+        route("GET", "${UC_BASE}/tables/main.db.nope", 404u16, r#"{"error_code":"NOT_FOUND","message":"Table main.db.nope does not exist"}"#),
+    ]) } {
+        let c = unity_catalog()?
+        let e = unity_err(try c.get_table(TableIdentifier { r#namespace: unity_ns()?, name: "nope" }))
+        assert e.kind == .Catalog
+        assert e.message.contains("HTTP 404") && e.message.contains("NOT_FOUND") && e.message.contains("Table main.db.nope does not exist")
+        assert e.message.contains("GET ${UC_BASE}/tables/main.db.nope")
+    }
+}
+
+test "unity: a transport failure is a catalog error" {
+    provide { FakeUc([]) } {
+        let c = unity_catalog()?
+        let e = unity_err(try c.list_catalogs(.None, .None))
+        assert e.kind == .Catalog && e.message.contains("failed before a response arrived")
+        assert e.message.contains("the fake has no route for GET ${UC_BASE}/catalogs")
+    }
+}
+
+test "unity: a 2xx response that is not the expected JSON is a catalog error" {
+    provide { FakeUc([route("GET", "${UC_BASE}/catalogs", 200u16, "not json")]) } {
+        let c = unity_catalog()?
+        let e = unity_err(try c.list_catalogs(.None, .None))
+        assert e.kind == .Catalog && e.message.contains("not the expected JSON")
+    }
+}
+
+test "unity: an error body that is not JSON reports the status and the body snippet" {
+    provide { FakeUc([route("GET", "${UC_BASE}/catalogs", 500u16, "boom")]) } {
+        let c = unity_catalog()?
+        let e = unity_err(try c.list_catalogs(.None, .None))
+        assert e.kind == .Catalog && e.message.contains("HTTP 500") && e.message.contains("boom")
+    }
+}
+
+test "unity: extra config headers are sent with every request" {
+    provide { FakeUc([route("GET", "${UC_BASE}/catalogs", 200u16, r#"{"catalogs":[]}"#)]) } {
+        let c = UnityCatalog.new(UnityConfig { uri: UC_URI, token: UC_TOKEN, headers: [("X-Team", "data")] })?
+        let _ = c.list_catalogs(.None, .None)?
+        let req = uc_one_request()
+        assert req_header(req, "X-Team") == .Some("data")
+        assert req_header(req, "Authorization") == .Some(bearer())
+    }
+}
