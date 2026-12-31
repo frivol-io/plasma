@@ -483,3 +483,48 @@ test "HttpClient adapter serves the objstore.Http backend over aws-lc" {
         }
     }
 }
+
+priv layer Hello: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(http.Method.Get, "/hello", 0u32)? }
+    fn handle(mut req: http.Request) -> http.Response { http.unmatched_response(req) ?? http.Response.ok("hello world") }
+}
+
+// Reads twice from a server at `port` with Blood's pooled client. Gives the connections that it opened.
+priv fn read_pooled(port: u16) -> u64 needs { tls.Tls, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { objstore.Error } {
+    let root = objstore.HttpRoot.open(objstore.HttpConfig { base_url: "https://localhost:$port", tls: .AwsLc })?
+    provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true)), objstore.Http(move root) } {
+        for _ in 0..2 { assert objstore.ObjectStore.get_range("hello", 0, 5)? == b"hello" }
+        http.ClientReactorCtrl.dials()
+    }
+}
+
+test "the pooled http client verifies certificates and keeps its connection over aws-lc" {
+    for trusted in [true, false] {
+        provide {
+            tls.awslc.Sys, tls.awslc.Live, std.sys.TlsRoots.Test, std.tasks.Tasks = std.tasks.PoolTasks,
+            std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live,
+        } {
+            let fx = fixture_now("localhost", 0x5au8)?
+            if trusted { std.sys.TlsRoots.TestControl.set_der([fx.ca_der.clone()]) }
+            let identity = tls.ServerIdentity { chain: [fx.leaf_der.clone()], key: tls.ServerKey.p256(fx.leaf_key)?, names: ["localhost"] }
+            let certified = tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+            let (server, handle) = try { http.BoundServer.bind(http.ServerConfig {})? } catch { e => {
+                tls.Tls.close_server(move certified)
+                fail e
+            } }
+            defer handle.release()
+            scope {
+                let reading = fork {
+                    defer handle.shutdown()
+                    read_pooled(handle.port())?
+                }
+                let served: Option<()> = provide { Hello, http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    try { server.run_tls(move certified)? }
+                }
+                let read = std.tasks.Task.join(move reading)
+                assert served is .Some(_)
+                if trusted { assert read is .Ok(1) } else { assert read is .Err(_) }
+            }
+        }
+    }
+}

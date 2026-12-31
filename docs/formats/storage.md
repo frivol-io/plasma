@@ -5,7 +5,7 @@
 | Backend | Read | Write | Status |
 |---|---|---|---|
 | [Local files](#local-files) | Yes | Yes | Works |
-| [HTTP and HTTPS](#http-and-https) | Yes | No | Tested against a local test server over aws-lc TLS; the Blood-TLS path with a fake client only |
+| [HTTP and HTTPS](#http-and-https) | Yes | No | Tested against a local HTTPS server, over aws-lc and over Blood's own TLS |
 | [S3](#s3) | Yes | Yes | Tested end to end over aws-lc TLS against a local test server; unit tests use a fake transport |
 | [Azure Blob and ADLS Gen2](#azure-blob-and-adls-gen2) | Yes | Yes | Tested end to end over aws-lc TLS against a local test server; unit tests use a fake transport. Entra ID tokens are passed through, not acquired |
 | [Google Cloud Storage](#google-cloud-storage) | Yes | Yes | Tested with a fake transport only. Multipart uploads are not supported |
@@ -154,6 +154,23 @@ provide { tls.awslc.Sys, tls.awslc.Live, std.sys.Net.Live, std.sys.Dns.Live, std
 `HttpConfig` also takes `headers` and a `bearer` token, which go with every request. Writing, deleting and
 listing fail, so `glob` does not work on this backend.
 
+`awslc.Http` opens a connection for every request and does not retry. To keep connections open and retry failed
+requests, provide Blood's own HTTP client under `objstore.Http`, with aws-lc as its TLS library:
+
+```text
+let root = objstore.HttpRoot.open(objstore.HttpConfig { base_url: "https://data.example.com/wh" })?
+let retry = http.RetryConfig.backoff(http.BackoffOptions { attempts: 3, base_ms: 100 })
+provide { tls.awslc.Sys, tls.awslc.Live, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Client.Retry(move retry), objstore.Http(move root) } {
+        let bytes = objstore.ObjectStore.get_range("fact.parquet", 0, 4096)?
+    }
+}
+```
+
+This client trusts the certificates that the operating system trusts. It retries connection errors and the
+statuses 408, 425, 429, 500, 502, 503 and 504, and waits as long as a `Retry-After` header asks. An error in the
+middle of a response body is not retried.
+
 ## TLS backends
 
 Remote backends send every request through the `objstore.Transport` service (one buffered request/response
@@ -293,3 +310,24 @@ let parts = objstore.get_ranges("fact.parquet", [(0, 4096), (1048576, 512)], obj
 ```
 
 Use one limiter per store: it limits how many requests run at the same time.
+
+## Parquet files
+
+`plasma.formats.remote.ParquetFile` (`pkg/formats/remote`) reads a Parquet file from any backend and requests
+only the bytes it needs:
+
+```text
+let limiter = objstore.RangeLimiter.new(objstore.REMOTE_IN_FLIGHT)
+let file = plasma.formats.remote.ParquetFile.open("fact.parquet", limiter)?
+let options = plasma.formats.parquet.ReadOptions { columns: .Some(["price"]) }
+for g in 0..file.metadata().row_groups.len() {
+    let batches = file.read_group(g, options, limiter)?
+}
+```
+
+- `open` asks for the size, the first 4 bytes and the last 64 KiB of the file. It sends another request if the
+  footer or the page indexes are longer than that.
+- `read_group` reads the selected columns of one row group. It sends no request if the statistics show that no
+  row meets `options.condition`.
+
+Do not replace the file while you read it: Plasma does not check that all requests see the same version.
