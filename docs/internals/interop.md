@@ -119,11 +119,21 @@ them. `plasma_session_close` frees the handle. The metadata calls answer from th
 | `plasma_meta_objects(request, out_schema, out_array, ...)` | Exports the ADBC `GetObjects` hierarchy of the session as one record batch: `{"session": 7, "depth": 0, "catalog": null, "db_schema": null, "table_name": null, "table_types": null, "column_name": null}`, where `depth` is 0 for all levels, 1 catalogs, 2 db schemas, 3 tables, and the rest are ADBC search patterns (`%`/`_`) |
 | `plasma_meta_table_types(out_schema, out_array, ...)` | Exports the table types (`table`, `view`) as one batch with a `table_type` column |
 | `plasma_meta_table_schema(request, out_schema, ...)` | Exports the schema of the table `{"session": 7, "catalog": null, "db_schema": null, "table": "orders"}` names; a missing table fails with a message starting `not found:` |
+| `plasma_meta_statistics(request, out_schema, out_array, ...)` | Exports the flat statistics rows of `{"session": 7, "catalog": null, "db_schema": null, "table": null}` (patterns as above) as one batch: row count per table, plus per-column null count, distinct count and min/max from a Parquet footer when the table is a file. Flat because `plasma.columnar` has no union arrays, so the ADBC driver nests the rows into the statistics schema's dense-union value column in C |
+| `plasma_session_cancel(handle, ...)` | Marks the session cancelled if a statement is running on it; `plasma_session_cancelled(handle)` reports (and clears) a pending cancel |
 
-The plain functions `open_session`, `close_session`, `session_files`, `objects_batch`, `table_schema_of`,
-`export_objects`, `export_table_schema` and `table_types_batch` are what packages that wrap the C API
-(such as the ADBC driver) call directly. `session_files` gives the session's file tables as the
-`files` of a query request, so a query sees the same tables the metadata lists.
+The plain functions `open_session`, `close_session`, `box_session`, `with_session`, `session_files`,
+`objects_batch`, `table_schema_of`, `statistics_rows`, `statistics_batch`, `export_objects`,
+`export_table_schema`, `export_statistics`, `table_types_batch`, `session_cancel` and `session_cancelled`
+are what packages that wrap the C API (such as the ADBC driver) call directly. `session_files` gives the
+session's file tables as the `files` of a query request, so a query sees the same tables the metadata
+lists.
+
+A session handle points at a small slot box holding the session's own box plus two atomics (running,
+cancelled). A statement takes the session box for its whole run, but the slot box is only borrowed
+briefly, so `plasma_session_cancel` can set the flag mid-run: the next statement start fails with a
+`cancelled` error, and the ADBC driver's result stream polls the flag between batches. Cancelling an
+idle session is a no-op.
 
 ## Statements with bound parameters and ingest
 
@@ -190,9 +200,20 @@ caller's batch/stream and releases the caller's structs itself) it runs the quer
 `out` stream it runs the query streaming as before (`plasma_adbc_open`); with no `out` (what
 `AdbcStatementExecuteUpdate` does) it runs any statement on the session with `plasma_adbc_session_exec`
 and reports the rows affected — so `CREATE TABLE AS`/`INSERT` work through it.
-`StatementGetParameterSchema` answers with `plasma_adbc_params_schema`. Engine wordings map to statuses
-in `plasma_adbc_query_error`: `not found:` to `ADBC_STATUS_NOT_FOUND`, `already exists` to
-`ADBC_STATUS_ALREADY_EXISTS`. `scripts/adbc_smoke.py` builds the driver and runs a SELECT, bind and
+`StatementGetParameterSchema` answers with `plasma_adbc_params_schema`. `ConnectionGetStatistics` calls
+`plasma_adbc_meta_statistics` (flat rows) and nests them into the ADBC statistics schema in C —
+including the dense-union `statistic_value` — serving the result from a one-shot stream, empty with the
+full schema when no table matches; `ConnectionGetStatisticNames` is static in C. `ConnectionCancel` and
+`StatementCancel` call `plasma_adbc_session_cancel` on the connection's session, and the result stream's
+`get_next` polls `plasma_adbc_session_cancelled` between batches. Options live in a small key-value
+store per database/connection/statement in C, read by all the `GetOption*` callbacks and written by the
+`SetOption*` ones (unknown keys answer `NOT_FOUND`). `ReadPartition`, `StatementExecutePartitions` and
+`StatementSetSubstraitPlan` answer `NOT_IMPLEMENTED` with a message. Engine wordings map to statuses
+and SQLSTATEs in `plasma_adbc_query_error`/`plasma_adbc_sqlstate_of`: `not found:` or `does not exist`
+to `NOT_FOUND`/`42P01`, `already exists` to `ALREADY_EXISTS`/`42P07`, `cancelled` to
+`CANCELLED`/`57014`, `syntax error:` to `42601`, a missing column to `42703`, and the status's class
+otherwise (`0A000`, `22023`, `XX000`, ...); the vendor code says engine (1) or Blood trap (2).
+`scripts/adbc_smoke.py` builds the driver and runs a SELECT, bind and
 ingest through ctypes, and through `adbc_driver_manager` when that package is installed;
 `scripts/adbc_validation.py` probes every feature area of the ADBC validation suite and prints the
 supported/gap table (pytest coverage in `python/tests/test_adbc.py`; the user-facing page is

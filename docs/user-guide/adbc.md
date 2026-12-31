@@ -121,6 +121,12 @@ table with the stream's schema and no rows.
 - `adbc_get_table_schema(catalog, db_schema, table)`: the columns of a table as a `pyarrow.Schema`;
   a missing table raises with status `NOT_FOUND`
 - `adbc_get_table_types()`: `table` and `view`
+- `adbc_get_statistics(catalog, db_schema, table_name)`: table statistics in the ADBC statistics
+  schema. The row count of every matching table is always there (exact, read from the Parquet footer
+  for file tables); file tables also get per-column null count, distinct count and min/max when their
+  footer has them. A filter that matches nothing returns an empty result with the full schema.
+  `adbc_get_statistic_names()` lists the statistics the driver can derive
+- `adbc_read_partition(...)`: `NOT_IMPLEMENTED`, cleanly — Plasma has no partitioned results
 
 ```python
 with dbapi.connect(driver="build/libplasma_adbc.dylib", db_kwargs={"uri": "."}) as conn:
@@ -128,7 +134,33 @@ with dbapi.connect(driver="build/libplasma_adbc.dylib", db_kwargs={"uri": "."}) 
     objects = conn.adbc_get_objects(depth="all").read_all()   # catalog plasma -> public -> items
     schema = conn.adbc_get_table_schema(None, None, "items") # pyarrow.Schema of its columns
     print(conn.adbc_get_table_types().read_all().to_pylist()) # [{'table_type': 'table'}, ...]
+    stats = conn.adbc_get_statistics(table_name="items").read_all()
+    for obj in stats.to_pylist():
+        for s in obj["catalog_db_schemas"]:
+            for stat in s["db_schema_statistics"]:
+                print(stat["table_name"], stat["column_name"], stat["statistic_key"], stat["statistic_value"])
 ```
+
+## Options
+
+Options set on the database, connection or statement are stored and read back by the `get_option*`
+calls (`get_option`, `get_option_bytes`, `get_option_int`, `get_option_float`); unknown keys raise
+`NOT_FOUND` on both get and set. The database takes `uri` (the data directory), `username` and
+`password`; the connection takes `adbc.connection.autocommit` and `adbc.connection.readonly`
+(both `true`/`false`, defaulting to `true`/`false`); the statement takes the `adbc.ingest.*` keys.
+
+## Cancel
+
+`adbc_cancel()` on a connection or statement marks the connection's session cancelled: a statement
+that starts afterwards fails with `CANCELLED` (`57014`), and a running query's result stream fails
+between its batches. Cancelling while nothing runs is a no-op, and the connection stays usable.
+
+## Errors
+
+Failed calls raise with the ADBC status (`NOT_FOUND` for a missing table or view, `ALREADY_EXISTS`
+for a create over an existing one, `CANCELLED` after a cancel) and a SQLSTATE on the error object:
+`42P01` missing object, `42601` syntax error, `42703` missing column, `42P07` duplicate,
+`57014` cancelled, `XX000` internal. ADBC API versions 1.0.0 and 1.1.0 are supported.
 
 ## What works today
 
@@ -143,19 +175,18 @@ The driver is a **skeleton** (issue #131). Supported:
 - parameter binding: `AdbcStatementBind`/`AdbcStatementBindStream` with `$n` and `?` placeholders,
   `AdbcStatementGetParameterSchema`; see above
 - bulk ingest: the `adbc.ingest.*` options with a bound batch or stream, all four modes; see above
-- connection metadata (`GetInfo`, `GetObjects`, `GetTableSchema`, `GetTableTypes`), described above;
-  each connection holds a session on the `uri` directory, and closing it frees it
-- errors as `AdbcError` messages, with `NOT_FOUND` for a missing table and `ALREADY_EXISTS` for a
-  create over an existing one; ADBC API versions 1.0.0 and 1.1.0
-- database options `uri`, `username`, `password` (the latter two accepted and ignored); connection
-  options `adbc.connection.autocommit` and `adbc.connection.readonly`; autocommit is always on and
-  `Commit`/`Rollback` are no-ops
+- connection metadata (`GetInfo`, `GetObjects`, `GetTableSchema`, `GetTableTypes`, `GetStatistics`,
+  `GetStatisticNames`), described above; each connection holds a session on the `uri` directory, and
+  closing it frees it
+- options on database/connection/statement with `GetOption*`/`SetOption*`, described above
+- cancel via the session, described above
+- errors as `AdbcError` messages with SQLSTATE and vendor code, described above
 - all scalar SQL types round-trip: booleans, all integer widths, floats, decimals, text, dates,
   timestamps (with and without time zone), intervals
 
-Not yet (each returns `NOT_IMPLEMENTED`/`NOT_FOUND` rather than failing silently): `GetStatistics`,
-`ReadPartition`, partitions, Substrait plans, cancel, statement/connection `GetOption*`, SQLSTATEs on
-errors, and the engine-level type gaps (`TIME` literals, bit strings, list literals).
+Not yet (each returns `NOT_IMPLEMENTED` rather than failing silently): `ReadPartition`, partitions
+(`ExecutePartitions`) and Substrait plans; and the engine-level type gaps (`TIME` literals, bit
+strings, list literals).
 
 ## Testing the driver
 
