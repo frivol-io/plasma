@@ -43,7 +43,7 @@ path a query takes through the engine.
 | `json/` | `plasma.formats.json` | JSON and NDJSON files |
 | `parquet/` | `plasma.formats.parquet` | Parquet files |
 | `delta/` | `plasma.formats.delta` | Delta Lake tables (Parquet checkpoints, JSON log) |
-| `iceberg/` | `plasma.formats.iceberg` | Apache Iceberg tables (Parquet data, Avro manifests, REST/Glue/Hive catalogs) |
+| `iceberg/` | `plasma.formats.iceberg` | Apache Iceberg tables (Parquet data, Avro manifests, REST/Glue/Hive/Unity catalogs) |
 
 **`pkg/bindings/`**: how other languages reach the engine
 

@@ -5,8 +5,8 @@ Status: `pkg/formats/iceberg` reads v1, v2 and v3 tables written by other engine
 the Avro manifest lists and manifests, row-level deletes (position deletes, equality deletes and
 deletion vectors), and it prunes data files with their partition values and column statistics. It
 appends to v2 and v3 tables (see [Writing](#writing-append)); tables are found through a
-[REST catalog](#rest-catalog), an [AWS Glue catalog](#glue-catalog) or a
-[Hive Metastore catalog](#hive-metastore-catalog). It cannot do row-level
+[REST catalog](#rest-catalog), an [AWS Glue catalog](#glue-catalog), a
+[Hive Metastore catalog](#hive-metastore-catalog) or a [Unity Catalog](#unity-catalog). It cannot do row-level
 changes (UPDATE, DELETE, MERGE) or scan from SQL and Python yet.
 :::
 
@@ -238,6 +238,96 @@ an application exception for the call.
 :::{warning}
 An `https://` endpoint goes over Blood's unaudited TLS: **not for production** until Blood's
 TLS is audited or replaced ([why](../internals/design.md#remote-storage-and-tls)).
+:::
+
+## Unity Catalog
+
+`UnityCatalog` in `pkg/formats/iceberg/unity.blood` is a client for the
+[Unity Catalog REST API v1](https://docs.unitycatalog.io/api/1.0/overview)
+(`{uri}/api/1.0/unity-catalog/...`) as an Iceberg catalog: a Unity schema is one namespace
+(`<catalog>.<schema>`, two levels), a Unity table is a table. It lists, gets and creates catalogs,
+schemas and tables, and loads a table by identifier. Every call is one request through an
+`objstore.Transport` (any layer; in tests an in-process fake stands in for the network) with
+`Authorization: Bearer <token>` — and `Content-Type: application/json` on the `POST` bodies:
+
+```text
+provide { <an objstore.Transport transport> } {
+    let catalog = plasma.formats.iceberg.UnityCatalog.new(.{
+        uri: "https://dbc-1234-abcd.cloud.databricks.com",
+        token: "...",
+        warehouse: "s3://bucket/warehouse",
+    })?
+    let catalogs = catalog.list_catalogs(.None, .None)?
+    let schemas = catalog.list_schemas("main", .None, .None)?   // namespaces ["main", "default"], ...
+    let ns = plasma.formats.iceberg.Namespace.of(["main", "db"])?
+    let tables = catalog.list_tables(ns, .None, .None)?
+    let loaded = catalog.load_table(.{ r#namespace: ns, name: "events" })?
+    // loaded.table is the opened Table: current(), snapshot(id), read_file(i) work on it
+}
+```
+
+`UnityConfig` names the catalog from catalog properties, as a table engine passes them:
+`UnityConfig.from_properties` reads `uri` (required, for example
+`https://dbc-1234-abcd.cloud.databricks.com` or the OSS server `http://localhost:8080`; the API
+paths `{uri}/api/1.0/unity-catalog/...` are appended to it), `token` (required, the bearer token
+sent with every request) and `warehouse` (for example `s3://bucket/warehouse` or
+`/Volumes/main/default/warehouse`; the table `main.db.events` is created at
+`{warehouse}/main/db/events`). `UnityConfig.from_env()` reads the same from the environment:
+
+| Variable | Meaning |
+|---|---|
+| `UC_URI` or `UNITY_CATALOG_URI` | the server, required |
+| `UC_TOKEN` or `UNITY_CATALOG_TOKEN` or `DATABRICKS_TOKEN` | the bearer token, required |
+| `UC_WAREHOUSE` or `ICEBERG_WAREHOUSE` | the warehouse folder |
+
+The calls and their endpoints:
+
+| Call | Endpoint |
+|---|---|
+| `list_catalogs(page_token, max_results)` | `GET /api/1.0/unity-catalog/catalogs` |
+| `get_catalog(name)` | `GET /api/1.0/unity-catalog/catalogs/{name}` |
+| `create_catalog(name, storage_root, properties)` | `POST /api/1.0/unity-catalog/catalogs` |
+| `list_schemas(catalog, page_token, max_results)` | `GET /api/1.0/unity-catalog/schemas?catalog_name=...` |
+| `get_schema(catalog, schema)` | `GET /api/1.0/unity-catalog/schemas/{catalog}.{schema}` |
+| `create_schema(catalog, name, storage_root, properties)` | `POST /api/1.0/unity-catalog/schemas` |
+| `list_tables(ns, page_token, max_results)` | `GET /api/1.0/unity-catalog/tables?catalog_name=...&schema_name=...` |
+| `get_table(identifier)` | `GET /api/1.0/unity-catalog/tables/{catalog}.{schema}.{table}` |
+| `load_table(identifier)` | `get_table`, then the metadata file in the store |
+| `create_table(identifier, schema, spec, options)` | `POST /api/1.0/unity-catalog/tables` |
+
+In a URL path every part of a full name is percent-encoded (`main.db.my table` is
+`main.db.my%20table`); the list calls paginate with `page_token`/`max_results` and answer with
+`next_page_token`. `list_schemas` and `list_tables` return the same `ListNamespacesResponse` /
+`ListTablesResponse` as the REST catalog; a Unity namespace is two levels, so a namespace with
+another number of levels is an error before any request is sent.
+
+`load_table` maps the Unity table to its Iceberg metadata in the volume/warehouse: the table's
+`metadata_location` property when it has one, else the newest `*.metadata.json` under its
+`storage_location` (or under `{warehouse}/{catalog}/{schema}/{table}` when the record carries no
+location). The metadata file is read from the object store — the store key is the location's path
+without its scheme and authority, so a store rooted at the bucket reads
+`s3://bucket/wh/main/db/events/metadata/00001-....metadata.json` as
+`wh/main/db/events/metadata/00001-....metadata.json` — parsed into a `Metadata`, and returned as a
+`UnityTable` with the identifier, the `metadata_location` and the opened `Table`, so the
+[snapshot and read path](#snapshots-and-time-travel) works unchanged. A table with neither a
+`metadata_location` property nor a `storage_location` (and no `warehouse` configured) is not an
+Iceberg table in a volume or warehouse and is a `.Catalog` error.
+
+`create_table` writes the initial `*.metadata.json` (and `version-hint.text`) into
+`{warehouse}/{catalog}/{schema}/{table}/metadata/` in the object store, then registers the table
+with `POST .../tables` as an `EXTERNAL` table at that `storage_location`, its columns mapped to
+Unity type names (`LONG`, `STRING`, `DECIMAL(p,s)`, `TIMESTAMP`/`TIMESTAMP_NTZ`, `ARRAY<...>`,
+`MAP<...>`, `STRUCT<...>`) and its properties carrying the `metadata_location`.
+
+Every failure is an `Error` of kind `.Catalog` whose message says what happened: an invalid
+config (a non-HTTP `uri`, no host, no `token`), a request that failed before a response arrived, the
+catalog's own `{"error_code": "...", "message": "..."}` with its HTTP status, or a response that is
+not the expected JSON.
+
+:::{warning}
+`https://` endpoints (Databricks Cloud, for example) go over Blood's unaudited TLS: **not for
+production** until Blood's TLS is audited or replaced
+([why](../internals/design.md#remote-storage-and-tls)).
 :::
 
 ## Open a table
