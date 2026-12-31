@@ -94,3 +94,82 @@ test "a write that cannot encode a batch fails with the path" {
         assert message.contains("t.parquet")
     }
 }
+
+// A query over the batches of `writer_batches`, `morsel_rows` rows at a time, that keeps the rows of `source`.
+priv fn writer_query(source: str, settings: plasma.exec.scheduler.Settings) -> Running needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.sql.SyntaxError, plasma.sql.BindError, plasma.plan.NameError, Error } {
+    let catalog = plasma.plan.MemoryCatalog.new()
+    catalog.add(plasma.plan.Table {
+        name: ["t"],
+        source: "t",
+        columns: [
+            plasma.plan.TableColumn { name: "id", data_type: .BigInt, nullable: false },
+            plasma.plan.TableColumn { name: "name", data_type: .Text, nullable: true },
+        ],
+    })?
+    let tables = Tables.new()
+    tables.add("t", writer_batches()?)
+    start_query(plan_pipelines(plasma.sql.plan_query(source, catalog)?)?, move tables, settings)?
+}
+
+test "a sink writes the bytes that the writers give for the whole result" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-sink")?
+        defer tmp.close_quiet()
+        let whole = std.path.join(tmp.path(), "whole")
+        let sunk = std.path.join(tmp.path(), "sunk")
+        for source in ["SELECT id, name FROM t", "SELECT id, name FROM t WHERE id % 3 = 0", "SELECT id, name FROM t ORDER BY id DESC", "SELECT id, name FROM t WHERE id < 0"] {
+            for workers in [1u64, 4] {
+                let settings = plasma.exec.scheduler.Settings { workers, morsel_rows: 300 }
+                let all: Vec<plasma.columnar.RecordBatch> = []
+                let q = writer_query(source, settings)?
+                while q.next()? is .Some(b) { all.push(b) }
+                let schema = all[0].schema().to_owned()
+                let rows = write_csv(whole, schema.clone(), plasma.formats.csv.Dialect {}, all, settings)?
+                let q = writer_query(source, settings)?
+                assert sink_csv(sunk, schema.clone(), plasma.formats.csv.Dialect {}, mut q, settings)? == rows
+                assert std.sys.Fs.read(sunk)? == std.sys.Fs.read(whole)?
+                for options in [
+                    plasma.formats.parquet.WriteOptions {},
+                    plasma.formats.parquet.WriteOptions { row_group_rows: 1000 },
+                    plasma.formats.parquet.WriteOptions { row_group_rows: 70 },
+                    plasma.formats.parquet.WriteOptions { row_group_bytes: 20_000, page_rows: 100 },
+                ] {
+                    assert write_parquet(whole, schema.clone(), options, all, settings)? == rows
+                    let q = writer_query(source, settings)?
+                    assert sink_parquet(sunk, schema.clone(), options, mut q, settings)? == rows
+                    assert std.sys.Fs.read(sunk)? == std.sys.Fs.read(whole)?
+                }
+            }
+        }
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "a sink that fails keeps the old file and leaves no other" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-sink")?
+        defer tmp.close_quiet()
+        let path = std.path.join(tmp.path(), "old")
+        std.sys.Fs.write(path, b"old")?
+        let schema = plasma.columnar.Schema {
+            fields: [
+                plasma.columnar.Field { name: "id", data_type: .Int64, nullable: true },
+                plasma.columnar.Field { name: "name", data_type: .Utf8View, nullable: true },
+            ],
+        }
+        for parquet in [false, true] {
+            let q = writer_query("SELECT id / (id - 5000) AS id, name FROM t", plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 300 })?
+            let message = try {
+                if parquet {
+                    sink_parquet(path, schema.clone(), plasma.formats.parquet.WriteOptions { row_group_rows: 100 }, mut q, on(1))?
+                } else {
+                    sink_csv(path, schema.clone(), plasma.formats.csv.Dialect {}, mut q, on(1))?
+                }
+                ""
+            } catch { Error { message } => message }
+            assert message.contains("division by zero")
+            assert std.sys.Fs.read(path)? == std.bytes.of_str("old")
+            assert std.sys.Fs.list(tmp.path())?.len() == 1
+        }
+    }
+}

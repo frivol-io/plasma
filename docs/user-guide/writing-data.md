@@ -5,7 +5,8 @@
 | CSV | `frame.sink_csv(path)` | `pm.write_csv(data, path)` |
 | Parquet | `frame.sink_parquet(path)` | `pm.write_parquet(data, path)` |
 
-If the file exists, Plasma replaces it.
+If the file exists, Plasma replaces it, but only after all rows are written. If the query fails, the old file
+stays as it was. You can also write to a file that the same query reads.
 
 ```{testsetup}
 import os, shutil, tempfile
