@@ -440,7 +440,7 @@ class DataFrame:
         """
         if self._consumed:
             raise SqlError(_TAKEN)
-        return LazyFrame([], [_SOURCE], [], [(self._schema, self._array, False)], [], [], _owner=self)
+        return LazyFrame([], [_SOURCE], [], [(self._schema, self._array)], [], [], _owner=self)
 
     def write_csv(self, path) -> None:
         """Write the frame to a CSV file with a header.
@@ -477,6 +477,15 @@ class DataFrame:
                 _release(self._schema, _SCHEMA_RELEASE)
             except Exception:
                 pass
+
+
+class _Exported(list):
+    """Exported rows, released once no frame reads them any more."""
+
+    def __del__(self):
+        for schema, array in self:
+            _release(array, _ARRAY_RELEASE)
+            _release(schema, _SCHEMA_RELEASE)
 
 
 class LazyFrame:
@@ -523,41 +532,37 @@ class LazyFrame:
             req["explain"] = explain
         return json.dumps(req).encode()
 
+    def _inputs(self):
+        exported = self._exported
+        if any(not array[_ARRAY_RELEASE] for _, array in exported):
+            raise SqlError(_TAKEN)
+        count = len(exported)
+        schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _ in exported])
+        arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a in exported])
+        return schemas, arrays, count
+
     def _call(self, name: str, sink=None):
         request = self._request(sink)
-        exported = self._exported
-        count = len(exported)
-        schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _, _ in exported])
-        arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a, _ in exported])
+        schemas, arrays, count = self._inputs()
         if name == "plasma_frame":
             lib = _native.library()
             out_schema = (ctypes.c_uint64 * _SCHEMA_SLOTS)()
             out_array = (ctypes.c_uint64 * _ARRAY_SLOTS)()
-            try:
-                _engine(
-                    "plasma_frame",
-                    request,
-                    len(request),
-                    schemas,
-                    count,
-                    arrays,
-                    count,
-                    ctypes.addressof(out_schema),
-                    ctypes.addressof(out_array),
-                    _address(lib.plasma_arrow_release_schema),
-                    _address(lib.plasma_arrow_release_array),
-                )
-                return out_schema, out_array
-            finally:
-                for schema, array, owned in exported:
-                    if owned:
-                        _release(array, _ARRAY_RELEASE)
-                        _release(schema, _SCHEMA_RELEASE)
+            _engine(
+                "plasma_frame",
+                request,
+                len(request),
+                schemas,
+                count,
+                arrays,
+                count,
+                ctypes.addressof(out_schema),
+                ctypes.addressof(out_array),
+                _address(lib.plasma_arrow_release_schema),
+                _address(lib.plasma_arrow_release_array),
+            )
+            return out_schema, out_array
         _engine("plasma_frame_sink", request, len(request), schemas, count, arrays, count)
-        for schema, array, owned in exported:
-            if owned:
-                _release(array, _ARRAY_RELEASE)
-                _release(schema, _SCHEMA_RELEASE)
         return None
 
     def select(self, *exprs) -> "LazyFrame":
@@ -705,38 +710,29 @@ class LazyFrame:
         if not isinstance(analyze, bool):
             raise TypeError(f"analyze is {analyze!r}; use True or False")
         request = self._request(explain={"analyze": analyze, "format": format})
-        exported = self._exported
-        count = len(exported)
-        schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _, _ in exported])
-        arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a, _ in exported])
+        schemas, arrays, count = self._inputs()
         error = ctypes.create_string_buffer(_ERROR_BYTES)
-        try:
-            size = 1 << 20
-            while True:
-                out = ctypes.create_string_buffer(size)
-                needed = _native.call(
-                    "plasma_frame_explain",
-                    request,
-                    len(request),
-                    schemas,
-                    count,
-                    arrays,
-                    count,
-                    out,
-                    size,
-                    error,
-                    len(error),
-                )
-                if needed == 0:
-                    raise SqlError(error.value.decode(errors="replace"))
-                if needed <= size:
-                    return out.raw[:needed].decode()
-                size = needed
-        finally:
-            for schema, array, owned in exported:
-                if owned:
-                    _release(array, _ARRAY_RELEASE)
-                    _release(schema, _SCHEMA_RELEASE)
+        size = 1 << 20
+        while True:
+            out = ctypes.create_string_buffer(size)
+            needed = _native.call(
+                "plasma_frame_explain",
+                request,
+                len(request),
+                schemas,
+                count,
+                arrays,
+                count,
+                out,
+                size,
+                error,
+                len(error),
+            )
+            if needed == 0:
+                raise SqlError(error.value.decode(errors="replace"))
+            if needed <= size:
+                return out.raw[:needed].decode()
+            size = needed
 
     def sink_csv(self, path) -> None:
         """Write the result to a CSV file with a header, batch by batch.
@@ -841,8 +837,8 @@ def from_arrow(table) -> LazyFrame:
     if isinstance(table, pa.Table) and len(table.to_batches()) > 1:
         # plasma_frame takes one batch per table name, so a multi-batch table arrives as one batch
         table = table.combine_chunks()
-    exported = [(s, a, True) for s, a in _export(table)]
-    return LazyFrame([], [_SOURCE] * len(exported), [], exported, [], [])
+    exported = _Exported(_export(table))
+    return LazyFrame([], [_SOURCE] * len(exported), [], exported, [], [], _owner=exported)
 
 
 def from_pandas(df) -> LazyFrame:
