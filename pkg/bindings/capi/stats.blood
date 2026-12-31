@@ -1,0 +1,228 @@
+namespace plasma.capi
+
+// ADBC `GetStatistics`: the engine answers with flat rows — `plasma.columnar` has no union arrays, so the
+// driver assembles the dense-union `statistic_value` column of the ADBC statistics schema in C from these.
+
+/// One flat statistics row: a statistic of one column of one table, or of the whole table when `column` is
+/// `.None`.
+pub struct StatisticRow {
+    pub catalog: str,
+    pub db_schema: str,
+    pub table: str,
+    /// `.None` for a statistic of the whole table.
+    pub column: Option<str>,
+    /// The ADBC statistic key: 1 distinct count, 3 max value, 4 min value, 5 null count, 6 row count.
+    pub key: i16,
+    /// The value kind, the dense-union member of `statistic_value`: 0 int64, 1 uint64, 2 float64, 3 binary.
+    pub value_kind: i16,
+    pub int64_value: Option<i64>,
+    pub uint64_value: Option<u64>,
+    pub float64_value: Option<f64>,
+    pub binary_value: Option<Vec<u8>>,
+    pub approximate: bool,
+}
+
+@derive(std.Json)
+priv struct StatisticsRequest {
+    session: u64,
+    catalog: Option<str> = .None,
+    db_schema: Option<str> = .None,
+    table: Option<str> = .None,
+}
+
+// The ADBC statistic keys of the statistics this driver derives from the catalog.
+priv const KEY_DISTINCT: i16 = 1
+priv const KEY_MAX: i16 = 3
+priv const KEY_MIN: i16 = 4
+priv const KEY_NULL_COUNT: i16 = 5
+priv const KEY_ROW_COUNT: i16 = 6
+
+// The value kinds, the dense-union members of `statistic_value`.
+priv const KIND_INT64: i16 = 0
+priv const KIND_UINT64: i16 = 1
+priv const KIND_FLOAT64: i16 = 2
+priv const KIND_BINARY: i16 = 3
+
+/// The statistics of the session's tables that match the request's catalog, schema and table search
+/// patterns, as flat rows grouped by table (the tables sorted by name). Row counts are always derived; the
+/// column statistics come from a Parquet footer when the table is a file. A plain function for packages
+/// that wrap the C API.
+pub fn statistics_rows(request: [u8]) -> Vec<StatisticRow> fails { QueryError } {
+    let r = std.json.decode_bytes<StatisticsRequest>(request) catch {
+        std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"session\": 7, \"catalog\": null, \"db_schema\": null, \"table\": null}" },
+    }
+    let tables = with_session(r.session, |s| Session.statistics(s))?
+    let out: Vec<StatisticRow> = []
+    if !pattern_matches(r.catalog, catalog_name()) { return out }
+    for t in tables.view_of() {
+        let schema = object_schema(t.name.view_of())
+        let table = t.name[t.name.len() - 1].clone()
+        if !pattern_matches(r.db_schema, schema) { continue }
+        if !pattern_matches(r.table, table) { continue }
+        let approximate = !t.stats.exact
+        out.push(StatisticRow {
+            catalog: catalog_name(),
+            db_schema: schema.clone(),
+            table: table.clone(),
+            column: .None,
+            key: KEY_ROW_COUNT,
+            value_kind: KIND_INT64,
+            int64_value: .Some(t.stats.rows.to_i64()),
+            uint64_value: .None,
+            float64_value: .None,
+            binary_value: .None,
+            approximate,
+        })
+        for c in t.stats.columns.view_of() {
+            if c.nulls is .Some(n) {
+                out.push(StatisticRow { catalog: catalog_name(), db_schema: schema.clone(), table: table.clone(), column: .Some(c.name.clone()), key: KEY_NULL_COUNT, value_kind: KIND_INT64, int64_value: .Some(n.to_i64()), uint64_value: .None, float64_value: .None, binary_value: .None, approximate })
+            }
+            if c.distinct is .Some(d) {
+                out.push(StatisticRow { catalog: catalog_name(), db_schema: schema.clone(), table: table.clone(), column: .Some(c.name.clone()), key: KEY_DISTINCT, value_kind: KIND_INT64, int64_value: .Some(d.to_i64()), uint64_value: .None, float64_value: .None, binary_value: .None, approximate })
+            }
+            if c.min is .Some(b) {
+                let _ = bound_row(mut out, schema.clone(), table.clone(), c.name.clone(), KEY_MIN, move b.clone(), approximate)
+            }
+            if c.max is .Some(b) {
+                let _ = bound_row(mut out, schema.clone(), table.clone(), c.name.clone(), KEY_MAX, move b.clone(), approximate)
+            }
+        }
+    }
+    out
+}
+
+// Pushes the min/max row of one bound when the bound has a value the ADBC value union can hold; decimals
+// beyond i64 are left out rather than encoded wrong.
+priv fn bound_row(mut out: Vec<StatisticRow>, move schema: str, move table: str, move column: str, key: i16, move b: plasma.types.Bound, approximate: bool) -> Option<()> {
+    let row = match move b {
+        .Real(v) => StatisticRow { catalog: catalog_name(), db_schema: schema, table, column: .Some(column), key, value_kind: KIND_FLOAT64, int64_value: .None, uint64_value: .None, float64_value: .Some(v), binary_value: .None, approximate },
+        .Text(s) => StatisticRow { catalog: catalog_name(), db_schema: schema, table, column: .Some(column), key, value_kind: KIND_BINARY, int64_value: .None, uint64_value: .None, float64_value: .None, binary_value: .Some(std.bytes.of_str(s)), approximate },
+        .Bytea(bytes) => StatisticRow { catalog: catalog_name(), db_schema: schema, table, column: .Some(column), key, value_kind: KIND_BINARY, int64_value: .None, uint64_value: .None, float64_value: .None, binary_value: .Some(move bytes), approximate },
+        .Date(d) => StatisticRow { catalog: catalog_name(), db_schema: schema, table, column: .Some(column), key, value_kind: KIND_INT64, int64_value: .Some(d.to_i64()), uint64_value: .None, float64_value: .None, binary_value: .None, approximate },
+        .Time { value, .. } => StatisticRow { catalog: catalog_name(), db_schema: schema, table, column: .Some(column), key, value_kind: KIND_INT64, int64_value: .Some(value), uint64_value: .None, float64_value: .None, binary_value: .None, approximate },
+        .Timestamp { value, .. } => StatisticRow { catalog: catalog_name(), db_schema: schema, table, column: .Some(column), key, value_kind: KIND_INT64, int64_value: .Some(value), uint64_value: .None, float64_value: .None, binary_value: .None, approximate },
+        .Exact { unscaled, scale } => {
+            if scale != 0 || unscaled.hi != 0 || unscaled.lo > std.i64.MAX.to_u64() { return .None }
+            StatisticRow { catalog: catalog_name(), db_schema: schema, table, column: .Some(column), key, value_kind: KIND_INT64, int64_value: .Some(unscaled.lo.to_i64()), uint64_value: .None, float64_value: .None, binary_value: .None, approximate }
+        },
+    }
+    out.push(move row)
+    .Some(())
+}
+
+/// The schema of the flat statistics batch that answers ADBC `GetStatistics`.
+pub fn statistics_schema() -> plasma.columnar.Schema {
+    plasma.columnar.Schema {
+        fields: [
+            field("catalog_name", .Utf8, false),
+            field("db_schema_name", .Utf8, false),
+            field("table_name", .Utf8, false),
+            field("column_name", .Utf8, true),
+            field("statistic_key", .Int16, false),
+            field("value_kind", .Int16, false),
+            field("int64_value", .Int64, true),
+            field("uint64_value", .UInt64, true),
+            field("float64_value", .Float64, true),
+            field("binary_value", .Binary, true),
+            field("is_approximate", .Boolean, false),
+        ],
+    }
+}
+
+/// The one record batch of the flat statistics rows of the request, for ADBC `GetStatistics`. A plain
+/// function for packages that wrap the C API.
+pub fn statistics_batch(request: [u8]) -> plasma.columnar.RecordBatch fails { QueryError } {
+    let rows = statistics_rows(request)?
+    try {
+        build_statistics_batch(rows.view_of())?
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail QueryError { message },
+        plasma.columnar.InvalidBatch { message } => fail QueryError { message },
+    }
+}
+
+priv fn build_statistics_batch(rows: [StatisticRow]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let n = rows.len()
+    let catalogs = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n)
+    let schemas = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n)
+    let tables = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n)
+    let columns = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n)
+    let keys = plasma.columnar.PrimitiveBuilder.with_capacity<i16>(n)
+    let kinds = plasma.columnar.PrimitiveBuilder.with_capacity<i16>(n)
+    let i64s = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+    let u64s = plasma.columnar.PrimitiveBuilder.with_capacity<u64>(n)
+    let f64s = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+    let bins = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n)
+    let approx = plasma.columnar.BooleanBuilder.with_capacity(n)
+    for r in rows {
+        push_text(mut catalogs, r.catalog)?
+        push_text(mut schemas, r.db_schema)?
+        push_text(mut tables, r.table)?
+        match r.column {
+            .Some(c) => push_text(mut columns, c)?,
+            .None => plasma.columnar.VarBinaryBuilder.push_null(mut columns),
+        }
+        plasma.columnar.PrimitiveBuilder.push(mut keys, r.key)
+        plasma.columnar.PrimitiveBuilder.push(mut kinds, r.value_kind)
+        match r.int64_value {
+            .Some(v) => plasma.columnar.PrimitiveBuilder.push(mut i64s, v),
+            .None => plasma.columnar.PrimitiveBuilder.push_null(mut i64s),
+        }
+        match r.uint64_value {
+            .Some(v) => plasma.columnar.PrimitiveBuilder.push(mut u64s, v),
+            .None => plasma.columnar.PrimitiveBuilder.push_null(mut u64s),
+        }
+        match r.float64_value {
+            .Some(v) => plasma.columnar.PrimitiveBuilder.push(mut f64s, v),
+            .None => plasma.columnar.PrimitiveBuilder.push_null(mut f64s),
+        }
+        match r.binary_value {
+            .Some(b) => plasma.columnar.VarBinaryBuilder.push(mut bins, b.view_of())?,
+            .None => plasma.columnar.VarBinaryBuilder.push_null(mut bins),
+        }
+        plasma.columnar.BooleanBuilder.push(mut approx, r.approximate)
+    }
+    let columns_out: Vec<plasma.columnar.Array> = [
+        finish_utf8(move catalogs)?,
+        finish_utf8(move schemas)?,
+        finish_utf8(move tables)?,
+        finish_utf8(move columns)?,
+        .I16(plasma.columnar.PrimitiveBuilder.finish(move keys, .Int16)?),
+        .I16(plasma.columnar.PrimitiveBuilder.finish(move kinds, .Int16)?),
+        .I64(plasma.columnar.PrimitiveBuilder.finish(move i64s, .Int64)?),
+        .U64(plasma.columnar.PrimitiveBuilder.finish(move u64s, .UInt64)?),
+        .F64(plasma.columnar.PrimitiveBuilder.finish(move f64s, .Float64)?),
+        .Offsets32(plasma.columnar.VarBinaryBuilder.finish(move bins, .Binary)?),
+        .Boolean(plasma.columnar.BooleanBuilder.finish(move approx)),
+    ]
+    plasma.columnar.RecordBatch.with_rows(statistics_schema(), move columns_out, n)?
+}
+
+/// Exports the flat statistics batch of `request` into `out_schema` and `out_array`, as a plain function
+/// for packages that wrap the C API.
+pub fn export_statistics(request: [u8], out_schema: u64, out_array: u64, cb: Callbacks) -> () needs { std.Unsafe, Heap, Raw } fails { QueryError, CDataError } {
+    let batch = statistics_batch(request)?
+    export_batch_schema(batch.schema(), out_schema, cb)?
+    export_batch(batch, out_array, cb)?
+}
+
+/// Answers ADBC `GetStatistics` from a session: writes the flat statistics rows of the request into
+/// `out_schema` and `out_array` as one record batch of the schema `statistics_schema` (the driver nests them
+/// into the ADBC statistics schema, whose value column is a dense union the engine cannot build). `request`
+/// is JSON: `{"session": 7, "catalog": null, "db_schema": null, "table": null}`, where the three names are
+/// ADBC search patterns (`%` and `_`). A table no statistic can be derived for contributes no rows, so the
+/// answer is empty with the schema. Returns 0, or the length of the message written into `error`.
+@export("plasma_meta_statistics")
+pub fn meta_statistics(request: [u8], out_schema: u64, out_array: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap, Raw } {
+        let cb = Callbacks { release_schema, release_array }
+        let result = try {
+            export_statistics(request, out_schema, out_array, cb)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+            CDataError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}

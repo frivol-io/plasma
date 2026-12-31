@@ -160,6 +160,31 @@ pub fn session_close(handle: u64) {
     close_session(handle)
 }
 
+/// Marks the session `handle` cancelled like `session_cancel`: a statement running on it fails with a
+/// "cancelled" error at its next check, and one started after the cancel fails before it runs. Cancelling a
+/// session with nothing running does nothing. Returns 0, or the length of the message written into `error`.
+@export("plasma_session_cancel")
+pub fn session_cancel_export(handle: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe } {
+        let result = try {
+            session_cancel(handle)?
+            0u64
+        } catch {
+            QueryError { message } => write_error(message, mut error),
+        }
+        result
+    }
+}
+
+/// Whether a cancel was pending for the session `handle`, clearing the flag: 1 when there was one, else 0.
+@export("plasma_session_cancelled")
+pub fn session_cancelled_export(handle: u64) -> u64 {
+    provide { std.Unsafe } {
+        let pending = session_cancelled(handle) catch { QueryError { .. } => false }
+        if pending { 1u64 } else { 0u64 }
+    }
+}
+
 /// Answers ADBC `GetObjects` from a session: writes the catalog hierarchy of the session into
 /// `out_schema` and `out_array` as one record batch of the schema `objects_schema`. `request` is
 /// JSON: `{"session": 7, "depth": 0, "catalog": null, "db_schema": null, "table_name": null, "table_types": null, "column_name": null}`,
@@ -217,6 +242,31 @@ pub fn meta_table_schema(request: [u8], out_schema: u64, release_schema: u64, re
     }
 }
 
+// The box a session handle points to. The session itself lives in its own box (`session`), which a running
+// statement takes for its whole run; the cancel flags stay in this box the whole time, so
+// `plasma_session_cancel` can reach them while a statement runs.
+priv struct SessionSlot {
+    session: u64,
+    running: std.sync.Shared<std.sync.Atomic<bool>>,
+    cancelled: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn unknown_session(handle: u64) -> QueryError {
+    QueryError { message: "$handle is not an open session; it was closed, it did not come from plasma_session_open, or another thread is using it" }
+}
+
+// The box of the session itself, read from the handle's slot box.
+priv fn session_box_of(handle: u64) -> u64 fails { QueryError } {
+    std.hot.try_with_box<SessionSlot, u64>(handle) { slot => slot.session } ?? fail unknown_session(handle)
+}
+
+/// Runs `f` with a shared borrow of the session of the handle, as a plain function for packages that wrap
+/// the C API. Fails when `handle` is not an open session, or a statement is running it.
+pub fn with_session<R: ?Discard>(handle: u64, f: |Session| -> R from { f }) -> R fails { QueryError } {
+    let box = session_box_of(handle)?
+    std.hot.try_with_box<Session, R>(box, f) ?? fail unknown_session(handle)
+}
+
 /// Opens a session like `plasma_session_open`, as a plain function for packages that wrap the C API.
 pub fn open_session(request: [u8]) -> u64 needs { std.Unsafe, std.sys.Fs } fails { QueryError } {
     let r = std.json.decode_bytes<SessionRequest>(request) catch {
@@ -234,21 +284,87 @@ pub fn open_session(request: [u8]) -> u64 needs { std.Unsafe, std.sys.Fs } fails
             s = Session.add_file(move s, stem, "${r.dir}/${e.name}")?
         }
     }
-    std.hot.try_box_new_shared(move s) catch {
+    box_session(move s)?
+}
+
+/// Puts a session into the boxes a session handle points to and returns the handle, as a plain function
+/// for packages that wrap the C API (and for tests that need a handle without `plasma_session_open`).
+pub fn box_session(move s: Session) -> u64 fails { QueryError } {
+    let session_box = std.hot.try_box_new_shared(move s) catch {
         _ => fail QueryError { message: "cannot open a session; too many sessions are open, close some" },
+    }
+    let slot = SessionSlot { session: session_box, running: std.sync.Shared.new_atomic(false), cancelled: std.sync.Shared.new_atomic(false) }
+    match std.hot.try_box_new_shared(slot) {
+        .Ok(handle) => handle,
+        .Err(slot) => {
+            let SessionSlot { session, running, cancelled } = move slot
+            let _ = std.hot.try_box_into_inner<Session>(session)
+            std.sync.Shared.release_atomic(move running)
+            std.sync.Shared.release_atomic(move cancelled)
+            fail QueryError { message: "cannot open a session; too many sessions are open, close some" }
+        },
     }
 }
 
 /// Frees the session `handle`, as a plain function for packages that wrap the C API. Closing a
 /// handle twice does nothing.
 pub fn close_session(handle: u64) {
-    if std.hot.try_box_into_inner<Session>(handle) is .Some(_) {}
+    if std.hot.try_box_into_inner<SessionSlot>(handle) is .Some(slot) {
+        let SessionSlot { session, running, cancelled } = move slot
+        let _ = std.hot.try_box_into_inner<Session>(session)
+        std.sync.Shared.release_atomic(move running)
+        std.sync.Shared.release_atomic(move cancelled)
+    }
+}
+
+/// Marks the session `handle` as cancelled, as a plain function for packages that wrap the C API. A
+/// statement running on it fails with a "cancelled" error at its next check (when it starts, or between
+/// the batches of its result stream); a cancel with nothing running does nothing.
+pub fn session_cancel(handle: u64) -> () fails { QueryError } {
+    let _ = std.hot.try_with_box_mut<SessionSlot, bool>(handle) { mut slot =>
+        let running = std.sync.Shared.with(slot.running, |a| a.load(.Acquire))
+        if running {
+            std.sync.Shared.with(slot.cancelled, |a| a.store(true, .Release))
+        }
+        running
+    } ?? fail unknown_session(handle)
+}
+
+/// Whether a cancel was pending for the session `handle`, clearing the flag, as a plain function for
+/// packages that wrap the C API.
+pub fn session_cancelled(handle: u64) -> bool fails { QueryError } {
+    std.hot.try_with_box_mut<SessionSlot, bool>(handle) { mut slot =>
+        std.sync.Shared.with(slot.cancelled, |a| a.swap(false, .AcqRel))
+    } ?? fail unknown_session(handle)
+}
+
+// Called before a statement runs on the session `handle`: fails with a "cancelled" error when a cancel is
+// pending, and marks the session running so a later cancel reaches it.
+priv fn session_begin(handle: u64) -> () fails { QueryError } {
+    let pending = std.hot.try_with_box_mut<SessionSlot, bool>(handle) { mut slot =>
+        let was = std.sync.Shared.with(slot.cancelled, |a| a.swap(false, .AcqRel))
+        if !was {
+            std.sync.Shared.with(slot.running, |a| a.store(true, .Release))
+        }
+        was
+    } ?? fail unknown_session(handle)
+    if pending {
+        fail QueryError { message: "cancelled: the session was cancelled before the statement ran" }
+    }
+}
+
+// Called after a statement ran on the session `handle`: the session is idle again.
+priv fn session_end(handle: u64) -> () {
+    let _ = std.hot.try_with_box_mut<SessionSlot, bool>(handle) { mut slot =>
+        std.sync.Shared.with(slot.running, |a| a.store(false, .Release))
+        true
+    }
 }
 
 /// The file tables of the session `handle`, as the `files` of a query request, so a query sees the
 /// same tables the metadata calls list.
 pub fn session_files(handle: u64) -> Vec<FileSource> fails { QueryError } {
-    std.hot.try_with_box<Session, Vec<FileSource>>(handle) { s => Session.file_sources(s) } ?? fail QueryError { message: "$handle is not an open session; it was closed, it did not come from plasma_session_open, or another thread is using it" }
+    with_session(handle, |s| Session.file_sources(s))?
 }
 
 /// The one record batch that answers ADBC `GetObjects` for the request, as a plain function for
@@ -257,7 +373,7 @@ pub fn objects_batch(request: [u8]) -> plasma.columnar.RecordBatch fails { Query
     let r = std.json.decode_bytes<ObjectsRequest>(request) catch {
         std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"session\": 7, \"depth\": 0, \"catalog\": null, \"db_schema\": null, \"table_name\": null, \"table_types\": null, \"column_name\": null}" },
     }
-    let objects = std.hot.try_with_box<Session, Vec<CatalogObject>>(r.session) { s => Session.objects(s) } ?? fail QueryError { message: "${r.session} is not an open session; it was closed, it did not come from plasma_session_open, or another thread is using it" }
+    let objects = with_session(r.session, |s| Session.objects(s))?
     let batch = try {
         build_objects(objects.view_of(), r.depth, r.catalog, r.db_schema, r.table_name, r.table_types, r.column_name)?
     } catch {
@@ -281,7 +397,7 @@ pub fn table_schema_of(request: [u8]) -> Option<plasma.columnar.Schema> fails { 
     let r = std.json.decode_bytes<TableSchemaRequest>(request) catch {
         std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"session\": 7, \"catalog\": null, \"db_schema\": null, \"table\": \"orders\"}" },
     }
-    let objects = std.hot.try_with_box<Session, Vec<CatalogObject>>(r.session) { s => Session.objects(s) } ?? fail QueryError { message: "${r.session} is not an open session; it was closed, it did not come from plasma_session_open, or another thread is using it" }
+    let objects = with_session(r.session, |s| Session.objects(s))?
     if r.catalog is .Some(c) && c != catalog_name() {
         return .None
     }

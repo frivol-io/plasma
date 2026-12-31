@@ -1,0 +1,135 @@
+namespace plasma.capi
+
+// Tests for ADBC GetStatistics (`statistics_rows`/`statistics_batch`) and session cancel
+// (`session_cancel`/`session_cancelled`).
+
+priv fn stats_text(request: [u8]) -> str {
+    let rows = statistics_rows(request) catch { QueryError { message } => return "error: $message" }
+    let parts: Vec<str> = []
+    for r in rows.view_of() {
+        let value = match r.value_kind {
+            0 => "${r.int64_value ?? -1}",
+            1 => "u${r.uint64_value ?? 0}",
+            2 => "f${r.float64_value ?? 0.0}",
+            _ => {
+                let b = r.binary_value ?? []
+                "b:${std.text.from_utf8_lossy(b)}"
+            },
+        }
+        let column = r.column ?? "<table>"
+        parts.push("${r.table}.${column}#${r.key}=${value}${if r.approximate { "~" } else { "" }}")
+    }
+    std.text.join(parts, ";")
+}
+
+test "GetStatistics answers the row count of a memory table, exact" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-stats")?
+        defer tmp.close_quiet()
+        let h = session_handle(tmp)?
+        defer close_session(h)
+        let rows = statistics_rows(json("{\"session\": ${h}}").view_of())?
+        assert rows.len() == 1
+        let r = rows[0]
+        assert r.table == "items" && r.db_schema == "public" && r.catalog == "plasma"
+        assert r.column is .None && r.key == 6 && r.value_kind == 0
+        assert r.int64_value == .Some(4) && !r.approximate
+    }
+}
+
+test "GetStatistics derives row, null, distinct and min/max statistics from a Parquet footer" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-stats")?
+        defer tmp.close_quiet()
+        let dir = tmp.join("data")?
+        std.sys.Fs.make_dir_all(dir)?
+        write_items_parquet("${dir}/items.parquet")?
+        let h = open_session(json("{\"dir\": \"${dir}\"}").view_of())?
+        defer close_session(h)
+        let text = stats_text(json("{\"session\": ${h}}").view_of())
+        // the table row count, exact, and per-column null counts and min/max from the footer
+        assert text.contains("items.<table>#6=3")
+        assert text.contains("items.id#5=0")
+        assert text.contains("items.id#4=1")
+        assert text.contains("items.id#3=3")
+        assert text.contains("items.name#4=b:ann")
+        assert text.contains("items.name#3=b:cy")
+        assert !text.contains("~")
+    }
+}
+
+test "GetStatistics filters by catalog, schema and table patterns, and is empty with a schema when nothing matches" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-stats")?
+        defer tmp.close_quiet()
+        let h = session_handle(tmp)?
+        defer close_session(h)
+        assert (statistics_rows(json("{\"session\": ${h}, \"catalog\": \"nope\"}").view_of())?).is_empty()
+        assert (statistics_rows(json("{\"session\": ${h}, \"db_schema\": \"nope\"}").view_of())?).is_empty()
+        assert (statistics_rows(json("{\"session\": ${h}, \"table\": \"nope%\"}").view_of())?).is_empty()
+        let matched = statistics_rows(json("{\"session\": ${h}, \"table\": \"ite%\"}").view_of())?
+        assert matched.len() == 1 && matched[0].table == "items"
+        // the batch is empty but has the full flat schema
+        let batch = statistics_batch(json("{\"session\": ${h}, \"table\": \"nope%\"}").view_of())?
+        assert batch.rows() == 0
+        assert batch.schema().fields.len() == 11
+        assert batch.schema().fields[0].name == "catalog_name"
+        assert batch.schema().fields[4].name == "statistic_key"
+        assert batch.schema().fields[10].name == "is_approximate"
+        let full = statistics_batch(json("{\"session\": ${h}}").view_of())?
+        assert full.rows() == 1 && full.column_count() == 11
+    }
+}
+
+test "GetStatistics on a closed or foreign handle fails cleanly" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-stats")?
+        defer tmp.close_quiet()
+        let h = session_handle(tmp)?
+        close_session(h)
+        close_session(h)  // closing twice does nothing
+        let err = stats_text(json("{\"session\": ${h}}").view_of())
+        assert err.starts_with("error: ") && err.contains("is not an open session")
+        let err2 = stats_text(json("{\"session\": 424242}").view_of())
+        assert err2.contains("is not an open session")
+    }
+}
+
+test "cancel with nothing running does nothing, and a pending cancel fails the next statement" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-cancel")?
+        defer tmp.close_quiet()
+        let h = session_handle(tmp)?
+        defer close_session(h)
+        // nothing running: the cancel is a no-op
+        session_cancel(h)?
+        assert !session_cancelled(h)?
+        // while a statement runs (marked by session_begin), the cancel is pending and consumed by the check
+        session_begin(h)?
+        session_cancel(h)?
+        assert session_cancelled(h)?
+        assert !session_cancelled(h)?
+        // a cancel pending before a statement fails it before it runs
+        session_begin(h)?
+        session_cancel(h)?
+        session_end(h)
+        let err = try {
+            let _ = run_one(h, "SELECT 1")?
+            "ok"
+        } catch {
+            QueryError { message } => message,
+        }
+        assert err.starts_with("cancelled:")
+        // and the session is usable again afterwards
+        let ok = try { run_one(h, "SELECT count(*) AS n FROM items")? } catch { QueryError { .. } => { assert false; return } }
+        let .Rows(b) = move ok else { assert false; return }
+        assert b.rows() == 1
+    }
+}
+
+test "session_cancel on a foreign handle fails" {
+    provide { std.Unsafe } {
+        let err = try { session_cancel(424242)?; "ok" } catch { QueryError { message } => message }
+        assert err.contains("is not an open session")
+    }
+}
