@@ -31,15 +31,18 @@ def build() -> None:
     )
 
 
-def probe(fn, *args, expect_not_found=False, **kwargs):
-    """Run one ADBC call; return (ok, detail). Unknown options must answer NOT_FOUND, so with
-    expect_not_found a NOT_FOUND error counts as the supported behaviour."""
+def probe(fn, *args, expect_not_found=False, expect_not_implemented=False, **kwargs):
+    """Run one ADBC call; return (ok, detail). Unknown options must answer NOT_FOUND, and
+    unsupported features must answer NOT_IMPLEMENTED rather than crash, so with expect_not_found /
+    expect_not_implemented that error counts as the supported behaviour."""
     try:
         fn(*args, **kwargs)
     except Exception as error:  # adbc_driver_manager maps AdbcStatusCode to exception classes
         message = str(error).replace("\n", " ")[:120]
         if expect_not_found and "NOT_FOUND" in message:
             return True, f"OK (NOT_FOUND as required): {message}"
+        if expect_not_implemented and "NOT_IMPLEMENTED" in message:
+            return True, f"OK (NOT_IMPLEMENTED, clean): {message}"
         return False, f"{type(error).__name__}: {message}"
     return True, "OK"
 
@@ -124,11 +127,50 @@ def main() -> None:
         results.append(("database", "SetOption(uri)", *probe(database.set_options, uri=tmp)))
         results.append(("database", "SetOption(username/password)", *probe(database.set_options, username="u", password="p")))
         results.append(("database", "SetOption(unknown) -> NOT_FOUND", *probe(database.set_options, expect_not_found=True, **{"adbc.fake.option": "1"})))
-        results.append(("database", "GetOption(uri)", *probe(database.get_option, "uri")))
+
+        def db_options_probe():
+            assert database.get_option("uri") == tmp
+            assert database.get_option("username") == "u"
+            assert database.get_option_bytes("password") == b"p"
+            try:
+                database.get_option("adbc.fake.option")
+                raise AssertionError("an unknown option must answer NOT_FOUND")
+            except Exception as error:
+                assert "NOT_FOUND" in str(error), error
+            # a typed getter on a string option answers INVALID_ARGUMENT, not a crash
+            try:
+                database.get_option_int("username")
+                raise AssertionError("a non-integer option must not read as an int")
+            except Exception as error:
+                assert "INVALID_ARGUMENT" in str(error), error
+            return f"uri round-trips; unknown -> NOT_FOUND; non-int get -> INVALID_ARGUMENT"
+
+        results.append(("database", "GetOption/GetOptionBytes/typed getters", *probe(db_options_probe)))
 
         connection = adbc_driver_manager.AdbcConnection(database)
         results.append(("connection", "SetOption(autocommit/readonly)",
                         *probe(connection.set_options, **{"adbc.connection.autocommit": "true", "adbc.connection.readonly": "false"})))
+
+        def conn_options_probe():
+            # the defaults answer before any SetOption
+            assert connection.get_option("adbc.connection.autocommit") == "true"
+            assert connection.get_option("adbc.connection.readonly") == "false"
+            connection.set_options(**{"adbc.connection.autocommit": "false"})
+            assert connection.get_option("adbc.connection.autocommit") == "false"
+            connection.set_options(**{"adbc.connection.autocommit": "true"})
+            try:
+                connection.set_options(**{"adbc.connection.autocommit": "maybe"})
+                raise AssertionError("a non-boolean value must be refused")
+            except Exception as error:
+                assert "INVALID_ARGUMENT" in str(error), error
+            try:
+                connection.get_option("adbc.fake.option")
+                raise AssertionError("an unknown option must answer NOT_FOUND")
+            except Exception as error:
+                assert "NOT_FOUND" in str(error), error
+            return "defaults, round trip, value validation, unknown -> NOT_FOUND"
+
+        results.append(("connection", "GetOption/SetOption round trip", *probe(conn_options_probe)))
         def info_probe():
             table = read_table(connection.get_info())
             values = {int(row["info_name"]): row["info_value"] for row in table.to_pylist()}
@@ -207,8 +249,40 @@ def main() -> None:
             return f"{values}"
 
         results.append(("connection", "GetTableTypes", *probe(table_types_probe)))
-        results.append(("connection", "ReadPartition", *probe(lambda: consume(connection.read_partition(b"\x00")))))
-        results.append(("connection", "GetStatistics", *probe(lambda: consume(connection.get_statistics()))))
+
+        def statistics_probe():
+            handle = connection.get_statistics()
+            table = read_table(handle)
+            assert table.schema.names == ["catalog_name", "catalog_db_schemas"], table.schema.names
+            rows = [
+                (s["db_schema_name"], stat["table_name"], stat["column_name"], int(stat["statistic_key"]),
+                 stat["statistic_value"], stat["statistic_is_approximate"])
+                for obj in table.to_pylist() for s in obj["catalog_db_schemas"] for stat in s["db_schema_statistics"]
+            ]
+            # probe_t: row count 2 (exact), per-column null count 0 and min/max from the Parquet footer
+            row_counts = [r for r in rows if r[3] == 6]
+            assert row_counts == [("public", "probe_t", None, 6, 2, False)], rows
+            assert any(r[2] == "id" and r[3] == 4 and r[4] == 1 for r in rows), rows  # min id
+            assert any(r[2] == "tag" and r[3] == 3 and r[4] == b"y" for r in rows), rows  # max tag
+            assert all(r[5] is False for r in rows), rows
+            # a filter that matches nothing is empty but still has the schema
+            empty = read_table(connection.get_statistics(table_name="no_such_%"))
+            assert empty.num_rows == 0 and empty.schema.names == ["catalog_name", "catalog_db_schemas"]
+            return f"{len(rows)} statistics for probe_t (row_count=2, min/max from the footer); empty-with-schema on no match"
+
+        results.append(("connection", "GetStatistics", *probe(statistics_probe)))
+
+        def statistic_names_probe():
+            handle = connection.get_statistic_names()
+            table = read_table(handle)
+            assert table.schema.names == ["statistic_name", "statistic_key"], table.schema.names
+            keys = sorted(int(row["statistic_key"]) for row in table.to_pylist())
+            assert keys == [1, 3, 4, 5, 6], keys
+            return f"{table.num_rows} statistic names, keys {keys}"
+
+        results.append(("connection", "GetStatisticNames", *probe(statistic_names_probe)))
+        results.append(("connection", "ReadPartition -> NOT_IMPLEMENTED (no partitions)",
+                        *probe(lambda: consume(connection.read_partition(b"\x00")), expect_not_implemented=True)))
         results.append(("connection", "Commit", *probe(connection.commit)))
         results.append(("connection", "Rollback", *probe(connection.rollback)))
         results.append(("connection", "Cancel", *probe(connection.cancel)))
@@ -348,8 +422,24 @@ def main() -> None:
 
         results.append(("statement", "ExecuteUpdate (INSERT with BindStream)", *probe(insert_stream_probe)))
 
-        results.append(("statement", "ExecutePartitions", *probe(statement.execute_partitions)))
-        results.append(("statement", "SetSubstraitPlan", *probe(statement.set_substrait_plan, b"\x00")))
+        def stmt_options_probe():
+            statement.set_options(**{"adbc.ingest.target_table": "probe_opts"})
+            assert statement.get_option("adbc.ingest.target_table") == "probe_opts"
+            assert statement.get_option_bytes("adbc.ingest.target_table") == b"probe_opts"
+            try:
+                statement.get_option("adbc.fake.option")
+                raise AssertionError("an unknown option must answer NOT_FOUND")
+            except Exception as error:
+                assert "NOT_FOUND" in str(error), error
+            statement.set_options(**{"adbc.ingest.target_table": "probe_opts2"})
+            assert statement.get_option("adbc.ingest.target_table") == "probe_opts2"
+            return "set, get and overwrite round trip; unknown -> NOT_FOUND"
+
+        results.append(("statement", "GetOption/SetOption round trip", *probe(stmt_options_probe)))
+        results.append(("statement", "ExecutePartitions -> NOT_IMPLEMENTED (no partitions)",
+                        *probe(statement.execute_partitions, expect_not_implemented=True)))
+        results.append(("statement", "SetSubstraitPlan -> NOT_IMPLEMENTED",
+                        *probe(statement.set_substrait_plan, b"\x00", expect_not_implemented=True)))
         results.append(("statement", "SetOption(unknown) -> NOT_FOUND", *probe(statement.set_options, expect_not_found=True, **{"adbc.fake.option": "1"})))
         results.append(("statement", "Cancel", *probe(statement.cancel)))
 
@@ -358,12 +448,35 @@ def main() -> None:
 
         with adbc_driver_manager.dbapi.connect(driver=str(DRIVER.resolve()), db_kwargs={"uri": tmp}) as dbapi_conn:
             with dbapi_conn.cursor() as cursor:
+                def error_probe(query, want_state, want_status):
+                    try:
+                        cursor.execute(query)
+                        return False, "no exception"
+                    except Exception as error:
+                        state = getattr(error, "sqlstate", None)
+                        ok = state == want_state and want_status in str(error)
+                        return ok, f"sqlstate={state!r} (want {want_state}), {type(error).__name__}: {str(error)[:70]!r}"
+
+                results.append(("errors", "missing table -> NOT_FOUND/42P01",
+                                *error_probe("SELECT * FROM missing_table_xyz", "42P01", "NOT_FOUND")))
+                results.append(("errors", "syntax error -> 42601",
+                                *error_probe("SELECT * FROM", "42601", "")))
+                results.append(("errors", "missing column -> 42703",
+                                *error_probe("SELECT no_such_col_xyz FROM probe_t", "42703", "")))
+
+                # a create over an existing table goes through execute_update, and answers
+                # ALREADY_EXISTS with SQLSTATE 42P07
+                ctas = adbc_driver_manager.AdbcStatement(dbapi_conn.adbc_connection)
+                ctas.set_sql_query("CREATE TABLE probe_t AS SELECT 1 AS x")
                 try:
-                    cursor.execute("SELECT * FROM missing_table_xyz")
-                    results.append(("errors", "failed query raises", False, "no exception"))
+                    ctas.execute_update()
+                    results.append(("errors", "create over existing -> ALREADY_EXISTS/42P07", False, "no exception"))
                 except Exception as error:
-                    results.append(("errors", "failed query raises", True,
-                                    f"{type(error).__name__}, sqlstate={getattr(error, 'sqlstate', None)!r}, msg={str(error)[:80]!r}"))
+                    state = getattr(error, "sqlstate", None)
+                    ok = state == "42P07" and "ALREADY_EXISTS" in str(error)
+                    results.append(("errors", "create over existing -> ALREADY_EXISTS/42P07", ok,
+                                    f"sqlstate={state!r} (want 42P07), {type(error).__name__}: {str(error)[:70]!r}"))
+                ctas.close()
                 for name, ok, detail in probe_types(cursor):
                     results.append(("types", name, ok, detail))
 
