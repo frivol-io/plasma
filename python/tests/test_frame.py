@@ -196,6 +196,26 @@ def test_a_taken_frame_cannot_be_reused():
         df.lazy()
 
 
+def test_a_frame_over_arrow_runs_more_than_once():
+    lf = pm.from_arrow(pa.table({"a": [1, 2], "b": ["a text that is longer than a view", "x"]}))
+    explained = lf.explain()
+    expected = [{"a": 1, "b": "a text that is longer than a view"}, {"a": 2, "b": "x"}]
+    for _ in range(20):
+        assert lf.collect().to_pylist() == expected
+    assert lf.filter(pm.col("a") < 2).collect().to_pylist() == expected[:1]
+    assert lf.explain() == explained
+
+
+def test_a_frame_whose_rows_were_taken_says_so():
+    df = pm.DataFrame({"a": [1, 2]})
+    lf = df.lazy()
+    df.to_arrow()
+    with pytest.raises(pm.SqlError, match="already taken"):
+        lf.collect()
+    with pytest.raises(pm.SqlError, match="already taken"):
+        lf.explain()
+
+
 def test_expr_json_roundtrip():
     e = (pm.col("qty") * 2).alias("double")
     assert e.to_json() == {"expr": {"Bin": {"op": "*", "args": [{"Col": {"name": "qty"}}, {"Lit": {"value": {"Int": {"value": 2}}}}]}}, "name": "double"}

@@ -91,7 +91,7 @@ Use `pm.sum`, `pm.min`, `pm.max`, `pm.avg` and `pm.count` in `agg`:
 | the first `n` rows, as a `DataFrame` | `head(n)` |
 | the column names, or the number of rows and columns | `columns`, `shape` |
 
-`to_arrow()`, `to_pandas()` and `__arrow_c_stream__()` take the rows out of the `DataFrame`, so you cannot use it afterwards. On a `LazyFrame`, `to_arrow()`, `to_pandas()` and `__arrow_c_stream__()` run the query first.
+`to_arrow()`, `to_pandas()` and `__arrow_c_stream__()` take the rows out of the `DataFrame`, so you cannot use it afterwards. On a `LazyFrame`, `to_arrow()`, `to_pandas()` and `__arrow_c_stream__()` run the query first. You can run a `LazyFrame` as often as you like, unless it started from a `DataFrame` whose rows were taken out.
 
 To write a file, see [Writing data](writing-data.md).
 
