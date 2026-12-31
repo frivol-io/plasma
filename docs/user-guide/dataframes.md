@@ -70,6 +70,50 @@ Use `pm.sum`, `pm.min`, `pm.max`, `pm.avg` and `pm.count` in `agg`:
  {'city': 'Oslo', 'total': 5, 'orders': 2}]
 ```
 
+## Add columns
+
+`with_columns` keeps all columns and adds yours. An expression with the name of a column replaces it:
+
+```{doctest}
+>>> orders.lazy().with_columns(
+...     (pm.col("qty") * 2).alias("double"),
+... ).head(1).collect().to_pylist()
+[{'city': 'Oslo', 'qty': 2, 'double': 4}]
+```
+
+## Join two dataframes
+
+`join` combines the rows of two dataframes that have the same values in the columns `on`:
+
+```{doctest}
+>>> countries = pm.DataFrame({
+...     "city": ["Oslo", "Rome"],
+...     "country": ["Norway", "Italy"],
+... })
+>>> joined = orders.lazy().join(countries, on="city", how="left")
+>>> joined.sort(pm.col("qty")).collect().to_pylist()
+[{'city': 'Oslo', 'qty': 2, 'country': 'Norway'},
+ {'city': 'Oslo', 'qty': 3, 'country': 'Norway'},
+ {'city': 'Lima', 'qty': 5, 'country': None}]
+```
+
+| `how` | Rows you get |
+|---|---|
+| `"inner"` (default) | the rows with a match |
+| `"left"` | all rows on the left, with the matches from the right |
+| `"right"` | all rows on the right, with the matches from the left |
+| `"full"` | all rows of both sides |
+| `"semi"` | the rows on the left with a match, without columns from the right |
+| `"anti"` | the rows on the left without a match |
+| `"cross"` | every row on the left with every row on the right; leave out `on` |
+
+- To join on several columns, pass a list: `on=["city", "day"]`. Both sides need the same names. If
+  they differ, add the column under the other name with `with_columns` first.
+- The columns `on` come first in the result.
+- If another column is on both sides, the one from the right gets `_right` behind its name. Pass
+  `suffix` to use something else.
+- As in SQL, an empty value (`None`) matches nothing.
+
 ## Take some of the rows
 
 `limit(count, offset)` skips `offset` rows and returns the next `count`:

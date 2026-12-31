@@ -63,7 +63,8 @@ for the mapping and its limits.
 
 ## Dataframe queries and their plans
 
-`plasma_frame` runs one dataframe query — `{"source": "orders", "ops": [...], "files": [...], "tables": [...]}` —
+`plasma_frame` runs one dataframe query — `{"source": "orders", "ops": [...], "files": [...], "tables": [...]}`,
+where a join names the other side the same way: `{"join": {"source": "lines", "ops": [...], "how": "left", "on": ["id"], "suffix": "_right"}}` —
 and returns its rows as one record batch like `plasma_sql`; `plasma_frame_sink` writes them to the file its
 request names in `sink` instead. `plasma_frame_explain` takes the same request plus
 `{"explain": {"analyze": false, "format": "text"}}` and explains the frame instead of running it. It

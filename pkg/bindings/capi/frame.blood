@@ -21,10 +21,23 @@ priv struct AggJson {
     aggs: Vec<NamedJson>,
 }
 
+/// A join with the frame that `ops` make of the table `source`: `{"source": "...", "ops": [...], "how": "inner",
+/// "on": ["id"], "suffix": "_right"}`. `how` is inner, left, right, full, semi, anti or cross.
+@derive(std.Json)
+priv struct JoinJson {
+    source: str,
+    ops: Vec<FrameOp> = [],
+    how: str,
+    on: Vec<str> = [],
+    suffix: str,
+}
+
 /// One operation on the frame: exactly one field is set.
 @derive(std.Json)
 priv struct FrameOp {
     select: Option<Vec<NamedJson>> = .None,
+    with_columns: Option<Vec<NamedJson>> = .None,
+    join: Option<JoinJson> = .None,
     filter: Option<plasma.dataframe.Expr> = .None,
     sort: Option<Vec<SortJson>> = .None,
     limit: Option<u64> = .None,
@@ -202,17 +215,7 @@ priv fn frame_of(move r: FrameRequest, schemas: [u64], arrays: [u64]) -> Prepare
         catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
         tables.add(names[i].clone(), [batches[i].clone()])
     }
-    let source = plasma.plan.require_table(catalog, [r.source.clone()]) catch {
-        plasma.plan.NameError { message, .. } => fail QueryError { message: "source `${r.source}`: $message" }
-    }
-    let frame = plasma.dataframe.scan(source) catch { plasma.types.TypeError { message } => fail QueryError { message } }
-    let count = r.ops.len()
-    let i: u64 = 0
-    while i < count {
-        let op = r.ops[i].clone()
-        frame = apply_op(move frame, move op)?
-        i += 1
-    }
+    let frame = build_frame(catalog, r.source, r.ops)?
     let plan = plasma.dataframe.Frame.plan(move frame)
     let settings = plasma.exec.scheduler.Settings { memory_limit: r.memory_limit }
     let _reports = read_deltas(move scans, plan, mut tables, settings)?
@@ -242,12 +245,50 @@ priv fn add_blob(mut catalog: plasma.plan.MemoryCatalog, mut tables: plasma.exec
     tables.add(b.name.clone(), move batches)
 }
 
+priv fn build_frame(catalog: plasma.plan.MemoryCatalog, source: str, ops: [FrameOp]) -> plasma.dataframe.Frame fails { QueryError } {
+    let table = plasma.plan.require_table(catalog, [source.clone()]) catch {
+        plasma.plan.NameError { message, .. } => fail QueryError { message: "source `$source`: $message" }
+    }
+    let frame = plasma.dataframe.scan(table) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+    for op in ops {
+        frame = if op.join is .Some(j) { join_frames(catalog, move frame, j)? } else { apply_op(move frame, op.clone())? }
+    }
+    frame
+}
+
+priv fn join_frames(catalog: plasma.plan.MemoryCatalog, move left: plasma.dataframe.Frame, j: JoinJson) -> plasma.dataframe.Frame fails { QueryError } {
+    let kind: plasma.plan.JoinKind = match j.how {
+        "inner" | "cross" => .Inner,
+        "left" => .Left,
+        "right" => .Right,
+        "full" => .Full,
+        "semi" => .Semi,
+        "anti" => .Anti,
+        _ => fail QueryError { message: "unknown join `${j.how}`; use inner, left, right, full, semi, anti or cross" },
+    }
+    if j.on.is_empty() != (j.how == "cross") {
+        fail QueryError { message: if j.how == "cross" { "a cross join takes no columns; leave out `on`" } else { "a join needs the columns to join on; name them in `on`, or use a cross join to pair all rows" } }
+    }
+    let right = build_frame(catalog, j.source, j.ops)?
+    left.join(move right, kind, j.on, j.suffix) catch {
+        plasma.plan.NameError { message, .. } => fail QueryError { message },
+        plasma.types.TypeError { message } => fail QueryError { message },
+    }
+}
+
 priv fn apply_op(move frame: plasma.dataframe.Frame, move op: FrameOp) -> plasma.dataframe.Frame fails { QueryError } {
     // Bind the expressions against a copy of the plan, so the frame itself can move into the operation.
     let plan = plasma.dataframe.Frame.plan(frame.clone())
     if op.select is .Some(items) {
         let exprs = named_of(move items, plan.clone())?
         return frame.select(move exprs) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+    }
+    if op.with_columns is .Some(items) {
+        let exprs = named_of(move items, plan.clone())?
+        return frame.with_columns(move exprs) catch {
+            plasma.plan.NameError { message, .. } => fail QueryError { message },
+            plasma.types.TypeError { message } => fail QueryError { message },
+        }
     }
     if op.filter is .Some(e) {
         let cond = plasma.dataframe.bind_expr(plan.clone(), move e) catch {

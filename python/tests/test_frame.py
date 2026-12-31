@@ -77,6 +77,86 @@ def test_group_by_agg():
     ]
 
 
+def test_with_columns_adds_and_replaces():
+    lf = pm.DataFrame(orders).lazy()
+    out = lf.with_columns((pm.col("qty") * 2).alias("qty"), pm.col("qty").alias("before")).collect()
+    assert out.columns == ["city", "qty", "before"]
+    assert out.to_pylist()[1] == {"city": "Lima", "qty": 10, "before": 5}
+    with pytest.raises(pm.SqlError, match="two of the new columns have the name `a`"):
+        lf.with_columns(pm.lit(1).alias("a"), pm.lit(2).alias("a")).collect()
+
+
+def people_and_pets():
+    people = pm.DataFrame({"id": [1, 2, 3], "name": ["ann", "bob", "cy"]}).lazy()
+    pets = pm.from_arrow(pa.table({"id": [1, 1, 4], "name": ["rex", "tom", "kit"]}))
+    return people, pets
+
+
+@pytest.mark.parametrize(
+    "how, rows",
+    [
+        ("inner", [(1, "ann", "rex"), (1, "ann", "tom")]),
+        ("left", [(1, "ann", "rex"), (1, "ann", "tom"), (2, "bob", None), (3, "cy", None)]),
+        ("right", [(1, "ann", "rex"), (1, "ann", "tom"), (4, None, "kit")]),
+        ("full", [(1, "ann", "rex"), (1, "ann", "tom"), (2, "bob", None), (3, "cy", None), (4, None, "kit")]),
+        ("semi", [(1, "ann")]),
+        ("anti", [(2, "bob"), (3, "cy")]),
+    ],
+)
+def test_join(how, rows):
+    people, pets = people_and_pets()
+    out = people.join(pets, on="id", how=how).collect()
+    assert out.columns == ["id", "name", "name_right"][: len(rows[0])]
+    assert sorted((tuple(r.values()) for r in out.to_pylist()), key=str) == rows
+
+
+def test_join_on_several_columns_and_cross():
+    a = pm.DataFrame({"x": [1, 1], "y": [1, 2], "a": [10, 20]}).lazy()
+    b = pm.DataFrame({"y": [2, 2], "x": [1, 3], "b": [5, 6]})
+    assert a.join(b, on=["x", "y"]).collect().to_pylist() == [{"x": 1, "y": 2, "a": 20, "b": 5}]
+    pairs = a.select(pm.col("a")).join(b, how="cross").sort(pm.col("a"), pm.col("b")).collect().to_pylist()
+    assert [(r["a"], r["b"]) for r in pairs] == [(10, 5), (10, 6), (20, 5), (20, 6)]
+
+
+def test_joins_nest_and_read_shared_tables_once(tmp_path):
+    path = tmp_path / "t.csv"
+    path.write_text("id,v\n1,10\n2,20\n")
+    people, pets = people_and_pets()
+    t = pm.scan_csv(path)
+    right = pets.join(t, on="id").with_columns((pm.col("v") + 1).alias("w")).select(pm.col("id"), pm.col("w"))
+    lf = people.join(t.filter(pm.col("v") > 10), on="id", how="left").join(right, on="id", how="left").join(people, on="id", suffix="_again")
+    assert len(lf._files) == 1
+    assert len(lf._tables) == 2
+    for _ in range(3):
+        assert lf.sort(pm.col("id"), pm.col("w")).collect().to_pylist() == [
+            {"id": 1, "name": "ann", "v": None, "w": 11, "name_again": "ann"},
+            {"id": 1, "name": "ann", "v": None, "w": 11, "name_again": "ann"},
+            {"id": 2, "name": "bob", "v": 20, "w": None, "name_again": "bob"},
+            {"id": 3, "name": "cy", "v": None, "w": None, "name_again": "cy"},
+        ]
+    pets.collect()
+    lf.sink_csv(tmp_path / "out.csv")
+    assert len(pm.read_csv(tmp_path / "out.csv")) == 4
+
+
+def test_join_says_what_is_wrong():
+    people, pets = people_and_pets()
+    with pytest.raises(pm.SqlError, match="nope"):
+        people.join(pets, on="nope").collect()
+    with pytest.raises(pm.SqlError, match="give a suffix"):
+        people.join(pets, on="id", suffix="").collect()
+    with pytest.raises(pm.SqlError, match="unknown join `outer`; use inner"):
+        people.join(pets, on="id", how="outer").collect()
+    with pytest.raises(pm.SqlError, match="needs the columns to join on"):
+        people.join(pets).collect()
+    with pytest.raises(pm.SqlError, match="leave out `on`"):
+        people.join(pets, on="id", how="cross").collect()
+    with pytest.raises(TypeError, match="wrap the data"):
+        people.join({"id": [1]}, on="id")
+    with pytest.raises(TypeError, match="column names"):
+        people.join(pets, on=pm.col("id"))
+
+
 def test_avg_min_literals_and_cast():
     out = (
         pm.DataFrame(orders)
