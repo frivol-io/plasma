@@ -92,7 +92,7 @@ priv struct FrameRequest {
 /// message written into `error`.
 @export("plasma_frame")
 pub fn frame(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_array: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
-    provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, LastError } {
         let cb = Callbacks { release_schema, release_array }
         let result = try {
             let batch = answer_frame(request, schemas, arrays)?
@@ -100,8 +100,8 @@ pub fn frame(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_
             export_batch(batch, out_array, cb)?
             0u64
         } catch {
-            QueryError { message } => write_error(message, mut error),
-            CDataError { message } => write_error(message, mut error),
+            QueryError { message, code } => write_error(message, code, mut error),
+            CDataError { message } => write_error(message, .Request, mut error),
         }
         result
     }
@@ -112,13 +112,13 @@ pub fn frame(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_
 /// Returns 0, or the length of the message written into `error`.
 @export("plasma_frame_sink")
 pub fn frame_sink(request: [u8], schemas: [u64], arrays: [u64], mut error: [u8]) -> u64 {
-    provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, LastError } {
         let result = try {
             sink_frame(request, schemas, arrays)?
             0u64
         } catch {
-            QueryError { message } => write_error(message, mut error),
-            CDataError { message } => write_error(message, mut error),
+            QueryError { message, code } => write_error(message, code, mut error),
+            CDataError { message } => write_error(message, .Request, mut error),
         }
         result
     }
@@ -127,8 +127,8 @@ pub fn frame_sink(request: [u8], schemas: [u64], arrays: [u64], mut error: [u8])
 priv fn answer_frame(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.columnar.RecordBatch needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
     let r = parse_frame(request)?
     let PreparedFrame { plan, tables, settings, .. } = frame_of(move r, schemas, arrays)?
-    let physical = plasma.exec.operators.plan_pipelines(plan) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
-    plasma.exec.operators.execute_into_batch(physical, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    let physical = plasma.exec.operators.plan_pipelines(plan) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
+    plasma.exec.operators.execute_into_batch(physical, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
 }
 
 priv fn sink_frame(request: [u8], schemas: [u64], arrays: [u64]) -> u64 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError, CDataError } {
@@ -147,8 +147,8 @@ priv fn sink_frame(request: [u8], schemas: [u64], arrays: [u64]) -> u64 needs { 
         fields.push(plasma.columnar.Field { name: f.name.name.clone(), data_type: f.data_type.to_arrow(), nullable: f.nullable })
     }
     let schema = plasma.columnar.Schema { fields: move fields }
-    let physical = plasma.exec.operators.plan_pipelines(plan) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
-    let running = plasma.exec.operators.start_query(move physical, move tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    let physical = plasma.exec.operators.plan_pipelines(plan) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
+    let running = plasma.exec.operators.start_query(move physical, move tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
     defer running.close()
     try {
         if sink.kind == "csv" {
@@ -156,7 +156,7 @@ priv fn sink_frame(request: [u8], schemas: [u64], arrays: [u64]) -> u64 needs { 
         } else {
             plasma.exec.operators.sink_parquet(sink.path, move schema, plasma.formats.parquet.WriteOptions {}, mut running, settings)?
         }
-    } catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    } catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
 }
 
 priv fn parse_frame(request: [u8]) -> FrameRequest fails { QueryError } {
@@ -187,7 +187,7 @@ priv fn frame_of(move r: FrameRequest, schemas: [u64], arrays: [u64]) -> Prepare
     }
     let names = r.tables.clone()
     for source in r.results {
-        let copies = result_batches(source.handle) catch { QueryError { message } => fail QueryError { message: "table `${source.name}`: $message" } }
+        let copies = result_batches(source.handle) catch { QueryError { message, code } => fail QueryError { code, message: "table `${source.name}`: $message" } }
         for b in move copies {
             names.push(source.name.clone())
             batches.push(move b)
@@ -212,7 +212,7 @@ priv fn frame_of(move r: FrameRequest, schemas: [u64], arrays: [u64]) -> Prepare
     for i in 0..names.len() {
         sources.push(names[i].clone())
         let table = memory_table(names[i].clone(), [batches[i].clone()])?
-        catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+        catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
         tables.add(names[i].clone(), [batches[i].clone()])
     }
     let frame = build_frame(catalog, r.source, r.ops)?
@@ -241,15 +241,15 @@ priv fn add_blob(mut catalog: plasma.plan.MemoryCatalog, mut tables: plasma.exec
         fail QueryError { message: "table `${b.name}`: the blob has no rows; give at least one JSON object per line" }
     }
     let table = memory_table(b.name.clone(), [batches[0].clone()])?
-    catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+    catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
     tables.add(b.name.clone(), move batches)
 }
 
 priv fn build_frame(catalog: plasma.plan.MemoryCatalog, source: str, ops: [FrameOp]) -> plasma.dataframe.Frame fails { QueryError } {
     let table = plasma.plan.require_table(catalog, [source.clone()]) catch {
-        plasma.plan.NameError { message, .. } => fail QueryError { message: "source `$source`: $message" }
+        plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message: "source `$source`: $message" }
     }
-    let frame = plasma.dataframe.scan(table) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+    let frame = plasma.dataframe.scan(table) catch { plasma.types.TypeError { message } => fail QueryError { code: .Query, message } }
     for op in ops {
         frame = if op.join is .Some(j) { join_frames(catalog, move frame, j)? } else { apply_op(move frame, op.clone())? }
     }
@@ -271,8 +271,8 @@ priv fn join_frames(catalog: plasma.plan.MemoryCatalog, move left: plasma.datafr
     }
     let right = build_frame(catalog, j.source, j.ops)?
     left.join(move right, kind, j.on, j.suffix) catch {
-        plasma.plan.NameError { message, .. } => fail QueryError { message },
-        plasma.types.TypeError { message } => fail QueryError { message },
+        plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message },
+        plasma.types.TypeError { message } => fail QueryError { code: .Query, message },
     }
 }
 
@@ -281,40 +281,40 @@ priv fn apply_op(move frame: plasma.dataframe.Frame, move op: FrameOp) -> plasma
     let plan = plasma.dataframe.Frame.plan(frame.clone())
     if op.select is .Some(items) {
         let exprs = named_of(move items, plan.clone())?
-        return frame.select(move exprs) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+        return frame.select(move exprs) catch { plasma.types.TypeError { message } => fail QueryError { code: .Query, message } }
     }
     if op.with_columns is .Some(items) {
         let exprs = named_of(move items, plan.clone())?
         return frame.with_columns(move exprs) catch {
-            plasma.plan.NameError { message, .. } => fail QueryError { message },
-            plasma.types.TypeError { message } => fail QueryError { message },
+            plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message },
+            plasma.types.TypeError { message } => fail QueryError { code: .Query, message },
         }
     }
     if op.filter is .Some(e) {
         let cond = plasma.dataframe.bind_expr(plan.clone(), move e) catch {
-            plasma.plan.NameError { message, .. } => fail QueryError { message },
-            plasma.types.TypeError { message } => fail QueryError { message },
+            plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message },
+            plasma.types.TypeError { message } => fail QueryError { code: .Query, message },
         }
-        return frame.filter(move cond) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+        return frame.filter(move cond) catch { plasma.types.TypeError { message } => fail QueryError { code: .Query, message } }
     }
     if op.sort is .Some(keys) {
         let out = sort_keys_of(move keys, move plan)?
-        return frame.sort(move out) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+        return frame.sort(move out) catch { plasma.types.TypeError { message } => fail QueryError { code: .Query, message } }
     }
     if op.agg is .Some(agg) {
         let groups = named_of(agg.groups, plan.clone())?
         let aggs = named_of(agg.aggs, plan.clone())?
-        return frame.aggregate(move groups, move aggs) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+        return frame.aggregate(move groups, move aggs) catch { plasma.types.TypeError { message } => fail QueryError { code: .Query, message } }
     }
-    frame.limit(op.limit, op.offset) catch { plasma.types.TypeError { message } => fail QueryError { message } }
+    frame.limit(op.limit, op.offset) catch { plasma.types.TypeError { message } => fail QueryError { code: .Query, message } }
 }
 
 priv fn named_of(move items: Vec<NamedJson>, move plan: plasma.plan.Plan) -> Vec<plasma.plan.NamedExpr> fails { QueryError } {
     let out: Vec<plasma.plan.NamedExpr> = []
     for item in move items {
         let expr = plasma.dataframe.bind_expr(plan.clone(), move item.expr) catch {
-            plasma.plan.NameError { message, .. } => fail QueryError { message },
-            plasma.types.TypeError { message } => fail QueryError { message },
+            plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message },
+            plasma.types.TypeError { message } => fail QueryError { code: .Query, message },
         }
         let name = plasma.plan.ColumnName.new(item.name)
         // A column under its own name keeps its table, so that the projection of it changes nothing.
@@ -329,8 +329,8 @@ priv fn sort_keys_of(move keys: Vec<SortJson>, move plan: plasma.plan.Plan) -> V
     for k in move keys {
         let desc = k.desc
         let expr = plasma.dataframe.bind_expr(plan.clone(), move k.expr) catch {
-            plasma.plan.NameError { message, .. } => fail QueryError { message },
-            plasma.types.TypeError { message } => fail QueryError { message },
+            plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message },
+            plasma.types.TypeError { message } => fail QueryError { code: .Query, message },
         }
         out.push(plasma.plan.SortKey { expr, descending: desc, nulls_first: false })
     }

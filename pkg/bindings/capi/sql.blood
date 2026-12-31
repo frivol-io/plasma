@@ -25,8 +25,41 @@ priv struct SqlRequest {
     memory_limit: u64 = 0,
 }
 
+/// What kind of error stopped a call.
+@derive(Copy, Eq, Show)
+pub enum ErrorCode {
+    /// The call is wrong: a malformed request, a closed handle, or Arrow data that Plasma cannot take.
+    Request,
+    /// The SQL text or dataframe expression is wrong: a syntax error, an unknown name or a wrong type.
+    Query,
+    /// The table or view that the call describes, writes to or drops does not exist.
+    NotFound,
+    /// The table or view that the call makes is there already.
+    Exists,
+    /// The query stopped while it ran: an overflow, a division by zero, or not enough memory.
+    Execution,
+    /// A file or folder that the request names cannot be opened, read or written.
+    Io,
+    /// The session was cancelled.
+    Cancelled,
+}
+
+/// The number of `code` in the C API. Callers compare with these numbers, so never change one.
+pub fn error_number(code: ErrorCode) -> u32 {
+    match code {
+        .Request => 1,
+        .Query => 2,
+        .NotFound => 3,
+        .Exists => 4,
+        .Execution => 5,
+        .Io => 6,
+        .Cancelled => 7,
+    }
+}
+
 pub struct QueryError {
     message: str,
+    code: ErrorCode = .Request,
 }
 
 /// Runs one SQL query on all cores and writes its rows into `out_schema` and `out_array` as one record
@@ -36,7 +69,7 @@ pub struct QueryError {
 /// Returns 0, or the length of the message written into `error`.
 @export("plasma_sql")
 pub fn sql(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_array: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
-    provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, LastError } {
         let cb = Callbacks { release_schema, release_array }
         let result = try {
             let batch = answer_request(request, schemas, arrays)?
@@ -44,8 +77,8 @@ pub fn sql(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_ar
             export_batch(batch, out_array, cb)?
             0u64
         } catch {
-            QueryError { message } => write_error(message, mut error),
-            CDataError { message } => write_error(message, mut error),
+            QueryError { message, code } => write_error(message, code, mut error),
+            CDataError { message } => write_error(message, .Request, mut error),
         }
         result
     }
@@ -53,7 +86,7 @@ pub fn sql(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_ar
 
 priv fn answer_request(request: [u8], schemas: [u64], arrays: [u64]) -> plasma.columnar.RecordBatch needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError, CDataError } {
     let Prepared { plan, tables, settings } = prepare_request(request, schemas, arrays)?
-    plasma.exec.operators.execute_into_batch(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    plasma.exec.operators.execute_into_batch(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
 }
 
 // A planned query with its tables, ready to run.
@@ -79,7 +112,7 @@ priv fn prepare_request(request: [u8], schemas: [u64], arrays: [u64]) -> Prepare
     }
     let names = r.tables.clone()
     for source in r.results {
-        let copies = result_batches(source.handle) catch { QueryError { message } => fail QueryError { message: "table `${source.name}`: $message" } }
+        let copies = result_batches(source.handle) catch { QueryError { message, code } => fail QueryError { code, message: "table `${source.name}`: $message" } }
         for b in move copies {
             names.push(source.name.clone())
             batches.push(move b)
@@ -98,21 +131,21 @@ priv fn parse_request(request: [u8]) -> SqlRequest fails { QueryError } {
 /// `batches[i]`, and a table may have several batches with the same columns.
 pub fn run_sql(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
     let Prepared { plan, tables, .. } = prepare_query(query, files, [], names, move batches, settings)?
-    plasma.exec.operators.execute_into_batch(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    plasma.exec.operators.execute_into_batch(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
 }
 
 /// Like `run_sql`, but returns the rows in the batches the query made, without copying them into one. A query
 /// without rows returns one batch without rows.
 pub fn run_sql_batches(query: str, files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
     let Prepared { plan, tables, .. } = prepare_query(query, files, [], names, move batches, settings)?
-    plasma.exec.operators.execute_into_batches(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    plasma.exec.operators.execute_into_batches(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
 }
 
 /// Like `run_sql_batches`, but the query may also scan Delta tables, in `deltas`, and the call returns what
 /// each of their scans read and skipped.
 pub fn run_sql_delta_batches(query: str, deltas: [DeltaSource], files: [FileSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> (Vec<plasma.columnar.RecordBatch>, Vec<DeltaScanReport>) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
     let Prepared { plan, tables, delta_reports, .. } = prepare_query(query, files, deltas, names, move batches, settings)?
-    let out = plasma.exec.operators.execute_into_batches(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    let out = plasma.exec.operators.execute_into_batches(plan, tables, settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
     (out, delta_reports)
 }
 
@@ -151,12 +184,12 @@ priv fn prepare_query(query: str, files: [FileSource], deltas: [DeltaSource], na
     for g in 0..grouped.len() {
         let name = sources[first + g]
         let table = memory_table(name, grouped[g])?
-        catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+        catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
         tables.add(name, std.mem.take(mut grouped[g]))
     }
     let plan = plasma.sql.plan_query_with_views(query, catalog, plasma.plan.NoViews {}, .Some(now_ns)) catch {
-        plasma.sql.SyntaxError { message, .. } => fail QueryError { message: "syntax error: $message" },
-        plasma.sql.BindError { message, .. } => fail QueryError { message },
+        plasma.sql.SyntaxError { message, .. } => fail QueryError { code: .Query, message: "syntax error: $message" },
+        plasma.sql.BindError { message, .. } => fail QueryError { code: .Query, message },
     }
     let statistics = plasma.optimizer.Statistics.new()
     for s in sources {
@@ -165,10 +198,10 @@ priv fn prepare_query(query: str, files: [FileSource], deltas: [DeltaSource], na
         }
     }
     let statistics = plasma.exec.operators.sampled_statistics(plan, tables, move statistics)
-    let optimized = plasma.optimizer.optimize_with(move plan, statistics, false) catch { plasma.optimizer.Error { message } => fail QueryError { message } }
+    let optimized = plasma.optimizer.optimize_with(move plan, statistics, false) catch { plasma.optimizer.Error { message } => fail QueryError { code: .Query, message } }
     let plasma.optimizer.Optimized { plan: better, .. } = move optimized
     let delta_reports = read_deltas(move scans, better, mut tables, settings)?
-    let plan = plasma.exec.operators.plan_pipelines_with(move better, statistics) catch { plasma.exec.operators.Error { message } => fail QueryError { message } }
+    let plan = plasma.exec.operators.plan_pipelines_with(move better, statistics) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
     Prepared { plan, tables, settings, delta_reports }
 }
 
@@ -179,8 +212,8 @@ priv fn add_delta(mut catalog: plasma.plan.MemoryCatalog, mut scans: Vec<DeltaSc
     if sources.contains(d.name.clone()) {
         fail QueryError { message: "`${d.name}` names both a file and a Delta table; give them different names" }
     }
-    let scan = open_delta(d) catch { QueryError { message } => fail QueryError { message: "table `${d.name}`: $message" } }
-    catalog.add(delta_catalog_table(scan)) catch { plasma.plan.NameError { message, .. } => fail QueryError { message } }
+    let scan = open_delta(d) catch { QueryError { message, code } => fail QueryError { code, message: "table `${d.name}`: $message" } }
+    catalog.add(delta_catalog_table(scan)) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
     sources.push(d.name.clone())
     scans.push(scan)
 }
@@ -190,10 +223,10 @@ priv fn add_file(mut catalog: plasma.plan.MemoryCatalog, mut tables: plasma.exec
         catalog.add(plasma.exec.operators.file_table(f.name.clone(), f.path)?)?
         tables.add_file(f.name, f.path)?
     } catch {
-        plasma.exec.operators.Error { message } => fail QueryError { message: "table `${f.name}`: $message" },
-        plasma.types.TypeError { message } => fail QueryError { message: "table `${f.name}`: $message" },
-        plasma.plan.NameError { message, .. } => fail QueryError { message },
-        std.sys.IoError { .. } => fail QueryError { message: "cannot read ${f.path} for table `${f.name}`; check that the file exists and is readable" },
+        plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message: "table `${f.name}`: $message" },
+        plasma.types.TypeError { message } => fail QueryError { code: .Query, message: "table `${f.name}`: $message" },
+        plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message },
+        std.sys.IoError { .. } => fail QueryError { code: .Io, message: "cannot read ${f.path} for table `${f.name}`; check that the file exists and is readable" },
     }
 }
 
@@ -207,7 +240,7 @@ priv fn memory_table(name: str, batches: [plasma.columnar.RecordBatch]) -> plasm
     let columns = Vec.with_capacity<plasma.plan.TableColumn>(schema.fields.len())
     for f in schema.fields {
         let t = plasma.types.SqlType.from_arrow(f.data_type) catch {
-            plasma.types.TypeError { message } => fail QueryError { message: "table `$name`, column `${f.name}`: $message" },
+            plasma.types.TypeError { message } => fail QueryError { code: .Query, message: "table `$name`, column `${f.name}`: $message" },
         }
         columns.push(plasma.plan.TableColumn { name: f.name.clone(), data_type: t, nullable: f.nullable })
     }
