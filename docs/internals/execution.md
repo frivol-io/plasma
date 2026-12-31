@@ -509,6 +509,16 @@ the joins a streaming pipeline probes stay in memory until the query is dropped.
 gives one batch without rows. The C API keeps the `Running` query behind a result handle (see
 [results that stay in the engine](interop.md#results-that-stay-in-the-engine)).
 
+A round that scans a file takes fewer units when their arrays would need more than half of the free memory.
+
+`sink_csv` and `sink_parquet` (`write_files.blood`) write a `Running` query to a file:
+
+- The file has the same bytes as `write_csv` or `write_parquet` gives for the whole result.
+- The CSV sink holds four batches per worker. The Parquet sink holds rows until every worker has a column to
+  encode, or until they take `row_group_bytes`. The memory manager does not count what the sinks hold.
+- The rows go to a temporary file next to the target, which is renamed at the end. A query can therefore write
+  to a file it reads, and a query that fails leaves the old file as it was. A pipe or device is written directly.
+
 ### Window functions
 
 `window_rows` computes the calls of one `Window` node in these steps. Each runs on all workers, also if there is
