@@ -100,6 +100,15 @@ def _spill_files():
     return sorted(tmp.glob(f".plasma-spill.blood-tmp-{os.getpid()}-*"))
 
 
+def test_scanning_row_groups_that_together_exceed_the_memory_limit(tmp_path, monkeypatch):
+    path = tmp_path / "wide.parquet"
+    ids = np.arange(2_000_000, dtype=np.int64)
+    pq.write_table(pa.table({c: ids for c in "abcdef"}), path, row_group_size=100_000)
+    monkeypatch.setenv("PLASMA_MEMORY_LIMIT", "48MiB")
+    batches = pm.sql("SELECT * FROM t WHERE a >= 10", t=str(path)).to_reader()
+    assert np.array_equal(np.concatenate([b.column("f").to_numpy() for b in batches]), ids[10:])
+
+
 def test_sorting_more_rows_than_the_memory_limit_streams_them_in_order(tmp_path, monkeypatch):
     path = tmp_path / "keys.parquet"
     rows = 2_000_000
