@@ -111,3 +111,78 @@ def test_query_without_memory_limit_runs_under_the_default(lib):
     explicit = run_sql(lib, query, tables=[("t", batch)], memory_limit=1 << 40)
     assert defaulted.num_rows == 100_000
     assert defaulted.to_pylist() == explicit.to_pylist()
+
+
+def open_result(lib, query, files=(), memory_limit=0):
+    request = json.dumps({"query": query, "files": [{"name": n, "path": str(p)} for n, p in files], "tables": [], "memory_limit": memory_limit}).encode()
+    handle = ctypes.c_uint64()
+    error = ctypes.create_string_buffer(1024)
+    failed = lib.plasma_sql_open(request, len(request), None, 0, None, 0, ctypes.byref(handle), error, len(error))
+    assert failed == 0, error.value
+    return handle.value
+
+
+def open_stream(lib, handle):
+    stream = (ctypes.c_uint64 * 5)()
+    error = ctypes.create_string_buffer(1024)
+    failed = lib.plasma_result_stream(handle, ctypes.addressof(stream), error, len(error))
+    if failed:
+        raise ValueError(error.raw[:failed].decode())
+    return stream
+
+
+def rows_of(lib, handle):
+    rows = ctypes.c_uint64()
+    error = ctypes.create_string_buffer(1024)
+    failed = lib.plasma_result_rows(handle, ctypes.byref(rows), error, len(error))
+    if failed:
+        raise ValueError(error.raw[:failed].decode())
+    return rows.value
+
+
+def test_a_result_as_an_arrow_stream(lib, tmp_path):
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"a": range(300_000)}), path, row_group_size=50_000)
+    handle = open_result(lib, "SELECT a, a % 7 AS b FROM t", files=[("t", path)])
+    stream = open_stream(lib, handle)
+    reader = pa.RecordBatchReader._import_from_c(ctypes.addressof(stream))
+    assert reader.schema.names == ["a", "b"]
+    batches = list(reader)
+    assert len(batches) > 1
+    table = pa.Table.from_batches(batches)
+    assert sorted(table["a"].to_pylist()) == list(range(300_000))
+    assert all(r["b"] == r["a"] % 7 for r in table.slice(0, 1000).to_pylist())
+
+
+def test_an_arrow_stream_without_rows_keeps_the_columns(lib):
+    stream = open_stream(lib, open_result(lib, "SELECT 1 AS one WHERE false"))
+    table = pa.RecordBatchReader._import_from_c(ctypes.addressof(stream)).read_all()
+    assert table.schema.names == ["one"] and table.num_rows == 0
+
+
+def test_releasing_an_arrow_stream_closes_the_result(lib):
+    handle = open_result(lib, "SELECT 1 AS one")
+    stream = open_stream(lib, handle)
+    assert rows_of(lib, handle) == 1
+    RELEASE(stream[3])(ctypes.addressof(stream))
+    assert stream[3] == 0
+    with pytest.raises(ValueError, match="is not an open result"):
+        rows_of(lib, handle)
+    with pytest.raises(ValueError, match="is not an open result"):
+        open_stream(lib, handle)
+
+
+def test_an_error_while_an_arrow_stream_is_read_has_its_message(lib, tmp_path):
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"a": [1] * 299_999 + [0]}), path, row_group_size=50_000)
+    stream = open_stream(lib, open_result(lib, "SELECT 1 / a AS x FROM t", files=[("t", path)]))
+    with pytest.raises(OSError, match="division by zero"):
+        pa.RecordBatchReader._import_from_c(ctypes.addressof(stream)).read_all()
+
+
+def test_an_arrow_stream_needs_a_place_to_go(lib):
+    handle = open_result(lib, "SELECT 1 AS one")
+    error = ctypes.create_string_buffer(1024)
+    assert lib.plasma_result_stream(handle, 0, error, len(error)) > 0
+    assert b"out_stream is NULL" in error.value
+    lib.plasma_result_close(handle)

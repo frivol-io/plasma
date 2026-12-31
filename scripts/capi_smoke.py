@@ -1,5 +1,7 @@
 import ctypes
+import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -36,4 +38,20 @@ if snapshot.read_text() != current:
         "pkg/bindings/capi/lib.blood and ABI_VERSION in python/plasma/_native.py, then save the new "
         f"declarations: grep '^extern .*plasma_' {header} > {snapshots}/v{version + 1}.h"
     )
+page = pathlib.Path("docs/internals/c-api.md")
+text = page.read_text()
+undocumented = [name for name in re.findall(r"\b(plasma_\w+)\(", current) if f"`{name}`" not in text]
+if undocumented:
+    sys.exit(f"{page} does not describe {', '.join(undocumented)}; add them to its tables")
+
+example = build / "example.c"
+example.write_text(re.search(r"```c\n(.*?)```", text, re.S)[1])
+program = build / "example"
+subprocess.run(
+    ["cc", "-Wall", "-Werror", str(example), f"-I{build}", f"-L{build}", "-lplasma", f"-Wl,-rpath,{build.resolve()}", "-o", str(program)],
+    check=True,
+)
+output = subprocess.run([str(program.resolve())], env={**os.environ, "LD_LIBRARY_PATH": str(build.resolve()), "DYLD_LIBRARY_PATH": str(build.resolve())}, capture_output=True, text=True)
+if output.returncode or output.stdout != "42\n":
+    sys.exit(f"the example in {page} exited with {output.returncode} and printed {output.stdout!r} {output.stderr!r}, expected 42")
 print(f"{library}: plasma_abi_version() = {version}, declarations match {snapshot}")
