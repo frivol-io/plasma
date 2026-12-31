@@ -85,6 +85,7 @@ them, until `plasma_result_close` frees it:
 | `plasma_result_schema(handle, out_schema, ...)` | Exports the schema of the result |
 | `plasma_result_rows(handle, &rows, ...)` | Writes the number of rows |
 | `plasma_result_next(handle, out_array, ..., &more, ...)` | Moves the next batch out and exports it; `more` is false after the last one |
+| `plasma_result_stream(handle, out_stream, ...)` | Fills an `ArrowArrayStream` that owns the result; its `release` callback closes it |
 | `plasma_result_close(handle)` | Frees the result and removes the files of a sort it has not merged yet; closing twice does nothing |
 
 A result without rows has one batch without rows. A request may also name results as tables:
@@ -97,9 +98,8 @@ The Python `Result` holds a handle. `to_reader()` wraps `plasma_result_next` in 
 `DataFrame` and `LazyFrame` export the same way: the frame's one exported record batch is imported
 into pyarrow (`Schema._import_from_c` / `RecordBatch._import_from_c`, which shares the engine's
 buffers), wrapped in a one-batch `RecordBatchReader`, and handed out through the reader's
-`__arrow_c_stream__`. `LazyFrame.__arrow_c_stream__` collects first. The C API still has no
-`ArrowArrayStream` of its own, so the Python package builds the stream with pyarrow; a C-level
-stream export would remove that hop. `plasma_frame` also takes one batch per table name, unlike
+`__arrow_c_stream__`. `LazyFrame.__arrow_c_stream__` collects first. The Python package still builds
+its streams with pyarrow instead of `plasma_result_stream`. `plasma_frame` also takes one batch per table name, unlike
 `plasma_sql`, which groups several batches under one name, so `from_arrow` combines a multi-batch
 table into one batch on the Python side.
 

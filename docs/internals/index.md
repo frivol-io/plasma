@@ -22,7 +22,7 @@ one piece of the executor.
    [memory and spilling](memory.md), [hash joins](hash-joins.md), [grouped aggregation](group-by.md)
    and [format readers](format-readers.md).
 5. Around the engine: [Pipelines as a graph](pipeline-graph.md) (the planned next step),
-   [Interop](interop.md) (the C API other languages call), [Fuzzing](fuzzing.md) and
+   [C API](c-api.md) (how other languages call the engine), [Interop](interop.md) (how that works inside), [Fuzzing](fuzzing.md) and
    [Differential testing](differential-testing.md) (running the same queries on other engines).
 6. Shipping it: [Release process](release.md) (wheels, tags and PyPI).
 
@@ -47,6 +47,7 @@ hash-joins
 group-by
 format-readers
 pipeline-graph
+c-api
 interop
 fuzzing
 differential-testing
@@ -83,7 +84,7 @@ release
 | Name and type resolution | [Binder](binder.md) | `pkg/planner/plan` |
 | SQL parsing and lowering | [Lowering SQL](sql-lowering.md) | `pkg/frontend/sql` |
 | Plan rewrites | [Optimizer](optimizer.md) | `pkg/planner/optimizer` |
-| The C API (`libplasma`, `plasma.h`) | [Interop](interop.md) | `pkg/bindings/capi` |
+| The C API (`libplasma`, `plasma.h`) | [C API](c-api.md), [Interop](interop.md) | `pkg/bindings/capi` |
 | EXPLAIN output and metrics | [Execution](execution.md#physical-plan) | `pkg/exec/explain` |
 
 ## Package map

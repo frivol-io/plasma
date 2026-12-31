@@ -4,7 +4,7 @@ import pathlib
 import sys
 import threading
 
-ABI_VERSION = 10
+ABI_VERSION = 11
 LIBRARY = pathlib.Path(__file__).parent / "_lib" / ("libplasma.dylib" if sys.platform == "darwin" else "libplasma.so")
 
 _thread = threading.local()
@@ -73,6 +73,8 @@ def library() -> ctypes.CDLL:
     lib.plasma_result_rows.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_size_t]
     lib.plasma_result_next.restype = ctypes.c_uint64
     lib.plasma_result_next.argtypes = [ctypes.c_uint64] * 4 + [ctypes.POINTER(ctypes.c_bool), ctypes.c_void_p, ctypes.c_size_t]
+    lib.plasma_result_stream.restype = ctypes.c_uint64
+    lib.plasma_result_stream.argtypes = [ctypes.c_uint64] * 2 + [ctypes.c_void_p, ctypes.c_size_t]
     lib.plasma_result_close.restype = None
     lib.plasma_result_close.argtypes = [ctypes.c_uint64]
     version = lib.plasma_abi_version()
