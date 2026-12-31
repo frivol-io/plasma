@@ -128,21 +128,25 @@ of the list takes care of this.
 
 ### Text
 
-`PhysicalPlan.outline(levels)` prints the pipelines, counted from 1, for `EXPLAIN` to use:
+`PhysicalPlan.outline(levels)` prints the pipelines, counted from 1, as flat blocks, which the
+operator tests use. `EXPLAIN` renders the plan as a tree instead: `tree(plan, levels, statistics)`
+in `pkg/exec/explain/tree.blood` prints one subtree per pipeline, rooted at its sink and ending at
+its source, and the pipeline line carries the estimated rows of its input and the morsels they are
+cut into, when statistics know them:
 
 ```text
 Pipeline 1
-  Scan b (k, v)
   Hash table on b.k [breaker]
+    Scan b (k, v)
 
 Pipeline 2, after 1
-  Scan a (k, v)
-  Hash join left with pipeline 1 on a.k, if a.v < b.v
   Aggregate count(*) AS count by a.k [breaker]
+    Hash join left with pipeline 1 on a.k, if a.v < b.v
+      Scan a (k, v)
 
 Pipeline 3, after 2
-  Groups from pipeline 2
   Result
+    Groups from pipeline 2
 ```
 
 ## Morsel scheduler

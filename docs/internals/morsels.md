@@ -75,7 +75,7 @@ planned in `planner.blood` and run by `driver.blood`. To change what an operator
 | Recursive queries | `Source::Recursion`, `Source::LastRound`, `Sink::Round` | `recursion.blood`, `recursion_plan.blood` |
 | Results | `Sink::Result` | `driver.blood`, `lazy.blood` |
 | Writing files | — | `write_files.blood` |
-| EXPLAIN text | — | `outline.blood`, and `pkg/exec/explain` for metrics |
+| EXPLAIN text | — | `outline.blood`, the EXPLAIN tree in `pkg/exec/explain/tree.blood`, and `pkg/exec/explain` for metrics |
 
 Unit tests sit next to the code (`*_tests.blood`). They run the breakers on real worker threads and
 check that N workers return what one worker returns ([pipeline breakers](execution.md#pipeline-breakers)).

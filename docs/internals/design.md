@@ -188,7 +188,10 @@ build on Plasma's Parquet and JSON readers.
 ## Plan inspection
 
 `EXPLAIN [ANALYZE]` and `df.explain(analyze=True)` show the logical, optimized and physical plans,
-and for ANALYZE the rows, time, memory and spill of every operator, as text and JSON. In SQL the
+and for ANALYZE the rows, time, memory and spill of every operator, as text and JSON. The text form
+prints the physical plan as an indented tree (`tree` in `pkg/exec/explain/tree.blood`): one subtree per
+pipeline, rooted at its sink, with the pipeline line saying the estimated rows of its input, the
+morsels they are cut into, and the `[breaker]` mark on sinks that must see all their rows. In SQL the
 parser reads `EXPLAIN ANALYZE` as `Statement.ExplainAnalyze`, lowering gives `StatementPlan.Explain`
 with `analyze: true`, and `plasma.exec.explain.analyze` runs the physical plan with
 `execute_with_counts` and renders the plans plus the `Execution` part. Operators
