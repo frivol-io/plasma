@@ -280,3 +280,141 @@ def test_insert_with_bound_stream_appends_all_rows(connection):
         {"id": 9, "tag": "p"}, {"id": 10, "tag": "q"},
     ]
     ins.close()
+
+
+def test_get_statistics_derives_row_and_column_stats(connection):
+    handle = connection.get_statistics()
+    table = read(handle)
+    assert table.schema.names == ["catalog_name", "catalog_db_schemas"]
+    rows = [
+        (s["db_schema_name"], stat["table_name"], stat["column_name"], int(stat["statistic_key"]),
+         stat["statistic_value"], stat["statistic_is_approximate"])
+        for obj in table.to_pylist() for s in obj["catalog_db_schemas"] for stat in s["db_schema_statistics"]
+    ]
+    # items has 3 rows, read exactly from the Parquet footer
+    assert ("public", "items", None, 6, 3, False) in rows
+    # per-column null counts and exact min/max from the footer
+    assert ("public", "items", "id", 5, 0, False) in rows
+    assert ("public", "items", "id", 4, 1, False) in rows
+    assert ("public", "items", "id", 3, 3, False) in rows
+    assert ("public", "items", "tag", 3, b"z", False) in rows
+    assert all(r[5] is False for r in rows)
+
+
+def test_get_statistics_patterns_and_empty_with_schema(connection):
+    handle = connection.get_statistics(table_name="ite%")
+    assert read(handle).num_rows == 1
+    empty = read(connection.get_statistics(table_name="no_such_%"))
+    assert empty.num_rows == 0
+    assert empty.schema.names == ["catalog_name", "catalog_db_schemas"]
+    assert empty.schema.field("catalog_db_schemas").type.value_type.num_fields == 2
+    none = read(connection.get_statistics(catalog="no_such_catalog"))
+    assert none.num_rows == 0 and none.schema.names == ["catalog_name", "catalog_db_schemas"]
+
+
+def test_get_statistic_names(connection):
+    handle = connection.get_statistic_names()
+    table = read(handle)
+    assert table.schema.names == ["statistic_name", "statistic_key"]
+    rows = {row["statistic_name"]: int(row["statistic_key"]) for row in table.to_pylist()}
+    assert rows["adbc.statistic.row_count"] == 6
+    assert rows["adbc.statistic.null_count"] == 5
+    assert rows["adbc.statistic.distinct_count"] == 1
+    assert rows["adbc.statistic.min_value"] == 4
+    assert rows["adbc.statistic.max_value"] == 3
+
+
+def test_read_partition_is_not_implemented_cleanly(connection):
+    with pytest.raises(Exception, match="NOT_IMPLEMENTED"):
+        connection.read_partition(b"\x00")
+
+
+def test_execute_partitions_and_substrait_are_not_implemented_cleanly(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    statement.set_sql_query("SELECT 1")
+    with pytest.raises(Exception, match="NOT_IMPLEMENTED"):
+        statement.execute_partitions()
+    with pytest.raises(Exception, match="NOT_IMPLEMENTED"):
+        statement.set_substrait_plan(b"\x00")
+    statement.close()
+
+
+def test_cancel_connection_and_statement(connection):
+    # cancelling an idle session is a no-op, and statements still run afterwards
+    connection.cancel()
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    statement.cancel()
+    statement.set_sql_query("SELECT count(*) AS n FROM items")
+    handle, _ = statement.execute_query()
+    assert read(handle).to_pylist() == [{"n": 3}]
+    statement.close()
+
+
+def test_database_options_round_trip(driver_path, tmp_path):
+    database = adbc_driver_manager.AdbcDatabase(driver=str(driver_path), uri=str(tmp_path), username="u", password="p")
+    assert database.get_option("uri") == str(tmp_path)
+    assert database.get_option("username") == "u"
+    assert database.get_option_bytes("password") == b"p"
+    with pytest.raises(Exception, match="NOT_FOUND"):
+        database.get_option("adbc.fake.option")
+    with pytest.raises(Exception, match="NOT_FOUND"):
+        database.set_options(**{"adbc.fake.option": "1"})
+    # a typed getter on a string option is a clean INVALID_ARGUMENT
+    with pytest.raises(Exception, match="INVALID_ARGUMENT"):
+        database.get_option_int("username")
+    database.close()
+
+
+def test_connection_options_round_trip(connection):
+    # the defaults answer before any SetOption
+    assert connection.get_option("adbc.connection.autocommit") == "true"
+    assert connection.get_option("adbc.connection.readonly") == "false"
+    connection.set_options(**{"adbc.connection.autocommit": "false"})
+    assert connection.get_option("adbc.connection.autocommit") == "false"
+    with pytest.raises(Exception, match="INVALID_ARGUMENT"):
+        connection.set_options(**{"adbc.connection.autocommit": "maybe"})
+    with pytest.raises(Exception, match="NOT_FOUND"):
+        connection.get_option("adbc.fake.option")
+    with pytest.raises(Exception, match="NOT_FOUND"):
+        connection.set_options(**{"adbc.fake.option": "1"})
+
+
+def test_statement_options_round_trip(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    statement.set_options(**{"adbc.ingest.target_table": "opt_t", "adbc.ingest.mode": "adbc.ingest.mode.append"})
+    assert statement.get_option("adbc.ingest.target_table") == "opt_t"
+    assert statement.get_option_bytes("adbc.ingest.target_table") == b"opt_t"
+    assert statement.get_option("adbc.ingest.mode") == "adbc.ingest.mode.append"
+    statement.set_options(**{"adbc.ingest.target_table": "opt_t2"})
+    assert statement.get_option("adbc.ingest.target_table") == "opt_t2"
+    with pytest.raises(Exception, match="NOT_FOUND"):
+        statement.get_option("adbc.fake.option")
+    with pytest.raises(Exception, match="NOT_FOUND"):
+        statement.set_options(**{"adbc.fake.option": "1"})
+    with pytest.raises(Exception, match="INVALID_ARGUMENT"):
+        statement.set_options(**{"adbc.ingest.mode": "adbc.ingest.mode.bogus"})
+    statement.close()
+
+
+def test_error_sqlstates(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    statement.set_sql_query("SELECT * FROM missing_table_xyz")
+    with pytest.raises(Exception) as excinfo:
+        statement.execute_query()
+    assert "NOT_FOUND" in str(excinfo.value)
+    assert getattr(excinfo.value, "sqlstate", None) == "42P01"
+    statement.set_sql_query("SELECT * FROM")
+    with pytest.raises(Exception) as excinfo:
+        statement.execute_query()
+    assert getattr(excinfo.value, "sqlstate", None) == "42601"
+    statement.set_sql_query("SELECT no_such_col_xyz FROM items")
+    with pytest.raises(Exception) as excinfo:
+        statement.execute_query()
+    assert getattr(excinfo.value, "sqlstate", None) == "42703"
+    # a create over an existing table: ALREADY_EXISTS with 42P07
+    statement.set_sql_query("CREATE TABLE items AS SELECT 1 AS x")
+    with pytest.raises(Exception) as excinfo:
+        statement.execute_update()
+    assert "ALREADY_EXISTS" in str(excinfo.value)
+    assert getattr(excinfo.value, "sqlstate", None) == "42P07"
+    statement.close()
