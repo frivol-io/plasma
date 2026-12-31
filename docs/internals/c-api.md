@@ -92,6 +92,10 @@ LD_LIBRARY_PATH=build ./example   # prints 42
 - **Requests** are JSON.
 - **Errors:** a function that can fail returns 0 if it worked. Otherwise it returns the length of the message
   that it wrote into `error`, cut off at `error_len` bytes. The message does not end with a zero byte.
+  `plasma_frame_explain` is the exception: it returns the length of the plan, and 0 if it failed.
+- **Error codes:** after a call that failed, `plasma_last_error_code()` on the same thread returns one of the
+  [codes](#error-codes). Use the code in your program and show the message to people: messages can change,
+  codes do not. A call that works does not reset the code, so check first whether the call failed.
 - **Bugs in the engine** stop the call and make it return 0. Check `blood_last_trap_code()` on the same thread
   after each call: it is 0 if all went well. `blood_last_trap_msg()` has the message.
 - **Handles** are numbers for results, sessions and bound parameters. Close each one once. Closing it again does
@@ -102,6 +106,18 @@ LD_LIBRARY_PATH=build ./example   # prints 42
   `plasma_arrow_release_schema` and `plasma_arrow_release_array`, and store them in the struct.
 - **Threads:** you can call from several threads at once. On a thread that you started yourself, call
   `blood_thread_enter()` once before the first call. One result can be read by one thread at a time.
+
+## Error codes
+
+| Code | Meaning |
+|---|---|
+| 1 | The call is wrong: a malformed request, a closed handle, or Arrow data that Plasma cannot take |
+| 2 | The SQL or dataframe query is wrong: a syntax error, an unknown table or column, or a wrong type |
+| 3 | The table or view that a call describes, writes to or drops does not exist |
+| 4 | The table or view that a call makes is there already |
+| 5 | The query stopped while it ran, such as a division by zero, not enough memory or a damaged file |
+| 6 | A file or folder cannot be opened, read or written, or a Delta table cannot be read |
+| 7 | The session was cancelled |
 
 ## Functions
 
@@ -165,5 +181,6 @@ Other:
 | Function | Does |
 |---|---|
 | `plasma_abi_version` | Returns the version of the C API. It goes up with every change to a function |
+| `plasma_last_error_code` | Returns the [code](#error-codes) of the last error on this thread, or 0 if there was none |
 | `plasma_arrow_release_schema`, `plasma_arrow_release_array` | Release callbacks to pass to other functions |
 | `plasma_arrow_roundtrip` | Reads an Arrow array and returns a copy, to test your bindings |

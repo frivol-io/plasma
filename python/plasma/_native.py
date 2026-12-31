@@ -4,7 +4,7 @@ import pathlib
 import sys
 import threading
 
-ABI_VERSION = 11
+ABI_VERSION = 12
 LIBRARY = pathlib.Path(__file__).parent / "_lib" / ("libplasma.dylib" if sys.platform == "darwin" else "libplasma.so")
 
 _thread = threading.local()
@@ -53,6 +53,8 @@ def library() -> ctypes.CDLL:
     lib.blood_last_trap_code.restype = ctypes.c_int32
     lib.blood_last_trap_msg.restype = ctypes.c_char_p
     lib.plasma_abi_version.restype = ctypes.c_uint32
+    lib.plasma_last_error_code.restype = ctypes.c_uint32
+    lib.plasma_last_error_code.argtypes = []
     lib.plasma_arrow_roundtrip.restype = ctypes.c_uint64
     lib.plasma_arrow_roundtrip.argtypes = [ctypes.c_uint64] * 6 + [ctypes.c_void_p, ctypes.c_size_t]
     lib.plasma_sql.restype = ctypes.c_uint64

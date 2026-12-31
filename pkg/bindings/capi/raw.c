@@ -8,3 +8,9 @@ uint64_t plasma_capi_addr(const void *data, size_t len) {
     (void)len;
     return (uint64_t)(uintptr_t)data;
 }
+
+static _Thread_local uint32_t last_error;
+
+void plasma_capi_keep_error(uint32_t code) { last_error = code; }
+
+uint32_t plasma_capi_kept_error(void) { return last_error; }

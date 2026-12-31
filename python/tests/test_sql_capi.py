@@ -1,5 +1,6 @@
 import ctypes
 import json
+import threading
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -186,3 +187,67 @@ def test_an_arrow_stream_needs_a_place_to_go(lib):
     assert lib.plasma_result_stream(handle, 0, error, len(error)) > 0
     assert b"out_stream is NULL" in error.value
     lib.plasma_result_close(handle)
+
+
+def error_code(lib, function, request):
+    request = json.dumps(request).encode()
+    rows = ctypes.c_uint64()
+    error = ctypes.create_string_buffer(1024)
+    if function == "plasma_sql_open":
+        failed = lib.plasma_sql_open(request, len(request), None, 0, None, 0, ctypes.byref(rows), error, len(error))
+    else:
+        failed = getattr(lib, function)(request, len(request), ctypes.byref(rows), error, len(error))
+    assert failed, "the call worked"
+    return lib.plasma_last_error_code()
+
+
+def test_the_code_of_each_kind_of_error(lib, tmp_path):
+    def query(sql, files=()):
+        return error_code(lib, "plasma_sql_open", {"query": sql, "files": list(files), "tables": []})
+
+    assert error_code(lib, "plasma_sql_open", {}) == 1
+    assert query("SELEC 1") == 2
+    assert query("SELECT nope FROM nothing") == 2
+    assert query("SELECT 1", [{"name": "t", "path": str(tmp_path / "missing.csv")}]) == 6
+
+
+def test_the_code_of_an_error_while_a_result_is_read(lib, tmp_path):
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"a": [1] * 299_999 + [0]}), path, row_group_size=50_000)
+    handle = open_result(lib, "SELECT 1 / a AS x FROM t", files=[("t", path)])
+    with pytest.raises(ValueError, match="division by zero"):
+        rows_of(lib, handle)
+    assert lib.plasma_last_error_code() == 5
+    lib.plasma_result_close(handle)
+    with pytest.raises(ValueError, match="is not an open result"):
+        rows_of(lib, handle)
+    assert lib.plasma_last_error_code() == 1
+
+
+def test_the_codes_of_a_session(lib, tmp_path):
+    request = json.dumps({"dir": str(tmp_path), "files": [], "memory_limit": 0}).encode()
+    session = ctypes.c_uint64()
+    error = ctypes.create_string_buffer(1024)
+    assert lib.plasma_session_open(request, len(request), ctypes.byref(session), error, len(error)) == 0, error.value
+    statement = {"session": session.value, "bind": 0, "stream": 0}
+    assert error_code(lib, "plasma_session_exec", {**statement, "sql": "DROP VIEW v"}) == 3
+    create = json.dumps({**statement, "sql": "CREATE VIEW v AS SELECT 1 AS one"}).encode()
+    rows = ctypes.c_uint64()
+    assert lib.plasma_session_exec(create, len(create), ctypes.byref(rows), error, len(error)) == 0, error.value
+    assert error_code(lib, "plasma_session_exec", {**statement, "sql": "CREATE VIEW v AS SELECT 2 AS two"}) == 4
+    lib.plasma_session_close(session)
+
+
+def test_the_error_code_belongs_to_the_thread(lib):
+    assert error_code(lib, "plasma_sql_open", {}) == 1
+    seen = []
+
+    def other():
+        lib.blood_thread_enter()
+        seen.append(lib.plasma_last_error_code())
+
+    thread = threading.Thread(target=other)
+    thread.start()
+    thread.join()
+    assert seen == [0]
+    assert lib.plasma_last_error_code() == 1
