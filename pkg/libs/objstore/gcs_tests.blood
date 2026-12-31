@@ -1,0 +1,503 @@
+namespace objstore
+
+// Tests for the GCS backend against the fake `Transport` handler from s3_tests.blood: every request
+// the backend sends is recorded, so the tests verify both the GOOG1 HMAC signatures (against
+// reference signatures computed independently with Python's hmac) and the exact request line,
+// URL, headers and body. The clock is fixed at 2015-08-30T12:36:00Z, so the `Date` header and every
+// signature below are deterministic.
+
+priv const GCS_BASE: str = "http://gcs.local:9000"
+priv const GCS_ACCESS: str = "GOOGAKIDEXAMPLE"
+priv const GCS_SECRET: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+priv const GCS_DATE: str = "Sun, 30 Aug 2015 12:36:00 GMT"
+
+/// The `Authorization` header value for `sig` at the reference time and config.
+priv fn gcs_auth(sig: str) -> str {
+    "GOOG1 ${GCS_ACCESS}:${sig}"
+}
+
+priv fn gcs_config() -> GcsConfig {
+    GcsConfig {
+        bucket: "bucket",
+        endpoint: GCS_BASE,
+        auth: GcsAuth.Hmac { access_key: GCS_ACCESS, secret_key: GCS_SECRET },
+        prefix: "",
+    }
+}
+
+priv fn gcs_cfg_with(endpoint: str, bucket: str) -> GcsConfig {
+    let c = gcs_config()
+    GcsConfig {
+        bucket: bucket.clone(),
+        endpoint: endpoint.clone(),
+        auth: c.auth,
+        prefix: c.prefix,
+    }
+}
+
+priv fn gcs_cfg_prefix() -> GcsConfig {
+    let c = gcs_config()
+    GcsConfig {
+        bucket: c.bucket,
+        endpoint: c.endpoint,
+        auth: c.auth,
+        prefix: "warehouse",
+    }
+}
+
+test "gcs config from the GCS_* environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GCS_BUCKET", "warehouse")
+        std.sys.Env.Test.set("GCS_ACCESS_KEY_ID", "GOOGAKIDEXAMPLE")
+        std.sys.Env.Test.set("GCS_SECRET_ACCESS_KEY", "secret")
+        std.sys.Env.Test.set("GCS_ENDPOINT", "http://localhost:4443")
+        std.sys.Env.Test.set("GCS_PREFIX", "lake")
+        let c = GcsConfig.from_env()?
+        assert c.bucket == "warehouse"
+        assert c.endpoint == "http://localhost:4443"
+        assert c.prefix == "lake/"
+        assert match c.auth { .Hmac { access_key, .. } => access_key == "GOOGAKIDEXAMPLE", }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GCS_BUCKET", "warehouse")
+        std.sys.Env.Test.set("GOOGLE_ACCESS_KEY_ID", "GOOGOTHER")
+        std.sys.Env.Test.set("GOOGLE_SECRET_ACCESS_KEY", "secret")
+        std.sys.Env.Test.set("STORAGE_EMULATOR_HOST", "http://localhost:9090")
+        let c = GcsConfig.from_env()?
+        assert c.endpoint == "http://localhost:9090"
+        assert c.prefix == ""
+        assert match c.auth { .Hmac { access_key, .. } => access_key == "GOOGOTHER", }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GCS_BUCKET", "warehouse")
+        std.sys.Env.Test.set("GCS_ACCESS_KEY_ID", "x")
+        std.sys.Env.Test.set("GCS_SECRET_ACCESS_KEY", "y")
+        let c = GcsConfig.from_env()?
+        assert c.endpoint == "https://storage.googleapis.com"
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GCS_ACCESS_KEY_ID", "x")
+        std.sys.Env.Test.set("GCS_SECRET_ACCESS_KEY", "y")
+        assert match (try GcsConfig.from_env()).err() {
+            .Some(.Failed { key, .. }) => key == "GCS_BUCKET",
+            _ => false,
+        }
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GCS_BUCKET", "warehouse")
+        assert match (try GcsConfig.from_env()).err() {
+            .Some(.Failed { key, .. }) => key == "GCS_ACCESS_KEY_ID",
+            _ => false,
+        }
+    }
+}
+
+test "gcs invalid gcs configs are rejected" {
+    assert match (try GcsConfig.new(gcs_cfg_with("ftp://x", "bucket"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert match (try GcsConfig.new(gcs_cfg_with("http://", "bucket"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert match (try GcsConfig.new(gcs_cfg_with("http://gcs.local:9000/base", "bucket"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert match (try GcsConfig.new(gcs_cfg_with("http://gcs.local:9000?x=1", "bucket"))).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    for bucket in ["Bad_Bucket", "ab", "googbucket", "mygoogle", "a..b", "-bucket"] {
+        assert match (try GcsConfig.new(gcs_cfg_with(GCS_BASE, bucket))).err() {
+            .Some(.Failed { .. }) => true,
+            _ => false,
+        }
+    }
+    let c = gcs_config()
+    let no_key = GcsConfig {
+        bucket: c.bucket,
+        endpoint: c.endpoint,
+        auth: GcsAuth.Hmac { access_key: "", secret_key: "s" },
+        prefix: c.prefix,
+    }
+    assert match (try GcsConfig.new(no_key)).err() {
+        .Some(.Failed { .. }) => true,
+        _ => false,
+    }
+    assert GcsConfig.new(gcs_cfg_with("http://gcs.local:9000/", "bucket"))?.endpoint == "http://gcs.local:9000/"
+}
+
+test "gcs signing matches the reference vectors computed with Python hmac" {
+    let head = GcsSignRequest {
+        method: "HEAD",
+        path: "/bucket/k",
+        date: GCS_DATE,
+        content_md5: "",
+        content_type: "",
+        extension_headers: [],
+        access_key: GCS_ACCESS,
+        secret_key: GCS_SECRET,
+    }
+    assert gcs_string_to_sign(head) == "HEAD\n\n\n${GCS_DATE}\n/bucket/k"
+    assert gcs_signature(head) == "9XYSDCcJfX101rMbGG08YOPOOxw8WOhb2nHjHr1cDJM="
+    assert gcs_authorization(head) == gcs_auth("9XYSDCcJfX101rMbGG08YOPOOxw8WOhb2nHjHr1cDJM=")
+    // A PUT signs its Content-Type and its x-goog-* headers; the resource is the wire path.
+    let put_create = GcsSignRequest {
+        method: "PUT",
+        path: "/bucket/k",
+        date: GCS_DATE,
+        content_md5: "",
+        content_type: "application/octet-stream",
+        extension_headers: [("x-goog-if-generation-match", "0")],
+        access_key: GCS_ACCESS,
+        secret_key: GCS_SECRET,
+    }
+    assert gcs_string_to_sign(put_create) == "PUT\n\napplication/octet-stream\n${GCS_DATE}\nx-goog-if-generation-match:0\n/bucket/k"
+    assert gcs_signature(put_create) == "t3GJrNAVuIGXN9Vc55UWavSq7UgBtCdIUQ+9PdksxrM="
+    // The canonicalized resource keeps the percent-encoding of the wire path.
+    let encoded = GcsSignRequest {
+        method: "GET",
+        path: "/bucket/dir/b%26c.txt",
+        date: GCS_DATE,
+        content_md5: "",
+        content_type: "",
+        extension_headers: [],
+        access_key: GCS_ACCESS,
+        secret_key: GCS_SECRET,
+    }
+    assert gcs_signature(encoded) == "0KDUn/tdpUjdRzvmBqRIqr6ipBnO9oT4UvwvMJZSZxM="
+}
+
+test "gcs get does a signed HEAD then a signed GET" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route_h("HEAD", "${GCS_BASE}/bucket/k", 200u16, [("Content-Length", "5")], ""),
+            route("GET", "${GCS_BASE}/bucket/k", 200u16, "hello"),
+        ]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get("k", 100)? == b"hello"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == "HEAD"
+        assert reqs[0u64].url == "${GCS_BASE}/bucket/k"
+        assert req_header(reqs[0u64], "Date") == .Some(GCS_DATE)
+        assert req_header(reqs[0u64], "Authorization") == .Some(gcs_auth("9XYSDCcJfX101rMbGG08YOPOOxw8WOhb2nHjHr1cDJM="))
+        assert reqs[1u64].method == "GET"
+        assert req_header(reqs[1u64], "Authorization") == .Some(gcs_auth("mAYQIxP5rXkgiRhDDqLdSuo+U64Uk0/r8NTjaexV+ic="))
+    }
+}
+
+test "gcs get over the limit fails from the HEAD size without a GET" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_h("HEAD", "${GCS_BASE}/bucket/k", 200u16, [("Content-Length", "10")], "")]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.get("k", 9)).err() == .Some(.TooLarge { key: "k", size: 10, limit: 9 })
+        assert FakeHttpCtl.requests().len() == 1u64
+    }
+}
+
+test "gcs get_range sends a Range header that is not signed and returns the slice" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("GET", "${GCS_BASE}/bucket/k", 206u16, "3456")]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 3, 4)? == b"3456"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 1u64
+        assert req_header(reqs[0u64], "Range") == .Some("bytes=3-6")
+        // Range is a standard header, so the signature is the plain GET one.
+        assert req_header(reqs[0u64], "Authorization") == .Some(gcs_auth("mAYQIxP5rXkgiRhDDqLdSuo+U64Uk0/r8NTjaexV+ic="))
+    }
+}
+
+test "gcs a 416 answer maps to InvalidRange with the object size" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_h("GET", "${GCS_BASE}/bucket/k", 416u16, [("Content-Range", "bytes */10")], "<Error><Code>InvalidRange</Code><Message>bad range</Message></Error>")]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.get_range("k", 9, 5)).err() == .Some(.InvalidRange { key: "k", offset: 9, len: 5, size: 10 })
+    }
+}
+
+test "gcs head returns size and Last-Modified" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_h(
+            "HEAD", "${GCS_BASE}/bucket/k", 200u16,
+            [("Content-Length", "10"), ("Last-Modified", "Sun, 30 Aug 2015 12:36:00 GMT")],
+            "",
+        )]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        let meta = ObjectStore.head("k")?
+        assert meta.key == "k"
+        assert meta.size == 10u64
+        assert meta.modified == .Some(std.time.parse_rfc3339("2015-08-30T12:36:00Z")?)
+    }
+}
+
+test "gcs missing objects are NotFound on every read path" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("HEAD", "${GCS_BASE}/bucket/nope", 404u16, "<Error><Code>NoSuchKey</Code><Message>no such object</Message></Error>"),
+            route("GET", "${GCS_BASE}/bucket/nope", 404u16, "<Error><Code>NoSuchKey</Code><Message>no such object</Message></Error>"),
+        ]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        let want: Option<Error> = .Some(.NotFound { key: "nope" })
+        assert (try ObjectStore.head("nope")).err() == want
+        assert (try ObjectStore.get("nope", 10)).err() == want
+        assert (try ObjectStore.get_range("nope", 0, 1)).err() == want
+    }
+}
+
+test "gcs put uploads the body with the content type signed" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("PUT", "${GCS_BASE}/bucket/k", 200u16, "")]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        ObjectStore.put("k", b"hello", .Overwrite)?
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].method == "PUT"
+        assert reqs[0u64].body == b"hello"
+        assert req_header(reqs[0u64], "Content-Type") == .Some("application/octet-stream")
+        assert req_header(reqs[0u64], "Authorization") == .Some(gcs_auth("fkv2fAQzk94GWYRcY5Gh4WH1LJ60Fl/eT9HQXYXVzbs="))
+    }
+}
+
+test "gcs put in create mode signs x-goog-if-generation-match and maps 412 to AlreadyExists" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route_expect(
+            "PUT", "${GCS_BASE}/bucket/k",
+            [("x-goog-if-generation-match", "0")],
+            412u16,
+            [],
+            "<Error><Code>PreconditionFailed</Code><Message>object exists</Message></Error>",
+        )]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.put("k", b"x", .Create)).err() == .Some(.AlreadyExists { key: "k" })
+        let reqs = FakeHttpCtl.requests()
+        assert req_header(reqs[0u64], "x-goog-if-generation-match") == .Some("0")
+        assert req_header(reqs[0u64], "Authorization") == .Some(gcs_auth("t3GJrNAVuIGXN9Vc55UWavSq7UgBtCdIUQ+9PdksxrM="))
+    }
+}
+
+test "gcs delete sends a signed DELETE and tolerates a missing object" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("DELETE", "${GCS_BASE}/bucket/k", 204u16, ""),
+            route("DELETE", "${GCS_BASE}/bucket/nope", 404u16, "<Error><Code>NoSuchKey</Code><Message>no</Message></Error>"),
+        ]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        ObjectStore.delete("k")?
+        ObjectStore.delete("nope")?
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == "DELETE"
+        assert req_header(reqs[0u64], "Authorization") == .Some(gcs_auth("T+yUSKeG6o6loO9nTh8tp33LYsy2E51HZvly15Ru7vA="))
+    }
+}
+
+test "gcs list v2 parses objects, prefixes and the continuation token" {
+    let page1 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://doc.s3.amazonaws.com/2006-03-01\"><Name>bucket</Name><Prefix>dir/</Prefix><KeyCount>2</KeyCount><MaxKeys>100</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>tok/abc</NextContinuationToken><Contents><Key>dir/a.txt</Key><LastModified>2015-08-30T12:36:00.000Z</LastModified><Size>3</Size></Contents><Contents><Key>dir/b&amp;c.txt</Key><LastModified>2015-08-30T12:36:00.000Z</LastModified><Size>4</Size></Contents><CommonPrefixes><Prefix>dir/sub/</Prefix></CommonPrefixes></ListBucketResult>"
+    let page2 = "<ListBucketResult><Name>bucket</Name><Prefix></Prefix><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated><Contents><Key>dir/d.txt</Key><LastModified>2015-08-30T12:36:00.000Z</LastModified><Size>1</Size></Contents></ListBucketResult>"
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("GET", "${GCS_BASE}/bucket?list-type=2&max-keys=100&prefix=dir%2F", 200u16, page1),
+            route("GET", "${GCS_BASE}/bucket?continuation-token=tok%2Fabc&list-type=2&max-keys=2&prefix=", 200u16, page2),
+        ]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        let p1 = ObjectStore.list("dir/", .Recursive, .None, 100)?
+        assert p1.objects.len() == 2u64
+        assert p1.objects[0u64].key == "dir/a.txt"
+        assert p1.objects[0u64].size == 3u64
+        assert p1.objects[0u64].modified == .Some(std.time.parse_rfc3339("2015-08-30T12:36:00Z")?)
+        assert p1.objects[1u64].key == "dir/b&c.txt"
+        assert p1.prefixes.len() == 1u64
+        assert p1.prefixes[0u64] == "dir/sub/"
+        assert p1.next == .Some("tok/abc")
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${GCS_BASE}/bucket?list-type=2&max-keys=100&prefix=dir%2F"
+        // The listing signs only the path `/bucket`; query parameters are not subresources.
+        assert req_header(reqs[0u64], "Authorization") == .Some(gcs_auth("4WtLuAoq2FixW8crIkGJo/hCowiblmM8W6lXAgTyi4s="))
+        let p2 = ObjectStore.list("", .Recursive, p1.next, 2)?
+        assert p2.objects.len() == 1u64
+        assert p2.objects[0u64].key == "dir/d.txt"
+        assert p2.next == .None
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[1u64].url == "${GCS_BASE}/bucket?continuation-token=tok%2Fabc&list-type=2&max-keys=2&prefix="
+        assert req_header(reqs[1u64], "Authorization") == .Some(gcs_auth("4WtLuAoq2FixW8crIkGJo/hCowiblmM8W6lXAgTyi4s="))
+    }
+}
+
+test "gcs shallow listing sends the delimiter" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route(
+            "GET",
+            "${GCS_BASE}/bucket?delimiter=%2F&list-type=2&max-keys=2&prefix=",
+            200u16,
+            "<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>x/</Prefix></CommonPrefixes></ListBucketResult>",
+        )]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        let p = ObjectStore.list("", .Shallow, .None, 2)?
+        assert p.prefixes.len() == 1u64
+        assert p.prefixes[0u64] == "x/"
+        assert p.objects.is_empty()
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${GCS_BASE}/bucket?delimiter=%2F&list-type=2&max-keys=2&prefix="
+    }
+}
+
+test "gcs the store prefix is prepended to keys and stripped from listings" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("GET", "${GCS_BASE}/bucket/warehouse/k", 206u16, "v"),
+            route("GET", "${GCS_BASE}/bucket?list-type=2&max-keys=1000&prefix=warehouse%2F", 200u16, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>warehouse/k</Key><LastModified>2015-08-30T12:36:00.000Z</LastModified><Size>1</Size></Contents></ListBucketResult>"),
+        ]),
+        Gcs(gcs_cfg_prefix()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("k", 0, 1)? == b"v"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${GCS_BASE}/bucket/warehouse/k"
+        assert req_header(reqs[0u64], "Range") == .Some("bytes=0-0")
+        assert req_header(reqs[0u64], "Authorization") == .Some(gcs_auth("WcHnzLub6ecmE9HUdLm4v1iMYmX8WZj1f+Jv96ip38I="))
+        let p = ObjectStore.list("", .Recursive, .None, 1000)?
+        assert p.objects[0u64].key == "k"
+    }
+}
+
+test "gcs keys with special characters are percent-encoded on the wire and signed encoded" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([route("GET", "${GCS_BASE}/bucket/dir/b%26c.txt", 206u16, "v")]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        assert ObjectStore.get_range("dir/b&c.txt", 0, 1)? == b"v"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs[0u64].url == "${GCS_BASE}/bucket/dir/b%26c.txt"
+        assert req_header(reqs[0u64], "Authorization") == .Some(gcs_auth("0KDUn/tdpUjdRzvmBqRIqr6ipBnO9oT4UvwvMJZSZxM="))
+    }
+}
+
+test "gcs multipart uploads fail with InvalidUpload before any request" {
+    provide { std.sys.Clock.Test, FakeHttp([]), Gcs(gcs_config()) } {
+        at_reference_time()
+        assert match (try ObjectStore.create_multipart("k")).err() {
+            .Some(.InvalidUpload { .. }) => true,
+            _ => false,
+        }
+        let up = Upload { key: "k", id: "abc" }
+        assert match (try ObjectStore.put_part(up, 1, b"x")).err() {
+            .Some(.InvalidUpload { .. }) => true,
+            _ => false,
+        }
+        assert match (try ObjectStore.complete_multipart(up, [], .Overwrite)).err() {
+            .Some(.InvalidUpload { .. }) => true,
+            _ => false,
+        }
+        assert match (try ObjectStore.abort_multipart(up)).err() {
+            .Some(.InvalidUpload { .. }) => true,
+            _ => false,
+        }
+        assert FakeHttpCtl.requests().is_empty()
+    }
+}
+
+test "gcs error codes map to store errors" {
+    provide {
+        std.sys.Clock.Test,
+        FakeHttp([
+            route("HEAD", "${GCS_BASE}/bucket/k", 403u16, "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>"),
+            route("HEAD", "${GCS_BASE}/bucket/j", 500u16, "<Error><Code>InternalError</Code><Message>boom</Message></Error>"),
+        ]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        assert (try ObjectStore.head("k")).err() == .Some(.PermissionDenied { key: "k" })
+        match (try ObjectStore.head("j")).err() {
+            .Some(.Failed { key, reason }) => {
+                assert key == "j"
+                assert reason.contains("HTTP 500")
+                assert reason.contains("InternalError")
+                assert reason.contains("boom")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "gcs invalid keys are rejected before any request" {
+    provide { std.sys.Clock.Test, FakeHttp([]), Gcs(gcs_config()) } {
+        at_reference_time()
+        let long_key = ""
+        for _ in 0..1025u64 { long_key.push("a") }
+        for key in ["", "/abs", "a//b", "a/../b", "a/./b", "x\0y", long_key] {
+            assert match (try ObjectStore.head(key)).err() {
+                .Some(.InvalidKey { .. }) => true,
+                _ => false,
+            }
+        }
+        assert match (try ObjectStore.list("/abs", .Recursive, .None, 10)).err() {
+            .Some(.InvalidKey { .. }) => true,
+            _ => false,
+        }
+        assert FakeHttpCtl.requests().is_empty()
+    }
+}
+
+test "gcs get_ranges reads an object through the coalescing range reader" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Test,
+        FakeHttp([
+            route_expect("GET", "${GCS_BASE}/bucket/k", [("Range", "bytes=10-13")], 206u16, [], "0123"),
+            route_expect("GET", "${GCS_BASE}/bucket/k", [("Range", "bytes=20-21")], 206u16, [], "01"),
+        ]),
+        Gcs(gcs_config()),
+    } {
+        at_reference_time()
+        let limiter = RangeLimiter.new(REMOTE_IN_FLIGHT)
+        let opts = RangeOptions { chunk: 8, gap: 0, depth: 0, concurrency: 1 }
+        let got = get_ranges("k", [(10, 4), (20, 2)], opts, limiter)?
+        assert got.len() == 2u64
+        assert got[0u64] == b"0123"
+        assert got[1u64] == b"01"
+        let reqs = FakeHttpCtl.requests()
+        assert reqs.len() == 2u64
+        assert req_header(reqs[0u64], "Range") == .Some("bytes=10-13")
+        assert req_header(reqs[1u64], "Range") == .Some("bytes=20-21")
+    }
+}
