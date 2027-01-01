@@ -81,6 +81,14 @@ bytes, with no per-row branches or builder calls, and take the validity from the
 decimal. `plasma.types.extracted_type` gives its type, which holds the field of every value the input type can
 have, so `extract` never fails on a value. The rules are in the [SQL reference](../sql/date-functions.md).
 
+`to_zone_clock` and `from_zone_clock` run `AT TIME ZONE`. They find the offset of each row by binary search in
+a `plasma.types.ZoneRules`: the changes of a zone's clock until 2500, after which they repeat every 400 years.
+
+Kernels do not read files, so the C API package finds the changes. Before it optimizes a plan, it loads each
+zone of `Plan.zone_names` with Blood's `time` package and sets the changes on the calls of `timezone` with
+`Plan.with_zones`. A zone takes up to 10 ms per query. `EXPLAIN` and the JSON of a plan show only its name, so a
+plan read from JSON needs `with_zones` again.
+
 ## Strings
 
 `length`, `lower`, `upper`, `position`, `substring`, `trim_chars`, `concat` and `like` work on `Utf8`,

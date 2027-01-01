@@ -104,6 +104,71 @@ returns a microsecond `timestamp`. The stride must be greater than zero. Null in
 {'v': ['2024-02-29 10:22:30']}
 ```
 
+## AT TIME ZONE
+
+`value AT TIME ZONE zone` converts between a clock in a time zone and a point in time. Which way it goes
+depends on the type of the value:
+
+| Value | Result |
+|---|---|
+| `timestamp` | the `timestamp with time zone` at which the clock in `zone` shows the value |
+| `timestamp with time zone` | the `timestamp` that the clock in `zone` shows at that point in time |
+| `date`, or a string without a type | read as `timestamp with time zone`, with midnight UTC for a `date` |
+
+`timezone(zone, value)` is the same function. The result has as many fraction digits as the value, and
+null gives null.
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         CAST(TIMESTAMP '2024-07-01 12:00'
+...             AT TIME ZONE 'Europe/Amsterdam' AS text) AS point,
+...         CAST(TIMESTAMP WITH TIME ZONE '2024-07-01 12:00+00'
+...             AT TIME ZONE 'Europe/Amsterdam' AS text) AS clock
+... """).to_arrow().to_pydict()
+{'point': ['2024-07-01 10:00:00+00'],
+ 'clock': ['2024-07-01 14:00:00']}
+```
+
+To go from one zone to another, use it twice:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT CAST(TIMESTAMP '2024-07-01 12:00'
+...         AT TIME ZONE 'Europe/Amsterdam'
+...         AT TIME ZONE 'America/New_York' AS text) AS new_york
+... """).to_arrow().to_pydict()
+{'new_york': ['2024-07-01 06:00:00']}
+```
+
+The zone must be fixed when the query is written. It is one of these:
+
+- a name from the [IANA time zone database](https://www.iana.org/time-zones), such as `'Europe/Amsterdam'`,
+  with the same capitals
+- `'UTC'`
+- an interval for a fixed offset: `INTERVAL '2 hours'` is two hours ahead of UTC
+
+Plasma reads the database from `/usr/share/zoneinfo`. macOS has it. On a Linux image without it, install the
+package `tzdata`.
+
+When clocks change, one local time does not exist or happens twice. In Amsterdam in 2024:
+
+| Local time | What happens | Point in time |
+|---|---|---|
+| `2024-03-31 02:30` | the clock skips it | the offset before the change counts: `2024-03-31 01:30:00+00` |
+| `2024-10-27 02:30` | the clock shows it twice | the second time counts: `2024-10-27 01:30:00+00` |
+
+`now()` is a `timestamp` in UTC, so give it its zone first:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT now() AT TIME ZONE 'UTC'
+...         AT TIME ZONE 'Asia/Tokyo'
+...         = now() + INTERVAL '9 hours' AS nine_ahead
+... """).to_arrow().to_pydict()
+{'nine_ahead': [True]}
+```
+
 ## Current date and time
 
 `now()`, `current_timestamp` and `localtimestamp` are one value: the time when the statement started, as a
@@ -203,6 +268,11 @@ The values are those of PostgreSQL 16. The differences are:
   and casting a `time` to `text` are errors. Use `make_time` and `INTERVAL '...'` instead. An
   `interval` casts to `text` the way PostgreSQL prints it, and text casts back to an `interval`;
   neither do the fields `timezone`, `timezone_hour` and `timezone_minute`.
+- `AT TIME ZONE` refuses offsets in text, such as `'+02:00'`, where PostgreSQL reads the sign the other way
+  round, as two hours behind UTC. It also refuses `CET`, `EET`, `EST`, `HST`, `MET`, `MST` and `WET`, which have
+  one fixed offset in PostgreSQL. Other abbreviations, a zone that is not constant and `AT LOCAL` do not work.
+- `now() AT TIME ZONE zone` is the point in time at which the clock in `zone` shows the time in UTC, because
+  `now()` has no time zone here. PostgreSQL returns what the clock in `zone` shows now.
 - `date_trunc` of a `date` returns a microsecond `timestamp`. PostgreSQL returns a `timestamp with time zone`.
 - `now()`, `current_timestamp` and `localtimestamp` return `timestamp(6)` without a time zone, where PostgreSQL
   returns `timestamp with time zone` for `now()` and `current_timestamp`, and all clock values are in UTC because
