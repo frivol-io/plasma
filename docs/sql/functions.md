@@ -34,6 +34,8 @@ doctest.
 | `any_value(x)` | any type | the type of `x`, from any row | every input is null |
 | `bool_and(x)`, `every(x)` | `boolean` | `boolean`: whether every input is true | every input is null |
 | `bool_or(x)` | `boolean` | `boolean`: whether any input is true | every input is null |
+| `bit_and(x)`, `bit_or(x)`, `bit_xor(x)` | any integer | the type of `x` | every input is null |
+| `product(x)` | any number | `double precision` | every input is null |
 | `median(x)` | any number | `double precision` | every input is null |
 | `var(x)`, `variance(x)`, `var_samp(x)` | any number | `double precision` | fewer than two inputs |
 | `var_pop(x)` | any number | `double precision` | every input is null |
@@ -77,6 +79,17 @@ doctest.
 ...     ORDER BY kind
 ... """).to_arrow().to_pydict()
 {'kind': ['a', 'b'], 'all_above_6': [True, False], 'any_above_8': [True, False]}
+```
+
+`bit_or` joins flags that are stored as bits, and `product` multiplies, for example growth rates:
+
+```{doctest}
+>>> years = pa.table({"flags": [1, 4, 1], "growth": [1.5, 2.0, 0.5]})
+>>> pm.sql("""
+...     SELECT bit_or(flags) AS flags, product(growth) AS growth
+...     FROM years
+... """).to_arrow().to_pydict()
+{'flags': [5], 'growth': [1.5]}
 ```
 
 The statistical aggregates take any number and return `double precision`. `var` and `stddev`
@@ -220,6 +233,7 @@ arguments. `start` and `length` are `integer`.
 - `sum(bigint)` is `bigint`, and a sum that does not fit is an error. PostgreSQL returns `numeric`.
 - `avg` of integers is `double precision`. PostgreSQL returns `numeric`.
 - `median`, `var`, `stddev` and `corr` return `double precision` for every input; PostgreSQL returns `numeric` for exact numeric inputs.
+- `product` is an addition; PostgreSQL does not have it.
 - `sum(real)` is `double precision`. PostgreSQL returns `real`.
 - `sum` and `avg` do not take intervals or times yet.
 - `min` and `max` also take `bytea`, which PostgreSQL 16 refuses.

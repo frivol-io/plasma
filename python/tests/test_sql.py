@@ -410,3 +410,16 @@ def test_variance_and_boolean_aggregates_of_wide_frames(monkeypatch):
         assert out["s"][row] == pytest.approx((x[frame] - 1e9).std())
         assert out["a"][row] == b[frame].all()
         assert out["r"][row] == pytest.approx((x[: row + 1] - 1e9).var())
+
+
+def test_bit_and_product_aggregates_in_many_groups():
+    rng = np.random.default_rng(3)
+    frame = pd.DataFrame({"k": rng.integers(0, 20_000, 100_000), "v": rng.integers(-(2**40), 2**40, 100_000), "x": rng.uniform(0.5, 2, 100_000)})
+    out = pm.sql(
+        "SELECT k, bit_and(v) AS a, bit_or(v) AS o, bit_xor(v) AS e, product(x) AS p FROM t GROUP BY k ORDER BY k", t=pa.Table.from_pandas(frame)
+    ).to_pandas()
+    ordered = frame.sort_values("k", kind="stable")
+    starts = np.flatnonzero(np.diff(ordered["k"], prepend=-1))
+    for name, func in [("a", np.bitwise_and), ("o", np.bitwise_or), ("e", np.bitwise_xor)]:
+        assert out[name].tolist() == func.reduceat(ordered["v"].to_numpy(), starts).tolist()
+    np.testing.assert_allclose(out["p"], np.multiply.reduceat(ordered["x"].to_numpy(), starts))
