@@ -1,0 +1,140 @@
+namespace plasma.kernels
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const WEEKDAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+/// Each date or timestamp of `a` written as text, the way its format says. A format is text in which codes such as `%Y`
+/// stand for a part of the value.
+pub fn strftime(a: plasma.columnar.Array, formats: plasma.columnar.ViewArray) -> plasma.columnar.Array fails { StringError } requires a.len() == formats.len() {
+    match (a, a.data_type()) {
+        (.I32(x), .Date32) => written(x.view(), formats, 1) { v => v.to_i64() * SECONDS_PER_DAY }?,
+        (.I64(x), .Timestamp { unit, .. }) => written(x.view(), formats, unit_per_second(unit)) { v => v }?,
+        _ => fail StringError { message: "strftime takes a date or a timestamp, not ${type_label(a.data_type())}" },
+    }
+}
+
+priv fn written<T: plasma.columnar.Native + Copy>(values: plasma.columnar.PrimitiveView<T>, formats: plasma.columnar.ViewArray, per: i64, ticks: T -> i64) -> plasma.columnar.Array fails { StringError } {
+    let out = TextOut.with_capacity(values.len())
+    for i in 0..values.len() {
+        if values.get(i) is .Some(v) && formats.get(i) is .Some(format) {
+            write_moment(mut out, Moment.at(ticks(v), per), format)?
+            out.end()
+        } else {
+            out.push_null()
+        }
+    }
+    out.finish(.Utf8View)?
+}
+
+@derive(Copy)
+priv struct Moment {
+    days: i64,
+    date: Civil,
+    second: i64,
+    microsecond: i64,
+}
+
+priv fn Moment.at(v: i64, per: i64) -> Moment {
+    let days = std.i64.div_floor(v, SECONDS_PER_DAY * per)
+    let time = floor_rem(v, SECONDS_PER_DAY * per)
+    let part = time % per
+    Moment { days, date: civil_from_days(days), second: time / per, microsecond: if per > 1000000 { part / (per / 1000000) } else { part * (1000000 / per) } }
+}
+
+priv fn write_moment(mut out: TextOut, m: Moment, format: [u8]) fails { StringError } {
+    let from = 0u64
+    let i = 0u64
+    while i < format.len() {
+        if format[i] != '%' {
+            i += 1
+            continue
+        }
+        out.append(format[from..i])
+        // `%-d` leaves out the zeros in front.
+        let bare = i + 1 < format.len() && format[i + 1] == '-'
+        let at = i + if bare { 2 } else { 1 }
+        if at >= format.len() { fail StringError { message: "a strftime format cannot end in the middle of a code; write %% for a percent sign" } }
+        if !write_part(mut out, m, format[at], bare) { fail unknown_code(format[i..]) }
+        i = at + 1
+        from = i
+    }
+    out.append(format[from..])
+}
+
+priv fn unknown_code(rest: [u8]) -> StringError {
+    let shown = std.text.from_utf8_lossy(rest)
+    StringError { message: "strftime does not know the code at the start of `$shown`; the codes are %Y %y %m %b %B %d %e %j %a %A %u %w %U %W %V %G %H %I %p %M %S %f %F %T and %%, and a number can have a minus sign, as in %-d" }
+}
+
+// Whether the code exists.
+priv fn write_part(mut out: TextOut, m: Moment, code: u8, bare: bool) -> bool {
+    let hour = m.second / 3600
+    let weekday = iso_weekday(m.days)
+    let year_day = day_of_year(m.days)
+    let (number, digits): (i64, u64) = match code {
+        'Y' => (m.date.year, 4),
+        'G' => (civil_from_days(thursday(m.days)).year, 4),
+        'y' => (floor_rem(m.date.year, 100), 2),
+        'm' => (m.date.month, 2),
+        'd' => (m.date.day, 2),
+        'j' => (year_day, 3),
+        'u' => (weekday, 1),
+        'w' => (weekday % 7, 1),
+        // The first Sunday or Monday of the year starts week 1. The days before it are in week 0.
+        'U' => ((year_day + 6 - weekday % 7) / 7, 2),
+        'W' => ((year_day + 7 - weekday) / 7, 2),
+        'V' => ((day_of_year(thursday(m.days)) - 1) / 7 + 1, 2),
+        'H' => (hour, 2),
+        'I' => ((hour + 11) % 12 + 1, 2),
+        'M' => (m.second / 60 % 60, 2),
+        'S' => (m.second % 60, 2),
+        'f' => (m.microsecond, 6),
+        _ => (0, 0),
+    }
+    if digits > 0 {
+        write_number(mut out, number, if bare { 1 } else { digits })
+        return true
+    }
+    if bare { return false }
+    match code {
+        'e' => {
+            if m.date.day < 10 { out.append(b" ") }
+            write_number(mut out, m.date.day, 1)
+        },
+        'a' => out.append(std.bytes.of_str(WEEKDAYS[(weekday - 1).to_u64()])[..3]),
+        'A' => out.append(std.bytes.of_str(WEEKDAYS[(weekday - 1).to_u64()])),
+        'b' | 'h' => out.append(std.bytes.of_str(MONTHS[(m.date.month - 1).to_u64()])[..3]),
+        'B' => out.append(std.bytes.of_str(MONTHS[(m.date.month - 1).to_u64()])),
+        'p' => out.append(if hour < 12 { b"AM" } else { b"PM" }),
+        'F' => {
+            write_number(mut out, m.date.year, 4)
+            out.append(b"-")
+            write_number(mut out, m.date.month, 2)
+            out.append(b"-")
+            write_number(mut out, m.date.day, 2)
+        },
+        'T' => {
+            write_number(mut out, hour, 2)
+            out.append(b":")
+            write_number(mut out, m.second / 60 % 60, 2)
+            out.append(b":")
+            write_number(mut out, m.second % 60, 2)
+        },
+        '%' => out.append(b"%"),
+        _ => return false,
+    }
+    true
+}
+
+priv fn write_number(mut out: TextOut, n: i64, digits: u64) {
+    if n < 0 { out.append(b"-") }
+    let rest = if n < 0 { -n } else { n }
+    let text: [u8; 20] = [48u8; 20]
+    let at = 20u64
+    while rest > 0 || 20 - at < digits {
+        at -= 1
+        text[at] = 48 + (rest % 10).to_u8()
+        rest = rest / 10
+    }
+    out.append(text[at..])
+}
