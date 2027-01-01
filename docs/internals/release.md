@@ -64,7 +64,7 @@ the tier-1 set in [the design notes](design.md#python-through-a-stable-c-api)):
 4. The `smoke` job downloads each wheel, installs it into a clean venv on that platform's runner and runs
    one SQL query through the C API.
 
-The sdist is built once on Linux. It ships the Blood sources (`pkg/`, `bench/`, `tests/delta`,
+The sdist is built once on Linux. It ships the Blood sources (`pkg/`, `bench/`, `tests/delta`, `tests/s3`,
 `workspace.blood`, `package.lock`, via the `force-include` in `python/pyproject.toml`), so
 `pip install --no-binary :all: blood-plasma` rebuilds `libplasma` from the sdist with only `blood` on
 `PATH` — the build hook detects the sdist layout and runs `blood pkg fetch` itself.
