@@ -80,6 +80,32 @@ Plasma, and git ignores everything they write to `bench/data`:
 The query texts and answers are not in this repository, because their terms have not been checked. These runs are
 not audited TPC results.
 
+### In CI
+
+The `bench-tpch` workflow (`.github/workflows/bench-tpch.yml`) runs this suite on quiet, GitHub-hosted
+`ubuntu-24.04` runners instead of a shared dev PC (#13, #544, #154):
+
+- **On a pull request with the `ci:bench` label** (and on every push to `main`, and nightly at 03:17 UTC):
+  SF1 with the release build (`--release --lto full`), median of `--runs 5` after one warm-up. All 22 answers must
+  be right (`run.py` exits 1 otherwise, so the job fails). The workflow worktrees the PR's base SHA, reads the
+  committed baseline there (`bench/results/tpch/plasma-sf1-*.md` or `.json`, the newest one), and `bench/tpch/ci.py`
+  posts a PR comment with per-query times and % vs base. **The job fails when the total SF1 time regresses more
+  than 5% vs that baseline** (the rule in `bench/AGENTS.md`); a single query above 1.5x is only flagged in the
+  comment. A maintainer can still merge with the `perf:accepted` label and a reason.
+- **Nightly on `main` only**: SF10 as well, too slow for every PR. No gate, no comment.
+- The SF1 data generation (`prepare.py`, under 2 minutes) is cached with `actions/cache`; SF10 is several GB of
+  Parquet and is generated fresh.
+- Nothing is committed from CI. On `main`, the run's JSON record (`plasma-sf1-<timestamp>.json`, written by
+  `bench/tpch/ci.py`) and the raw Markdown are uploaded as workflow artifacts and printed in the log. To make a new
+  committed baseline, download the artifact of a run on `main` and commit it under `bench/results/tpch/` in a PR —
+  then the per-PR gate compares runner against runner. Until then the committed baseline is from a dev machine, so
+  only the ratios, not the absolute times, mean anything.
+
+Reading a CI result: open the PR comment (or the artifact's `ci-sf1-run.md` for the raw table with machine, OS,
+commit and peak memory above it, as above). The comment's table has the base median, the run's median, the delta in
+%, the ratio and the flagged queries; the total row is what the 5% gate uses. `tests/bench/test_ci.py` covers the
+comparison, the gate and the comment.
+
 ## Scaling
 
 `bench/scaling` times SQL workloads on one worker and on all cores, so a path that does not use every core
