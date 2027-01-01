@@ -251,11 +251,11 @@ This is the syntax of Blood's `regex` package, which follows Rust's `regex` crat
 
 | Function | Result |
 |---|---|
-| `regexp_like(s, pattern [, flags])` | the same as `s ~ pattern`; the flag `i` ignores case |
+| `regexp_like(s, pattern [, flags])` | the same as `s ~ pattern`; the flag `i` ignores case, and any other flag is an error |
 | `contains(s, pattern)` | the same as `s ~ pattern`, under another name |
-| `regexp_count(s, pattern [, start])` | how often `pattern` matches in `s`, from the 1-based character `start`, as `integer` |
+| `regexp_count(s, pattern [, start])` | how often `pattern` matches in `s`, from the character `start` (1 is the first, and a lower number is an error), as `integer` |
 | `regexp_substr(s, pattern [, start])` | the first match in `s` from `start`, or null when there is none |
-| `regexp_replace(s, pattern, replacement [, flags])` | `s` with the first match of `pattern` replaced; the flag `g` replaces every match. In `replacement`, `\1` to `\9` name capture groups and `\\` is a backslash |
+| `regexp_replace(s, pattern, replacement [, flags])` | `s` with the first match of `pattern` replaced; the flag `g` replaces every match. In `replacement`, `\1` to `\9` name capture groups, `\&` is the whole match and `\\` is a backslash |
 
 ```sql
 SELECT 'Apple' ~ '^[A-Z]', 'Apple' ~* '^apple$';
