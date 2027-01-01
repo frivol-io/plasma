@@ -35,14 +35,15 @@ priv enum Kind {
     CorrSums,
 }
 
-// The running sums of CORR(x, y) per group. Counts of paired rows live in `counts`.
+// What CORR(x, y) keeps for a group, with the number of rows in `counts`. The last three are sums of products of
+// distances to the mean. Sums of x * y and x² lose the digits that matter once x is large and its spread is small.
 @derive(Copy)
 priv struct CorrState {
     sum_x: f64,
     sum_y: f64,
-    sum_xy: f64,
-    sum_x2: f64,
-    sum_y2: f64,
+    dist_xy: f64,
+    dist_x2: f64,
+    dist_y2: f64,
 }
 
 priv fn is_var(f: AggFunc) -> bool {
@@ -70,8 +71,8 @@ pub struct Accumulator {
     priv lane_uints: Vec<u64>,
     priv lane_floats: Vec<f64>,
     priv lane_decimals: Vec<plasma.columnar.Int128>,
-    // Sum of squares of a float variance; `decimals` holds the i128 sum of squares of integer and
-    // decimal variances, `dsums` their sum.
+    // The sum of (x - mean)² of a float variance. Integer and decimal variances have the i128 sum of squares in
+    // `decimals` and the sum in `dsums`.
     priv sumsqs: Vec<f64>,
     priv corr: Vec<CorrState>,
     priv medians: Vec<Vec<f64>>,
@@ -267,16 +268,8 @@ pub fn Accumulator.update_pair(mut acc: Accumulator, groups: [u64], group_count:
     for r in 0..groups.len() {
         let g = groups[r]
         if (xb is .Some(bits) && !bits.get(r)) || (yb is .Some(bits) && !bits.get(r)) { continue }
+        acc.corr[g] = with_pair(acc.corr[g], acc.counts[g], xs[r], ys[r])
         acc.counts[g] = acc.counts[g] + 1
-        let (fx, fy) = (xs[r], ys[r])
-        let c = acc.corr[g]
-        acc.corr[g] = CorrState {
-            sum_x: c.sum_x + fx,
-            sum_y: c.sum_y + fy,
-            sum_xy: c.sum_xy + fx * fy,
-            sum_x2: c.sum_x2 + fx * fx,
-            sum_y2: c.sum_y2 + fy * fy,
-        }
     }
 }
 
@@ -372,22 +365,21 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
                     b.push_null()
                     continue
                 }
-                if count == 1 {
-                    if samp { b.push_null() } else { b.push(0.0) }
+                if count == 1 && samp {
+                    b.push_null()
                     continue
                 }
-                let (sum, sumsq) = if acc.kind == .Float {
-                    (acc.floats[g], acc.sumsqs[g])
+                let num = if acc.kind == .Float {
+                    acc.sumsqs[g]
                 } else {
                     if is_overflowed(acc.dsums[g]) || is_overflowed(acc.decimals[g]) {
                         fail AggregateError { message: "${type_label(acc.input)} out of range in ${acc.func.name()}; cast the input to double precision for an approximate result" }
                     }
-                    (acc.dsums[g].to_f64(), acc.decimals[g].to_f64())
+                    exact_distances(count, acc.dsums[g], acc.decimals[g])
                 }
                 let nf = count.to_f64()
                 // A decimal sum of squares is scaled by 10^(2*scale); the variance is of the values.
                 let scale = if acc.kind == .Decimal { if acc.input is .Decimal128 { scale, .. } { scale } else { 0 } } else { 0 }
-                let num = sumsq - sum * sum / nf
                 let num = if scale != 0 { num / std.f64.pow(10.0, 2.0 * scale.to_f64()) } else { num }
                 let var = if samp { num / (nf - 1.0) } else { num / nf }
                 b.push(if stddev { std.f64.sqrt(if var < 0.0 { 0.0 } else { var }) } else { if var < 0.0 { 0.0 } else { var } })
@@ -397,20 +389,15 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
         .Corr => {
             let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
             for g in 0..n {
-                let count = acc.counts[g]
-                if count < 2 {
+                if acc.counts[g] == 0 {
                     b.push_null()
                     continue
                 }
                 let c = acc.corr[g]
-                let nf = count.to_f64()
-                let num = nf * c.sum_xy - c.sum_x * c.sum_y
-                let den_x = nf * c.sum_x2 - c.sum_x * c.sum_x
-                let den_y = nf * c.sum_y2 - c.sum_y * c.sum_y
-                if den_x <= 0.0 || den_y <= 0.0 {
+                if c.dist_x2 == 0.0 || c.dist_y2 == 0.0 {
                     b.push_null()
                 } else {
-                    b.push(num / std.f64.sqrt(den_x * den_y))
+                    b.push(c.dist_xy / std.f64.sqrt(c.dist_x2 * c.dist_y2))
                 }
             }
             .F64(primitive_out(move b, .Float64)?)
@@ -488,21 +475,16 @@ priv fn merge_entry(mut acc: Accumulator, other: Accumulator, i: u64, g: u64) fa
     acc.counts[g] = acc.counts[g] + other.counts[i]
     if is_var(func) {
         if acc.kind == .Float {
-            acc.floats[g] = acc.floats[g] + other.floats[i]
-            acc.sumsqs[g] = acc.sumsqs[g] + other.sumsqs[i]
+            let (sum, dist) = merged_distances(acc.counts[g] - other.counts[i], acc.floats[g], acc.sumsqs[g], other.counts[i], other.floats[i], other.sumsqs[i])
+            acc.floats[g] = sum
+            acc.sumsqs[g] = dist
         } else {
             acc.dsums[g] = sum_merge(acc.dsums[g], other.dsums[i])
             acc.decimals[g] = sum_merge(acc.decimals[g], other.decimals[i])
         }
     } else if func == .Corr {
         let (a, b) = (acc.corr[g], other.corr[i])
-        acc.corr[g] = CorrState {
-            sum_x: a.sum_x + b.sum_x,
-            sum_y: a.sum_y + b.sum_y,
-            sum_xy: a.sum_xy + b.sum_xy,
-            sum_x2: a.sum_x2 + b.sum_x2,
-            sum_y2: a.sum_y2 + b.sum_y2,
-        }
+        acc.corr[g] = merged_pairs(a, acc.counts[g] - other.counts[i], b, other.counts[i])
     } else if func == .Median {
         for v in other.medians[i].view_of() {
             acc.medians[g].push(v)
@@ -726,7 +708,7 @@ priv fn ensure_groups(mut acc: Accumulator, n: u64) {
             acc.sumsqs.push(0.0)
         }
         if acc.func == .Corr {
-            acc.corr.push(CorrState { sum_x: 0.0, sum_y: 0.0, sum_xy: 0.0, sum_x2: 0.0, sum_y2: 0.0 })
+            acc.corr.push(CorrState { sum_x: 0.0, sum_y: 0.0, dist_xy: 0.0, dist_x2: 0.0, dist_y2: 0.0 })
         }
         if acc.func == .Median {
             acc.medians.push(Vec.new<f64>())
