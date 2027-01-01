@@ -139,6 +139,14 @@ Results of `plasma_sql_open`:
 | `plasma_result_next` | Returns the next record batch |
 | `plasma_result_close` | Frees the result. Do not call it after `plasma_result_stream` |
 
+Progress of a running query. See [Progress](interop.md#progress).
+
+| Function | Does |
+|---|---|
+| `plasma_progress_open` | Returns a handle to follow one query with |
+| `plasma_progress_read` | Says how far the query is. Call it from another thread |
+| `plasma_progress_close` | Frees the handle |
+
 Dataframe queries. See
 [Dataframe queries and their plans](interop.md#dataframe-queries-and-their-plans).
 

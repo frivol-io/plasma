@@ -224,6 +224,28 @@ so regressions fail and newly-passing tests get noticed (pytest coverage in
 `python/tests/test_adbc.py`; the user-facing page is
 [user-guide/adbc.md](../user-guide/adbc.md)).
 
+## Progress
+
+To follow a query from another thread:
+
+1. Call `plasma_progress_open` for a handle.
+2. Add it to the request as `"progress": handle`. `plasma_sql`, `plasma_sql_open`, `plasma_frame` and
+   `plasma_frame_sink` take it.
+3. While the query runs, call `plasma_progress_read` from the other thread, for example ten times per second.
+4. Call `plasma_progress_close`.
+
+Use one handle for one query. `plasma_progress_read` gives these numbers, all 0 before the query runs:
+
+| Number | Meaning |
+|---|---|
+| `pipelines` | How many pipelines the plan has |
+| `finished` | How many are done |
+| `rows` | The rows of all tables the query scans, counted once for each scan |
+| `rows_done` | How many of those are done |
+
+It returns `false` and writes nothing if the handle is closed or a worker is writing to it. Keep the last numbers
+then, and try again later.
+
 ## ABI version
 
 `plasma_abi_version()` returns the version of the C API. The Python package refuses to load a
