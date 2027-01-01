@@ -107,7 +107,8 @@ threads run concurrently, and the C API is built for that: every thread register
 `blood_thread_enter` once, trap records are per thread, and a result handle is claimed by one thread
 at a time, so the binding needs no lock. A call that traps raises
 `plasma._native.EngineError`. Data crosses as Arrow C Data Interface. The same C API will serve ADBC, R, Node and
-Java bindings. Tier-1 platforms: Linux x86_64 and arm64, macOS arm64.
+Java bindings. Tier-1 platforms: Linux x86_64 and arm64, macOS arm64; tier-2 (macOS x64, Windows x64)
+are cross-compiled / best-effort — see [Supported platforms](platforms.md).
 
 Exports cross as Arrow C Data Interface and share plasma's buffers: the release callback drops the
 box that keeps the exported value alive, so the consumer reads plasma's memory directly. Imports
@@ -166,8 +167,9 @@ library sits behind the seam is a config choice, the `tls: TlsBackend` field of 
   over an `http.Client` such as `http.Client.Live` — Blood's own TLS and crypto, which Blood's
   maintainers say are **unaudited and not for production**.
 - `.AwsLc` provides `awslc.Transport` from `pkg/libs/awslc`, whose handshakes and certificate
-  verification run on AWS-LC through Blood FFI (`tls.awslc`, pinned prebuilt aws-lc archives for
-  tier-1 platforms; FFI is provided at the root with `tls.awslc.Sys, tls.awslc.Live`). The
+  verification run on AWS-LC through Blood FFI (`tls.awslc`, pinned prebuilt aws-lc archives that
+  cover every supported platform incl. macOS x64 and Windows x64, see
+  [Supported platforms](platforms.md); FFI is provided at the root with `tls.awslc.Sys, tls.awslc.Live`). The
   transport speaks HTTP/1.1 with one connection per request and full verification against a
   configured CA root set (`awslc.Config.roots`: system roots, PEM bytes or DER certificates).
   `pkg/libs/awslc` also wraps the whole store — `awslc.S3`, `awslc.Azure`, `awslc.Http` select on

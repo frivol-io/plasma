@@ -52,6 +52,7 @@ interop
 fuzzing
 differential-testing
 release
+platforms
 ```
 
 ## The path of a query
