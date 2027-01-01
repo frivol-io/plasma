@@ -271,6 +271,7 @@ The values are those of PostgreSQL 16. The differences are:
 - `AT TIME ZONE` refuses offsets in text, such as `'+02:00'`, where PostgreSQL reads the sign the other way
   round, as two hours behind UTC. It also refuses `CET`, `EET`, `EST`, `HST`, `MET`, `MST` and `WET`, which have
   one fixed offset in PostgreSQL. Other abbreviations, a zone that is not constant and `AT LOCAL` do not work.
+- As a zone, `INTERVAL '1 day'` is 24 hours ahead of UTC. PostgreSQL refuses an interval with days.
 - `now() AT TIME ZONE zone` is the point in time at which the clock in `zone` shows the time in UTC, because
   `now()` has no time zone here. PostgreSQL returns what the clock in `zone` shows now.
 - `date_trunc` of a `date` returns a microsecond `timestamp`. PostgreSQL returns a `timestamp with time zone`.
