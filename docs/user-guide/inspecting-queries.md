@@ -130,18 +130,44 @@ Physical plan
 >>> import json
 >>> doc = json.loads(lf.explain(format="json"))
 >>> doc["version"], [p["title"] for p in doc["parts"]]
-(1, ['Logical plan', 'Optimized plan', 'Physical plan'])
+(2, ['Logical plan', 'Optimized plan', 'Physical plan'])
 ```
 
 [EXPLAIN as JSON](../sql/explain-json.md) describes every field.
 
-`explain(analyze=True)` also runs the query. The output then ends with an `Execution` part: the number of rows,
-the bytes written to temporary files and, for a Parquet file, how much was read and skipped:
+`explain(analyze=True)` also runs the query. The output then has two more parts. `Execution` gives the number of
+rows, the bytes written to temporary files and, for a Parquet file, how much was read and skipped. `Operators`
+shows what each step did:
 
 ```{doctest}
->>> lf.explain(analyze=True).split("Execution")[1]
-'\n  Result rows: 2\n  Spilled bytes: 0\n'
+>>> print(lf.explain(analyze=True).split("Execution")[1])
+<BLANKLINE>
+  Result rows: 2
+  Spilled bytes: 0
+<BLANKLINE>
+Operators
+  Pipeline 1 [time ... ms, memory ... bytes]
+    Result [rows in 2, time ... ms, finish ... ms]
+      Filter t.qty > CAST(2 AS bigint) [rows 2, time ... ms]
+        Scan frame_src (city, qty), may skip unless t.qty > CAST(2
+            AS bigint) [rows 3, time ... ms]
+<BLANKLINE>
 ```
+
+The `Operators` part shows the physical plan again, now with what each step did:
+
+| Value | Meaning |
+|---|---|
+| `time` of a pipeline | From its start to its end |
+| `memory` | The most memory the query had reserved while this pipeline ran |
+| `spilled` | Bytes it wrote to temporary files. Left out if there are none |
+| `rounds` | How often it ran, in a recursive query |
+| `rows` | Rows the step returned. The top line says how many rows came in |
+| `time` of a step | Time spent in the step, added up over all workers, so it can be more than the time of the pipeline |
+| `finish` | Time after the last row came in, such as merging sorted rows |
+
+To find the slow part of a query, look for the pipeline with the most time, and then for the step in it with the
+most time.
 
 ## EXPLAIN ANALYZE in SQL
 
@@ -158,5 +184,7 @@ ends with:
 :language: text
 :lines: 21-
 ```
+
+In this example every time is shown as 1.00 ms.
 
 See [EXPLAIN](../sql/explain.md) for the syntax and the forms that are errors.

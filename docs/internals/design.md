@@ -215,9 +215,9 @@ pipeline, rooted at its sink, with the pipeline line saying the estimated rows o
 morsels they are cut into, and the `[breaker]` mark on sinks that must see all their rows. In SQL the
 parser reads `EXPLAIN ANALYZE` as `Statement.ExplainAnalyze`, lowering gives `StatementPlan.Explain`
 with `analyze: true`, and `plasma.exec.explain.analyze` runs the physical plan with
-`execute_with_counts` and renders the plans plus the `Execution` part. Operators
-report to a metrics bus and the JSON plan has a versioned schema, so visual plans, live progress
-and a profiler can be added later without changing operators. The hash aggregate already reports
+`execute_with_counts` and renders the plans plus the `Execution` and `Operators` parts. Operators
+report to [`Metrics`](execution.md#metrics) and the JSON plan has a versioned schema, so visual plans,
+live progress and a profiler can be added later without changing operators. The hash aggregate also reports
 what each of its workers holds — rows, groups, scattered chunks, bytes and reservations
 (`AggWorkerCounts` in `pkg/exec/operators/aggregate_sink.blood`, rendered by
 `plasma.exec.explain.aggregate_workers`) — which is how memory that a limit does not count per

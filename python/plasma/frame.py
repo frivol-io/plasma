@@ -751,9 +751,10 @@ class LazyFrame:
     def explain(self, analyze: bool = False, format: str = "text") -> str:
         """The plans of this frame, without running it: the same output as SQL ``EXPLAIN`` of the same
         query. ``format`` is ``"text"`` (the default) or ``"json"``, a versioned JSON document with the
-        same parts as fields. With ``analyze=True`` the frame also runs, and the output ends with an
+        same parts as fields. With ``analyze=True`` the frame also runs, and the output then has an
         ``Execution`` part that says what the run produced: the result rows, the bytes spilled to disk,
-        and what each scan of a Parquet file read and skipped.
+        and what each scan of a Parquet file read and skipped. After it, an ``Operators`` part says how
+        many rows each step returned, how long it took and how much memory was reserved.
 
         Explaining does not run the frame (unless ``analyze=True``) and does not use it up, so
         ``collect`` still works afterwards.
@@ -775,12 +776,21 @@ class LazyFrame:
               Filter t.qty > CAST(2 AS bigint)
                 Scan frame_src (city, qty), may skip unless t.qty > CAST(2 AS bigint)
         <BLANKLINE>
-        >>> lf.explain(analyze=True).endswith("Execution\\n  Result rows: 2\\n  Spilled bytes: 0\\n")
-        True
+        >>> print(lf.explain(analyze=True).split("Execution")[1])  # doctest: +ELLIPSIS
+        <BLANKLINE>
+          Result rows: 2
+          Spilled bytes: 0
+        <BLANKLINE>
+        Operators
+          Pipeline 1 [time ... ms, memory ... bytes]
+            Result [rows in 2, time ... ms, finish ... ms]
+              Filter t.qty > CAST(2 AS bigint) [rows 2, time ... ms]
+                Scan frame_src (city, qty), may skip unless t.qty > CAST(2 AS bigint) [rows 3, time ... ms]
+        <BLANKLINE>
         >>> import json
         >>> doc = json.loads(lf.explain(format="json"))
         >>> doc["version"], [p["title"] for p in doc["parts"]]
-        (1, ['Logical plan', 'Optimized plan', 'Physical plan'])
+        (2, ['Logical plan', 'Optimized plan', 'Physical plan'])
         >>> lf.explain(format="yaml")
         Traceback (most recent call last):
           ...

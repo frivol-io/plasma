@@ -38,24 +38,34 @@ priv fn sum_counts(counts: [plasma.exec.operators.AggWorkerCounts]) -> plasma.ex
     total
 }
 
-/// What one run of a plan produced, for `analyze`: the rows of the result, the bytes written to spill files,
-/// and what each scan of a file read and skipped.
+/// What one run of a plan did, for `analyze`: the rows of the result, the bytes written to spill files, what
+/// each scan of a file read and skipped, and what each pipeline of the plan did.
 pub struct RunCounts {
     pub rows: u64,
     pub spilled: u64,
     pub scans: Vec<plasma.exec.operators.ScanCounts>,
+    pub pipelines: Vec<plasma.exec.operators.PipelineMetrics>,
+}
+
+pub fn RunCounts.of(move run: plasma.exec.operators.Executed) -> RunCounts {
+    let rows = run.batches.fold(0u64) { n, b => n + b.rows() }
+    RunCounts { rows, spilled: run.spilled, scans: move run.scans, pipelines: move run.metrics }
 }
 
 /// The plans as text plus an `Execution` part with what the run produced: the plans of SQL `EXPLAIN ANALYZE`.
 pub fn analyze_text(p: Plans, counts: RunCounts) -> str {
     let out = render_text(p)
     push_part(mut out, "Execution", execution_text(counts))
+    if p.physical_plan is .Some(physical) && !counts.pipelines.is_empty() {
+        push_part(mut out, "Operators", operators_text(physical, counts.pipelines))
+    }
     out
 }
 
 /// The plans as versioned JSON plus an `execution` field with what the run produced.
 pub fn analyze_json(move p: Plans, counts: RunCounts) -> str {
-    std.json.encode<JsonAnalyze>(JsonAnalyze { version: JSON_VERSION, parts: json_parts(move p), execution: json_execution(counts) })
+    let pipelines = if p.physical_plan is .Some(physical) { json_pipelines(physical, counts.pipelines) } else { [] }
+    std.json.encode<JsonAnalyze>(JsonAnalyze { version: JSON_VERSION, parts: json_parts(move p), execution: json_execution(counts, move pipelines) })
 }
 
 /// The output of SQL `EXPLAIN ANALYZE` for a lowered query, as text or with `json` as versioned JSON: the
@@ -63,11 +73,12 @@ pub fn analyze_json(move p: Plans, counts: RunCounts) -> str {
 /// which stage refused the query and nothing runs.
 pub fn analyze(move plan: plasma.plan.Plan, statistics: plasma.optimizer.Statistics, tables: plasma.exec.operators.Tables, settings: plasma.exec.scheduler.Settings, json: bool = false) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { plasma.exec.operators.Error } {
     let parts = plans(move plan, statistics)
-    let physical = std.mem.take(mut parts.physical_plan)
-    let .Some(p) = physical else { return if json { render_json(move parts) } else { render_text(parts) } }
-    let executed = plasma.exec.operators.execute_with_counts(p, tables, settings)?
-    let rows = executed.batches.fold(0u64) { n, b => n + b.rows() }
-    let counts = RunCounts { rows, spilled: executed.spilled, scans: move executed.scans }
+    let executed = if parts.physical_plan is .Some(p) {
+        plasma.exec.operators.execute_with_counts(p, tables, settings)?
+    } else {
+        return if json { render_json(move parts) } else { render_text(parts) }
+    }
+    let counts = RunCounts.of(move executed)
     if json { analyze_json(move parts, counts) } else { analyze_text(parts, counts) }
 }
 
@@ -85,12 +96,36 @@ pub struct JsonScan {
     pub row_groups_skipped_by_page_index: u64,
 }
 
+/// One step of a pipeline in the `execution` field of `analyze_json`.
+@derive(std.Json)
+pub struct JsonOperator {
+    /// The step as the physical plan shows it.
+    pub operator: str,
+    pub rows: u64,
+    pub time_ns: u64,
+}
+
+/// One pipeline in the `execution` field of `analyze_json`.
+@derive(std.Json)
+pub struct JsonPipeline {
+    /// Counts from 1, as the physical plan does.
+    pub pipeline: u64,
+    pub runs: u64,
+    pub elapsed_ns: u64,
+    pub finish_ns: u64,
+    pub memory_bytes: u64,
+    pub spilled_bytes: u64,
+    /// From the source to the sink.
+    pub operators: Vec<JsonOperator>,
+}
+
 /// What the run produced, in the `execution` field of `analyze_json`.
 @derive(std.Json)
 pub struct JsonExecution {
     pub rows: u64,
     pub spilled_bytes: u64,
     pub scans: Vec<JsonScan>,
+    pub pipelines: Vec<JsonPipeline>,
 }
 
 /// The JSON form of `analyze`: the plans plus an `execution` field.
@@ -101,7 +136,18 @@ pub struct JsonAnalyze {
     pub execution: JsonExecution,
 }
 
-priv fn json_execution(counts: RunCounts) -> JsonExecution {
+priv fn json_pipelines(plan: plasma.exec.operators.PhysicalPlan, metrics: [plasma.exec.operators.PipelineMetrics]) -> Vec<JsonPipeline> {
+    let out = Vec.with_capacity<JsonPipeline>(metrics.len())
+    for i in 0..metrics.len() {
+        let m = metrics[i]
+        let names = node_names(plan.pipelines[i], MAX_LEVELS)
+        let operators = [JsonOperator { operator: names[j].clone(), rows: m.operators[j].rows, time_ns: m.operators[j].time_ns } for j in 0..names.len()]
+        out.push(JsonPipeline { pipeline: i + 1, runs: m.runs, elapsed_ns: m.elapsed_ns, finish_ns: m.finish_ns, memory_bytes: m.memory_bytes, spilled_bytes: m.spilled_bytes, operators })
+    }
+    out
+}
+
+priv fn json_execution(counts: RunCounts, move pipelines: Vec<JsonPipeline>) -> JsonExecution {
     let scans = Vec.with_capacity<JsonScan>(counts.scans.len())
     for s in counts.scans {
         let c = s.counts
@@ -116,7 +162,7 @@ priv fn json_execution(counts: RunCounts) -> JsonExecution {
             row_groups_skipped_by_page_index: c.row_groups_skipped_by_page_index,
         })
     }
-    JsonExecution { rows: counts.rows, spilled_bytes: counts.spilled, scans: move scans }
+    JsonExecution { rows: counts.rows, spilled_bytes: counts.spilled, scans: move scans, pipelines: move pipelines }
 }
 
 priv fn execution_text(counts: RunCounts) -> str {
@@ -126,4 +172,37 @@ priv fn execution_text(counts: RunCounts) -> str {
         out.push("\nScan pipeline ${s.pipeline + 1}: values read ${c.values_read}, pages read ${c.pages_read}, pages skipped ${c.pages_skipped}, row groups read ${c.row_groups_read}, skipped by statistics ${c.row_groups_skipped_by_statistics}, by bloom filter ${c.row_groups_skipped_by_bloom_filter}, by page index ${c.row_groups_skipped_by_page_index}")
     }
     out
+}
+
+// The plan as `tree` shows it, with what each step did instead of what was expected.
+priv fn operators_text(plan: plasma.exec.operators.PhysicalPlan, metrics: [plasma.exec.operators.PipelineMetrics]) -> str {
+    let blocks = Vec.with_capacity<str>(metrics.len())
+    for i in 0..metrics.len() {
+        let m = metrics[i]
+        let header = "Pipeline ${i + 1} [time ${milliseconds(m.elapsed_ns)}, memory ${plasma.exec.operators.show_bytes(m.memory_bytes)}"
+        if m.spilled_bytes > 0 { header.push(", spilled ${plasma.exec.operators.show_bytes(m.spilled_bytes)}") }
+        if m.runs > 1 { header.push(", ${m.runs} rounds") }
+        let nodes = node_names(plan.pipelines[i], OPERATOR_LEVELS)
+        let sink = nodes.len() - 1
+        for j in 0..nodes.len() {
+            let line = ""
+            push_up_to(mut line, nodes[j], MAX_LINE_BYTES / 2)
+            line.push(if j == sink { " [rows in " } else { " [rows " })
+            line.push("${m.operators[j].rows}, time ${milliseconds(m.operators[j].time_ns)}")
+            if j == sink { line.push(", finish ${milliseconds(m.finish_ns)}") }
+            line.push("]")
+            nodes[j] = move line
+        }
+        blocks.push("$header]\n${stacked(nodes)}")
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+// Parts of expressions deeper than this print as `...`; the physical plan above has them whole.
+priv const OPERATOR_LEVELS: u64 = 4
+
+priv fn milliseconds(ns: u64) -> str {
+    let hundredths = (ns + 5000) / 10000
+    let rest = hundredths % 100
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest ms"
 }

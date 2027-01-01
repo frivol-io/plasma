@@ -159,7 +159,8 @@ with tempfile.TemporaryDirectory() as d:
 `lf.explain()` prints the logical, optimized and physical plans of a lazy frame — the same text as
 SQL `EXPLAIN` of the same query — without running it, and does not use the frame up.
 `explain(analyze=True)` also runs the frame and appends an `Execution` part with the result rows and
-the bytes spilled to disk. `format="json"` returns the same parts as a versioned JSON document.
+the bytes spilled to disk, and an `Operators` part with the rows, time and memory of each step.
+`format="json"` returns the same parts as a versioned JSON document.
 
 ```python
 import json
@@ -177,7 +178,7 @@ print(lf.explain(analyze=True).split("Execution")[-1].strip())
 #   Spilled bytes: 0
 doc = json.loads(lf.explain(format="json"))
 print(doc["version"], [p["title"] for p in doc["parts"]])
-# 1 ['Logical plan', 'Optimized plan', 'Physical plan']
+# 2 ['Logical plan', 'Optimized plan', 'Physical plan']
 print(lf.collect().to_pylist())   # [{'city': 'Lima', 'qty': 5}, {'city': 'Oslo', 'qty': 3}]
 ```
 
