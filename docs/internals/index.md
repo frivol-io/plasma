@@ -22,8 +22,9 @@ one piece of the executor.
    [memory and spilling](memory.md), [hash joins](hash-joins.md), [grouped aggregation](group-by.md)
    and [format readers](format-readers.md).
 5. Around the engine: [Pipelines as a graph](pipeline-graph.md) (the planned next step),
-   [C API](c-api.md) (how other languages call the engine), [Interop](interop.md) (how that works inside), [Fuzzing](fuzzing.md) and
-   [Differential testing](differential-testing.md) (running the same queries on other engines).
+   [C API](c-api.md) (how other languages call the engine), [Interop](interop.md) (how that works inside), [Fuzzing](fuzzing.md),
+   [Differential testing](differential-testing.md) (running the same queries on other engines) and
+   [Code coverage](coverage.md) (what the Blood toolchain can and cannot measure).
 6. Shipping it: [Release process](release.md) (wheels, tags and PyPI).
 
 ```{toctree}
@@ -51,6 +52,7 @@ c-api
 interop
 fuzzing
 differential-testing
+coverage
 release
 ```
 

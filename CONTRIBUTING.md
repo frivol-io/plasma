@@ -35,8 +35,11 @@ A change that touches behaviour must ship with:
 5. Green CI with no new warnings.
 6. The linked issue's acceptance criteria met.
 
-Changed lines should be at least 90% covered by tests. Blood has no coverage tool yet, so
-reviewers check this by hand until one exists.
+Changed lines should be at least 90% covered by tests. The pinned Blood toolchain has no coverage
+instrumentation yet — the evidence and the upstream gap are in
+[Code coverage](https://github.com/frivol-io/plasma/blob/main/docs/internals/coverage.md) — so
+reviewers check this by hand until Blood ships a `blood test --cover` flag and CI can gate on a
+real report.
 
 ## Commit messages
 
