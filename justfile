@@ -2,6 +2,8 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 blood_version := `sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood`
 lib_ext := if os() == "macos" { "dylib" } else if os() == "windows" { "dll" } else { "so" }
+lib_ext := if os() == "macos" { "dylib" } else { "so" }
+adbc_validation_pin := "de327c82202d96c4ffe5689ba9dff15b75c29103"
 
 [private]
 default:
@@ -89,6 +91,11 @@ adbc-smoke:
 [doc('Probe the ADBC driver against the validation suite feature areas and print the gap table')]
 adbc-validation:
     uv run --no-sync --with adbc-driver-manager --with pyarrow python scripts/adbc_validation.py
+
+[group('check')]
+[doc('Build the ADBC driver and run the official adbc-drivers/validation suite against it, checking every test against tests/adbc/expectations.list; pass --update to regenerate that file (needs Python 3.13, downloaded by uv)')]
+adbc-validation-suite *args:
+    UV_PYTHON_DOWNLOADS=automatic uv run --no-project --python 3.13 --with adbc-driver-manager --with pyarrow --with pytest --with "adbc-drivers-validation @ git+https://github.com/adbc-drivers/validation@{{adbc_validation_pin}}" python scripts/adbc_validation_suite.py {{args}}
 
 [group('build')]
 [doc('Remove build outputs')]
