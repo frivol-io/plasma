@@ -15,6 +15,8 @@ pub enum AggFunc {
     StddevSamp,
     StddevPop,
     Corr,
+    CovarPop,
+    CovarSamp,
 }
 
 pub struct AggregateError {
@@ -35,7 +37,7 @@ priv enum Kind {
     CorrSums,
 }
 
-// What CORR(x, y) keeps for a group, with the number of rows in `counts`. The last three are sums of products of
+// What CORR(x, y) and the covariances keep for a group, with the number of rows in `counts`. The last three are sums of products of
 // distances to the mean. Sums of x * y and x² lose the digits that matter once x is large and its spread is small.
 @derive(Copy)
 priv struct CorrState {
@@ -48,6 +50,11 @@ priv struct CorrState {
 
 priv fn is_var(f: AggFunc) -> bool {
     f is .VarSamp | .VarPop | .StddevSamp | .StddevPop
+}
+
+// Whether it takes two arguments.
+priv fn is_pair(f: AggFunc) -> bool {
+    f is .Corr | .CovarPop | .CovarSamp
 }
 
 priv fn is_stddev(f: AggFunc) -> bool {
@@ -96,6 +103,8 @@ pub fn AggFunc.name(f: AggFunc) -> str {
         .StddevSamp => "STDDEV_SAMP",
         .StddevPop => "STDDEV_POP",
         .Corr => "CORR",
+        .CovarPop => "COVAR_POP",
+        .CovarSamp => "COVAR_SAMP",
     }
 }
 
@@ -105,8 +114,8 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
     let plain_number = numeric && !is_temporal(input)
     let ok = match func {
         .CountStar | .Count | .CountDistinct => true,
-        .Sum | .Avg | .Median | .VarSamp | .VarPop | .StddevSamp | .StddevPop | .Corr => plain_number,
-        .Min | .Max => kind != .Bool,
+        .Sum | .Avg | .Median | .VarSamp | .VarPop | .StddevSamp | .StddevPop | .Corr | .CovarPop | .CovarSamp => plain_number,
+        .Min | .Max => true,
     }
     if !ok {
         fail AggregateError { message: "${func.name()} does not accept ${type_label(input)}; cast it to a number first" }
@@ -157,7 +166,7 @@ pub fn Accumulator.growth(acc: Accumulator, groups: u64) -> u64 {
     if acc.kind == .Bytes { n += vec_growth(len, acc.texts.cap(), add, 24) }
     if uses_i128(acc) { n += vec_growth(len, acc.decimals.cap(), add, 16) + vec_growth(len, acc.dsums.cap(), add, 16) }
     if is_var(acc.func) && acc.kind == .Float { n += vec_growth(len, acc.sumsqs.cap(), add, 8) }
-    if acc.func == .Corr { n += vec_growth(len, acc.corr.cap(), add, 40) }
+    if is_pair(acc.func) { n += vec_growth(len, acc.corr.cap(), add, 40) }
     if acc.func == .Median { n += vec_growth(len, acc.medians.cap(), add, 24) }
     if groups >= 2 && 2 * groups <= LANE_SLOTS {
         if acc.lane_counts.cap() == 0 { n += 8 * LANE_SLOTS }
@@ -190,7 +199,7 @@ priv fn output_of(func: AggFunc, kind: Kind, input: plasma.columnar.DataType) ->
     if kind == .Decimal && (func == .Sum || func == .Avg) { return decimal_output(func, input)? }
     match func {
         .CountStar | .Count | .CountDistinct => .Int64,
-        .Avg | .Median | .VarSamp | .VarPop | .StddevSamp | .StddevPop | .Corr => .Float64,
+        .Avg | .Median | .VarSamp | .VarPop | .StddevSamp | .StddevPop | .Corr | .CovarPop | .CovarSamp => .Float64,
         .Sum => match kind {
             .Unsigned => .UInt64,
             .Float => .Float64,
@@ -219,8 +228,8 @@ pub fn Accumulator.update_view(mut acc: Accumulator, groups: [u64], group_count:
         let owned = plasma.kernels.slice(values, 0, values.len()) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
         return count_distinct(mut acc, groups, owned)?
     }
-    if acc.func == .Corr {
-        fail AggregateError { message: "CORR takes two arguments; aggregate both at once" }
+    if is_pair(acc.func) {
+        fail AggregateError { message: "${acc.func.name()} takes two arguments; aggregate both at once" }
     }
     if group_count == 1 && (acc.func == .Sum || acc.func == .Min || acc.func == .Max) && values is .I64(x) && x.validity() is .None && x.len() < 2147483648 {
         return update_single_i64(mut acc, x.values())?
@@ -230,7 +239,10 @@ pub fn Accumulator.update_view(mut acc: Accumulator, groups: [u64], group_count:
         return update_stats(mut acc, groups, values, spread)?
     }
     match values {
-        .Boolean(x) => add_counts(mut acc.counts, mut acc.lane_counts, groups, present(x.view().validity()), spread),
+        .Boolean(x) => {
+            add_counts(mut acc.counts, mut acc.lane_counts, groups, present(x.view().validity()), spread)
+            if acc.func == .Min || acc.func == .Max { extreme_bools(mut acc.ints, groups, x.view(), acc.func == .Min) }
+        },
         .I8(x) => update_numbers(mut acc, groups, x.view(), spread)?,
         .I16(x) => update_numbers(mut acc, groups, x.view(), spread)?,
         .I32(x) => update_numbers(mut acc, groups, x.view(), spread)?,
@@ -249,13 +261,13 @@ pub fn Accumulator.update_view(mut acc: Accumulator, groups: [u64], group_count:
     }
 }
 
-// CORR takes two arguments; both must be numeric, and each is read as double precision, as PostgreSQL does.
+// CORR and the covariances take two arguments; both must be numeric, and each is read as double precision, as PostgreSQL does.
 pub fn Accumulator.update_pair(mut acc: Accumulator, groups: [u64], group_count: u64, move x: plasma.columnar.Array, move y: plasma.columnar.Array) fails { AggregateError } requires groups.len() == x.len() && groups.len() == y.len() {
-    if acc.func != .Corr {
+    if !is_pair(acc.func) {
         fail AggregateError { message: "${acc.func.name()} takes one argument, not two" }
     }
-    check_corr_input(x.data_type())?
-    check_corr_input(y.data_type())?
+    check_pair_input(acc.func, x.data_type())?
+    check_pair_input(acc.func, y.data_type())?
     ensure_groups(mut acc, group_count)
     let xf = as_f64(x)?
     let yf = as_f64(y)?
@@ -275,20 +287,20 @@ pub fn Accumulator.update_pair(mut acc: Accumulator, groups: [u64], group_count:
 
 priv fn as_f64(move a: plasma.columnar.Array) -> plasma.columnar.PrimitiveArray<f64> fails { AggregateError } {
     if a.data_type() == .Float64 {
-        let .F64(x) = a else { fail AggregateError { message: "CORR needs double precision values" } }
+        let .F64(x) = a else { fail AggregateError { message: "expected double precision values" } }
         return x
     }
     let casted = plasma.kernels.cast(a, .Float64) catch {
         plasma.kernels.CastError { message } => fail AggregateError { message },
     }
-    let .F64(x) = casted else { fail AggregateError { message: "CORR needs double precision values" } }
+    let .F64(x) = casted else { fail AggregateError { message: "expected double precision values" } }
     x
 }
 
-priv fn check_corr_input(t: plasma.columnar.DataType) fails { AggregateError } {
-    let k = kind_of(t) ?? fail AggregateError { message: "CORR does not accept ${type_label(t)}; cast it to a number first" }
+priv fn check_pair_input(func: AggFunc, t: plasma.columnar.DataType) fails { AggregateError } {
+    let k = kind_of(t) ?? fail AggregateError { message: "${func.name()} does not accept ${type_label(t)}; cast it to a number first" }
     if k == .Bool || k == .Bytes || is_temporal(t) {
-        fail AggregateError { message: "CORR does not accept ${type_label(t)}; cast it to a number first" }
+        fail AggregateError { message: "${func.name()} does not accept ${type_label(t)}; cast it to a number first" }
     }
 }
 
@@ -402,6 +414,14 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
             }
             .F64(primitive_out(move b, .Float64)?)
         },
+        .CovarPop | .CovarSamp => {
+            let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            for g in 0..n {
+                let rows = if acc.func == .CovarSamp { acc.counts[g] - 1 } else { acc.counts[g] }
+                if rows < 1 { b.push_null() } else { b.push(acc.corr[g].dist_xy / rows.to_f64()) }
+            }
+            .F64(primitive_out(move b, .Float64)?)
+        },
         .Min | .Max => {
             if acc.kind == .Bytes {
                 let b = plasma.columnar.ViewBuilder.with_capacity(n)
@@ -417,7 +437,7 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
             for g in 0..n {
                 bits.push(if acc.counts[g] == 0 { .None } else {
                     .Some(match acc.kind {
-                        .Signed => acc.ints[g].to_u64(),
+                        .Signed | .Bool => acc.ints[g].to_u64(),
                         .Unsigned => acc.uints[g],
                         _ => std.f64.to_bits(acc.floats[g]),
                     })
@@ -482,7 +502,7 @@ priv fn merge_entry(mut acc: Accumulator, other: Accumulator, i: u64, g: u64) fa
             acc.dsums[g] = sum_merge(acc.dsums[g], other.dsums[i])
             acc.decimals[g] = sum_merge(acc.decimals[g], other.decimals[i])
         }
-    } else if func == .Corr {
+    } else if is_pair(func) {
         let (a, b) = (acc.corr[g], other.corr[i])
         acc.corr[g] = merged_pairs(a, acc.counts[g] - other.counts[i], b, other.counts[i])
     } else if func == .Median {
@@ -502,7 +522,7 @@ priv fn merge_entry(mut acc: Accumulator, other: Accumulator, i: u64, g: u64) fa
     } else if func == .Min || func == .Max {
         let min = func == .Min
         match acc.kind {
-            .Signed => {
+            .Signed | .Bool => {
                 let x = other.ints[i]
                 if first || (min && x < acc.ints[g]) || (!min && x > acc.ints[g]) { acc.ints[g] = x }
             },
@@ -523,7 +543,7 @@ priv fn merge_entry(mut acc: Accumulator, other: Accumulator, i: u64, g: u64) fa
                     acc.text_bytes += acc.texts[g].cap() - before
                 }
             },
-            .Bool | .Decimal | .VarFloat | .CorrSums => {},
+            .Decimal | .VarFloat | .CorrSums => {},
         }
     }
 }
@@ -707,7 +727,7 @@ priv fn ensure_groups(mut acc: Accumulator, n: u64) {
         if is_var(acc.func) && acc.kind == .Float {
             acc.sumsqs.push(0.0)
         }
-        if acc.func == .Corr {
+        if is_pair(acc.func) {
             acc.corr.push(CorrState { sum_x: 0.0, sum_y: 0.0, dist_xy: 0.0, dist_x2: 0.0, dist_y2: 0.0 })
         }
         if acc.func == .Median {

@@ -31,12 +31,17 @@ doctest.
 | `avg(x)` | integers, `real`, `double precision` | `double precision` | every input is null |
 | | `decimal(p, s)` | the type of `sum(x) / count(x)`: `decimal(38, max(s, 6))` | |
 | `min(x)`, `max(x)` | any type but `boolean` | the type of `x` | every input is null |
+| `any_value(x)` | any type | the type of `x`, from any row | every input is null |
+| `bool_and(x)`, `every(x)` | `boolean` | `boolean`: whether every input is true | every input is null |
+| `bool_or(x)` | `boolean` | `boolean`: whether any input is true | every input is null |
 | `median(x)` | any number | `double precision` | every input is null |
 | `var(x)`, `variance(x)`, `var_samp(x)` | any number | `double precision` | fewer than two inputs |
 | `var_pop(x)` | any number | `double precision` | every input is null |
 | `stddev(x)`, `stddev_samp(x)` | any number | `double precision` | fewer than two inputs |
 | `stddev_pop(x)` | any number | `double precision` | every input is null |
 | `corr(x, y)` | two numbers | `double precision` | fewer than two paired rows, or zero variance in either input |
+| `covar_pop(x, y)` | two numbers | `double precision` | no paired rows |
+| `covar_samp(x, y)` | two numbers | `double precision` | fewer than two paired rows |
 
 ```{doctest}
 >>> import pyarrow as pa
@@ -61,10 +66,23 @@ doctest.
 {'kinds': [2]}
 ```
 
+`bool_and` and `bool_or` check a condition for a whole group:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT kind, bool_and(price > 6) AS all_above_6,
+...            bool_or(price > 8) AS any_above_8
+...     FROM items
+...     GROUP BY kind
+...     ORDER BY kind
+... """).to_arrow().to_pydict()
+{'kind': ['a', 'b'], 'all_above_6': [True, False], 'any_above_8': [True, False]}
+```
+
 The statistical aggregates take any number and return `double precision`. `var` and `stddev`
 are the sample versions; `var_samp`, `var_pop`, `stddev_samp` and `stddev_pop` spell it out.
-`median` of an even number of rows is the mean of the middle two, and `corr` pairs rows where
-neither side is null:
+`median` of an even number of rows is the mean of the middle two. `corr`, `covar_pop` and `covar_samp` use the rows
+where neither side is null:
 
 ```{doctest}
 >>> nums = pa.table({"v": [1, 2, 3, 4]})
