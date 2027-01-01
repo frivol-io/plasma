@@ -13,6 +13,12 @@ pip install blood-plasma
 
 You need CPython 3.11 or newer. The free-threaded builds 3.13t and 3.14t work too.
 
+## Platforms
+
+Wheels are published for Linux (x86_64 and arm64, `manylinux_2_28`), macOS (arm64 and x64, macOS 15+
+for x64) and Windows (x64). See [Supported platforms](internals/platforms.md) for the full tier list,
+which CI jobs run on each platform and how the wheels are built.
+
 ## Run a query
 
 Use the name of a pandas DataFrame or Arrow table as the table name:

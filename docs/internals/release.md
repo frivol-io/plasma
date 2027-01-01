@@ -71,12 +71,18 @@ The sdist is built once on Linux. It ships the Blood sources (`pkg/`, `bench/`, 
 
 ## Adding a platform
 
-Tier-2 platforms (macOS x64, Windows x64) are deliberately not built yet (#12 keeps them out of scope;
-the Blood toolchain is not verified on Windows runners). To add one, add a line to both the `build` and
-`smoke` matrices in `release.yml`, for example:
+Tier-1 platforms (Linux x86_64 and arm64, macOS arm64) build natively on their own runners. Tier-2
+platforms ([#162](https://github.com/frivol-io/plasma/issues/162), see [Supported platforms](platforms.md))
+are in the matrices too: macOS x64 cross-compiles on an arm64 runner (`cross_target: macos-x64`, which
+sets `PLASMA_CROSS_TARGET` so the build hook passes `--target macos-x64` and tags the wheel
+`macosx_15_0_x86_64`) and is smoke-tested on `macos-15-intel`; Windows x64 builds on `windows-2022`
+with `allow_failure: true` until the Blood toolchain is self-contained there
+(anomalyco/blood#1442). To add another platform, add a line to both the `build` and `smoke`
+matrices in `release.yml`, for example:
 
 ```yaml
-- { name: macos-x64, os: macos-15-intel, manylinux: "" }
+- { name: macos-x64, os: macos-15, manylinux: "", cross_target: macos-x64 }
 ```
 
-Linux entries need a `manylinux` tag for the `auditwheel` step; macOS and Windows entries leave it empty.
+Linux entries need a `manylinux` tag for the `auditwheel` step; macOS and Windows entries leave it
+empty. Native builds on a new host need no extra field — the wheel is tagged from the build host.
