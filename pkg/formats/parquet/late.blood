@@ -191,41 +191,75 @@ priv fn null_bits(leaf: Leaf, valid: view Bits, rows: u64, not: bool) -> Bits {
 }
 
 /// The rows whose present value compares with one of `keys` like `comparison`. `.None` when the values cannot
-/// be compared where they lie.
+/// be compared where they lie. Every loop below is monomorphized over the value type, so no row takes an
+/// indirect call.
 priv fn compare_values(comparison: Comparison, keys: [Key], leaf: Leaf, valid: view Bits, v: view Values, rows: u64) -> Option<Bits> {
-    let out = Bits {}
-    push_run(mut out, false, rows)
     let scale = scale_of(leaf)
     match leaf.physical {
         .Boolean => {
+            let out = Bits {}
+            push_run(mut out, false, rows)
             for key in keys {
                 for value in [1u64, 0] {
                     if holds(comparison, compare_keys(whole(value.to_i64(), 0), key)) {
-                        let bits = map_rows(leaf.optional, valid, rows) { p, _r => load_bits(v.bits.bytes.view_of(), p, 1) == value }
-                        or_bits(mut out, bits)
+                        or_bits(mut out, bool_bits(v.bits.bytes.view_of(), value, leaf.optional, valid, rows))
                     }
                 }
             }
             .Some(out)
         },
-        .Int32 => number_values(comparison, keys, scale, leaf, valid, rows, { p => int32_word(leaf, v.i32s[p]) }),
+        .Int32 => {
+            let unsigned = leaf.logical is .Some(.Integer { signed: false, bits }) && bits <= 32
+            let out = Bits {}
+            push_run(mut out, false, rows)
+            for key in keys {
+                let near = at_scale(key, scale)
+                let .Some(k) = near else { return .None }
+                if !(k.hi == k.lo.to_i64() >> 63) { return .None }
+                let bound = k.lo.to_i64()
+                or_bits(mut out, int_bits(comparison, bound, unsigned, v.i32s.view_of(), leaf.optional, valid, rows))
+            }
+            .Some(out)
+        },
         .Int64 => {
             if leaf.logical is .Some(.Integer { signed: false, bits: 64 }) { return .None }
-            number_values(comparison, keys, scale, leaf, valid, rows, { p => v.i64s[p].to_u64() })
+            let out = Bits {}
+            push_run(mut out, false, rows)
+            for key in keys {
+                let near = at_scale(key, scale)
+                let .Some(k) = near else { return .None }
+                if !(k.hi == k.lo.to_i64() >> 63) { return .None }
+                let bound = k.lo.to_i64()
+                or_bits(mut out, int_bits(comparison, bound, false, v.i64s.view_of(), leaf.optional, valid, rows))
+            }
+            .Some(out)
         },
-        .Float => float_values(comparison, keys, leaf, valid, rows, { p => v.f32s[p].to_bits().to_u64() }),
-        .Double => float_values(comparison, keys, leaf, valid, rows, { p => v.f64s[p].to_bits() }),
+        .Float => {
+            let out = Bits {}
+            push_run(mut out, false, rows)
+            for key in keys {
+                let .Real(bound) = key else { return .None }
+                or_bits(mut out, float_bits(comparison, bound, true, v.f32s.view_of(), leaf.optional, valid, rows))
+            }
+            .Some(out)
+        },
+        .Double => {
+            let out = Bits {}
+            push_run(mut out, false, rows)
+            for key in keys {
+                let .Real(bound) = key else { return .None }
+                or_bits(mut out, float_bits(comparison, bound, false, v.f64s.view_of(), leaf.optional, valid, rows))
+            }
+            .Some(out)
+        },
         .ByteArray => {
+            let out = Bits {}
+            push_run(mut out, false, rows)
             let matched = false
             for key in keys {
                 let .Bytes(bound) = key else { continue }
-                let b = bound.view_of()
-                let bits = map_rows(leaf.optional, valid, rows) { p, _r =>
-                    let (from, to) = string_span_of(v.ends.view_of(), v.bytes.view_of(), p)
-                    holds_order(comparison, comes_before(.Bytes, v.bytes.view_of()[from..to], b), comes_before(.Bytes, b, v.bytes.view_of()[from..to]))
-                }
-                or_bits(mut out, bits)
                 matched = true
+                or_bits(mut out, byte_bits(comparison, bound.view_of(), v.bytes.view_of(), v.ends.view_of(), leaf.optional, valid, rows))
             }
             if matched { .Some(out) } else { .None }
         },
@@ -233,21 +267,8 @@ priv fn compare_values(comparison: Comparison, keys: [Key], leaf: Leaf, valid: v
     }
 }
 
-/// The word of an INT32 value, zero-extended when the column holds an unsigned integer.
-priv fn int32_word(leaf: Leaf, x: i32) -> u64 {
-    let w = x.to_i64().to_u64()
-    if leaf.logical is .Some(.Integer { signed: false, bits }) && bits <= 32 { w & 0xffff_ffff } else { w }
-}
-
-/// The span of present value `p` in the byte values.
-@inline
-priv fn string_span_of(ends: [i32], bytes: [u8], p: u64) -> (u64, u64) {
-    let from: u64 = if p == 0 { 0 } else { ends[p - 1].to_u64() }
-    (from, ends[p].to_u64())
-}
-
-/// Calls `hit` with the present index and the row of every present row; the answers become a bitmap.
-priv fn map_rows(optional: bool, valid: view Bits, rows: u64, hit: |u64, u64| -> bool) -> Bits {
+/// The rows whose integer value, read as a word of `values`, compares with `bound` like `comparison`.
+priv fn int_bits<T: Word + Copy>(comparison: Comparison, bound: i64, unsigned32: bool, values: [T], optional: bool, valid: view Bits, rows: u64) -> Bits {
     let out = Bits {}
     let bytes = valid.bytes.view_of()
     let p: u64 = 0
@@ -255,7 +276,9 @@ priv fn map_rows(optional: bool, valid: view Bits, rows: u64, hit: |u64, u64| ->
     let r: u64 = 0
     while r < rows {
         if !optional || load_bits(bytes, r, 1) == 1 {
-            if hit(p, r) { word |= 1u64 << (r % 64) }
+            let w = Word.to_word<T>(values[p])
+            let x = if unsigned32 { (w & 0xffff_ffff).to_i64() } else { w.to_i64() }
+            if holds_order(comparison, x < bound, x > bound) { word |= 1u64 << (r % 64) }
             p += 1
         }
         if r % 64 == 63 {
@@ -268,49 +291,77 @@ priv fn map_rows(optional: bool, valid: view Bits, rows: u64, hit: |u64, u64| ->
     out
 }
 
-/// Compares integer values, `word_of` giving the word of each present value. `out` collects the rows that
-/// meet any of `keys`.
-priv fn number_values(comparison: Comparison, keys: [Key], scale: u32, leaf: Leaf, valid: view Bits, rows: u64, word_of: |u64| -> u64) -> Option<Bits> {
+/// The rows whose float value compares with `bound` like `comparison`. NaN is larger than every other
+/// float, and only NaN equals it.
+priv fn float_bits<T: Word + Copy>(comparison: Comparison, bound: f64, wide32: bool, values: [T], optional: bool, valid: view Bits, rows: u64) -> Bits {
     let out = Bits {}
-    push_run(mut out, false, rows)
-    for key in keys {
-        let near = at_scale(key, scale)
-        if near is .Some(k) && k.hi == k.lo.to_i64() >> 63 {
-            let bound = k.lo.to_i64()
-            let bits = map_rows(leaf.optional, valid, rows) { p, _r => {
-                let x = word_of(p).to_i64()
-                holds_order(comparison, x < bound, x > bound)
-            }}
-            or_bits(mut out, bits)
-            continue
+    let bytes = valid.bytes.view_of()
+    let p: u64 = 0
+    let word: u64 = 0
+    let r: u64 = 0
+    while r < rows {
+        if !optional || load_bits(bytes, r, 1) == 1 {
+            let w = Word.to_word<T>(values[p])
+            let x = if wide32 { std.f32.from_bits(w.to_u32()).to_f64() } else { std.f64.from_bits(w) }
+            let hit = if x != x || bound != bound { holds(comparison, compare_keys(.Real(x), .Real(bound))) } else { holds_order(comparison, x < bound, x > bound) }
+            if hit { word |= 1u64 << (r % 64) }
+            p += 1
         }
-        // A key that does not fit in an i64 is left to the array path.
-        return .None
+        if r % 64 == 63 {
+            push_word(mut out, word, 64)
+            word = 0
+        }
+        r += 1
     }
-    .Some(out)
+    if rows % 64 != 0 { push_word(mut out, word, rows % 64) }
+    out
 }
 
-/// Compares float values, `word_of` giving the bits of each present value. `out` collects the rows that
-/// meet any of `keys`.
-priv fn float_values(comparison: Comparison, keys: [Key], leaf: Leaf, valid: view Bits, rows: u64, word_of: |u64| -> u64) -> Option<Bits> {
+/// The rows whose boolean bit equals `value`.
+priv fn bool_bits(bits: [u8], value: u64, optional: bool, valid: view Bits, rows: u64) -> Bits {
     let out = Bits {}
-    push_run(mut out, false, rows)
-    let wide = leaf.physical is .Float
-    for key in keys {
-        match key {
-            .Real(bound) => {
-                let bits = map_rows(leaf.optional, valid, rows) { p, _r => {
-                    let x = if wide { std.f32.from_bits(word_of(p).to_u32()).to_f64() } else { std.f64.from_bits(word_of(p)) }
-                    // NaN is larger than every other float, and only NaN equals it.
-                    if x != x || bound != bound { holds(comparison, compare_keys(.Real(x), key)) } else { holds_order(comparison, x < bound, x > bound) }
-                }}
-                or_bits(mut out, bits)
-            },
-            // An exact key against a float is left to the array path.
-            _ => return .None,
+    let vb = valid.bytes.view_of()
+    let p: u64 = 0
+    let word: u64 = 0
+    let r: u64 = 0
+    while r < rows {
+        if !optional || load_bits(vb, r, 1) == 1 {
+            if load_bits(bits, p, 1) == value { word |= 1u64 << (r % 64) }
+            p += 1
         }
+        if r % 64 == 63 {
+            push_word(mut out, word, 64)
+            word = 0
+        }
+        r += 1
     }
-    .Some(out)
+    if rows % 64 != 0 { push_word(mut out, word, rows % 64) }
+    out
+}
+
+/// The rows whose bytes compare with `bound` like `comparison`.
+priv fn byte_bits(comparison: Comparison, bound: [u8], bytes: [u8], ends: [i32], optional: bool, valid: view Bits, rows: u64) -> Bits {
+    let out = Bits {}
+    let vb = valid.bytes.view_of()
+    let p: u64 = 0
+    let word: u64 = 0
+    let r: u64 = 0
+    while r < rows {
+        if !optional || load_bits(vb, r, 1) == 1 {
+            let from: u64 = if p == 0 { 0 } else { ends[p - 1].to_u64() }
+            let to = ends[p].to_u64()
+            let text = bytes[from..to]
+            if holds_order(comparison, comes_before(.Bytes, text, bound), comes_before(.Bytes, bound, text)) { word |= 1u64 << (r % 64) }
+            p += 1
+        }
+        if r % 64 == 63 {
+            push_word(mut out, word, 64)
+            word = 0
+        }
+        r += 1
+    }
+    if rows % 64 != 0 { push_word(mut out, word, rows % 64) }
+    out
 }
 
 priv fn check_rows(check: Check, leaf: Leaf, keys: Option<[plasma.kernels.KeyFilter]>, a: plasma.columnar.Array) -> Vec<bool> {
