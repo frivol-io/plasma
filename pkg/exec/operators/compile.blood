@@ -138,8 +138,8 @@ priv enum Work {
     Copy { below: u64, from: u64, to: u64 },
     // Compares `left` with the top. `Next` uses up the value under the top. `Kept` is `below` places under it
     // and stays.
-    Compare { op: plasma.kernels.CmpOp, selection: u64, left: Left },
-    Apply { action: Action, inputs: u64, selection: u64 },
+    Compare { op: plasma.kernels.CmpOp, selection: u64, left: Left, node: u64 },
+    Apply { action: Action, inputs: u64, selection: u64, node: u64 },
     // Drops the value under the top.
     DropBelow,
     DropTop,
@@ -151,16 +151,32 @@ priv struct Compiler {
     program: Program,
     // The values that are waiting to be used, as instruction numbers.
     stack: Vec<u64>,
+    // Common subexpressions already emitted, as (expression, selection, value), so an identical
+    // subtree is computed once per batch instead of once per occurrence.
+    cse: Vec<(view plasma.plan.BoundExpr, u64, u64)>,
 }
 
 priv fn compile(root: plasma.plan.BoundExpr) -> Program fails { Error } {
     let tree = flattened(root)
-    let c = Compiler { program: Program { code: [], selections: 1 }, stack: [] }
+    let c = Compiler { program: Program { code: [], selections: 1 }, stack: [], cse: [] }
     let tasks: Vec<Work> = [.Expression { node: 0, selection: ALL_ROWS }]
     while !tasks.is_empty() {
         let task = tasks.pop() catch { NotFound => break }
         match move task {
             .Expression { node, selection } => {
+                let found: u64 = 0
+                let hit = false
+                for e in 0..c.cse.len() {
+                    if c.cse[e].0 == tree.nodes[node] && c.cse[e].1 == selection {
+                        found = c.cse[e].2
+                        hit = true
+                        break
+                    }
+                }
+                if hit {
+                    c.stack.push(found)
+                    continue
+                }
                 let next = compile_node(mut c, tree, node, selection)?
                 next.reverse()
                 tasks.append_move(move next)
@@ -174,17 +190,19 @@ priv fn compile(root: plasma.plan.BoundExpr) -> Program fails { Error } {
                 let made = c.emit(.Restrict { to }, [source], from)
                 c.stack.push(made)
             },
-            .Compare { op, selection, left: place } => {
+            .Compare { op, selection, left: place, node } => {
                 let right = c.pop()
                 let left = if place is .Kept { below } { c.peek(below - 1) } else { c.pop() }
                 let made = c.emit(.Compare(op), [left, right], selection)
+                c.cse.push((tree.nodes[node], selection, made))
                 c.stack.push(made)
             },
-            .Apply { action, inputs, selection } => {
+            .Apply { action, inputs, selection, node } => {
                 let values: Vec<u64> = []
                 for _ in 0..inputs { values.push(c.pop()) }
                 values.reverse()
                 let made = c.emit(move action, move values, selection)
+                c.cse.push((tree.nodes[node], selection, made))
                 c.stack.push(made)
             },
             .DropBelow => {
@@ -267,35 +285,35 @@ priv fn compile_node(mut c: Compiler, tree: Tree, node: u64, s: u64) -> Vec<Work
     let args = e.args()
     let tasks: Vec<Work> = []
     match e.op() {
-        .Column(column) => tasks.push(.Apply { action: .Column(column.index), inputs: 0, selection: s }),
-        .Literal(l) => tasks.push(.Apply { action: .Constant(literal_array(l)?), inputs: 0, selection: s }),
+        .Column(column) => tasks.push(.Apply { action: .Column(column.index), inputs: 0, selection: s, node }),
+        .Literal(l) => tasks.push(.Apply { action: .Constant(literal_array(l)?), inputs: 0, selection: s, node }),
         .Alias(_) => tasks.push(.Expression { node: first, selection: s }),
         .Not => {
             tasks.push(.Expression { node: first, selection: s })
-            tasks.push(.Apply { action: .Not, inputs: 1, selection: s })
+            tasks.push(.Apply { action: .Not, inputs: 1, selection: s, node })
         },
         .IsNull { negated } => {
             tasks.push(.Expression { node: first, selection: s })
-            tasks.push(.Apply { action: .IsNull { negated }, inputs: 1, selection: s })
+            tasks.push(.Apply { action: .IsNull { negated }, inputs: 1, selection: s, node })
         },
         .Negate => {
             tasks.push(.Expression { node: first, selection: s })
-            tasks.push(.Apply { action: .Negate { data_type: e.data_type().to_arrow() }, inputs: 1, selection: s })
+            tasks.push(.Apply { action: .Negate { data_type: e.data_type().to_arrow() }, inputs: 1, selection: s, node })
         },
         .Cast { target, or_null } => {
             check_cast(e, args[0].data_type(), target)?
             tasks.push(.Expression { node: first, selection: s })
-            tasks.push(.Apply { action: .Cast { target: target.to_arrow(), or_null }, inputs: 1, selection: s })
+            tasks.push(.Apply { action: .Cast { target: target.to_arrow(), or_null }, inputs: 1, selection: s, node })
         },
         .Binary(.Comparison(op)) => {
             tasks.push(.Expression { node: first, selection: s })
             tasks.push(.Expression { node: first + 1, selection: s })
-            tasks.push(.Compare { op: comparison_kernel(op), selection: s, left: .Next })
+            tasks.push(.Compare { op: comparison_kernel(op), selection: s, left: .Next, node })
         },
         .Binary(.Arithmetic(op)) => {
             tasks.push(.Expression { node: first, selection: s })
             tasks.push(.Expression { node: first + 1, selection: s })
-            tasks.push(.Apply { action: arithmetic_action(e, op)?, inputs: 2, selection: s })
+            tasks.push(.Apply { action: arithmetic_action(e, op)?, inputs: 2, selection: s, node })
         },
         .Binary(op) => {
             let any = op is .Or
@@ -304,37 +322,37 @@ priv fn compile_node(mut c: Compiler, tree: Tree, node: u64, s: u64) -> Vec<Work
             tasks.push(.Expression { node: first, selection: s })
             if guarded { tasks.push(.Narrow { keep: if any { .NotTrue } else { .NotFalse }, from: s, to: open }) }
             tasks.push(.Expression { node: first + 1, selection: open })
-            tasks.push(.Apply { action: .Merge { any, right: open }, inputs: 2, selection: s })
+            tasks.push(.Apply { action: .Merge { any, right: open }, inputs: 2, selection: s, node })
         },
         .Between { negated } => {
             let guarded = !tree.safe[first + 2]
             let inside = if guarded { c.new_selection() } else { s }
             tasks.push(.Expression { node: first, selection: s })
             tasks.push(.Expression { node: first + 1, selection: s })
-            tasks.push(.Compare { op: .GtEq, selection: s, left: .Kept { below: 1 } })
+            tasks.push(.Compare { op: .GtEq, selection: s, left: .Kept { below: 1 }, node })
             if guarded { tasks.push(.Narrow { keep: .NotFalse, from: s, to: inside }) }
             if guarded { tasks.push(.Copy { below: 1, from: s, to: inside }) }
             tasks.push(.Expression { node: first + 2, selection: inside })
-            tasks.push(.Compare { op: .LtEq, selection: inside, left: if guarded { .Next } else { .Kept { below: 2 } } })
-            tasks.push(.Apply { action: .Merge { any: false, right: inside }, inputs: 2, selection: s })
+            tasks.push(.Compare { op: .LtEq, selection: inside, left: if guarded { .Next } else { .Kept { below: 2 } }, node })
+            tasks.push(.Apply { action: .Merge { any: false, right: inside }, inputs: 2, selection: s, node })
             tasks.push(.DropBelow)
-            if negated { tasks.push(.Apply { action: .Not, inputs: 1, selection: s }) }
+            if negated { tasks.push(.Apply { action: .Not, inputs: 1, selection: s, node }) }
         },
         .InList { negated } => {
             tasks.push(.Expression { node: first, selection: s })
             tasks.push(.Expression { node: first + 1, selection: s })
-            tasks.push(.Compare { op: .Eq, selection: s, left: .Kept { below: 1 } })
+            tasks.push(.Compare { op: .Eq, selection: s, left: .Kept { below: 1 }, node })
             for i in 2..args.len() {
                 let guarded = !tree.safe[first + i]
                 let rest = if guarded { c.new_selection() } else { s }
                 if guarded { tasks.push(.Narrow { keep: .NotTrue, from: s, to: rest }) }
                 if guarded { tasks.push(.Copy { below: 1, from: s, to: rest }) }
                 tasks.push(.Expression { node: first + i, selection: rest })
-                tasks.push(.Compare { op: .Eq, selection: rest, left: if guarded { .Next } else { .Kept { below: 2 } } })
-                tasks.push(.Apply { action: .Merge { any: true, right: rest }, inputs: 2, selection: s })
+                tasks.push(.Compare { op: .Eq, selection: rest, left: if guarded { .Next } else { .Kept { below: 2 } }, node })
+                tasks.push(.Apply { action: .Merge { any: true, right: rest }, inputs: 2, selection: s, node })
             }
             tasks.push(.DropBelow)
-            if negated { tasks.push(.Apply { action: .Not, inputs: 1, selection: s }) }
+            if negated { tasks.push(.Apply { action: .Not, inputs: 1, selection: s, node }) }
         },
         .Case { has_operand, has_else } => {
             let at: u64 = 0
@@ -349,7 +367,7 @@ priv fn compile_node(mut c: Compiler, tree: Tree, node: u64, s: u64) -> Vec<Work
                 let others = c.new_selection()
                 if has_operand { tasks.push(.Copy { below: parts.len(), from: s, to: rest }) }
                 tasks.push(.Expression { node: first + at, selection: rest })
-                if has_operand { tasks.push(.Compare { op: .Eq, selection: rest, left: .Next }) }
+                if has_operand { tasks.push(.Compare { op: .Eq, selection: rest, left: .Next, node }) }
                 tasks.push(.Narrow { keep: .True, from: rest, to: chosen })
                 tasks.push(.Narrow { keep: .NotTrue, from: rest, to: others })
                 tasks.push(.DropTop)
@@ -363,18 +381,18 @@ priv fn compile_node(mut c: Compiler, tree: Tree, node: u64, s: u64) -> Vec<Work
                 parts.push(rest)
             }
             let count = parts.len()
-            tasks.push(.Apply { action: .Pick { selections: move parts, data_type: e.data_type().to_arrow() }, inputs: count, selection: s })
+            tasks.push(.Apply { action: .Pick { selections: move parts, data_type: e.data_type().to_arrow() }, inputs: count, selection: s, node })
             if has_operand { tasks.push(.DropBelow) }
         },
         .Function(f) => {
             if f.name == "extract" || f.name == "date_part" {
                 tasks.push(.Expression { node: first + 1, selection: s })
-                tasks.push(.Apply { action: .Extract { field: constant_field(e, args[0])?, data_type: e.data_type().to_arrow() }, inputs: 1, selection: s })
+                tasks.push(.Apply { action: .Extract { field: constant_field(e, args[0])?, data_type: e.data_type().to_arrow() }, inputs: 1, selection: s, node })
                 return tasks
             }
             if f.name == "date_bin" {
                 for i in 0..3u64 { tasks.push(.Expression { node: first + i, selection: s }) }
-                tasks.push(.Apply { action: .DateBin, inputs: 3, selection: s })
+                tasks.push(.Apply { action: .DateBin, inputs: 3, selection: s, node })
                 return tasks
             }
             if f.name == "timezone" {
@@ -385,61 +403,61 @@ priv fn compile_node(mut c: Compiler, tree: Tree, node: u64, s: u64) -> Vec<Work
                 }
                 let .Timestamp { unit, timezone } = args[1].data_type() else { fail missing(e, "Plasma cannot run AT TIME ZONE on ${args[1].data_type().name()}") }
                 tasks.push(.Expression { node: first + 1, selection: s })
-                tasks.push(.Apply { action: .AtTimeZone { zone, unit, to_utc: timezone.is_none() }, inputs: 1, selection: s })
+                tasks.push(.Apply { action: .AtTimeZone { zone, unit, to_utc: timezone.is_none() }, inputs: 1, selection: s, node })
                 return tasks
             }
             if f.name == "justify_days" || f.name == "justify_hours" || f.name == "justify_interval" {
                 tasks.push(.Expression { node: first, selection: s })
-                tasks.push(.Apply { action: .Justify, inputs: 1, selection: s })
+                tasks.push(.Apply { action: .Justify, inputs: 1, selection: s, node })
                 return tasks
             }
             if f.name == "make_date" {
                 for i in 0..3u64 { tasks.push(.Expression { node: first + i, selection: s }) }
-                tasks.push(.Apply { action: .MakeDate, inputs: 3, selection: s })
+                tasks.push(.Apply { action: .MakeDate, inputs: 3, selection: s, node })
                 return tasks
             }
             if f.name == "make_time" {
                 for i in 0..3u64 { tasks.push(.Expression { node: first + i, selection: s }) }
-                tasks.push(.Apply { action: .MakeTime, inputs: 3, selection: s })
+                tasks.push(.Apply { action: .MakeTime, inputs: 3, selection: s, node })
                 return tasks
             }
             if f.name == "make_interval" {
                 for i in 0..args.len() { tasks.push(.Expression { node: first + i, selection: s }) }
                 for i in args.len()..7u64 {
                     let fill = if i == 6 { plasma.plan.Literal.double(0.0) } else { plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(0), .Integer) catch { plasma.types.TypeError { .. } => plasma.plan.Literal.null(.Integer) } }
-                    tasks.push(.Apply { action: .Constant(literal_array(fill)?), inputs: 0, selection: s })
+                    tasks.push(.Apply { action: .Constant(literal_array(fill)?), inputs: 0, selection: s, node })
                 }
-                tasks.push(.Apply { action: .MakeInterval, inputs: 7, selection: s })
+                tasks.push(.Apply { action: .MakeInterval, inputs: 7, selection: s, node })
                 return tasks
             }
             if f.name == "make_timestamp" {
                 for i in 0..6u64 { tasks.push(.Expression { node: first + i, selection: s }) }
-                tasks.push(.Apply { action: .MakeTimestamp, inputs: 6, selection: s })
+                tasks.push(.Apply { action: .MakeTimestamp, inputs: 6, selection: s, node })
                 return tasks
             }
             if f.name == "nullif" {
                 tasks.push(.Expression { node: first, selection: s })
                 tasks.push(.Expression { node: first + 1, selection: s })
-                tasks.push(.Apply { action: .NullIf, inputs: 2, selection: s })
+                tasks.push(.Apply { action: .NullIf, inputs: 2, selection: s, node })
                 return tasks
             }
             if f.name == "pg_typeof" {
                 let type_name = args[0].data_type().name()
-                tasks.push(.Apply { action: .Constant(literal_array(plasma.plan.Literal.text(type_name))?), inputs: 0, selection: s })
+                tasks.push(.Apply { action: .Constant(literal_array(plasma.plan.Literal.text(type_name))?), inputs: 0, selection: s, node })
                 return tasks
             }
             if f.name == "pi" {
-                tasks.push(.Apply { action: .Constant(literal_array(plasma.plan.Literal.double(std.f64.PI))?), inputs: 0, selection: s })
+                tasks.push(.Apply { action: .Constant(literal_array(plasma.plan.Literal.double(std.f64.PI))?), inputs: 0, selection: s, node })
                 return tasks
             }
             if f.name == "date_trunc" {
                 tasks.push(.Expression { node: first + 1, selection: s })
-                tasks.push(.Apply { action: .Trunc { field: constant_field(e, args[0])?, data_type: e.data_type().to_arrow() }, inputs: 1, selection: s })
+                tasks.push(.Apply { action: .Trunc { field: constant_field(e, args[0])?, data_type: e.data_type().to_arrow() }, inputs: 1, selection: s, node })
                 return tasks
             }
             if f.name == "crc32" {
                 tasks.push(.Expression { node: first, selection: s })
-                tasks.push(.Apply { action: .Bytea(.Crc32), inputs: 1, selection: s })
+                tasks.push(.Apply { action: .Bytea(.Crc32), inputs: 1, selection: s, node })
                 return tasks
             }
             if f.name == "get_byte" || f.name == "set_byte" || f.name == "get_bit" || f.name == "set_bit" {
@@ -453,19 +471,19 @@ priv fn compile_node(mut c: Compiler, tree: Tree, node: u64, s: u64) -> Vec<Work
                 } else {
                     .Bytea(.SetBit)
                 }
-                tasks.push(.Apply { action, inputs: args.len(), selection: s })
+                tasks.push(.Apply { action, inputs: args.len(), selection: s, node })
                 return tasks
             }
             if f.name == "sha1" || f.name == "sha224" || f.name == "sha256" || f.name == "sha384" || f.name == "sha512" {
                 tasks.push(.Expression { node: first, selection: s })
-                tasks.push(.Apply { action: .Sha(if f.name == "sha1" { 160u64 } else if f.name == "sha224" { 224u64 } else if f.name == "sha256" { 256u64 } else if f.name == "sha384" { 384u64 } else { 512u64 }), inputs: 1, selection: s })
+                tasks.push(.Apply { action: .Sha(if f.name == "sha1" { 160u64 } else if f.name == "sha224" { 224u64 } else if f.name == "sha256" { 256u64 } else if f.name == "sha384" { 384u64 } else { 512u64 }), inputs: 1, selection: s, node })
                 return tasks
             }
             if f.name == "to_date" || f.name == "to_timestamp" {
                 tasks.push(.Expression { node: first, selection: s })
                 tasks.push(.Expression { node: first + 1, selection: s })
                 let action: Action = if f.name == "to_date" { .ToDate } else { .ToTimestamp }
-                tasks.push(.Apply { action, inputs: 2, selection: s })
+                tasks.push(.Apply { action, inputs: 2, selection: s, node })
                 return tasks
             }
             if f.name == "greatest" || f.name == "least" {
@@ -476,20 +494,20 @@ priv fn compile_node(mut c: Compiler, tree: Tree, node: u64, s: u64) -> Vec<Work
                     // The next argument wins where there is no value yet, and where it compares better.
                     tasks.push(.Expression { node: first + i, selection: s })
                     tasks.push(.Copy { below: 1, from: s, to: s })
-                    tasks.push(.Apply { action: .IsNull { negated: false }, inputs: 1, selection: s })
+                    tasks.push(.Apply { action: .IsNull { negated: false }, inputs: 1, selection: s, node })
                     tasks.push(.Narrow { keep: .True, from: s, to: empty })
                     tasks.push(.Narrow { keep: .NotTrue, from: s, to: full })
                     tasks.push(.DropTop)
                     tasks.push(.Copy { below: 1, from: s, to: full })
                     tasks.push(.Copy { below: 1, from: s, to: full })
-                    tasks.push(.Compare { op, selection: full, left: .Next })
+                    tasks.push(.Compare { op, selection: full, left: .Next, node })
                     tasks.push(.Narrow { keep: .True, from: full, to: win })
                     tasks.push(.Narrow { keep: .NotTrue, from: full, to: lose })
                     tasks.push(.DropTop)
                     tasks.push(.Copy { below: 1, from: s, to: lose })
                     tasks.push(.Copy { below: 1, from: s, to: win })
                     tasks.push(.Copy { below: 2, from: s, to: empty })
-                    tasks.push(.Apply { action: .Pick { selections: [lose, win, empty], data_type: e.data_type().to_arrow() }, inputs: 3, selection: s })
+                    tasks.push(.Apply { action: .Pick { selections: [lose, win, empty], data_type: e.data_type().to_arrow() }, inputs: 3, selection: s, node })
                     tasks.push(.DropBelow)
                     tasks.push(.DropBelow)
                 }
@@ -498,22 +516,22 @@ priv fn compile_node(mut c: Compiler, tree: Tree, node: u64, s: u64) -> Vec<Work
             if f.name != "coalesce" {
                 if num_function(f.name, args.len()) is .Some(nf) {
                     for i in 0..args.len() { tasks.push(.Expression { node: first + i, selection: s }) }
-                    tasks.push(.Apply { action: .Num(nf), inputs: args.len(), selection: s })
+                    tasks.push(.Apply { action: .Num(nf), inputs: args.len(), selection: s, node })
                     return tasks
                 }
                 if codec_function(f.name) is .Some(cf) {
                     for i in 0..args.len() { tasks.push(.Expression { node: first + i, selection: s }) }
-                    tasks.push(.Apply { action: .Codec(cf), inputs: args.len(), selection: s })
+                    tasks.push(.Apply { action: .Codec(cf), inputs: args.len(), selection: s, node })
                     return tasks
                 }
                 if regex_function(f.name) is .Some(rf) {
                     for i in 0..args.len() { tasks.push(.Expression { node: first + i, selection: s }) }
-                    tasks.push(.Apply { action: .RegexFn(rf), inputs: args.len(), selection: s })
+                    tasks.push(.Apply { action: .RegexFn(rf), inputs: args.len(), selection: s, node })
                     return tasks
                 }
                 let function = text_function(e, f.name)?
                 for i in 0..args.len() { tasks.push(.Expression { node: first + i, selection: s }) }
-                tasks.push(.Apply { action: .Text(function), inputs: args.len(), selection: s })
+                tasks.push(.Apply { action: .Text(function), inputs: args.len(), selection: s, node })
                 return tasks
             }
             let parts: Vec<u64> = []
@@ -526,24 +544,24 @@ priv fn compile_node(mut c: Compiler, tree: Tree, node: u64, s: u64) -> Vec<Work
                 tasks.push(.Narrow { keep: .Null, from: rest, to: nulls })
                 rest = nulls
             }
-            tasks.push(.Apply { action: .Pick { selections: move parts, data_type: e.data_type().to_arrow() }, inputs: args.len(), selection: s })
+            tasks.push(.Apply { action: .Pick { selections: move parts, data_type: e.data_type().to_arrow() }, inputs: args.len(), selection: s, node })
         },
         .Like { negated, has_escape, ignore_case } => {
             let escape = if has_escape { constant_escape(e, args[2])? } else { "\\" }
             tasks.push(.Expression { node: first, selection: s })
             tasks.push(.Expression { node: first + 1, selection: s })
-            tasks.push(.Apply { action: .Like { negated, escape, ignore_case }, inputs: 2, selection: s })
+            tasks.push(.Apply { action: .Like { negated, escape, ignore_case }, inputs: 2, selection: s, node })
         },
         .Regex { negated, ignore_case } => {
             tasks.push(.Expression { node: first, selection: s })
             tasks.push(.Expression { node: first + 1, selection: s })
-            tasks.push(.Apply { action: .Regex { negated, ignore_case }, inputs: 2, selection: s })
+            tasks.push(.Apply { action: .Regex { negated, ignore_case }, inputs: 2, selection: s, node })
         },
         .Similar { negated, has_escape } => {
             let escape = if has_escape { constant_escape(e, args[2])? } else { "\\" }
             tasks.push(.Expression { node: first, selection: s })
             tasks.push(.Expression { node: first + 1, selection: s })
-            tasks.push(.Apply { action: .Similar { negated, escape }, inputs: 2, selection: s })
+            tasks.push(.Apply { action: .Similar { negated, escape }, inputs: 2, selection: s, node })
         },
         .Aggregate { .. } => fail missing(e, "an aggregate function cannot run outside an aggregation"),
         .Window { .. } => fail missing(e, "a window function cannot run outside a window node"),
