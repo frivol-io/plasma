@@ -110,14 +110,24 @@ They skip nulls. Over no rows, `count` is 0 and the others are null:
 {'lo': [None]}
 ```
 
-`DISTINCT` uses each value once. `FILTER (WHERE condition)` is parsed but cannot run yet:
+`DISTINCT` uses each value once. It works in `count` only.
+
+`FILTER (WHERE condition)` after an aggregate uses only the rows for which the condition is true. Each aggregate can
+have its own:
 
 ```{doctest}
->>> pm.sql("SELECT sum(price) FILTER (WHERE price > 6) FROM items")
-Traceback (most recent call last):
-  ...
-plasma._sql.SqlError: sum() with FILTER can't run yet
+>>> pm.sql("""
+...     SELECT
+...         count(*) AS n,
+...         count(*) FILTER (WHERE price > 6) AS above_6,
+...         sum(price) FILTER (WHERE kind = 'a') AS total_a
+...     FROM items
+... """).to_arrow().to_pydict()
+{'n': [3], 'above_6': [2], 'total_a': [17]}
 ```
+
+A group stays in the result if none of its rows meet the condition. Its `count` is then 0 and its other aggregates are
+null.
 
 With `OVER` they are [window functions](window-functions.md).
 
@@ -197,4 +207,4 @@ arguments. `start` and `length` are `integer`.
 - `min` and `max` also take `bytea`, which PostgreSQL 16 refuses.
 - `length` does not take `bytea`, and `substring` with a regular-expression pattern is
   `regexp_substr` here; PostgreSQL reads a quoted second argument as a pattern too.
-- Aggregates with `FILTER (WHERE ...)` parse but do not run yet; PostgreSQL runs them.
+- `DISTINCT` works in `count` only. PostgreSQL has it for every aggregate.
