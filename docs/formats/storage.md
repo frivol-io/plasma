@@ -6,7 +6,7 @@
 |---|---|---|---|
 | [Local files](#local-files) | Yes | Yes | Works |
 | [HTTP and HTTPS](#http-and-https) | Yes | No | Tested against a local HTTPS server, over aws-lc and over Blood's own TLS |
-| [S3](#s3) | Yes | Yes | Tested end to end over aws-lc TLS against a local test server; unit tests use a fake transport |
+| [S3](#s3) | Yes | Yes | Tested in CI against a local S3 server that checks signatures (`just s3`), and over aws-lc TLS |
 | [Azure Blob and ADLS Gen2](#azure-blob-and-adls-gen2) | Yes | Yes | Tested end to end over aws-lc TLS against a local test server; unit tests use a fake transport. Entra ID tokens are passed through, not acquired |
 | [Google Cloud Storage](#google-cloud-storage) | Yes | Yes | Tested with a fake transport only. Multipart uploads are not supported |
 
@@ -211,6 +211,38 @@ with the default `tls: .Blood` provide `objstore.HttpTransport` and an `http.Cli
 | `AWS_REGION` or `AWS_DEFAULT_REGION` | The region. The default is `us-east-1` |
 | `AWS_ENDPOINT_URL_S3` or `AWS_ENDPOINT_URL` | The address of the server, such as `http://localhost:9000`. The default is AWS |
 | `AWS_S3_PREFIX` | A folder in the bucket. Keys are then relative to it |
+
+### Credentials
+
+`S3Config.find()` reads the same variables, but the access keys are not required. It looks for credentials in
+these places and uses the first that has them:
+
+1. **Environment variables:** `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, with an optional
+   `AWS_SESSION_TOKEN`.
+2. **Web identity**, which Kubernetes on AWS and GitHub Actions use: the role in `AWS_ROLE_ARN` and the token in
+   the file `AWS_WEB_IDENTITY_TOKEN_FILE`. AWS STS exchanges the token for temporary credentials.
+   `AWS_ENDPOINT_URL_STS` gives another address for STS.
+3. **AWS config files:** the profile `AWS_PROFILE`, or `default`, in `~/.aws/credentials` and `~/.aws/config`.
+   `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE` give other paths. The profile can also set the region.
+4. **Instance metadata** of an EC2 instance (IMDSv2). Set `AWS_EC2_METADATA_DISABLED=true` to skip it.
+
+If a place has only part of what it needs, such as a key without a secret, `find` fails and says what is
+missing. It does not go on to the next place.
+
+A profile that uses single sign-on, `source_profile` or `credential_process` does not work yet. Run
+`aws configure export-credentials --profile NAME --format env` and set the variables that it prints.
+
+`find` returns the configuration and the time the credentials expire, or `None` if they do not:
+
+```text
+let (config, expires) = objstore.S3Config.find()?
+```
+
+An open `S3` store keeps its credentials. For work that takes longer, call `find` again before `expires` and
+open a new store.
+
+The instance metadata service uses plain HTTP on a private address, which `http.Client.Live` refuses. Use
+`awslc.Transport`, or an `http.Client.Reactor` that allows both.
 
 ## Azure Blob and ADLS Gen2
 
