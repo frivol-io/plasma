@@ -39,6 +39,7 @@ doctest.
 | `median(x)` | any number | `double precision` | every input is null |
 | `mode(x)`, `mode() WITHIN GROUP (ORDER BY x)` | any type | the type of `x` | every input is null |
 | `percentile_cont(p) WITHIN GROUP (ORDER BY x)`, `quantile_cont(x, p)` | any number, and a constant from 0 to 1 | `double precision` | every input is null |
+| `string_agg(x, separator [ORDER BY y, ...])` | text, and a constant text | `text` | every input is null |
 | `var(x)`, `variance(x)`, `var_samp(x)` | any number | `double precision` | fewer than two inputs |
 | `var_pop(x)` | any number | `double precision` | every input is null |
 | `stddev(x)`, `stddev_samp(x)` | any number | `double precision` | fewer than two inputs |
@@ -116,6 +117,18 @@ standard:
 ...     FROM (VALUES ('M'), ('S'), ('M'), ('L'), ('S')) AS orders(size)
 ... """).to_arrow().to_pydict()
 {'size': ['M']}
+```
+
+`string_agg` puts texts together with a separator between them. `ORDER BY` sets their order, and takes the same
+`DESC` and `NULLS LAST` as the `ORDER BY` of a query. Without it the order can differ each time:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT string_agg(name, ', ' ORDER BY born DESC) AS names
+...     FROM (VALUES ('Ada', 1815), ('Alan', 1912), ('Grace', 1906))
+...         AS people(name, born)
+... """).to_arrow().to_pydict()
+{'names': ['Alan, Grace, Ada']}
 ```
 
 The statistical aggregates take any number and return `double precision`. `var` and `stddev`
@@ -214,6 +227,7 @@ The functions that only work with `OVER`, such as `rank` and `lag`, are on the p
 | `is_between(x, lo, hi)` | the same as `x BETWEEN lo AND hi` | any of the three is null |
 | `is_in(x, a, ...)` | the same as `x IN (a, ...)` | as `IN` gives |
 | `now()`, `current_timestamp`, `localtimestamp` | the time the statement started, as a `timestamp`; see [current date and time](date-functions.md#current-date-and-time) | never |
+| `create_sort_key(x, order, ...)` | a `bytea` that sorts like `x`; `order` is `'ASC NULLS FIRST'`, `'ASC NULLS LAST'`, `'DESC NULLS FIRST'` or `'DESC NULLS LAST'` | never |
 | `current_date` | the day the statement started, as a `date` | never |
 | `localtime` | the time of day the statement started, as a `time` | never |
 | `extract(field FROM value)` | one part of a [date or timestamp](date-functions.md), as a decimal | the value is null |
@@ -256,6 +270,7 @@ arguments. `start` and `length` are `integer`.
 
 ## Differences from PostgreSQL
 
+- `ORDER BY` inside a call works in `string_agg` only, and the separator of `string_agg` has to be a constant. It does not take `bytea`.
 - `quantile_cont(x, p)` and `mode(x)` are additions; PostgreSQL only has the forms with `WITHIN GROUP`.
 - `mode() WITHIN GROUP` does not take `DESC`, which in PostgreSQL gives the largest of the most common values.
 - The fraction of `percentile_cont` has to be one constant. PostgreSQL also takes null, which gives null, and an array.

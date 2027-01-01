@@ -4,10 +4,12 @@ priv struct AggSpec {
     func: plasma.kernels.AggFunc,
     input: plasma.columnar.DataType,
     arg: Option<plasma.plan.BoundExpr>,
-    // The second argument of corr and the covariances.
+    // The second argument of corr and the covariances, or the keys that string_agg sorts by.
     arg2: Option<plasma.plan.BoundExpr>,
     // The second argument of quantile_cont.
     fraction: f64,
+    // The second argument of string_agg.
+    separator: str,
     output: plasma.columnar.DataType,
     name: str,
 }
@@ -130,7 +132,7 @@ priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
             if args.is_empty() { args.push(move kept) } else { args[0] = move kept }
         }
         if function.name == "count" && args.len() == 0 {
-            return AggSpec { func: .CountStar, input: .Int64, arg: .None, arg2: .None, fraction: 0.5, output, name }
+            return AggSpec { func: .CountStar, input: .Int64, arg: .None, arg2: .None, fraction: 0.5, separator: "", output, name }
         }
         let func: plasma.kernels.AggFunc = match function.name {
             "count" => if distinct { .CountDistinct } else { .Count },
@@ -152,6 +154,7 @@ priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
             "bit_xor" => .BitXor,
             "product" => .Product,
             "mode" => .Mode,
+            "string_agg" => .StringAgg,
             _ => fail Error { message: "aggregate ${function.name}() can't run yet" },
         }
         if distinct && func != .CountDistinct {
@@ -160,11 +163,14 @@ priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
         let arg2: Option<plasma.plan.BoundExpr> = if func is .Corr | .CovarPop | .CovarSamp {
             if args.len() != 2 { fail Error { message: "${function.name} takes two arguments, not ${args.len()}" } }
             .Some(args[1].clone())
+        } else if func == .StringAgg && args.len() == 3 {
+            .Some(args[2].clone())
         } else {
             .None
         }
         let fraction = if function.name is "quantile_cont" | "percentile_cont" { constant_fraction(function.name, args[1])? } else { 0.5 }
-        return AggSpec { func, input: args[0].data_type().to_arrow(), arg: .Some(args[0].clone()), arg2, fraction, output, name }
+        let separator = if func == .StringAgg { constant_separator(args[1])? } else { "" }
+        return AggSpec { func, input: args[0].data_type().to_arrow(), arg: .Some(args[0].clone()), arg2, fraction, separator, output, name }
     }
     fail Error { message: "expected an aggregate call, got another expression" }
 }
@@ -172,6 +178,14 @@ priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
 priv fn constant_fraction(name: str, e: plasma.plan.BoundExpr) -> f64 fails { Error } {
     if e.op() is .Literal(l) && l.value() is .Double(p) && p >= 0.0 && p <= 1.0 { return p }
     fail Error { message: "$name() needs a constant fraction from 0 to 1, for example 0.9" }
+}
+
+priv fn constant_separator(e: plasma.plan.BoundExpr) -> str fails { Error } {
+    if e.op() is .Literal(l) {
+        if l.value() is .Text(text) { return text.clone() }
+        if l.value() is .Null { return "" }
+    }
+    fail Error { message: "string_agg() needs a constant separator, for example ', '" }
 }
 
 priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
@@ -192,7 +206,13 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
 priv fn new_groups(plan: AggPlan) -> Groups fails { Error } {
     let accs = Vec.with_capacity<plasma.kernels.Accumulator>(plan.specs.len())
     for s in plan.specs {
-        let acc = try { if s.func == .Median { plasma.kernels.Accumulator.quantile(s.input.clone(), s.fraction)? } else { plasma.kernels.Accumulator.new(s.func, s.input.clone())? } } catch {
+        let acc = try {
+            match s.func {
+                .Median => plasma.kernels.Accumulator.quantile(s.input.clone(), s.fraction)?,
+                .StringAgg => plasma.kernels.Accumulator.string_agg(s.input.clone(), s.separator)?,
+                _ => plasma.kernels.Accumulator.new(s.func, s.input.clone())?,
+            }
+        } catch {
             plasma.kernels.AggregateError { message } => fail Error { message },
         }
         accs.push(move acc)
@@ -281,7 +301,7 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.R
         match prog {
             .Some(p) => {
                 if plan.specs[k].arg2 is .Some(_) {
-                    // A two-argument aggregate, corr: both arguments are evaluated to their own arrays.
+                    // An aggregate with two arguments per row: both arguments are evaluated to their own arrays.
                     let prog2 = arg2_progs.get_view(k) ?? fail Error { message: "corr() needs a second argument. This is a bug in Plasma; please report it with the query" }
                     let .Some(p2) = prog2 else { fail Error { message: "corr() needs a second argument. This is a bug in Plasma; please report it with the query" } }
                     let x = eval_pair_arg(p, batch, n)?
@@ -1314,9 +1334,9 @@ priv fn file_by_hash(mut files: Vec<plasma.memory.SpillFile>, batches: [plasma.c
 }
 
 priv fn has_partial_states(plan: AggPlan) -> bool {
-    // MEDIAN and MODE keep the values of a group, which a fixed-column partial state cannot hold, so a plan
+    // MEDIAN, MODE and STRING_AGG keep the values of a group, which a fixed-column partial state cannot hold, so a plan
     // with one scatters its rows instead of flushing partial states.
-    for spec in plan.specs { if spec.func is .CountDistinct | .Mode | .Median { return false } }
+    for spec in plan.specs { if spec.func is .CountDistinct | .Mode | .Median | .StringAgg { return false } }
     true
 }
 
@@ -1531,7 +1551,7 @@ priv fn clone_plan(plan: AggPlan) -> AggPlan {
     }
     let specs = Vec.with_capacity<AggSpec>(plan.specs.len())
     for s in plan.specs {
-        specs.push(AggSpec { func: s.func, input: s.input.clone(), arg: s.arg.clone(), arg2: s.arg2.clone(), fraction: s.fraction, output: s.output.clone(), name: s.name.clone() })
+        specs.push(AggSpec { func: s.func, input: s.input.clone(), arg: s.arg.clone(), arg2: s.arg2.clone(), fraction: s.fraction, separator: s.separator.clone(), output: s.output.clone(), name: s.name.clone() })
     }
     AggPlan { groups, key_types, ranges: plan.ranges.clone(), specs }
 }
