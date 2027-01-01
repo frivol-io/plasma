@@ -435,3 +435,10 @@ def test_quantiles_in_many_groups_agree_with_pandas():
     groups = frame.groupby("k")["x"]
     np.testing.assert_allclose(out["low"], groups.quantile(0.1))
     np.testing.assert_allclose(out["high"], groups.quantile(0.9))
+
+
+def test_mode_in_many_groups_agrees_with_pandas():
+    rng = np.random.default_rng(9)
+    frame = pd.DataFrame({"k": rng.integers(0, 5_000, 60_000), "x": rng.integers(0, 9, 60_000)})
+    out = pm.sql("SELECT k, mode(x) AS x FROM t GROUP BY k ORDER BY k", t=pa.Table.from_pandas(frame)).to_pandas()
+    assert out["x"].tolist() == [v.mode()[0] for _, v in frame.groupby("k")["x"]]
