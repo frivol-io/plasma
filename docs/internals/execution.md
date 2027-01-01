@@ -185,7 +185,8 @@ can be stored with their captures (anomalyco/blood#12685). Measured on 10 cores,
 about 6 µs per phase when phases follow each other directly and nothing when the query does serial
 work between them, because its waiting workers then slow the thread doing that work. The time
 workers spend parked between phases is serial work in the driver, which only shrinking that work
-removes; waking them sooner is anomalyco/blood#12295.
+removes; waking them sooner is anomalyco/blood#12295. What that work is, what runs on the workers
+instead, and what is left on the driver is listed under [work between the phases](#work-between-the-phases).
 
 A job implements `MorselWork<S>`. `start` builds one state per worker, and `step` processes one
 morsel into that state. `run` returns the states, and the caller merges them: partial sums, hash
@@ -196,6 +197,45 @@ workers give the same result.
 `step` returns `Flow.Stop` to end the run early, for example when `LIMIT` is reached or a value
 fails. Other workers finish the morsel they hold and take no more. Cancelling the enclosing task
 scope stops the run the same way.
+
+### Work between the phases
+
+The work the driver does between two parallel runs is itself split over the workers, by partition or
+by batch, so that no step of it grows with the input on one thread:
+
+- **Hash table of a join.** The build side's keys are evaluated per batch, dealt to the shards and
+  each shard built on its own worker (three runs in `build_join_with_types`), and the build side's
+  batches are concatenated with one worker per column.
+- **Group table of an aggregate.** `merge_workers` merges one hash partition per morsel on a worker
+  (`MergeJob`), and the least and greatest key of every worker's table, which `borders` needs, are
+  worked out on all cores as well. An aggregate with few groups (at most 8192, or 64 per worker) is
+  still combined on one thread, because starting workers for that costs more than it saves.
+- **Sort.** Without `first`, every run is cut into four key ranges per worker, each range is merged
+  and gathered on its own worker (`merge_ranges`), and the runs' batches are concatenated with one
+  worker per column. With `first`, each unit has already kept only its top rows, so the merge stops
+  after `first` rows.
+- **Marks of a full or right semi join.** Each worker marks the build rows it matched; the marks of
+  all workers are OR-ed by row range on all cores (`merge_worker_marks`).
+- **Spilling a sort.** Each worker's pieces are merged on a worker of their own (`spill_sorted`), and
+  only the writes to the one run per worker stay on the driver, in the order of the workers.
+- **Rounds that read from disk.** The bytes of the next CSV units (`load_chunks`) and the next batches
+  of spilled runs (`fill_batches`) are read as one task per unit or batch.
+- **The result as one batch.** `execute_into_batch` concatenates the result batches with one worker
+  per column.
+
+What stays on the driver between phases, and why:
+
+- Writing to the spill files that all workers share, in unit order: the partition files of a spilled
+  join (`spill_partitioned`), the one run of a spooled union or result (`spill_spooled`), and the
+  partition files of a scattered aggregate (`spill_chunks`). A file is appended by one thread, and
+  the order of the rows decides the result.
+- Merging the sorted runs of a spilled sort between rounds (`merge_window_of`), and merging runs into
+  longer ones before that (`fit_runs`): each merge holds a batch of every run, so it runs on the driver
+  once per round.
+- The per-worker loops after a run — error checks, counters, and putting the collected pieces back in
+  unit order — which grow with the number of workers and pieces, not with the rows.
+- The links that `finish_apart` merges before writing the groups of a sorted input: one per shared
+  border key, not per row.
 
 ### Running pipelines
 
@@ -333,8 +373,9 @@ statistics can't beat the bound are skipped and counted in `row_groups_skipped_b
 Each worker reserves the batches it sorts. With `first`, every 16 pieces of a unit are cut back to the unit's
 first rows, and the memory of the rows dropped is freed. When a batch can't be reserved, the worker keeps the
 batch, marks itself paused and stops like a [grouped aggregate](#spilling-a-grouped-aggregate). `spill_sorted`
-then merges each worker's pieces with `merge_sorted` and writes them, in batches of `morsel_rows` rows, to a
-`SpillFile` that `keep` turns into a `SpillRun`, and frees the worker's reservations. If the sort has spilled
+then merges each worker's pieces with `merge_sorted` on a worker of its own, and writes them, in batches of
+`morsel_rows` rows, to a `SpillFile` per worker that `keep` turns into a `SpillRun`, and frees the worker's
+reservations. If the sort has spilled
 when its last round ends, the rest of the pieces become runs too, and the pipeline's output is a `SortMerge`
 in `Progress.merges` instead of batches. Its file paths go to `Progress.run_paths`, and the query removes
 those files when it ends or fails, or when `Running.close` closes it.
@@ -411,8 +452,8 @@ it runs on those pairs, and only pairs where it is true match:
 - `Single` does what `Left` does, and fails when a row has a second match.
 - `Semi` returns each probe row with a match once, `Anti` each row without one.
 - `Full` does what `Left` does, and each worker also marks the build rows that matched. After the
-  probe pipeline, the marks of all workers are combined. The `Unmatched` source then returns the
-  build rows nobody marked, after nulls for the left columns.
+  probe pipeline, the marks of all workers are combined on all cores, split by row range. The
+  `Unmatched` source then returns the build rows nobody marked, after nulls for the left columns.
 - `RightSemi` and `RightAnti` only mark the build rows. Their `Unmatched` source returns the marked rows
   (`matched: true`) or the rows nobody marked, without padding.
 
@@ -620,8 +661,9 @@ the plan, how many row groups and pages were read and skipped, and how many valu
 `Tables.add_file` infers the schema of a CSV file from its first rows and cuts the file into chunks of about
 1 MiB that end where a row ends ([`FileLayout`](../formats/csv.md#reading-in-chunks)). Only the chunk bounds stay in
 memory, and the rows they count are the table's statistics. A scan streams like one of Parquet row groups: a
-unit joins up to eight chunks, so that each worker gets at least two units, and before each round the driver
-reads the bytes of the next units from disk. The workers parse them with `Reader.chunk` and push the batches
+unit joins up to eight chunks, so that each worker gets at least two units, and before each round the bytes
+of the next units are read from disk on all cores, one task per unit. The workers parse them with
+`Reader.chunk` and push the batches
 through the pipeline. A round reads no more than half the memory that `memory_limit` leaves free, but at least
 one unit. The CSV reader itself is mapped in [format readers](format-readers.md).
 
