@@ -191,9 +191,20 @@ strings, list literals).
 ## Testing the driver
 
 ```sh
-just adbc-smoke        # builds the driver and runs a SELECT through AdbcDriverInit (ctypes) and,
-                       # with adbc-driver-manager installed, through the real driver manager
-uv run --no-sync --with adbc-driver-manager --with pyarrow python scripts/adbc_validation.py
-                       # probes every feature area of the ADBC validation suite and prints a
-                       # supported/gap table (the full suite is not vendored yet)
+just adbc-smoke             # builds the driver and runs a SELECT through AdbcDriverInit (ctypes) and,
+                            # with adbc-driver-manager installed, through the real driver manager
+just adbc-validation        # fast probe: exercises every feature area of the ADBC validation suite
+                            # and prints a supported/gap table (scripts/adbc_validation.py)
+just adbc-validation-suite  # runs the official adbc-drivers/validation suite (pinned in the justfile,
+                            # installed with uv --with on Python 3.13) against the built driver and
+                            # checks every test against tests/adbc/expectations.list
 ```
+
+The last command is the upstream conformance suite, run in CI (the `adbc-validation` job in
+`.github/workflows/ci.yml`) on every pull request. Each test's expected outcome — pass, fail or
+skip, with the reason — is checked in at `tests/adbc/expectations.list`: a test that starts failing
+fails CI as a regression, and a test that starts passing also fails CI until the file is regenerated
+with `just adbc-validation-suite --update`, so newly covered behaviour gets noticed.
+`tests/adbc/` holds the driver-specific wiring (the quirks in `plasma.py`, query overrides in
+`queries/`); `scripts/adbc_validation_suite.py` is the runner that builds the driver, runs the
+suite through `adbc_driver_manager`, and compares against the expectations file.

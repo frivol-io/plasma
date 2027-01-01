@@ -217,7 +217,11 @@ otherwise (`0A000`, `22023`, `XX000`, ...); the vendor code says engine (1) or B
 `scripts/adbc_smoke.py` builds the driver and runs a SELECT, bind and
 ingest through ctypes, and through `adbc_driver_manager` when that package is installed;
 `scripts/adbc_validation.py` probes every feature area of the ADBC validation suite and prints the
-supported/gap table (pytest coverage in `python/tests/test_adbc.py`; the user-facing page is
+supported/gap table. The official suite itself (adbc-drivers/validation, pinned in the `justfile`)
+runs in CI against the built driver: `tests/adbc/` holds the driver quirks and pytest wiring, and
+`scripts/adbc_validation_suite.py` checks every suite test against `tests/adbc/expectations.list`,
+so regressions fail and newly-passing tests get noticed (pytest coverage in
+`python/tests/test_adbc.py`; the user-facing page is
 [user-guide/adbc.md](../user-guide/adbc.md)).
 
 ## ABI version
