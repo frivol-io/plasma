@@ -132,6 +132,7 @@ priv struct PhaseJob {
     read_ahead: bool = false,
     top: Option<TopKey>,
     bound: std.sync.Atomic<u64>,
+    meter: Option<Meter> = .None,
 }
 
 priv fn start_phase(job: PhaseJob, worker: u64) -> PhaseState {
@@ -169,6 +170,14 @@ priv fn step_phase(job: PhaseJob, mut state: PhaseState, m: plasma.exec.schedule
 }
 
 priv fn step_at(job: PhaseJob, mut state: PhaseState, at: u64) -> plasma.exec.scheduler.Flow needs { std.sys.Fs } {
+    start_laps(mut state.scratch.laps)
+    let flow = run_step(job, mut state, at)
+    lap_sink(mut state.scratch.laps)
+    report(mut state.scratch.laps, job.meter)
+    flow
+}
+
+priv fn run_step(job: PhaseJob, mut state: PhaseState, at: u64) -> plasma.exec.scheduler.Flow needs { std.sys.Fs } {
     if state.error is .Some(_) {
         return .Stop
     }
@@ -362,6 +371,8 @@ priv enum Unit {
 priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: Unit, index: u64) fails { Error } {
     let loops: Vec<WorkAt> = []
     let from = job.first_operator
+    let rows = match input { .View(v) => v.rows(), .Owned(b) => b.rows() }
+    lap_input(mut state.scratch.laps, job, rows)
     let next: Option<Unit> = .Some(move input)
     while move next is .Some(ready) {
         let (batch, reached) = run_operators(job.operators, from, move ready, job.joins, mut state.scratch)?
@@ -369,8 +380,10 @@ priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: Unit, index: 
             loops.push(WorkAt { operator: reached, work: .Pairs(start_pairs(spec, built_join(job.joins, spec.build)?, move batch)?) })
         } else if reached < job.operators.len() && job.operators[reached] is .Copies { except, distinct, .. } {
             loops.push(WorkAt { operator: reached, work: .Copies(start_copies(move batch, except, distinct)?) })
-        } else if sink_batch(job, mut state, move batch, index)? == .Stop {
-            return
+        } else {
+            let flow = sink_batch(job, mut state, move batch, index)?
+            lap_sink(mut state.scratch.laps)
+            if flow == .Stop { return }
         }
         next = .None
         while next is .None {
@@ -387,6 +400,7 @@ priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: Unit, index: 
                     RowWork.Copies(move copies)
                 },
             }
+            lap(mut state.scratch.laps, at + 1, if made is .Some(b) { b.rows() } else { 0 })
             if move made is .Some(rows) {
                 loops.push(WorkAt { operator: at, work: move rest })
                 if rows.rows() > 0 {
@@ -465,6 +479,8 @@ pub struct Executed {
     pub scans: Vec<ScanCounts>,
     /// Bytes written to spill files.
     pub spilled: u64,
+    /// One for each pipeline of the plan.
+    pub metrics: Vec<PipelineMetrics>,
 }
 
 pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
@@ -473,13 +489,23 @@ pub fn execute(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.schedul
 }
 
 pub fn execute_with_counts(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings) -> Executed needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
-    execute_within(plan, tables, settings, RECURSION_LIMITS)?
+    let metrics = Metrics.new(plan)
+    execute_with_metrics(plan, tables, settings, metrics)?
 }
 
-priv fn execute_within(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings, limits: RecursionLimits) -> Executed needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+/// Runs `plan` like `execute_with_counts`, and adds what it does to `metrics`, which must be new and made from the same
+/// plan. Another task can read them while the query runs.
+pub fn execute_with_metrics(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings, metrics: Metrics) -> Executed needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    if metrics.pipelines.len() != plan.pipelines.len() {
+        fail Error { message: "the metrics are for a plan with ${metrics.pipelines.len()} pipelines and this one has ${plan.pipelines.len()}; make them with Metrics.new(plan)" }
+    }
+    execute_within(plan, tables, settings, RECURSION_LIMITS, metrics)?
+}
+
+priv fn execute_within(plan: PhysicalPlan, tables: Tables, settings: plasma.exec.scheduler.Settings, limits: RecursionLimits, metrics: Metrics) -> Executed needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let memory = query_memory(plan, settings, limits)?
     let done = new_progress(plan, limits)
-    try { run_pipelines(plan, plan.pipelines.len(), tables, settings, memory, mut done)? } catch {
+    try { run_pipelines(plan, plan.pipelines.len(), tables, settings, memory, metrics, mut done)? } catch {
         Error { message } => {
             remove_runs(mut done)
             fail Error { message }
@@ -488,7 +514,7 @@ priv fn execute_within(plan: PhysicalPlan, tables: Tables, settings: plasma.exec
     remove_runs(mut done)
     let scans = [ScanCounts { pipeline: i, counts: done.counts[i] } for i in 0..plan.pipelines.len() if done.from_file[i]]
     let Progress { result, .. } = move done
-    Executed { batches: move result, scans, spilled: memory.whole.spilled() + memory.rounds.spilled() }
+    Executed { batches: move result, scans, spilled: memory.whole.spilled() + memory.rounds.spilled(), metrics: metrics.snapshot() }
 }
 
 // The memory managers of one query.
@@ -609,7 +635,7 @@ priv fn sink_plan(p: Pipeline) -> SinkPlan fails { Error } {
 }
 
 // Runs the pipelines before `end` that have not run yet, and those of a recursion again for each round.
-priv fn run_pipelines(plan: PhysicalPlan, end: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, memory: QueryMemory, mut done: Progress) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn run_pipelines(plan: PhysicalPlan, end: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, memory: QueryMemory, metrics: Metrics, mut done: Progress) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let next: u64 = 0
     while next < end {
         let i = next
@@ -617,7 +643,11 @@ priv fn run_pipelines(plan: PhysicalPlan, end: u64, tables: Tables, settings: pl
         if !done.waiting[i] { continue }
         done.waiting[i] = false
         done.ran[i] = true
-        if run_pipeline_at(plan, i, tables, settings, memory, mut done)? is .Some(first) { next = first }
+        let start = start_run(memory)
+        let again = run_pipeline_at(plan, i, tables, settings, memory, metrics.pipelines[i], mut done)?
+        end_run(metrics.pipelines[i], start, memory)
+        add_to(metrics.pipelines[i].runs, 1)
+        if again is .Some(first) { next = first }
     }
 }
 
@@ -647,7 +677,7 @@ priv fn eager_scan(plan: PhysicalPlan, i: u64, tables: Tables, settings: plasma.
 }
 
 // Gives the pipeline to go on with, if a recursion needs another round.
-priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, memory: QueryMemory, mut done: Progress) -> Option<u64> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, memory: QueryMemory, counters: PipelineCounters, mut done: Progress) -> Option<u64> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let p = plan.pipelines[i]
     let sink = sink_plan(p)?
     let advice = memory_advice(plan, done.inside[i])
@@ -656,7 +686,9 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
     let skipped = probes_nothing(p, done.joins)
     if skipped { done.from_file[i] = p.source is .Scan { source, .. } && find_table(tables, source) is .Some(t) && tables.files[t] is .Some(_) }
     let kept: Option<ScanFilter> = .None
+    let started = std.perf.now_ns()
     let read = if skipped { Vec.new<ParquetScan>() } else { eager_scan(plan, i, tables, settings, memory, mut done, mut kept)? }
+    if !read.is_empty() { add_to(counters.nanos[0], std.perf.now_ns() - started) }
     let streamed: Option<GroupSource> = .None
     if move kept is .Some(filter) && p.source is .Scan { source, table, columns, .. } && find_table(tables, source) is .Some(t) && tables.files[t] is .Some(file) {
         streamed = group_source(file, table, columns, filter, settings)?
@@ -698,7 +730,7 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
     if p.sink is .Result && done.spool_result && manager.budget() != std.u64.MAX {
         sink = .Spool(.Some(p.output()))
     }
-    let batches = run_probes(p.operators, move input, settings, move sink, needed, mut done, i, manager, advice, mut runs)?
+    let batches = run_probes(p.operators, move input, settings, move sink, needed, mut done, i, manager, advice, counters, mut runs)?
     done.held[i] = if manager.used() > before { manager.used() - before } else { 0 }
     if !runs.is_empty() {
         for r in runs { done.run_paths.push(r.path()) }
@@ -765,8 +797,9 @@ priv fn aggregate_reader(plan: PhysicalPlan, i: u64) -> Option<u64> {
 
 // Runs the operators of pipeline `i`. A join whose hash table was filed by partition splits them: the operators
 // before its probe run first and file their rows by partition too, then the rest run one partition at a time.
-priv fn run_probes(operators: [Operator], move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, needed: u64, mut done: Progress, i: u64, memory: plasma.memory.Manager, advice: str, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn run_probes(operators: [Operator], move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, needed: u64, mut done: Progress, i: u64, memory: plasma.memory.Manager, advice: str, counters: PipelineCounters, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let start: u64 = 0
+    let refiled = false
     for j in 0..operators.len() {
         let .HashProbe(probe) = operators[j] else { continue }
         if done.spilled[probe.build] is .None { continue }
@@ -774,12 +807,13 @@ priv fn run_probes(operators: [Operator], move input: Input, settings: plasma.ex
         let spilled = std.mem.take(mut done.spilled[probe.build]) ?? fail Error { message: "the hash table of pipeline ${probe.build + 1} is gone" }
         let filed = Vec.new<plasma.memory.SpillRun>()
         let plan = PartitionPlan { keys: clone_keys(probe.keys), types: clone_types(spilled.types), parts: spilled.parts, level: 0, always: true }
-        let _ = run_pipeline(operators[start..j], move input, settings, .Partition(plan), std.u64.MAX, mut done.joins, mut done.counts[i], memory, advice, mut filed)?
+        let _ = run_pipeline(operators[start..j], move input, settings, .Partition(plan), std.u64.MAX, mut done.joins, mut done.counts[i], memory, advice, .Some(Meter { pipeline: counters, node: start, refiled }), mut filed)?
         for r in filed { done.run_paths.push(r.path()) }
         input = .Partitions(partitioned_probe(move spilled, probe.build, probe.keys, move filed))
+        refiled = true
         start = j
     }
-    run_pipeline(operators[start..operators.len()], move input, settings, move sink, needed, mut done.joins, mut done.counts[i], memory, advice, mut runs)?
+    run_pipeline(operators[start..operators.len()], move input, settings, move sink, needed, mut done.joins, mut done.counts[i], memory, advice, .Some(Meter { pipeline: counters, node: start, refiled }), mut runs)?
 }
 
 // Keeps what pipeline `p` made where the later pipelines and the caller look for it.
@@ -887,30 +921,30 @@ priv fn check_expressions(plan: PhysicalPlan) fails { Error } {
     }
 }
 
-priv fn run_pipeline(operators: [Operator], move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, last_needed: u64, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn run_pipeline(operators: [Operator], move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, last_needed: u64, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, meter: Option<Meter>, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let start: u64 = 0
     for i in 0..operators.len() {
         if operators[i] is .Limit { count, offset } {
             let phase = clone_operators(operators[start..i])
             let needed = if count is .Some(c) { offset + c } else { std.u64.MAX }
             if memory.budget() == std.u64.MAX {
-                input = .Batches(limit_rows(run_phase(move phase, move input, needed, settings, .Collect, mut joins, mut counts, memory, advice, mut runs)?, count, offset)?)
+                input = .Batches(limit_rows(run_phase(move phase, move input, needed, settings, .Collect, mut joins, mut counts, memory, advice, meter_from(meter, start), mut runs)?, count, offset)?)
             } else {
                 let spooled = Vec.new<plasma.memory.SpillRun>()
-                let kept = run_phase(move phase, move input, needed, settings, .Spool(.None), mut joins, mut counts, memory, advice, mut spooled)?
+                let kept = run_phase(move phase, move input, needed, settings, .Spool(.None), mut joins, mut counts, memory, advice, meter_from(meter, start), mut spooled)?
                 input = if spooled.is_empty() { .Batches(limit_rows(move kept, count, offset)?) } else { limited_runs(move spooled, count, offset, memory)? }
             }
             start = i + 1
         }
     }
-    run_phase(clone_operators(operators[start..operators.len()]), move input, last_needed, settings, move sink, mut joins, mut counts, memory, advice, mut runs)?
+    run_phase(clone_operators(operators[start..operators.len()]), move input, last_needed, settings, move sink, mut joins, mut counts, memory, advice, meter_from(meter, start), mut runs)?
 }
 
 // Spill files live only as long as the phase that writes them; they are removed however it ends. The runs a sort
 // spills outlive it, unless it fails.
-priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn run_phase(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, meter: Option<Meter>, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let files = Vec.new_linear<plasma.memory.SpillFile>()
-    let out = try { phase_with(move operators, move input, needed, settings, move sink, mut joins, mut counts, memory, advice, mut files, mut runs)? } catch {
+    let out = try { phase_with(move operators, move input, needed, settings, move sink, mut joins, mut counts, memory, advice, meter, mut files, mut runs)? } catch {
         Error { message } => {
             remove_spills(move files)
             for r in runs { let _ = r.remove() }
@@ -926,10 +960,10 @@ priv fn remove_spills(move files: Vec<plasma.memory.SpillFile>) needs { std.sys.
     files.drain_with { move f => f.remove() }
 }
 
-priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, mut joins: Vec<Option<BuiltJoin>>, mut counts: plasma.formats.parquet.ReadCounts, memory: plasma.memory.Manager, advice: str, meter: Option<Meter>, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let plan_copy: Option<AggPlan> = if sink is .Aggregate(plan) { .Some(clone_plan(plan)) } else { .None }
     let sort_copy: Option<SortPlan> = if sink is .Sort(plan) { .Some(clone_sort_plan(plan)) } else { .None }
-    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, chunks: .None, merge: .None, spilled: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: advice.clone(), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: 0, range_to: std.u64.MAX, top: .None, bound: std.sync.Atomic.new(NO_BOUND) }
+    let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, chunks: .None, merge: .None, spilled: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: advice.clone(), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: 0, range_to: std.u64.MAX, top: .None, bound: std.sync.Atomic.new(NO_BOUND), meter }
     if plan_copy is .Some(_) {
         job.agg_partitions = plasma.exec.scheduler.worker_count(settings, 0xffffffff) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
         if memory.budget() != std.u64.MAX { job.agg_partitions = job.agg_partitions * SPILL_PARTITIONS_PER_WORKER }
@@ -974,6 +1008,7 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
             run_units(mut job, mut states, settings, mut files, mut runs)?
         }
     }
+    if meter is .Some(m) { mark_units_done(m.pipeline) }
     joins.append_move(std.mem.take(mut job.joins))
     let count = job.first_index
     if plan_copy is .Some(plan) {
@@ -1236,7 +1271,8 @@ priv fn hold(memory: plasma.memory.Manager, bytes: u64, advice: str) fails { Err
     }
 }
 
-priv fn show_bytes(n: u64) -> str {
+/// A size for people, such as `512 MiB`.
+pub fn show_bytes(n: u64) -> str {
     let units = ["bytes", "KiB", "MiB", "GiB", "TiB"]
     let u: u64 = 0
     let scaled = n
@@ -1300,6 +1336,7 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
                 } else {
                     fail Error { message: "WHERE needs a boolean condition" }
                 }
+                lap(mut scratch.laps, i + 1, sel.len())
             },
             .Project { exprs } => {
                 let batch = if filtered {
@@ -1313,7 +1350,9 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
                         plasma.columnar.InvalidBatch { message } => fail Error { message },
                     }
                 }
-                owned = .Some(project_batch(exprs, move batch)?)
+                let made = project_batch(exprs, move batch)?
+                lap(mut scratch.laps, i + 1, made.rows())
+                owned = .Some(move made)
             },
             .Limit { .. } => {},
             .NestedLoop(_) | .Copies { .. } => {
@@ -1323,7 +1362,9 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
             .HashProbe(probe) => {
                 if joins[probe.build] is .Some(built) {
                     let batch = collect_view(view, filtered, sel.view_of())?
-                    owned = .Some(probe_batch(probe, built, batch, mut scratch.matches, mut scratch.marks[i])?)
+                    let made = probe_batch(probe, built, batch, mut scratch.matches, mut scratch.marks[i])?
+                    lap(mut scratch.laps, i + 1, made.rows())
+                    owned = .Some(move made)
                 } else {
                     fail Error { message: "pipeline ${probe.build + 1} has no hash table to probe" }
                 }
@@ -1333,6 +1374,7 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
         if owned is .Some(_) { break }
     }
     let batch = if owned is .Some(b) { b } else { collect_view(view, filtered, sel.view_of())? }
+    lap(mut scratch.laps, i, 0)
     run_operators_owned(operators, i, batch, joins, mut scratch)?
 }
 
@@ -1377,6 +1419,7 @@ priv fn run_operators_owned(operators: [Operator], from: u64, move input: plasma
                 }
             },
         }
+        lap(mut scratch.laps, i + 1, batch.rows())
     }
     (batch, operators.len())
 }

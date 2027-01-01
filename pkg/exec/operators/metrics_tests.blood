@@ -1,0 +1,198 @@
+namespace plasma.exec.operators
+
+// Runs `source` over the file at `path` as table t.
+priv fn measured(path: str, source: str, settings: plasma.exec.scheduler.Settings) -> Vec<PipelineMetrics> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let tables = Tables.new()
+    let plan = metrics_plan(path, source, mut tables)?
+    let done = execute_with_counts(plan, tables, settings)?
+    move done.metrics
+}
+
+priv fn metrics_plan(path: str, source: str, mut tables: Tables) -> PhysicalPlan needs { std.sys.Fs } fails { Error } {
+    try {
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(file_table("t", path)?)?
+        tables.add_file("t", path)?
+        plan_pipelines(plasma.sql.plan_query(source, catalog)?)?
+    } catch {
+        Error { message } => fail Error { message },
+        plasma.types.TypeError { message } => fail Error { message },
+        plasma.sql.BindError { message, .. } => fail Error { message },
+        plasma.plan.NameError { message, .. } => fail Error { message },
+        plasma.sql.SyntaxError { message, .. } => fail Error { message },
+        std.sys.IoError { .. } => fail Error { message: "io error" },
+    }
+}
+
+// The rows of the nodes of each pipeline, from the source to the sink.
+priv fn rows_text(metrics: [PipelineMetrics]) -> str {
+    std.text.join([std.text.join(["${o.rows}" for o in p.operators], " ") for p in metrics], " | ")
+}
+
+test "metrics count the rows of every node" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-metrics")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let cases = [
+            ("SELECT id, grp FROM t", "200 200 200"),
+            ("SELECT id * 2 AS twice FROM t WHERE grp = 1", "200 67 67 67"),
+            ("SELECT id FROM t WHERE id > 1000", "200 0 0 0"),
+            ("SELECT grp, count(*) FROM t GROUP BY grp ORDER BY grp", "200 200 | 3 3 3 | 3 3"),
+            ("SELECT a.id FROM t a JOIN t b ON a.id = b.id + 1 WHERE b.grp = 2", "200 200 | 200 199 66 66 66"),
+            // 16 rows on each side have no match
+            ("SELECT a.id, b.id FROM t a FULL JOIN t b ON a.id > b.id + 15", "200 200 | 200 17052 17052 17052"),
+            ("SELECT id FROM t WHERE grp = 0 UNION ALL SELECT id FROM t WHERE grp = 2", "200 67 67 67 | 200 66 66 66 | 133 133"),
+        ]
+        for (source, rows) in cases {
+            for workers in [1u64, 4] {
+                let got = measured(path, source, plasma.exec.scheduler.Settings { workers, morsel_rows: 4 })?
+                std.test.assert_eq("$source on $workers workers", rows_text(got.view_of()), rows)
+                for p in got { assert p.runs == 1 }
+            }
+        }
+    }
+}
+
+test "metrics of a LIMIT, a recursion and an empty table" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-metrics")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let settings = plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4 }
+        let limited = measured(path, "SELECT id FROM t LIMIT 3 OFFSET 2", settings)?
+        let nodes = limited[0].operators.len()
+        assert limited[0].operators[0].rows < 200
+        assert limited[0].operators[nodes - 2].rows == 3
+        assert limited[0].operators[nodes - 1].rows == 3
+
+        let rounds = measured(path, "WITH RECURSIVE r AS (SELECT id FROM t WHERE grp = 1 UNION ALL SELECT id + 7 FROM r WHERE id < 60) SELECT id FROM r", settings)?
+        assert rounds[1].runs == 10
+        assert rounds[2].operators[0].rows == 163
+
+        let none = tmp.join("none.parquet")?
+        write_rows(none, 0, 10)?
+        std.test.assert_eq("empty", rows_text(measured(none, "SELECT grp, count(*) FROM t WHERE id > 1 GROUP BY grp", settings)?.view_of()), "0 0 0 | 0 0 0")
+    }
+}
+
+test "metrics count the rows of a spilled join once, and what it spilled" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-metrics")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let source = "SELECT a.id FROM t a JOIN t b ON a.id = b.id + 1 WHERE b.grp = 2"
+        let free = measured(path, source, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4 })?
+        let tight = measured(path, source, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4, memory_limit: 3000 })?
+        assert rows_text(tight.view_of()) == rows_text(free.view_of())
+        assert free[0].spilled_bytes == 0
+        assert tight[0].spilled_bytes > 0
+        assert tight[1].spilled_bytes > 0
+        for p in tight { assert p.memory_bytes > 0 && p.memory_bytes <= 3000 }
+    }
+}
+
+test "the time of one worker fits in the time of its pipeline" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-metrics")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        for p in measured(path, "SELECT grp, sum(id) FROM t WHERE id > 7 GROUP BY grp ORDER BY grp", plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 4 })? {
+            let busy: u64 = 0
+            for o in p.operators { busy += o.time_ns }
+            assert busy > 0
+            assert busy + p.finish_ns <= p.elapsed_ns
+        }
+    }
+}
+
+test "a result taken one batch at a time has the metrics of a whole run" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-metrics")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        for source in ["SELECT id FROM t WHERE grp = 1", "SELECT id FROM t ORDER BY id DESC", "SELECT grp, count(*) FROM t GROUP BY grp"] {
+            let settings = plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 4 }
+            let tables = Tables.new()
+            let plan = metrics_plan(path, source, mut tables)?
+            let running = start_query(move plan, move tables, settings)?
+            let last = running.metrics().len() - 1
+            while running.next()? is .Some(_) {}
+            let taken = running.metrics()
+            std.test.assert_eq(source, rows_text(taken.view_of()), rows_text(measured(path, source, settings)?.view_of()))
+            assert taken[last].runs == 1
+            assert taken[last].elapsed_ns > 0
+        }
+    }
+}
+
+test "another task can read the metrics while the query runs" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-metrics")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_rows(path, 20000, 1000)?
+        let tables = Tables.new()
+        let plan = metrics_plan(path, "SELECT id FROM t WHERE id + 0 > 5", mut tables)?
+        let metrics = Metrics.new(plan)
+        let (steady, failed) = (false, "")
+        scope {
+            let watcher = fork {
+                let seen: u64 = 0
+                let grows = true
+                for _ in 0..1000 {
+                    let now = metrics.snapshot()[0].operators[0].rows
+                    if now < seen || now > 20000 { grows = false }
+                    seen = now
+                }
+                grows
+            }
+            failed = try { let _ = execute_with_metrics(plan, tables, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 100 }, metrics)?; "" } catch { Error { message } => message }
+            steady = std.tasks.Task.join(move watcher) is .Ok(true)
+        }
+        assert failed == ""
+        assert steady
+        assert metrics.snapshot()[0].runs == 1
+        assert metrics.snapshot()[0].operators[0].rows == 20000
+    }
+}
+
+test "the metrics grow while a result is taken" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-metrics")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_rows(path, 20000, 1000)?
+        let tables = Tables.new()
+        let plan = metrics_plan(path, "SELECT id FROM t", mut tables)?
+        let running = start_query(move plan, move tables, plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 100 })?
+        let _ = running.next()?
+        let early = running.metrics()
+        assert early[0].runs == 0
+        assert early[0].operators[0].rows > 0 && early[0].operators[0].rows < 20000
+        while running.next()? is .Some(_) {}
+        assert running.metrics()[0].operators[0].rows == 20000
+    }
+}
+
+test "metrics of another plan are refused" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-metrics")?
+        defer tmp.close_quiet()
+        let path = tmp.join("grouped.parquet")?
+        write_grouped(path)?
+        let (tables, others) = (Tables.new(), Tables.new())
+        let plan = metrics_plan(path, "SELECT id FROM t", mut tables)?
+        let other = metrics_plan(path, "SELECT grp FROM t GROUP BY grp", mut others)?
+        let message = try {
+            let _ = execute_with_metrics(plan, tables, plasma.exec.scheduler.Settings {}, Metrics.new(other))?
+            ""
+        } catch { Error { message } => message }
+        assert message == "the metrics are for a plan with 2 pipelines and this one has 1; make them with Metrics.new(plan)"
+    }
+}

@@ -8,6 +8,7 @@ pub struct Running {
     priv settings: plasma.exec.scheduler.Settings,
     priv memory: QueryMemory,
     priv done: Progress,
+    priv metrics: Metrics,
     priv names: Vec<plasma.plan.Field>,
     priv tail: Option<Tail>,
     // Batches made and not taken yet, the next one last.
@@ -49,15 +50,19 @@ pub fn start_query(move plan: PhysicalPlan, move tables: Tables, settings: plasm
     let names = result_names(plan) ?? fail Error { message: "the plan has no pipeline that returns its result" }
     let memory = query_memory(plan, settings, RECURSION_LIMITS)?
     let done = new_progress(plan, RECURSION_LIMITS)
+    let metrics = Metrics.new(plan)
     let last = plan.pipelines.len() - 1
     let tail: Option<Tail> = .None
     try {
-        run_pipelines(plan, last, tables, settings, memory, mut done)?
+        run_pipelines(plan, last, tables, settings, memory, metrics, mut done)?
         if streams_result(plan.pipelines[last]) && !probes_spilled(plan.pipelines[last], done) {
+            let start = start_run(memory)
             tail = .Some(start_tail(plan, last, tables, settings, memory, mut done)?)
+            end_run(metrics.pipelines[last], start, memory)
+            if tail is .Some(t) && t.count == 0 { add_to(metrics.pipelines[last].runs, 1) }
         } else {
             done.spool_result = true
-            run_pipelines(plan, last + 1, tables, settings, memory, mut done)?
+            run_pipelines(plan, last + 1, tables, settings, memory, metrics, mut done)?
             if !done.result_runs.is_empty() {
                 let src = run_source(std.mem.take(mut done.result_runs))
                 let count = src.run_of.len()
@@ -76,7 +81,7 @@ pub fn start_query(move plan: PhysicalPlan, move tables: Tables, settings: plasm
         ready.push(named(names, move b)?)
     }
     ready.reverse()
-    Running { plan, tables, settings, memory, done, names, tail, ready, taken: false }
+    Running { plan, tables, settings, memory, done, metrics, names, tail, ready, taken: false }
 }
 
 /// The next batch of the result, with the names of the plan's result, or `None` after the last one. Batches have
@@ -98,7 +103,8 @@ pub fn Running.next(mut r: Running) -> Option<plasma.columnar.RecordBatch> needs
         }
         let tail = std.mem.take(mut r.tail) ?? fail Error { message: "the last pipeline is missing" }
         let joins = std.mem.take(mut r.done.joins)
-        let made = try { run_tail_round(r.plan, r.tables, r.memory.whole, r.settings, mut tail, mut joins)? } catch {
+        let start = start_run(r.memory)
+        let made = try { run_tail_round(r.plan, r.tables, r.memory.whole, r.settings, r.metrics.pipelines[tail.pipeline], mut tail, mut joins)? } catch {
             Error { message } => {
                 r.done.joins = move joins
                 remove_runs(mut r.done)
@@ -106,12 +112,19 @@ pub fn Running.next(mut r: Running) -> Option<plasma.columnar.RecordBatch> needs
             },
         }
         r.done.joins = move joins
+        end_run(r.metrics.pipelines[tail.pipeline], start, r.memory)
+        if tail.next >= tail.count && !(tail.input is .Result) { add_to(r.metrics.pipelines[tail.pipeline].runs, 1) }
         r.tail = .Some(move tail)
         for b in move made {
             r.ready.push(named(r.names, move b)?)
         }
         r.ready.reverse()
     }
+}
+
+/// What each pipeline has done so far. The last one goes on as the rows are taken.
+pub fn Running.metrics(r: Running) -> Vec<PipelineMetrics> {
+    r.metrics.snapshot()
 }
 
 /// Removes the files of sorted runs that the rest of the result would have been merged from. A result that is
@@ -162,7 +175,7 @@ priv fn start_tail(plan: PhysicalPlan, last: u64, tables: Tables, settings: plas
 }
 
 // Runs the next round of units of the last pipeline and returns their rows in order.
-priv fn run_tail_round(plan: PhysicalPlan, tables: Tables, memory: plasma.memory.Manager, settings: plasma.exec.scheduler.Settings, mut tail: Tail, mut joins: Vec<Option<BuiltJoin>>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn run_tail_round(plan: PhysicalPlan, tables: Tables, memory: plasma.memory.Manager, settings: plasma.exec.scheduler.Settings, counters: PipelineCounters, mut tail: Tail, mut joins: Vec<Option<BuiltJoin>>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let p = plan.pipelines[tail.pipeline]
     let from = tail.next
     let to = std.num.min(tail.count, from + std.num.max(tail.round, 1))
@@ -177,7 +190,7 @@ priv fn run_tail_round(plan: PhysicalPlan, tables: Tables, memory: plasma.memory
         to = fitting_batches(src, from, to, memory.available() / 2)
         tail.runs = .Some(src)
     }
-    let job = PhaseJob { units: std.mem.take(mut tail.units), scan: .None, groups: .None, chunks: .None, merge: std.mem.take(mut tail.merge), spilled: std.mem.take(mut tail.runs), first_operator: 0, first_index: 0, operators: if tail.input is .Result { [] } else { clone_operators(p.operators) }, morsel_rows: settings.morsel_rows, needed: std.u64.MAX, emitted: std.sync.Atomic.new(0u64), sink: .Collect, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: memory_advice(plan, .None), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: from, range_to: to, top: .None, bound: std.sync.Atomic.new(NO_BOUND) }
+    let job = PhaseJob { units: std.mem.take(mut tail.units), scan: .None, groups: .None, chunks: .None, merge: std.mem.take(mut tail.merge), spilled: std.mem.take(mut tail.runs), first_operator: 0, first_index: 0, operators: if tail.input is .Result { [] } else { clone_operators(p.operators) }, morsel_rows: settings.morsel_rows, needed: std.u64.MAX, emitted: std.sync.Atomic.new(0u64), sink: .Collect, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: memory_advice(plan, .None), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: from, range_to: to, top: .None, bound: std.sync.Atomic.new(NO_BOUND), meter: if tail.input is .Result { .None } else { .Some(Meter { pipeline: counters, node: 0, refiled: false }) } }
     if p.source is .Scan { source, table, columns, .. } {
         match tail.input {
             .Groups => {
