@@ -480,7 +480,7 @@ These give an error that names the feature:
 - `SEARCH DEPTH FIRST` and `CYCLE`
 - arrays and field selection
 - `COLLATE`, `AT LOCAL`, `CURRENT_TIME` and similar words
-- an `ORDER BY` inside a call, `WITHIN GROUP`, and named arguments
+- an `ORDER BY` inside a call, `WITHIN GROUP` after anything but `percentile_cont`, and named arguments
 - parameters such as `$1`
 
 ## Differences from PostgreSQL
