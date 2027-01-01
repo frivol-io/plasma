@@ -22,6 +22,7 @@ pub enum AggFunc {
     BitXor,
     Product,
     Mode,
+    StringAgg,
 }
 
 pub struct AggregateError {
@@ -76,6 +77,31 @@ priv fn is_stddev(f: AggFunc) -> bool {
     f is .StddevSamp | .StddevPop
 }
 
+// The texts that STRING_AGG puts together, each with its group and the key it is sorted by.
+priv struct Pieces {
+    groups: Vec<u64>,
+    texts: Vec<u8>,
+    text_ends: Vec<u64>,
+    keys: Vec<u8>,
+    key_ends: Vec<u64>,
+}
+
+priv fn Pieces.push(mut p: Pieces, group: u64, text: [u8], key: [u8]) {
+    p.groups.push(group)
+    p.texts.push_bytes(text)
+    p.text_ends.push(p.texts.len())
+    p.keys.push_bytes(key)
+    p.key_ends.push(p.keys.len())
+}
+
+priv fn Pieces.text(p: Pieces, i: u64) -> [u8] {
+    p.texts[if i == 0 { 0 } else { p.text_ends[i - 1] }..p.text_ends[i]]
+}
+
+priv fn Pieces.key(p: Pieces, i: u64) -> [u8] {
+    p.keys[if i == 0 { 0 } else { p.key_ends[i - 1] }..p.key_ends[i]]
+}
+
 pub struct Accumulator {
     priv func: AggFunc,
     priv input: plasma.columnar.DataType,
@@ -104,6 +130,8 @@ pub struct Accumulator {
     priv pair_ids: Vec<u64>,
     // For MODE, how many rows have each value in `distinct`.
     priv pair_rows: Vec<i64>,
+    priv pieces: Pieces,
+    priv separator: str,
     priv text_bytes: u64,
 }
 
@@ -129,6 +157,7 @@ pub fn AggFunc.name(f: AggFunc) -> str {
         .BitXor => "BIT_XOR",
         .Product => "PRODUCT",
         .Mode => "MODE",
+        .StringAgg => "STRING_AGG",
     }
 }
 
@@ -142,7 +171,9 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
         .Min | .Max => true,
         .BitAnd | .BitOr | .BitXor => plain_number && (kind == .Signed || kind == .Unsigned),
         .Product => kind == .Float,
+        .StringAgg => input.is_utf8(),
     }
+    if !ok && func == .StringAgg { fail AggregateError { message: "STRING_AGG does not accept ${type_label(input)}; cast it to text first" } }
     if !ok && is_bits(func) { fail AggregateError { message: "${func.name()} does not accept ${type_label(input)}; cast it to an integer first" } }
     if !ok {
         fail AggregateError { message: "${func.name()} does not accept ${type_label(input)}; cast it to a number first" }
@@ -178,6 +209,8 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
         distinct,
         pair_ids: Vec.new<u64>(),
         pair_rows: Vec.new<i64>(),
+        pieces: Pieces { groups: [], texts: [], text_ends: [], keys: [], key_ends: [] },
+        separator: "",
         text_bytes: 0,
     }
 }
@@ -188,6 +221,13 @@ pub fn Accumulator.quantile(move input: plasma.columnar.DataType, fraction: f64)
     if !(fraction >= 0.0 && fraction <= 1.0) { fail AggregateError { message: "a quantile needs a fraction from 0 to 1, not $fraction" } }
     let acc = Accumulator.new(.Median, move input)?
     acc.fraction = fraction
+    acc
+}
+
+/// Puts the texts of a group together with `separator` between them, in the order of the keys in `update_sorted`.
+pub fn Accumulator.string_agg(move input: plasma.columnar.DataType, separator: str) -> Accumulator fails { AggregateError } {
+    let acc = Accumulator.new(.StringAgg, move input)?
+    acc.separator = separator.clone()
     acc
 }
 
@@ -217,6 +257,7 @@ pub fn Accumulator.growth(acc: Accumulator, groups: u64) -> u64 {
 pub fn Accumulator.byte_size(acc: Accumulator) -> u64 {
     let values = 8 * (acc.counts.cap() + acc.ints.cap() + acc.uints.cap() + acc.floats.cap() + acc.sumsqs.cap() + acc.pair_ids.cap() + acc.pair_rows.cap())
     values += 40 * acc.corr.cap()
+    values += 8 * (acc.pieces.groups.cap() + acc.pieces.text_ends.cap() + acc.pieces.key_ends.cap()) + acc.pieces.texts.cap() + acc.pieces.keys.cap()
     if acc.func == .Median {
         let payload: u64 = 24 * acc.medians.cap()
         for m in acc.medians.view_of() { payload += 8 * m.cap() }
@@ -243,7 +284,7 @@ priv fn output_of(func: AggFunc, kind: Kind, input: plasma.columnar.DataType) ->
             .Float => .Float64,
             _ => .Int64,
         },
-        .Min | .Max | .BitAnd | .BitOr | .BitXor | .Mode => input.clone(),
+        .Min | .Max | .BitAnd | .BitOr | .BitXor | .Mode | .StringAgg => input.clone(),
     }
 }
 
@@ -262,6 +303,7 @@ pub fn Accumulator.update_view(mut acc: Accumulator, groups: [u64], group_count:
         fail AggregateError { message: "${acc.func.name()} expected ${type_label(acc.input)} input, got ${type_label(values.data_type())}" }
     }
     ensure_groups(mut acc, group_count)
+    if acc.func == .StringAgg { return add_pieces(mut acc, groups, values, .None) }
     if is_by_value(acc.func) {
         let owned = plasma.kernels.slice(values, 0, values.len()) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
         return add_values(mut acc, groups, owned, .None)?
@@ -300,7 +342,13 @@ pub fn Accumulator.update_view(mut acc: Accumulator, groups: [u64], group_count:
 }
 
 // CORR and the covariances take two arguments; both must be numeric, and each is read as double precision, as PostgreSQL does.
+/// Two values for each row: the arguments of CORR and the covariances, or the texts of STRING_AGG and the keys from `sort_keys`
+/// to put them in order.
 pub fn Accumulator.update_pair(mut acc: Accumulator, groups: [u64], group_count: u64, move x: plasma.columnar.Array, move y: plasma.columnar.Array) fails { AggregateError } requires groups.len() == x.len() && groups.len() == y.len() {
+    if acc.func == .StringAgg && x.data_type() == acc.input {
+        ensure_groups(mut acc, group_count)
+        return add_pieces(mut acc, groups, x, .Some(y))
+    }
     if !is_pair(acc.func) {
         fail AggregateError { message: "${acc.func.name()} takes one argument, not two" }
     }
@@ -362,6 +410,7 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
             .I128(primitive_out(move b, acc.input.clone())?)
         },
         .Mode => most_common(acc, n)?,
+        .StringAgg => joined_pieces(acc, n)?,
         .Product => {
             let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
             for g in 0..n {
@@ -500,6 +549,7 @@ pub fn Accumulator.merge(mut acc: Accumulator, other: Accumulator, ids: [u64], g
     if is_by_value(acc.func) {
         return merge_distinct(mut acc, other, ids)?
     }
+    if acc.func == .StringAgg { return merge_pieces(mut acc, other, ids) }
     for i in 0..ids.len() {
         merge_entry(mut acc, other, i, ids[i])?
     }
@@ -513,7 +563,7 @@ pub fn Accumulator.merge_groups(mut acc: Accumulator, other: Accumulator, source
         fail AggregateError { message: "got ${sources.len()} source groups but ${ids.len()} target groups; pass one target per source" }
     }
     ensure_groups(mut acc, group_count)
-    if is_by_value(acc.func) {
+    if is_by_value(acc.func) || acc.func == .StringAgg {
         let width: u64 = 0
         for s in sources {
             width = std.num.max(width, s + 1)
@@ -522,6 +572,7 @@ pub fn Accumulator.merge_groups(mut acc: Accumulator, other: Accumulator, source
         for j in 0..sources.len() {
             dense[sources[j]] = ids[j]
         }
+        if acc.func == .StringAgg { return merge_pieces(mut acc, other, dense.view_of()) }
         return merge_distinct(mut acc, other, dense.view_of())?
     }
     for j in 0..sources.len() {
@@ -767,6 +818,106 @@ priv fn most_common(acc: Accumulator, groups: u64) -> plasma.columnar.Array fail
     let order = sort_indices([values], [SortKey { descending: true }]) catch { SortError { message } => fail AggregateError { message } }
     for at in order { chosen[of[candidates[at]]] = candidates[at] }
     take_nullable(pairs[1], chosen.view_of(), valid.finish().view()) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
+}
+
+priv fn add_pieces(mut acc: Accumulator, groups: [u64], texts: view plasma.columnar.Array, keys: Option<view plasma.columnar.Array>) {
+    let n = groups.len()
+    let rows = match texts {
+        .Offsets32(x) => add_texts(mut acc.pieces, groups, n, { r => x.get(r) }),
+        .Offsets64(x) => add_texts(mut acc.pieces, groups, n, { r => x.get(r) }),
+        .Views(x) => add_texts(mut acc.pieces, groups, n, { r => x.get(r) }),
+        _ => [],
+    }
+    match keys {
+        .Some(.Offsets32(x)) => add_keys(mut acc.pieces, rows, { r => x.get(r) }),
+        .Some(.Offsets64(x)) => add_keys(mut acc.pieces, rows, { r => x.get(r) }),
+        .Some(.Views(x)) => add_keys(mut acc.pieces, rows, { r => x.get(r) }),
+        _ => add_keys(mut acc.pieces, rows, { _ => .None }),
+    }
+}
+
+// Returns the rows that have a text.
+priv fn add_texts(mut p: Pieces, groups: [u64], n: u64, text: u64 -> Option<[u8]>) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for r in 0..n {
+        if text(r) is .Some(b) {
+            p.groups.push(groups[r])
+            p.texts.push_bytes(b)
+            p.text_ends.push(p.texts.len())
+            rows.push(r)
+        }
+    }
+    rows
+}
+
+priv fn add_keys(mut p: Pieces, rows: [u64], key: u64 -> Option<[u8]>) {
+    for r in rows {
+        if key(r) is .Some(b) { p.keys.push_bytes(b) }
+        p.key_ends.push(p.keys.len())
+    }
+}
+
+priv fn merge_pieces(mut acc: Accumulator, other: Accumulator, ids: [u64]) {
+    for i in 0..other.pieces.groups.len() {
+        let from = other.pieces.groups[i]
+        let g = if from < ids.len() { ids[from] } else { NOT_IN_PARTITION }
+        if g != NOT_IN_PARTITION { acc.pieces.push(g, other.pieces.text(i), other.pieces.key(i)) }
+    }
+}
+
+// How many bytes two keys have in common at their start, up to `most`.
+priv fn shared_bytes(a: [u8], b: [u8], most: u64) -> u64 {
+    let n: u64 = 0
+    while n < most && n < b.len() && a[n] == b[n] { n += 1 }
+    n
+}
+
+// The eight bytes of a key after `from` as a number, which is faster to compare.
+priv fn key_number(key: [u8], from: u64) -> u64 {
+    let out: u64 = 0
+    for i in from..from + 8 { out = out << 8 | if i < key.len() { key[i].to_u64() } else { 0 } }
+    out
+}
+
+priv fn joined_pieces(acc: Accumulator, groups: u64) -> plasma.columnar.Array fails { AggregateError } {
+    let p: view Pieces = acc.pieces
+    // The pieces of group g are `order[starts[g]..starts[g + 1]]`.
+    let starts: Vec<u64> = Vec.filled(groups + 1, 0)
+    for g in p.groups { starts[g + 1] = starts[g + 1] + 1 }
+    for g in 0..groups { starts[g + 1] = starts[g + 1] + starts[g] }
+    let next = starts.clone()
+    let order: Vec<u64> = Vec.filled(p.groups.len(), 0)
+    for i in 0..p.groups.len() {
+        order[next[p.groups[i]]] = i
+        next[p.groups[i]] = next[p.groups[i]] + 1
+    }
+    let b = plasma.columnar.ViewBuilder.with_capacity(groups)
+    let text: Vec<u8> = []
+    for g in 0..groups {
+        let members = order[starts[g]..starts[g + 1]]
+        let shared = if members.is_empty() { 0 } else { p.key(members[0]).len() }
+        for i in members { shared = shared_bytes(p.key(members[0]), p.key(i), shared) }
+        let mine = [(key_number(p.key(i), shared), i) for i in members]
+        if mine.is_empty() {
+            b.push_null()
+            continue
+        }
+        if !p.keys.is_empty() {
+            std.slice.sort_by(mut mine) { x, y =>
+                if x.0 != y.0 { return x.0.cmp(y.0) }
+                let by_key = std.bytes.cmp(p.key(x.1), p.key(y.1))
+                if by_key == .Equal { x.1.cmp(y.1) } else { by_key }
+            }
+        }
+        text.clear()
+        for i in 0..mine.len() {
+            if i > 0 { text.push_str(acc.separator) }
+            text.push_bytes(p.text(mine[i].1))
+        }
+        b.push(text.view_of())
+    }
+    let views = b.finish(.Utf8View) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
+    to_bytes_type(move views, acc.input) catch { GroupError { message } => fail AggregateError { message } }
 }
 
 priv fn values_is_null(a: plasma.columnar.Array, r: u64) -> bool {
