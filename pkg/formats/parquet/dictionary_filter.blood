@@ -1,18 +1,24 @@
 namespace plasma.formats.parquet
 
-/// Reads a filter column for `ranges` and works out which rows meet its checks. When every row comes from a
-/// dictionary page, the checks run once per dictionary value and each row takes the result of its code. The
-/// array is left out when `wanted` is false and the codes decided.
-priv fn read_checked(file: FileBytes, f: FilterColumn, keys: Option<[plasma.kernels.KeyFilter]>, data_type: plasma.columnar.DataType, ranges: Vec<RowRange>, rows: u64, wanted: bool, mut c: Cursor, mut indices: Vec<u32>, mut memory: Memory) -> (Option<plasma.columnar.Array>, Vec<bool>) fails { Error } {
+/// Reads a filter column for `ranges` and works out which rows meet its checks, as a bitmap. When every row
+/// comes from a dictionary page, the checks run once per dictionary value and each row takes the result of
+/// its code. Otherwise the checks run on the decoded values where they lie, before any array is made. The
+/// array is left out when `wanted` is false.
+priv fn read_checked(file: FileBytes, f: FilterColumn, keys: Option<[plasma.kernels.KeyFilter]>, data_type: plasma.columnar.DataType, ranges: Vec<RowRange>, rows: u64, wanted: bool, mut c: Cursor, mut indices: Vec<u32>, mut memory: Memory) -> (Option<plasma.columnar.Array>, Bits) fails { Error } {
     let read = decode_rows(file, data_type, ranges, rows, true, mut c, mut indices, mut memory)?
     if read.codes.len() > 0 && dictionary_matches(f, keys, data_type, mut c, mut memory) {
         let keep = coded_rows(c, read.valid, read.codes, rows)
         if !wanted { return (.None, keep) }
         return (.Some(finish_array(data_type, rows, mut c, move read, mut memory)?), keep)
     }
+    let met = values_meeting(f, keys, c.leaf, read.valid, read.values, rows)
+    if met is .Some(keep) {
+        if !wanted { return (.None, keep) }
+        return (.Some(finish_array(data_type, rows, mut c, move read, mut memory)?), keep)
+    }
     let array = finish_array(data_type, rows, mut c, move read, mut memory)?
-    let keep = rows_meeting(f, keys, array)
-    (.Some(array), keep)
+    let keep = bits_of(rows_meeting(f, keys, array))
+    if wanted { (.Some(array), keep) } else { (.None, keep) }
 }
 
 /// Works out once per column chunk which dictionary values meet the checks of `f`. False if the values do not
@@ -38,25 +44,38 @@ priv fn dictionary_matches(f: FilterColumn, keys: Option<[plasma.kernels.KeyFilt
     true
 }
 
-/// Which rows meet the checks, from the code of each present row.
-priv fn coded_rows(c: Cursor, valid: Bits, codes: [u32], rows: u64) -> Vec<bool> {
-    let out = Vec.with_capacity<bool>(rows)
+/// Which rows meet the checks, from the code of each present row, one bitmap word per 64 rows.
+priv fn coded_rows(c: Cursor, valid: Bits, codes: [u32], rows: u64) -> Bits {
+    let out = Bits {}
     let matches = c.matches.view_of()
+    let bytes = valid.bytes.view_of()
     if !c.leaf.optional {
-        for k in codes {
-            out.push(matches[k.to_u64()])
+        let word: u64 = 0
+        for i in 0..rows {
+            if matches[codes[i].to_u64()] { word |= 1u64 << (i % 64) }
+            if i % 64 == 63 {
+                push_word(mut out, word, 64)
+                word = 0
+            }
         }
+        if rows % 64 != 0 { push_word(mut out, word, rows % 64) }
         return out
     }
+    let word: u64 = 0
     let next: u64 = 0
     for row in 0..rows {
-        if load_bits(valid.bytes, row, 1) == 1 {
-            out.push(matches[codes[next].to_u64()])
+        if load_bits(bytes, row, 1) == 1 {
+            if matches[codes[next].to_u64()] { word |= 1u64 << (row % 64) }
             next += 1
-        } else {
-            out.push(c.matches_null)
+        } else if c.matches_null {
+            word |= 1u64 << (row % 64)
+        }
+        if row % 64 == 63 {
+            push_word(mut out, word, 64)
+            word = 0
         }
     }
+    if rows % 64 != 0 { push_word(mut out, word, rows % 64) }
     out
 }
 
