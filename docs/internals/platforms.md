@@ -36,9 +36,12 @@ macOS 15 or newer.
 The Blood release ships a `windows-x86_64` toolchain zip, but `install.sh` has no Windows path
 and the archive is not self-contained yet
 ([anomalyco/blood#1442](https://github.com/anomalyco/blood/issues/1442)), so `.github/actions/setup-blood`
-fetches the zip directly on `windows-2022` runners. Blood on Windows is experimental, so the
-windows-x64 jobs (CI and release build/smoke) run with `continue-on-error` until that upstream issue
-lands; the wheel is tagged `win_amd64` and bundles `plasma/_lib/plasma.dll`.
+fetches the zip directly on `windows-2022` runners (sha256-verified against the release `SHA256SUMS.txt`).
+`blood.exe` itself runs there, but `blood pkg fetch` currently fails on `tls.awslc`'s pinned
+`awslc-5.19.0-1-windows-x64.zip` ("failed to inspect native archive"), so no package cache and no
+build yet — that is the one prebuilt that does not work on Windows today. Blood on Windows is
+experimental, so the windows-x64 jobs (CI and release build/smoke) run with `continue-on-error` until
+that upstream issue lands; the wheel would be tagged `win_amd64` and bundle `plasma/_lib/plasma.dll`.
 
 ## Native dependencies
 
@@ -50,11 +53,14 @@ Blood's supported build targets include `macos-arm64`, `macos-x64`, `linux-x64`,
 
 The one optional FFI dependency is the aws-lc TLS transport in `pkg/libs/awslc` (selected with
 `TlsBackend.AwsLc` for remote stores). It uses Blood's `tls.awslc` package, whose pinned prebuilt
-archives from [anomalyco/awslc](https://github.com/anomalyco/awslc) (`v5.19.0-1`) cover
+archives from [anomalyco/awslc](https://github.com/anomalyco/awslc) (`v5.19.0-1`) are published for
 `linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`, `ios-arm64`, `ios-sim-arm64`
-and `android-arm64` — so every tier-1 and tier-2 platform above has a prebuilt archive and none of
-them is blocked on a missing binary. If a future dependency needs a system library discovered via
-pkg-config, that support is still missing upstream
+and `android-arm64`. The `macos-x64` archive is fetchable (the cross-compile host pulls the arm64
+one, and the x64 archive exists for when a darwin-x64 toolchain appears), but on `windows-2022`
+`blood pkg fetch` currently fails to inspect the `windows-x64` zip — the single prebuilt that does
+not work on Windows today, and the reason the windows-x64 jobs are allow-failure
+(anomalyco/blood#1442). If a future dependency needs a system library discovered via pkg-config,
+that support is still missing upstream
 ([anomalyco/blood#13068](https://github.com/anomalyco/blood/issues/13068)).
 
 ## How the wheel tag is chosen
