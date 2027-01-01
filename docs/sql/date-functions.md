@@ -47,6 +47,32 @@ and `microseconds` have three more digits after the point.
 A condition such as `extract(year FROM day) = 2024` is checked on every row. To
 [skip data](../user-guide/optimizing.md), compare the column itself.
 
+## Shorter forms
+
+These take a `date`, or a `timestamp` without time zone. Null gives null.
+
+| Function | Result |
+|---|---|
+| `year(x)`, `quarter(x)`, `month(x)`, `week(x)`, `day(x)` | the same as `EXTRACT`, as an `integer` |
+| `hour(x)`, `minute(x)`, `second(x)` | the same as `EXTRACT`, as an `integer`, only of a `timestamp`; `second` leaves out the fraction |
+| `last_day(x)` | the last day of the month, as a `date` |
+| `days_in_month(x)` | the number of days in the month, as an `integer` |
+| `is_leap_year(x)` | whether the year has 366 days |
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         year(d) AS year, month(d) AS month,
+...         last_day(d) AS last, days_in_month(d) AS days,
+...         is_leap_year(d) AS leap
+...     FROM (VALUES (DATE '2024-02-10')) AS t(d)
+... """).to_arrow().to_pylist()
+[{'year': 2024, 'month': 2, 'last': datetime.date(2024, 2, 29),
+  'days': 29, 'leap': True}]
+```
+
+PostgreSQL does not have these functions.
+
 ## DATE_TRUNC
 
 `DATE_TRUNC(field, value)` cuts a `date` or a `timestamp` to the start of `field`, and returns a
