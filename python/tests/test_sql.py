@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
@@ -161,6 +162,24 @@ def test_aggregates_of_two_columns_next_to_others_are_the_same_after_a_spill(tmp
     out = pa.Table.from_batches(list(pm.sql(query, t=str(path)).to_reader())).sort_by("g")
     for name in want.column_names:
         assert np.allclose(out.column(name).to_numpy(), want.column(name).to_numpy())
+
+
+def test_arg_max_of_more_groups_than_the_memory_limit_spills(tmp_path, monkeypatch):
+    path = tmp_path / "keys.parquet"
+    rows = 2_000_000
+    keys = np.arange(rows, dtype=np.int64) * 7919 % rows
+    table = pa.table({"g": keys % 500_000, "k": keys, "s": pc.cast(pa.array(keys * 3), pa.string())})
+    pq.write_table(table, path, row_group_size=50_000)
+    monkeypatch.setenv("PLASMA_MEMORY_LIMIT", "48MiB")
+    before = _spill_files()
+    query = "SELECT g, arg_max(s, k) AS hi, arg_min(k, -k) AS k FROM t GROUP BY g"
+    out = pa.Table.from_batches(list(pm.sql(query, t=str(path)).to_reader()))
+    g = out.column("g").to_numpy()
+    assert np.array_equal(np.sort(g), np.arange(500_000))
+    assert np.array_equal(out.column("k").to_numpy(), g + 1_500_000)
+    assert np.array_equal(pc.cast(out.column("hi"), pa.int64()).to_numpy(), (g + 1_500_000) * 3)
+    gc.collect()
+    assert _spill_files() == before
 
 
 def test_a_union_of_more_rows_than_the_memory_limit_streams_from_disk(tmp_path, monkeypatch):
