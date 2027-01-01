@@ -149,6 +149,20 @@ def test_window_functions_over_more_rows_than_the_memory_limit_spill(tmp_path, m
     assert _spill_files() == before
 
 
+def test_aggregates_of_two_columns_next_to_others_are_the_same_after_a_spill(tmp_path, monkeypatch):
+    path = tmp_path / "keys.parquet"
+    rows = 2_000_000
+    keys = np.arange(rows, dtype=np.int64) * 7919 % rows
+    table = pa.table({"g": keys % 500_000, "x": keys / 7, "y": keys % 1013 / 1.0, "z": keys % 5 / 1.0})
+    pq.write_table(table, path, row_group_size=50_000)
+    query = "SELECT g, covar_pop(x, y) AS c, sum(z) AS s, median(y) AS m FROM t GROUP BY g"
+    want = pm.sql(query, t=str(path)).to_arrow().sort_by("g")
+    monkeypatch.setenv("PLASMA_MEMORY_LIMIT", "48MiB")
+    out = pa.Table.from_batches(list(pm.sql(query, t=str(path)).to_reader())).sort_by("g")
+    for name in want.column_names:
+        assert np.allclose(out.column(name).to_numpy(), want.column(name).to_numpy())
+
+
 def test_a_union_of_more_rows_than_the_memory_limit_streams_from_disk(tmp_path, monkeypatch):
     path = tmp_path / "keys.parquet"
     rows = 2_000_000
