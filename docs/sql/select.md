@@ -373,7 +373,7 @@ From tightest to loosest, as in
 | `CASE x WHEN value THEN a ELSE b END` | |
 | `CAST(x AS type)`, `x::type` | see [CAST](cast.md) |
 | `f(a, b)`, `count(*)`, `count(DISTINCT a)` | see [functions](functions.md) |
-| `sum(a) FILTER (WHERE condition)` | parsed, but aggregates with `FILTER` cannot run yet |
+| `sum(a) FILTER (WHERE condition)` | uses only the rows that meet the condition; see [aggregates](functions.md#aggregate-functions) |
 | `rank() OVER (PARTITION BY a ORDER BY b)` | [Window function](window-functions.md) |
 
 ```{doctest}
@@ -481,7 +481,6 @@ These give an error that names the feature:
 - arrays and field selection
 - `COLLATE`, `AT LOCAL`, `CURRENT_TIME` and similar words
 - an `ORDER BY` inside a call, `WITHIN GROUP`, and named arguments
-- aggregates with `FILTER (WHERE ...)`
 - parameters such as `$1`
 
 ## Differences from PostgreSQL

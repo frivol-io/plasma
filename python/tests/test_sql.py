@@ -370,3 +370,12 @@ def test_at_time_zone_agrees_with_zoneinfo(name):
     )
     assert got["clock"].to_pylist() == clock
     assert got["back"].to_pylist() == back
+
+
+def test_aggregates_with_filter_over_a_parquet_file(tmp_path):
+    path = tmp_path / "numbers.parquet"
+    pq.write_table(pa.table({"k": [i % 3 for i in range(300_000)], "v": list(range(300_000))}), path, row_group_size=50_000)
+    whole = pm.sql("SELECT count(*) FILTER (WHERE v < 10) AS n, max(v) FILTER (WHERE k = 0) AS top, max(v) AS all FROM t", t=path)
+    assert whole.to_arrow().to_pylist() == [{"n": 10, "top": 299_997, "all": 299_999}]
+    grouped = pm.sql("SELECT k, count(*) FILTER (WHERE v < 10) AS n, min(v) FILTER (WHERE v >= 299998) AS lo FROM t GROUP BY k ORDER BY k", t=path)
+    assert grouped.to_arrow().to_pylist() == [{"k": 0, "n": 4, "lo": None}, {"k": 1, "n": 3, "lo": 299_998}, {"k": 2, "n": 3, "lo": 299_999}]
