@@ -17,6 +17,10 @@ pub enum AggFunc {
     Corr,
     CovarPop,
     CovarSamp,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Product,
 }
 
 pub struct AggregateError {
@@ -55,6 +59,11 @@ priv fn is_var(f: AggFunc) -> bool {
 // Whether it takes two arguments.
 priv fn is_pair(f: AggFunc) -> bool {
     f is .Corr | .CovarPop | .CovarSamp
+}
+
+// These keep the bits of signed integers in `uints` too.
+priv fn is_bits(f: AggFunc) -> bool {
+    f is .BitAnd | .BitOr | .BitXor
 }
 
 priv fn is_stddev(f: AggFunc) -> bool {
@@ -105,6 +114,10 @@ pub fn AggFunc.name(f: AggFunc) -> str {
         .Corr => "CORR",
         .CovarPop => "COVAR_POP",
         .CovarSamp => "COVAR_SAMP",
+        .BitAnd => "BIT_AND",
+        .BitOr => "BIT_OR",
+        .BitXor => "BIT_XOR",
+        .Product => "PRODUCT",
     }
 }
 
@@ -116,7 +129,10 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
         .CountStar | .Count | .CountDistinct => true,
         .Sum | .Avg | .Median | .VarSamp | .VarPop | .StddevSamp | .StddevPop | .Corr | .CovarPop | .CovarSamp => plain_number,
         .Min | .Max => true,
+        .BitAnd | .BitOr | .BitXor => plain_number && (kind == .Signed || kind == .Unsigned),
+        .Product => kind == .Float,
     }
+    if !ok && is_bits(func) { fail AggregateError { message: "${func.name()} does not accept ${type_label(input)}; cast it to an integer first" } }
     if !ok {
         fail AggregateError { message: "${func.name()} does not accept ${type_label(input)}; cast it to a number first" }
     }
@@ -199,13 +215,13 @@ priv fn output_of(func: AggFunc, kind: Kind, input: plasma.columnar.DataType) ->
     if kind == .Decimal && (func == .Sum || func == .Avg) { return decimal_output(func, input)? }
     match func {
         .CountStar | .Count | .CountDistinct => .Int64,
-        .Avg | .Median | .VarSamp | .VarPop | .StddevSamp | .StddevPop | .Corr | .CovarPop | .CovarSamp => .Float64,
+        .Avg | .Median | .VarSamp | .VarPop | .StddevSamp | .StddevPop | .Corr | .CovarPop | .CovarSamp | .Product => .Float64,
         .Sum => match kind {
             .Unsigned => .UInt64,
             .Float => .Float64,
             _ => .Int64,
         },
-        .Min | .Max => input.clone(),
+        .Min | .Max | .BitAnd | .BitOr | .BitXor => input.clone(),
     }
 }
 
@@ -323,6 +339,13 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
             }
             .I128(primitive_out(move b, acc.input.clone())?)
         },
+        .Product => {
+            let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+            for g in 0..n {
+                if acc.counts[g] == 0 { b.push_null() } else { b.push(acc.floats[g]) }
+            }
+            .F64(primitive_out(move b, .Float64)?)
+        },
         .Avg => {
             let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
             for g in 0..n {
@@ -422,7 +445,7 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
             }
             .F64(primitive_out(move b, .Float64)?)
         },
-        .Min | .Max => {
+        .Min | .Max | .BitAnd | .BitOr | .BitXor => {
             if acc.kind == .Bytes {
                 let b = plasma.columnar.ViewBuilder.with_capacity(n)
                 for g in 0..n {
@@ -437,8 +460,8 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
             for g in 0..n {
                 bits.push(if acc.counts[g] == 0 { .None } else {
                     .Some(match acc.kind {
-                        .Signed | .Bool => acc.ints[g].to_u64(),
-                        .Unsigned => acc.uints[g],
+                        .Signed | .Bool if !is_bits(acc.func) => acc.ints[g].to_u64(),
+                        .Signed | .Bool | .Unsigned => acc.uints[g],
                         _ => std.f64.to_bits(acc.floats[g]),
                     })
                 })
@@ -519,6 +542,10 @@ priv fn merge_entry(mut acc: Accumulator, other: Accumulator, i: u64, g: u64) fa
         }
     } else if func == .Avg {
         acc.floats[g] = acc.floats[g] + other.floats[i]
+    } else if func == .Product {
+        acc.floats[g] = acc.floats[g] * other.floats[i]
+    } else if is_bits(func) {
+        acc.uints[g] = with_bits(func, acc.uints[g], other.uints[i])
     } else if func == .Min || func == .Max {
         let min = func == .Min
         match acc.kind {
@@ -586,6 +613,14 @@ priv fn update_numbers<T: CastNative + plasma.columnar.Native + Copy>(mut acc: A
             add_ints(mut acc.ints, mut acc.lane_ints, groups, v, spread)
         }
         if over { fail sum_overflow() }
+        return
+    }
+    if func == .Product {
+        multiply_floats(mut acc.floats, groups, v)
+        return
+    }
+    if is_bits(func) {
+        add_bits(mut acc.uints, groups, v, func)
         return
     }
     let min = func == .Min
@@ -703,13 +738,15 @@ priv fn values_is_null(a: plasma.columnar.Array, r: u64) -> bool {
     }
 }
 
-// Minimums and maximums start at the value that loses every comparison.
+// Every state starts at the value that does not change a result.
 priv fn ensure_groups(mut acc: Accumulator, n: u64) {
     if acc.counts.len() >= n { return }
     let (int, uint, float): (i64, u64, f64) = match acc.func {
         .Min => (std.i64.MAX, std.u64.MAX, std.f64.NAN),
         .Max => (std.i64.MIN, 0, std.f64.NEG_INFINITY),
         .Sum => (0, 0, -0.0),
+        .BitAnd => (0, std.u64.MAX, 0.0),
+        .Product => (0, 0, 1.0),
         _ => (0, 0, 0.0),
     }
     let decimal = decimal_identity(acc.func)
