@@ -22,6 +22,28 @@ A spill file holds the Arrow buffers of each batch exactly as they are in memory
 `read_spilled` ([columnar layout](columnar.md#spilling-batches)) — so spilling needs no conversion and
 the schema stays in memory. Spill files never leave the process, so they need no standard format.
 
+## Freed memory stays
+
+Writing to a gigabyte of fresh memory costs thousands of page faults — as much time as the work that
+filled it. So a read buffer that a scan has finished with does not go back to the OS to be faulted in
+again: it stays mapped in a **pool** (`pool.blood` in `pkg/core/memory`) for the next allocation.
+
+- A pool files buffers in **size classes** — four per power of two, from `MIN_KEPT_BYTES` (128 KiB) on.
+  A request takes a buffer of its class, or one class larger when its own is empty, and gets a fresh one
+  otherwise. Buffers smaller than `MIN_KEPT_BYTES` are dropped to the allocator, which has the rest.
+- **The cap bounds what is kept.** A pool never holds more than an eighth of the machine's memory, and of
+  the most it ever held at once; past that the oldest buffers of the largest classes are dropped first.
+  A scan larger than the cap simply is not kept.
+- **The pool outlives one query.** Each registered Parquet table carries the `u64` handle of its pool,
+  boxed in the process-wide store when the table is opened, so a buffer freed by one pipeline is there
+  for the next pipeline that scans the same file, and for the next query on the same session. A
+  whole-file scan (`scan_file` in `parquet_scan.blood`) reads into a buffer taken from the pool and gives
+  it back after decoding; a streaming scan keeps its per-worker spare buffers as before. The pool is
+  touched only from the thread that runs the query, never from the workers.
+- What the pool cannot do in-process: tell the kernel that a buffer nobody wants is garbage (that needs
+  `madvise`, which only the C bindings could call), so a kept buffer counts as memory in use until the
+  cap drops it. The eighth-of-memory cap is what bounds that.
+
 ## Limits and settings
 
 - `settings.memory_limit` is the budget of a query; `memory_limit(settings)` lets
