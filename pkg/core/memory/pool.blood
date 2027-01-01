@@ -1,0 +1,234 @@
+namespace plasma.memory
+
+/// Buffers of at least this many bytes are worth keeping for the next allocation; smaller ones go back to
+/// the allocator, which has the rest.
+pub const MIN_KEPT_BYTES: u64 = 128 * 1024
+
+/// The size classes: four for every power of two, from `MIN_KEPT_BYTES` up to about 112 GiB.
+pub const CLASSES: u64 = 80
+
+/// The most bytes a pool keeps when the machine's memory is unknown: an eighth of 16 GiB.
+pub const DEFAULT_POOL_CAP: u64 = 2 * 1024 * 1024 * 1024
+
+/// A buffer taken from a `Pool`: its bytes, and the capacity the pool class gave it, so that `Pool.give`
+/// can file it back without asking the allocator.
+pub struct Lease {
+    priv bytes: std.bytes.Bytes,
+    priv cap: u64,
+}
+
+pub fn Lease.view_of(l: Lease) -> [u8] {
+    l.bytes.view_of()
+}
+
+pub fn Lease.len(l: Lease) -> u64 {
+    l.bytes.len()
+}
+
+pub fn Lease.cap(l: Lease) -> u64 {
+    l.cap
+}
+
+pub fn Lease.clear(mut l: Lease) {
+    l.bytes.clear()
+}
+
+/// Appends up to `len` bytes read at `at` of `fd` to the lease, reusing its capacity when it fits.
+pub fn Lease.read_at(mut l: Lease, fd: std.os.Fd, at: u64, len: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_at(fd, at, len, mut l.bytes)?
+}
+
+pub fn Lease.into_bytes(move l: Lease) -> std.bytes.Bytes {
+    l.bytes
+}
+
+pub fn Lease.into_vec(move l: Lease) -> Vec<u8> {
+    l.bytes.into_vec()
+}
+
+/// Wraps a vector the caller already has, with the capacity it was given.
+pub fn Lease.from_vec(move v: Vec<u8>, cap: u64) -> Lease {
+    Lease { bytes: std.bytes.Bytes.from_vec(move v), cap }
+}
+
+/// A pool of freed byte buffers, kept mapped for the next allocation instead of being returned to the OS
+/// and faulted in again. Buffers are filed by size class; a request may get a buffer one class larger than
+/// it asked for, and what does not fit the cap is dropped, so that what a pool holds never adds up to more
+/// than its cap — an eighth of the machine's memory, and of the most it ever held at once.
+pub struct Pool {
+    priv lists: Vec<std.VecDeque<Lease>>,
+    priv held: u64,
+    priv cap: u64,
+    priv peak: u64,
+}
+
+/// The bytes of size class `i`: four classes per power of two from `MIN_KEPT_BYTES` on.
+pub fn class_bytes(i: u64) -> u64 requires i < CLASSES {
+    let base = MIN_KEPT_BYTES << (i / 4)
+    match i % 4 {
+        0 => base,
+        1 => base + base / 4,
+        2 => base + base / 2,
+        _ => base + base * 3 / 4,
+    }
+}
+
+/// The smallest class whose buffers hold `bytes`.
+pub fn class_of(bytes: u64) -> u64 {
+    if bytes <= MIN_KEPT_BYTES {
+        return 0
+    }
+    let i: u64 = 0
+    while i + 1 < CLASSES && class_bytes(i) < bytes {
+        i += 1
+    }
+    i
+}
+
+pub fn Pool.new(cap: u64) -> Pool {
+    let lists = Vec.with_capacity<std.VecDeque<Lease>>(CLASSES)
+    for _ in 0..CLASSES {
+        lists.push(std.VecDeque.new<Lease>())
+    }
+    Pool { lists, held: 0, cap, peak: 0 }
+}
+
+/// A pool that keeps an eighth of `total` bytes of machine memory, or `DEFAULT_POOL_CAP` when that is unknown.
+pub fn Pool.with_machine_cap(total: Option<u64>) -> Pool {
+    match total {
+        .Some(t) => Pool.new(t / 8),
+        .None => Pool.new(DEFAULT_POOL_CAP),
+    }
+}
+
+/// Takes a buffer that holds at least `min_bytes`: one from its class, or one class larger, or a fresh one.
+pub fn Pool.take(move p: Pool, min_bytes: u64) -> (Pool, Lease) {
+    let Pool { lists, held, cap, peak } = move p
+    let c = class_of(min_bytes)
+    let from = if lists[c].is_empty() && c + 1 < CLASSES && !lists[c + 1].is_empty() { c + 1 } else { c }
+    let popped = lists[from].pop_back()
+    let lease = match popped {
+        .Some(l) => {
+            held -= std.num.min(l.cap, held)
+            l
+        },
+        .None => {
+            let class = class_bytes(c)
+            Lease { bytes: std.bytes.Bytes.with_capacity(class), cap: class }
+        },
+    }
+    (Pool { lists, held, cap, peak }, lease)
+}
+
+/// Gives a buffer back. Buffers smaller than `MIN_KEPT_BYTES` are dropped; the rest are kept until keeping
+/// them would pass the cap, and then the oldest of the largest classes go first.
+pub fn Pool.give(move p: Pool, move l: Lease) -> Pool {
+    let Pool { lists, held, cap, peak } = move p
+    let Lease { bytes, cap: old_cap } = move l
+    let class_cap = std.num.max(old_cap, bytes.len())
+    if class_cap < MIN_KEPT_BYTES {
+        return Pool { lists, held, cap, peak }
+    }
+    let c = class_of(class_cap)
+    lists[c].push_back(Lease { bytes, cap: class_cap })
+    held += class_cap
+    if held > peak {
+        peak = held
+    }
+    let limit = std.num.max(cap, peak / 8)
+    while held > limit {
+        let (again_lists, again_held, had) = evict(move lists, held)
+        lists = again_lists
+        held = again_held
+        if !had {
+            break
+        }
+    }
+    Pool { lists, held, cap, peak }
+}
+
+// Drops the oldest buffer of the largest class that has one.
+priv fn evict(move lists: Vec<std.VecDeque<Lease>>, held_in: u64) -> (Vec<std.VecDeque<Lease>>, u64, bool) {
+    let held = held_in
+    let largest: u64 = 0
+    for c in 0..CLASSES {
+        if !lists[c].is_empty() && c >= largest {
+            largest = c
+        }
+    }
+    let popped = lists[largest].pop_front()
+    match popped {
+        .Some(l) => {
+            held -= std.num.min(l.cap, held)
+            (lists, held, true)
+        },
+        .None => (lists, held, false),
+    }
+}
+
+/// The bytes the pool holds.
+pub fn Pool.held(p: Pool) -> u64 {
+    p.held
+}
+
+/// The most bytes the pool may hold.
+pub fn Pool.cap(p: Pool) -> u64 {
+    p.cap
+}
+
+/// The most bytes the pool has held at one time.
+pub fn Pool.peak(p: Pool) -> u64 {
+    p.peak
+}
+
+/// How many buffers the pool holds.
+pub fn Pool.count(p: Pool) -> u64 {
+    let n: u64 = 0
+    for c in 0..CLASSES {
+        n += p.lists[c].len()
+    }
+    n
+}
+
+/// Boxes a new pool in the process-wide store and returns its handle; the box lives until the process
+/// ends, so what one query freed the next one reuses. The handle is a `u64`, so any struct can carry it.
+pub fn box_pool(cap: u64) -> u64 {
+    std.hot.box_new_shared(Pool.new(cap))
+}
+
+/// A handle of a boxed pool that keeps an eighth of `total` bytes of machine memory, or `DEFAULT_POOL_CAP`
+/// when that is unknown.
+pub fn box_pool_for(total: Option<u64>) -> u64 {
+    std.hot.box_new_shared(Pool.with_machine_cap(total))
+}
+
+pub fn take_boxed(raw: u64, min_bytes: u64) -> Lease {
+    std.hot.with_box_mut(raw, { mut pool =>
+        let (again, l) = Pool.take(move pool, min_bytes)
+        pool = again
+        l
+    })
+}
+
+pub fn give_boxed(raw: u64, move l: Lease) {
+    std.hot.with_box_mut(raw, { mut pool =>
+        pool = Pool.give(move pool, move l)
+    })
+}
+
+/// Takes a buffer as a `Vec<u8>` for a caller that hands it on somewhere else; the pool does not get it back.
+pub fn take_vec_boxed(raw: u64, min_bytes: u64) -> Vec<u8> {
+    std.hot.with_box_mut(raw, { mut pool =>
+        let (again, l) = Pool.take(move pool, min_bytes)
+        pool = again
+        l.into_vec()
+    })
+}
+
+pub fn held_boxed(raw: u64) -> u64 {
+    std.hot.with_box(raw, { pool => Pool.held(pool) })
+}
+
+pub fn peak_boxed(raw: u64) -> u64 {
+    std.hot.with_box(raw, { pool => Pool.peak(pool) })
+}
