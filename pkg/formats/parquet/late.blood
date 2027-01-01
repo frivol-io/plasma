@@ -82,6 +82,232 @@ priv fn or_into(mut out: Vec<bool>, other: Vec<bool>) {
     for i in 0..out.len() { out[i] = out[i] || other[i] }
 }
 
+/// `out` and `other` have one bit per row; the words are joined a byte at a time, which is eight rows at once.
+priv fn and_bits(mut out: Bits, other: Bits) {
+    let a = out.bytes.view_of_mut()
+    let b = other.bytes.view_of()
+    for i in 0..a.len() { a[i] &= b[i] }
+}
+
+priv fn or_bits(mut out: Bits, other: Bits) {
+    let a = out.bytes.view_of_mut()
+    let b = other.bytes.view_of()
+    for i in 0..a.len() { a[i] |= b[i] }
+}
+
+/// A bitmap of `bools`, one bit per entry, joined 64 entries at a time.
+priv fn bits_of(bools: [bool]) -> Bits {
+    let out = Bits {}
+    let n = bools.len()
+    let word: u64 = 0
+    for i in 0..n {
+        if bools[i] { word |= 1u64 << (i % 64) }
+        if i % 64 == 63 {
+            push_word(mut out, word, 64)
+            word = 0
+        }
+    }
+    if n % 64 != 0 { push_word(mut out, word, n % 64) }
+    out
+}
+
+/// Whether a check needs an array to be worked out, such as a key filter or a 96-bit timestamp.
+priv fn needs_array(check: Check, leaf: Leaf) -> bool {
+    match check {
+        .Member { .. } => true,
+        .All { parts } | .Any { parts } => parts.any { p => needs_array(p, leaf) },
+        .Open | .Compare { .. } | .IsNull { .. } | .IsNotNull { .. } => leaf.physical is .Int96 | .FixedLenByteArray,
+    }
+}
+
+/// Which rows meet all checks of `f`, worked out on the decoded values where they lie, before any array is
+/// made. `.None` when a check needs an array.
+priv fn values_meeting(f: FilterColumn, keys: Option<[plasma.kernels.KeyFilter]>, leaf: Leaf, valid: view Bits, v: view Values, rows: u64) -> Option<Bits> {
+    for check in f.checks.view_of() {
+        if needs_array(check, leaf) { return .None }
+    }
+    let out = Bits {}
+    push_run(mut out, true, rows)
+    for check in f.checks {
+        let bits = match check_values(check, leaf, valid, v, rows) { .Some(b) => b, .None => return .None }
+        and_bits(mut out, bits)
+    }
+    .Some(out)
+}
+
+priv fn all_true(rows: u64) -> Bits {
+    let out = Bits {}
+    push_run(mut out, true, rows)
+    out
+}
+
+priv fn check_values(check: Check, leaf: Leaf, valid: view Bits, v: view Values, rows: u64) -> Option<Bits> {
+    match check {
+        .Open => .Some(all_true(rows)),
+        .All { parts } => {
+            let out = all_true(rows)
+            for p in parts {
+                let bits = match check_values(p, leaf, valid, v, rows) { .Some(b) => b, .None => return .None }
+                and_bits(mut out, bits)
+            }
+            .Some(out)
+        },
+        .Any { parts } => {
+            let out = Bits {}
+            push_run(mut out, false, rows)
+            for p in parts {
+                let bits = match check_values(p, leaf, valid, v, rows) { .Some(b) => b, .None => return .None }
+                or_bits(mut out, bits)
+            }
+            .Some(out)
+        },
+        .IsNull { .. } => .Some(null_bits(leaf, valid, rows, false)),
+        .IsNotNull { .. } => .Some(null_bits(leaf, valid, rows, true)),
+        .Member { .. } => .None,
+        .Compare { comparison, values, .. } => compare_values(comparison, values.view_of(), leaf, valid, v, rows),
+    }
+}
+
+/// The rows that are null, or that are not, as a bitmap.
+priv fn null_bits(leaf: Leaf, valid: view Bits, rows: u64, not: bool) -> Bits {
+    if !leaf.optional { return if not { all_true(rows) } else { Bits {} } }
+    let out = Bits {}
+    if not {
+        push_bits(mut out, valid.bytes.view_of(), 0, rows)
+    } else {
+        push_run(mut out, true, rows)
+        let inverted = Bits {}
+        push_bits(mut inverted, valid.bytes.view_of(), 0, rows)
+        // out = all & ~inverted, a byte at a time
+        let a = out.bytes.view_of_mut()
+        let b = inverted.bytes.view_of()
+        for i in 0..a.len() { a[i] &= b[i] ^ 255 }
+    }
+    out
+}
+
+/// The rows whose present value compares with one of `keys` like `comparison`. `.None` when the values cannot
+/// be compared where they lie.
+priv fn compare_values(comparison: Comparison, keys: [Key], leaf: Leaf, valid: view Bits, v: view Values, rows: u64) -> Option<Bits> {
+    let out = Bits {}
+    push_run(mut out, false, rows)
+    let scale = scale_of(leaf)
+    match leaf.physical {
+        .Boolean => {
+            for key in keys {
+                let hit = holds(comparison, compare_keys(whole(1, 0), key)) || holds(comparison, compare_keys(whole(0, 0), key))
+                if !hit { continue }
+                let want = holds(comparison, compare_keys(whole(1, 0), key))
+                let bits = map_rows(leaf.optional, valid, rows) { p, _r => load_bits(v.bits.bytes.view_of(), p, 1) == if want { 1 } else { 0 } }
+                or_bits(mut out, bits)
+            }
+            .Some(out)
+        },
+        .Int32 => number_values(comparison, keys, scale, leaf, valid, rows, { p => int32_word(leaf, v.i32s[p]) }),
+        .Int64 => {
+            if leaf.logical is .Some(.Integer { signed: false, bits: 64 }) { return .None }
+            number_values(comparison, keys, scale, leaf, valid, rows, { p => v.i64s[p].to_u64() })
+        },
+        .Float => float_values(comparison, keys, leaf, valid, rows, { p => v.f32s[p].to_bits().to_u64() }),
+        .Double => float_values(comparison, keys, leaf, valid, rows, { p => v.f64s[p].to_bits() }),
+        .ByteArray => {
+            let matched = false
+            for key in keys {
+                let .Bytes(bound) = key else { continue }
+                let b = bound.view_of()
+                let bits = map_rows(leaf.optional, valid, rows) { p, _r =>
+                    let (from, to) = string_span_of(v.ends.view_of(), v.bytes.view_of(), p)
+                    holds_order(comparison, comes_before(.Bytes, v.bytes.view_of()[from..to], b), comes_before(.Bytes, b, v.bytes.view_of()[from..to]))
+                }
+                or_bits(mut out, bits)
+                matched = true
+            }
+            if matched { .Some(out) } else { .None }
+        },
+        .Int96 | .FixedLenByteArray => .None,
+    }
+}
+
+/// The word of an INT32 value, zero-extended when the column holds an unsigned integer.
+priv fn int32_word(leaf: Leaf, x: i32) -> u64 {
+    let w = x.to_i64().to_u64()
+    if leaf.logical is .Some(.Integer { signed: false, bits }) && bits <= 32 { w & 0xffff_ffff } else { w }
+}
+
+/// The span of present value `p` in the byte values.
+@inline
+priv fn string_span_of(ends: [i32], bytes: [u8], p: u64) -> (u64, u64) {
+    let from: u64 = if p == 0 { 0 } else { ends[p - 1].to_u64() }
+    (from, ends[p].to_u64())
+}
+
+/// Calls `hit` with the present index and the row of every present row; the answers become a bitmap.
+priv fn map_rows(optional: bool, valid: view Bits, rows: u64, hit: |u64, u64| -> bool) -> Bits {
+    let out = Bits {}
+    let bytes = valid.bytes.view_of()
+    let p: u64 = 0
+    let word: u64 = 0
+    let r: u64 = 0
+    while r < rows {
+        if !optional || load_bits(bytes, r, 1) == 1 {
+            if hit(p, r) { word |= 1u64 << (r % 64) }
+            p += 1
+        }
+        if r % 64 == 63 {
+            push_word(mut out, word, 64)
+            word = 0
+        }
+        r += 1
+    }
+    if rows % 64 != 0 { push_word(mut out, word, rows % 64) }
+    out
+}
+
+/// Compares integer values, `word_of` giving the word of each present value. `out` collects the rows that
+/// meet any of `keys`.
+priv fn number_values(comparison: Comparison, keys: [Key], scale: u32, leaf: Leaf, valid: view Bits, rows: u64, word_of: |u64| -> u64) -> Option<Bits> {
+    let out = Bits {}
+    push_run(mut out, false, rows)
+    for key in keys {
+        let near = at_scale(key, scale)
+        if near is .Some(k) && k.hi == k.lo.to_i64() >> 63 {
+            let bound = k.lo.to_i64()
+            let bits = map_rows(leaf.optional, valid, rows) { p, _r => {
+                let x = word_of(p).to_i64()
+                holds_order(comparison, x < bound, x > bound)
+            }}
+            or_bits(mut out, bits)
+            continue
+        }
+        // A key that does not fit in an i64 is left to the array path.
+        return .None
+    }
+    .Some(out)
+}
+
+/// Compares float values, `word_of` giving the bits of each present value. `out` collects the rows that
+/// meet any of `keys`.
+priv fn float_values(comparison: Comparison, keys: [Key], leaf: Leaf, valid: view Bits, rows: u64, word_of: |u64| -> u64) -> Option<Bits> {
+    let out = Bits {}
+    push_run(mut out, false, rows)
+    let wide = leaf.physical is .Float
+    for key in keys {
+        match key {
+            .Real(bound) => {
+                let bits = map_rows(leaf.optional, valid, rows) { p, _r => {
+                    let x = if wide { std.f32.from_bits(word_of(p).to_u32()).to_f64() } else { std.f64.from_bits(word_of(p)) }
+                    // NaN is larger than every other float, and only NaN equals it.
+                    if x != x || bound != bound { holds(comparison, compare_keys(.Real(x), key)) } else { holds_order(comparison, x < bound, x > bound) }
+                }}
+                or_bits(mut out, bits)
+            },
+            // An exact key against a float is left to the array path.
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
 priv fn check_rows(check: Check, leaf: Leaf, keys: Option<[plasma.kernels.KeyFilter]>, a: plasma.columnar.Array) -> Vec<bool> {
     let n = a.len()
     match check {
@@ -224,24 +450,55 @@ priv fn compare_strings<O: plasma.columnar.Offset + Copy>(comparison: Comparison
     }
 }
 
-/// The rows of `ranges` that `keep` marks, `keep` having one entry for each of them in order.
-priv fn narrow(ranges: Vec<RowRange>, keep: Vec<bool>) -> Vec<RowRange> {
+/// The rows of `ranges` that `keep` marks, `keep` having one bit for each of them in order. Whole words of set
+/// bits become one range without looking at a single row.
+priv fn narrow(ranges: Vec<RowRange>, keep: Bits) -> Vec<RowRange> {
     let out: Vec<RowRange> = []
+    let bits = keep.bytes.view_of()
     let at: u64 = 0
+    // The run of kept rows that is open, if any.
+    let open: u64 = 0
+    let has_open = false
     for range in ranges {
         let row = range.start
         while row < range.end {
-            if !keep[at] {
-                row += 1
-                at += 1
-                continue
+            let word = load_word(bits, at / 8) >> (at % 8)
+            let span = std.num.min(64 - at % 64, range.end - row)
+            let mask = std.u64.mask_below(span)
+            let kept = word & mask
+            if kept == mask || kept == 0 {
+                if kept == mask {
+                    if !has_open {
+                        open = row
+                        has_open = true
+                    }
+                } else if has_open {
+                    out.push(RowRange { start: open, end: row })
+                    has_open = false
+                }
+                row += span
+                at += span
+            } else {
+                let k: u64 = 0
+                while k < span {
+                    if kept & (1u64 << k) != 0 {
+                        if !has_open {
+                            open = row
+                            has_open = true
+                        }
+                    } else if has_open {
+                        out.push(RowRange { start: open, end: row })
+                        has_open = false
+                    }
+                    row += 1
+                    at += 1
+                    k += 1
+                }
             }
-            let start = row
-            while row < range.end && keep[at] {
-                row += 1
-                at += 1
-            }
-            out.push(RowRange { start, end: row })
+        }
+        if has_open {
+            out.push(RowRange { start: open, end: range.end })
+            has_open = false
         }
     }
     out
