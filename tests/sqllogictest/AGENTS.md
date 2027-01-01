@@ -8,7 +8,8 @@ go in their own subdirectories with their license and source noted in a README â
 `uv run pytest tests/sqllogictest` checks that all files parse (`test_files_parse.py`), unit-tests
 the runner with a fake session (`test_runner.py`), runs the smoke suite end-to-end against the
 real engine (`test_smoke_suite.py`), and runs a small green subset of the vendored suite against Plasma
-(`test_sqlite_subset.py`).
+(`test_sqlite_subset.py`). `test_plasma_files.py` runs every `.test` file at the top level, except that it expects the
+files on its `FAILING` list to have a failing record.
 
 ## Running files against Plasma
 
