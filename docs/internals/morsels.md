@@ -47,7 +47,11 @@ the work:
   to one worker at a time, and the worker pushes its unit through the operators into the sink.
   Parquet row-group scans are the exception: a trait method can't read files, so the driver runs
   those units in a loop of its own (`run_round`) with the same shared counter
-  ([scans of Parquet files](execution.md#scans-of-parquet-files)).
+  ([scans of Parquet files](execution.md#scans-of-parquet-files)). What the driver does between the
+  parallel runs of a pipeline — merging group tables, building hash tables, merging sorted runs,
+  concatenating batches, spilling, reading a round's inputs — runs on the workers too, split by
+  partition or batch; [work between the phases](execution.md#work-between-the-phases) lists it and
+  what stays on one thread.
 - `start_query` (`lazy.blood`) runs every pipeline but the last and returns a `Running` query;
   `Running.next` returns the next result batch. When the last pipeline streams, each `next` runs one
   round of about four units per worker and frees what the round held, so the result never has to fit

@@ -841,10 +841,8 @@ pub fn execute_into_batch(plan: PhysicalPlan, tables: Tables, settings: plasma.e
     if batches.len() == 1 {
         return batches.pop() catch { std.NotFound { .. } => fail Error { message: "the query returned no batch" } }
     }
-    plasma.kernels.concat_batches(batches) catch {
-        plasma.columnar.InvalidArray { message } => fail Error { message },
-        plasma.columnar.InvalidBatch { message } => fail Error { message },
-    }
+    // One worker per column, so joining the result batches does not wait on one core.
+    concat_parallel(move batches, settings)?
 }
 
 /// Runs `plan` and returns its rows in the batches the pipelines made, each with the names of the plan's result.
@@ -1126,7 +1124,7 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
         let buffers = LoadedGroups { parts: std.mem.take(mut job.loaded.parts), offsets: std.mem.take(mut job.loaded.offsets) }
         if rounds {
             job.memory.free(loaded)
-            loaded = if job.groups is .Some(src) { readers * std.num.max(largest_read(src, job.start_at, end)?, pending_read(src, done)?) } else if job.chunks is .Some(src) { load_chunks(src, mut buffers, job.start_at, end)? } else { 0 }
+            loaded = if job.groups is .Some(src) { readers * std.num.max(largest_read(src, job.start_at, end)?, pending_read(src, done)?) } else if job.chunks is .Some(src) { load_chunks(src, mut buffers, job.start_at, end, settings)? } else { 0 }
             if std.mem.take(mut job.merge) is .Some(m) {
                 end = try { fill_fitting(mut m, job.start_at, end, job.memory.available() / 2)? } catch { Error { message } => {
                     remove_merge(m)
@@ -1136,7 +1134,7 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
                 job.merge = .Some(m)
             }
             if std.mem.take(mut job.spilled) is .Some(src) {
-                let read = try { fill_batches(mut src, job.start_at, end)?; "" } catch { Error { message } => message }
+                let read = try { fill_batches(mut src, job.start_at, end, settings)?; "" } catch { Error { message } => message }
                 loaded = ready_batch_bytes(src)
                 job.spilled = .Some(src)
                 if !read.is_empty() { fail Error { message: read } }
@@ -1163,9 +1161,11 @@ priv fn run_units(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plas
                 _ => continue,
             }
             if std.mem.take(mut job.joins[build]) is .Some(built) {
+                let all = Vec.with_capacity<Vec<bool>>(done.len())
                 for s in 0..done.len() {
-                    merge_marks(mut built, done[s].scratch.marks[i])
+                    all.push(std.mem.take(mut done[s].scratch.marks[i]))
                 }
+                merge_worker_marks(mut built, [m.view_of() for m in all.view_of()], settings)
                 job.joins[build] = .Some(built)
             }
         }
@@ -1208,7 +1208,7 @@ priv fn largest_unit(job: PhaseJob, from: u64, to: u64) -> u64 {
     largest
 }
 
-priv fn spill_all(mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, job: PhaseJob) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn spill_all(mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, job: PhaseJob) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     for s in 0..states.len() {
         if std.mem.take(mut states[s].agg) is .Some(w) {
             spill_chunks(mut w, mut files, job.memory)?
@@ -1247,16 +1247,44 @@ priv fn merged_copy_fits(states: [PhaseState], memory: plasma.memory.Manager) ->
     try { let _ = memory.reserve(held)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
 }
 
-// Writes what each worker has sorted into a run of its own and frees its memory.
-priv fn spill_sorted(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.SpillRun>, plan: SortPlan, morsel_rows: u64, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    for s in 0..states.len() {
-        let pieces = std.mem.take(mut states[s].sorted)
-        states[s].unit_start = 0
-        states[s].sink_paused = false
-        if spill_run(move pieces, plan, morsel_rows, memory)? is .Some(run) { runs.push(run) }
-        memory.free(states[s].sink_held)
-        states[s].sink_held = 0
+// One worker's share of a spilled sort: its pieces merged into batches on a core of their own.
+priv struct SpillOne {
+    state: PhaseState,
+    merged: Option<Vec<plasma.columnar.RecordBatch>>,
+    error: Option<str>,
+}
+
+// Writes what each worker has sorted into a run of its own and frees their memory. The merges run on all cores,
+// one per worker, and the writes follow on the driver in the order of the workers, as before.
+priv fn spill_sorted(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.SpillRun>, plan: SortPlan, morsel_rows: u64, memory: plasma.memory.Manager) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    if states.is_empty() { return }
+    let ones = Vec.with_capacity<SpillOne>(states.len())
+    for s in move std.mem.take(mut states) {
+        ones.push(SpillOne { state: s, merged: .None, error: .None })
     }
+    std.tasks.par_for_chunks_mut(mut ones, 1, { _, mut one =>
+        let pieces = std.mem.take(mut one[0].state.sorted)
+        one[0].state.unit_start = 0
+        one[0].state.sink_paused = false
+        if pieces.is_empty() { return }
+        let merged = try { merge_sorted(move pieces, plan, std.num.max(morsel_rows, 1))? } catch { Error { message } => {
+            one[0].error = .Some(message)
+            Vec.new<plasma.columnar.RecordBatch>()
+        } }
+        one[0].merged = .Some(merged)
+    })
+    let failed = ""
+    for o in move ones {
+        memory.free(o.state.sink_held)
+        o.state.sink_held = 0
+        if o.error is .Some(message) {
+            if failed.is_empty() { failed = message }
+        } else if move o.merged is .Some(batches) {
+            if spill_batches(move batches, memory)? is .Some(run) { runs.push(run) }
+        }
+        states.push(o.state)
+    }
+    if !failed.is_empty() { fail Error { message: failed } }
 }
 
 // Under a memory limit, a grouped aggregate scatters its rows over this many partitions per worker, so that one
