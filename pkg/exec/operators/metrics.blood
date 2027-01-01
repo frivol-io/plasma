@@ -1,0 +1,170 @@
+namespace plasma.exec.operators
+
+/// What the pipelines of one run of a plan have done so far. Workers add to it after each unit of work, so
+/// another task can read it with `snapshot` while the query runs.
+pub struct Metrics {
+    priv pipelines: Vec<PipelineCounters>,
+}
+
+/// The rows an operator returned, and its time in nanoseconds, added up over the workers.
+@derive(Copy, Eq, Show)
+pub struct OperatorMetrics {
+    pub rows: u64,
+    pub time_ns: u64,
+}
+
+/// What one pipeline has done so far.
+pub struct PipelineMetrics {
+    /// How often it ran: 0 if it has not finished yet, and more than 1 in a recursion.
+    pub runs: u64,
+    /// From its start to its end, in nanoseconds.
+    pub elapsed_ns: u64,
+    /// The part of `elapsed_ns` after the last row reached the sink, such as merging sorted rows.
+    pub finish_ns: u64,
+    /// The most memory the query had reserved at one time while this pipeline ran.
+    pub memory_bytes: u64,
+    /// Bytes it wrote to spill files.
+    pub spilled_bytes: u64,
+    /// The source, the operators in the order of the plan, and the sink. The rows of the sink are those it took in.
+    pub operators: Vec<OperatorMetrics>,
+}
+
+// The source of a pipeline is node 0, its operators come next and its sink is the last node.
+priv struct PipelineCounters {
+    runs: std.sync.Atomic<u64>,
+    elapsed: std.sync.Atomic<u64>,
+    finish: std.sync.Atomic<u64>,
+    memory: std.sync.Atomic<u64>,
+    spilled: std.sync.Atomic<u64>,
+    // When the workers ran out of units.
+    units_done: std.sync.Atomic<u64>,
+    rows: Vec<std.sync.Atomic<u64>>,
+    nanos: Vec<std.sync.Atomic<u64>>,
+}
+
+pub fn Metrics.new(plan: PhysicalPlan) -> Metrics {
+    Metrics { pipelines: [new_counters(p.operators.len() + 2) for p in plan.pipelines] }
+}
+
+/// The counts at this moment, one item for each pipeline of the plan.
+pub fn Metrics.snapshot(m: Metrics) -> Vec<PipelineMetrics> {
+    let out = Vec.with_capacity<PipelineMetrics>(m.pipelines.len())
+    for i in 0..m.pipelines.len() { out.push(pipeline_metrics(m.pipelines[i])) }
+    out
+}
+
+priv fn pipeline_metrics(p: PipelineCounters) -> PipelineMetrics {
+    let operators = Vec.with_capacity<OperatorMetrics>(p.rows.len())
+    for i in 0..p.rows.len() {
+        operators.push(OperatorMetrics { rows: p.rows[i].load(.Relaxed), time_ns: p.nanos[i].load(.Relaxed) })
+    }
+    let sink = operators.len() - 1
+    operators[sink].rows = operators[sink - 1].rows
+    PipelineMetrics { runs: p.runs.load(.Relaxed), elapsed_ns: p.elapsed.load(.Relaxed), finish_ns: p.finish.load(.Relaxed), memory_bytes: p.memory.load(.Relaxed), spilled_bytes: p.spilled.load(.Relaxed), operators }
+}
+
+priv fn new_counters(nodes: u64) -> PipelineCounters {
+    PipelineCounters {
+        runs: std.sync.Atomic.new(0u64),
+        elapsed: std.sync.Atomic.new(0u64),
+        finish: std.sync.Atomic.new(0u64),
+        memory: std.sync.Atomic.new(0u64),
+        spilled: std.sync.Atomic.new(0u64),
+        units_done: std.sync.Atomic.new(0u64),
+        rows: [std.sync.Atomic.new(0u64) for _ in 0..nodes],
+        nanos: [std.sync.Atomic.new(0u64) for _ in 0..nodes],
+    }
+}
+
+priv fn add_to(a: std.sync.Atomic<u64>, n: u64) {
+    if n > 0 { let _ = a.fetch_add(n, .Relaxed) }
+}
+
+// Where a phase adds its counts. What goes into its first operator comes from `node`.
+@derive(Copy)
+priv struct Meter {
+    pipeline: view PipelineCounters,
+    node: u64,
+    // The first operator gets rows that were counted before they were filed by partition.
+    refiled: bool,
+}
+
+// The meter of a phase that starts at operator `start` of the ones `meter` is for.
+priv fn meter_from(meter: Option<Meter>, start: u64) -> Option<Meter> {
+    let .Some(m) = meter else { return .None }
+    .Some(Meter { pipeline: m.pipeline, node: m.node + start, refiled: m.refiled && start == 0 })
+}
+
+// The counts of one worker since its last unit: slot 0 is what goes into the first operator of the phase, slot
+// `i + 1` is operator `i`, and the last slot is the sink. Each step ends with a lap, so the laps add up to the
+// whole time of the worker and the clock is read once per step.
+priv struct Laps {
+    last: u64,
+    rows: Vec<u64>,
+    nanos: Vec<u64>,
+}
+
+priv fn new_laps(operators: u64) -> Laps {
+    Laps { last: 0, rows: Vec.filled(operators + 2, 0u64), nanos: Vec.filled(operators + 2, 0u64) }
+}
+
+priv fn start_laps(mut l: Laps) {
+    l.last = std.perf.now_ns()
+}
+
+priv fn lap(mut l: Laps, slot: u64, rows: u64) {
+    let now = std.perf.now_ns()
+    l.nanos[slot] += now - l.last
+    l.rows[slot] += rows
+    l.last = now
+}
+
+priv fn lap_input(mut l: Laps, job: PhaseJob, rows: u64) {
+    let refiled = job.meter is .Some(m) && m.refiled && job.first_operator == 0
+    if refiled { lap(mut l, 1, 0) } else { lap(mut l, job.first_operator, rows) }
+}
+
+priv fn lap_sink(mut l: Laps) {
+    lap(mut l, l.nanos.len() - 1, 0)
+}
+
+priv fn report(mut l: Laps, meter: Option<Meter>) {
+    if meter is .Some(m) { add_laps(l, m.pipeline, m.node) }
+    for slot in 0..l.rows.len() {
+        l.nanos[slot] = 0
+        l.rows[slot] = 0
+    }
+}
+
+priv fn add_laps(l: Laps, p: PipelineCounters, node: u64) {
+    for slot in 0..l.rows.len() {
+        add_to(p.nanos[node + slot], l.nanos[slot])
+        add_to(p.rows[node + slot], l.rows[slot])
+    }
+}
+
+priv fn mark_units_done(p: PipelineCounters) {
+    p.units_done.store(std.perf.now_ns(), .Relaxed)
+}
+
+// What a pipeline is measured against when it ends.
+@derive(Copy)
+priv struct RunStart {
+    at: u64,
+    spilled: u64,
+}
+
+priv fn start_run(memory: QueryMemory) -> RunStart {
+    memory.whole.restart_recent_peak()
+    memory.rounds.restart_recent_peak()
+    RunStart { at: std.perf.now_ns(), spilled: memory.whole.spilled() + memory.rounds.spilled() }
+}
+
+priv fn end_run(c: PipelineCounters, start: RunStart, memory: QueryMemory) {
+    let now = std.perf.now_ns()
+    add_to(c.elapsed, now - start.at)
+    let units_done = c.units_done.load(.Relaxed)
+    if units_done >= start.at { add_to(c.finish, now - units_done) }
+    add_to(c.spilled, memory.whole.spilled() + memory.rounds.spilled() - start.spilled)
+    c.memory.store(std.num.max(c.memory.load(.Relaxed), memory.whole.recent_peak() + memory.rounds.recent_peak()), .Relaxed)
+}

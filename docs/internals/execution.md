@@ -722,3 +722,41 @@ threads and check that the result matches one worker.
 
 Blood benchmarks can't use threads yet (anomalyco/blood#9150), so scaling is measured end to end by
 `bench/scaling`, which times SQL workloads on one worker and on all cores; see `bench/README.md`.
+
+## Metrics
+
+Every run counts the rows and the time of each step of each pipeline (`pkg/exec/operators/metrics.blood`). This is always
+on. EXPLAIN ANALYZE shows the counts.
+
+To read them while a query runs, make them first and pass them in:
+
+```text
+let metrics = Metrics.new(plan)
+// another task may call metrics.snapshot() at any time
+execute_with_metrics(plan, tables, settings, metrics)?
+```
+
+`execute_with_counts` returns the last snapshot in `Executed.metrics`, and `Running.metrics` gives one for a result
+that is taken batch by batch.
+
+**Counting.** A worker counts in its own `Laps` and adds them to the shared counters when a unit ends. Each step of a
+unit ends with `lap`, which reads the clock once and adds the time since the last lap to that step. So the laps of a
+worker add up to all its time, and no step is counted twice. A new kind of operator only has to call `lap` with its
+slot and the rows it returned.
+
+**Steps.** The source is node 0, the operators follow in plan order, and the sink is the last node. A pipeline can run as
+several phases, because of a `LIMIT` or a join that spilled. `Meter` says at which node a phase starts:
+
+| Work | Counted at |
+|---|---|
+| Collecting the rows for a `LIMIT` | the `LIMIT` |
+| Filing the probe rows of a spilled join by partition, and reading them back | the join. The rows count once |
+| The unmatched rows of a full join | the join |
+| Work after the last unit, such as merging groups or building a hash table | `finish_ns` of the pipeline |
+
+**Memory.** `memory_bytes` is the `recent_peak` of the query's memory manager, restarted when a pipeline starts. It includes
+what earlier pipelines still hold.
+
+**Cost.** TPC-H at scale factor 1 took 2199.0 ms with the counting and 2197.5 ms without it: the sum of the median times of
+the 22 queries over 10 alternating rounds of 5 runs, on a 4-core Linux machine. Single queries differed by up to 7% in either
+direction, which is the noise of that machine.
