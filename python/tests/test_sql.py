@@ -423,3 +423,15 @@ def test_bit_and_product_aggregates_in_many_groups():
     for name, func in [("a", np.bitwise_and), ("o", np.bitwise_or), ("e", np.bitwise_xor)]:
         assert out[name].tolist() == func.reduceat(ordered["v"].to_numpy(), starts).tolist()
     np.testing.assert_allclose(out["p"], np.multiply.reduceat(ordered["x"].to_numpy(), starts))
+
+
+def test_quantiles_in_many_groups_agree_with_pandas():
+    rng = np.random.default_rng(8)
+    frame = pd.DataFrame({"k": rng.integers(0, 5_000, 60_000), "x": rng.normal(size=60_000)})
+    out = pm.sql(
+        "SELECT k, quantile_cont(x, 0.1) AS low, percentile_cont(0.1) WITHIN GROUP (ORDER BY x DESC) AS high FROM t GROUP BY k ORDER BY k",
+        t=pa.Table.from_pandas(frame),
+    ).to_pandas()
+    groups = frame.groupby("k")["x"]
+    np.testing.assert_allclose(out["low"], groups.quantile(0.1))
+    np.testing.assert_allclose(out["high"], groups.quantile(0.9))

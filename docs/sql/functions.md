@@ -37,6 +37,7 @@ doctest.
 | `bit_and(x)`, `bit_or(x)`, `bit_xor(x)` | any integer | the type of `x` | every input is null |
 | `product(x)` | any number | `double precision` | every input is null |
 | `median(x)` | any number | `double precision` | every input is null |
+| `percentile_cont(p) WITHIN GROUP (ORDER BY x)`, `quantile_cont(x, p)` | any number, and a constant from 0 to 1 | `double precision` | every input is null |
 | `var(x)`, `variance(x)`, `var_samp(x)` | any number | `double precision` | fewer than two inputs |
 | `var_pop(x)` | any number | `double precision` | every input is null |
 | `stddev(x)`, `stddev_samp(x)` | any number | `double precision` | fewer than two inputs |
@@ -90,6 +91,20 @@ doctest.
 ...     FROM years
 ... """).to_arrow().to_pydict()
 {'flags': [5], 'growth': [1.5]}
+```
+
+`quantile_cont(x, 0.9)` is the value that 90% of the rows are at or below. If that falls between two rows, the
+result lies on the line from one to the other. `percentile_cont` is the same function, written as in the SQL
+standard:
+
+```{doctest}
+>>> waits = pa.table({"ms": [10, 20, 30, 40, 200]})
+>>> pm.sql("""
+...     SELECT quantile_cont(ms, 0.9) AS p90,
+...            percentile_cont(0.5) WITHIN GROUP (ORDER BY ms) AS p50
+...     FROM waits
+... """).to_arrow().to_pydict()
+{'p90': [136.0], 'p50': [30.0]}
 ```
 
 The statistical aggregates take any number and return `double precision`. `var` and `stddev`
@@ -230,6 +245,8 @@ arguments. `start` and `length` are `integer`.
 
 ## Differences from PostgreSQL
 
+- `quantile_cont` is an addition; PostgreSQL only has `percentile_cont`.
+- The fraction of `percentile_cont` has to be one constant. PostgreSQL also takes null, which gives null, and an array.
 - `sum(bigint)` is `bigint`, and a sum that does not fit is an error. PostgreSQL returns `numeric`.
 - `avg` of integers is `double precision`. PostgreSQL returns `numeric`.
 - `median`, `var`, `stddev` and `corr` return `double precision` for every input; PostgreSQL returns `numeric` for exact numeric inputs.
