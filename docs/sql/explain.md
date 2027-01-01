@@ -31,15 +31,16 @@ plasma._sql.SqlError: syntax error: EXPLAIN shows the plans of a
 [Inspecting queries](../user-guide/inspecting-queries.md) explains the output: the logical plan,
 the optimized plan and the physical plan.
 
-`EXPLAIN ANALYZE` also runs the query and appends an `Execution` part that says what the run
-produced: the result rows, the bytes spilled to disk, and — for a scan of a Parquet file — what
-the scan read and what it skipped. For this query:
+`EXPLAIN ANALYZE` also runs the query and adds two parts. `Execution` says what the run produced: the
+result rows, the bytes spilled to disk, and, for a scan of a Parquet file, what the scan read and
+skipped. `Operators` says how many rows each step returned, how long it took and how much memory was
+reserved. For this query:
 
 ```{literalinclude} ../../tests/golden/explain_analyze_sql/filter.sql
 :language: sql
 ```
 
-the output is:
+the output is as follows, with every time shown as 1.00 ms:
 
 ```{literalinclude} ../../tests/golden/explain_analyze_sql/filter.txt
 :language: text
@@ -55,7 +56,7 @@ plasma._sql.SqlError: syntax error: EXPLAIN ANALYZE runs the
     query to measure it and has no result to use here; leave it out
 ```
 
-`LazyFrame.explain(analyze=True)` prints the same `Execution` part for a lazy frame (see
+`LazyFrame.explain(analyze=True)` prints the same parts for a lazy frame, and its page explains each value (see
 [Inspecting queries](../user-guide/inspecting-queries.md#explaining-a-lazy-frame-from-python)).
 
 ## Differences from PostgreSQL

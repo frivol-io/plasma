@@ -73,7 +73,8 @@ Plasma reads only the columns you use, and skips parts of the file that cannot m
 how much it read and skipped, use `explain(analyze=True)`:
 
 ```{doctest}
->>> print(large.explain(analyze=True).split("Execution")[1])
+>>> text = large.explain(analyze=True).split("Execution")[1]
+>>> print(text.split("Operators")[0])
 <BLANKLINE>
   Result rows: 1
   Spilled bytes: 0
@@ -81,6 +82,7 @@ how much it read and skipped, use `explain(analyze=True)`:
     pages skipped 0, row groups read 1,
     skipped by statistics 0, by bloom filter 0,
     by page index 0
+<BLANKLINE>
 <BLANKLINE>
 ```
 

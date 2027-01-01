@@ -44,7 +44,7 @@ def test_explain_json_is_versioned_and_has_the_same_parts():
     lf = lazy_orders()
     text = lf.explain()
     doc = json.loads(lf.explain(format="json"))
-    assert doc["version"] == 1
+    assert doc["version"] == 2
     assert [p["title"] for p in doc["parts"]] == ["Logical plan", "Optimized plan", "Physical plan"]
     for part in doc["parts"]:
         for line in part["text"].split("\n"):
@@ -56,11 +56,14 @@ def test_explain_analyze_runs_the_query_and_reports_it():
     text = lf.explain()
     analyzed = lf.explain(analyze=True)
     assert analyzed.startswith(text)
-    assert "\nExecution\n  Result rows: 2\n  Spilled bytes: 0\n" in analyzed
+    assert "\nExecution\n  Result rows: 2\n  Spilled bytes: 0\n\nOperators\n  Pipeline 1 [time " in analyzed
     doc = json.loads(lf.explain(analyze=True, format="json"))
-    assert doc["version"] == 1
+    assert doc["version"] == 2
     assert doc["execution"]["rows"] == 2
     assert doc["execution"]["spilled_bytes"] == 0
+    [pipeline] = doc["execution"]["pipelines"]
+    assert [step["rows"] for step in pipeline["operators"]] == [3, 2, 2]
+    assert pipeline["elapsed_ns"] > 0
     assert [p["title"] for p in doc["parts"]] == ["Logical plan", "Optimized plan", "Physical plan"]
 
 
@@ -118,7 +121,7 @@ ROOT = Path(__file__).parents[2]
 
 @pytest.fixture(scope="module")
 def schema():
-    schema = json.loads((ROOT / "docs/sql/explain-v1.schema.json").read_text())
+    schema = json.loads((ROOT / "docs/sql/explain-v2.schema.json").read_text())
     jsonschema.Draft202012Validator.check_schema(schema)
     return jsonschema.Draft202012Validator(schema)
 
@@ -140,7 +143,7 @@ def test_the_json_of_sql_explain_matches_the_schema(schema):
 
 def test_the_schema_refuses_other_fields(schema):
     doc = json.loads(lazy_orders().explain(analyze=True, format="json"))
-    assert not schema.is_valid({**doc, "version": 2})
+    assert not schema.is_valid({**doc, "version": 1})
     assert not schema.is_valid({**doc, "extra": 1})
     del doc["execution"]["rows"]
     assert not schema.is_valid(doc)
