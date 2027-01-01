@@ -69,6 +69,9 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `char_length(s)` | the same as `length(s)` | `char_length('café')` | `4` |
 | `character_length(s)` | the same | `character_length('')` | `0` |
 | `position(part IN s)` | the same as `strpos(s, part)` | `position('na' IN 'banana')` | `3` |
+| `instr(s, part)` | the same | `instr('banana', 'na')` | `3` |
+| `levenshtein(a, b)` | the fewest characters to add, remove or replace to turn `a` into `b` | `levenshtein('kitten', 'sitting')` | `3` |
+| `hamming(a, b)` | the number of places where `a` and `b` have another character; an error if they are not equally long | `hamming('karolin', 'kathrin')` | `3` |
 
 `concat_ws` is null only if the separator is.
 
@@ -253,6 +256,9 @@ This is the syntax of Blood's `regex` package, which follows Rust's `regex` crat
 |---|---|
 | `regexp_like(s, pattern [, flags])` | the same as `s ~ pattern`; the flag `i` ignores case, and any other flag is an error |
 | `contains(s, pattern)` | the same as `s ~ pattern`, under another name |
+| `regexp_full_match(s, pattern)` | whether `pattern` matches all of `s` |
+| `regexp_extract(s, pattern [, group])` | the part of the first match that is in capture group `group`, counted from 1, or the whole match without `group`. An empty string when there is no match or the group is not part of it; an error when `pattern` has no such group |
+| `regexp_escape(s)` | `s` with a backslash before each character that has a meaning in a pattern, to find `s` itself |
 | `regexp_count(s, pattern [, start])` | how often `pattern` matches in `s`, from the character `start` (1 is the first, and a lower number is an error), as `integer` |
 | `regexp_substr(s, pattern [, start])` | the first match in `s` from `start`, or null when there is none |
 | `regexp_replace(s, pattern, replacement [, flags])` | `s` with the first match of `pattern` replaced; the flag `g` replaces every match. In `replacement`, `\1` to `\9` name capture groups, `\&` is the whole match and `\\` is a backslash |
@@ -281,6 +287,13 @@ SELECT regexp_replace('2024-02-29', '(\d+)-(\d+)-(\d+)',
 ... """).to_arrow().to_pydict()
 {'a': [True], 'b': [3], 'c': ['b'], 'd': ['29.02.2024'],
  'e': ['bbb']}
+>>> pm.sql(r"""
+...     SELECT
+...         regexp_extract('2024-02-29', '(\d+)-(\d+)', 2) AS a,
+...         regexp_full_match('2024-02-29', '\d+') AS b,
+...         regexp_escape('1+1') AS c
+... """).to_arrow().to_pydict()
+{'a': ['02'], 'b': [False], 'c': ['1\\+1']}
 ```
 
 A pattern that ends in its escape character is an error, but only for a string that matches everything
