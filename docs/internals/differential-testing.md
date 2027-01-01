@@ -99,7 +99,25 @@ The root `pytest.ini` includes `tests/differential`, so `uv run pytest` runs:
   with fake engines; no reference engine needed;
 - `test_differential_smoke.py` — a small live run (the `corpus/` file plus the first 8 generated
   queries, well under 60 s) against DuckDB. It skips when DuckDB is unavailable: neither importable
-  in the test environment nor fetchable through `uv run --with duckdb` (for example offline).
+  in the test environment nor fetchable through `uv run --with duckdb` (for example offline);
+- `test_file_issues.py` — unit tests of the issue filer below with a fake `gh`; no network needed.
 
-The full corpus runs through the harness CLI above, which is the form a nightly job would take
-(`--json` plus `--minimize` produce the issue body).
+### Nightly job
+
+`.github/workflows/differential.yml` runs the full corpus every night (cron `0 6 * * *`) and on
+manual dispatch, on the same `setup-blood`/`setup-uv` actions as `ci.yml`:
+
+1. the harness runs with the reference engine installed in-process:
+   `uv run --with duckdb==2.0.1 python tests/differential/harness.py --minimize --json differential-report.json`;
+2. the JSON report and the run log are uploaded as the `differential-report` artifact;
+3. `tests/differential/file_issues.py` files one GitHub issue per mismatch that the checked-in
+   skip list does not cover, with the source, the minimized reproduction, both engines' results
+   and a link to the workflow run; a source that already has an open issue gets a comment on that
+   issue instead of a duplicate. `--dry-run` prints what would be filed without calling `gh`.
+
+The skip list is the baseline, so known skips never turn the nightly red: a run whose only
+differences are skipped exits 0 and the workflow stays green. A new mismatch exits 1, files the
+issue(s) in the same run and marks the workflow failed, so it stays visible on the default branch
+until it is fixed in Plasma or added to `skip.list` with a reason. If the reference engine cannot
+be fetched at all the harness exits 2 and the run fails without filing anything — that is a
+broken job, not a known difference.

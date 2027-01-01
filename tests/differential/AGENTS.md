@@ -19,9 +19,14 @@ for the full picture.
   `tests/sqllogictest` corpus can be passed to the harness for triage.
 - `skip.list` — records known to differ, one `path/relative/to/repo:line # reason` or
   `generated:name # reason` per line. The sqllogictest runner's own skip list is merged in.
+- `file_issues.py` — turns a `--json` report into GitHub issues: one issue per mismatch the
+  skip list does not cover, with the minimized repro in the body; a source with an open issue
+  gets a comment instead of a duplicate. The nightly workflow
+  `.github/workflows/differential.yml` calls it with `issues: write`. `--dry-run` prints the
+  issues without calling `gh`.
 
 Statements (CREATE/INSERT/…) are emulated once by the sqllogictest runner's catalog and the
 resulting Arrow tables are registered in the reference engine, so both engines see identical
 input data; only query results are compared. `pytest` (root config) runs `test_harness.py`
-(engine-free unit tests) and `test_differential_smoke.py` (small live run against duckdb,
-skips when duckdb is unavailable).
+(engine-free unit tests), `test_file_issues.py` (issue filer, fake `gh`) and
+`test_differential_smoke.py` (small live run against duckdb, skips when duckdb is unavailable).
