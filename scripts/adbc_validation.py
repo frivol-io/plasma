@@ -5,7 +5,10 @@ areas the ADBC validation suite (https://github.com/adbc-drivers/validation) cov
 connection options, connection metadata (GetInfo/GetObjects/GetTableSchema/GetTableTypes/ReadPartition/
 GetStatistics), transactions, statement bind/ingest/partitions/Substrait/options/cancel, error
 reporting, and a round trip of every SQL type the suite's type queries use. Prints a markdown table
-of what works and what is still a gap (the full suite is not vendored yet; this probe is the gap list).
+of what works and what is still a gap.
+
+This is the fast probe; the official suite itself runs in CI through scripts/adbc_validation_suite.py
+(`just adbc-validation-suite`), which checks every suite test against tests/adbc/expectations.list.
 
 Run with the driver manager and pyarrow available:
 
