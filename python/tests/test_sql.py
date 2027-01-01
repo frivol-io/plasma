@@ -379,3 +379,34 @@ def test_aggregates_with_filter_over_a_parquet_file(tmp_path):
     assert whole.to_arrow().to_pylist() == [{"n": 10, "top": 299_997, "all": 299_999}]
     grouped = pm.sql("SELECT k, count(*) FILTER (WHERE v < 10) AS n, min(v) FILTER (WHERE v >= 299998) AS lo FROM t GROUP BY k ORDER BY k", t=path)
     assert grouped.to_arrow().to_pylist() == [{"k": 0, "n": 4, "lo": None}, {"k": 1, "n": 3, "lo": 299_998}, {"k": 2, "n": 3, "lo": 299_999}]
+
+
+def test_boolean_and_covariance_aggregates_in_many_groups():
+    rng = np.random.default_rng(11)
+    frame = pd.DataFrame({"k": rng.integers(0, 20_000, 100_000), "b": rng.random(100_000) < 0.7, "x": 1e9 + rng.integers(0, 99, 100_000), "y": rng.random(100_000)})
+    out = pm.sql(
+        "SELECT k, bool_and(b) AS every_b, bool_or(b) AS some_b, covar_pop(x, y) AS c, stddev_pop(x) AS s FROM t GROUP BY k ORDER BY k", t=pa.Table.from_pandas(frame)
+    ).to_pandas()
+    groups = frame.groupby("k")
+    assert out["every_b"].tolist() == groups["b"].all().tolist()
+    assert out["some_b"].tolist() == groups["b"].any().tolist()
+    near = frame.assign(x=frame["x"] - 1e9, xy=(frame["x"] - 1e9) * frame["y"]).groupby("k")
+    np.testing.assert_allclose(out["c"], near["xy"].mean() - near["x"].mean() * near["y"].mean(), atol=1e-6)
+    np.testing.assert_allclose(out["s"], near["x"].std(ddof=0), atol=1e-6)
+
+
+def test_variance_and_boolean_aggregates_of_wide_frames(monkeypatch):
+    monkeypatch.setenv("PLASMA_MEMORY_LIMIT", "16MiB")
+    rng = np.random.default_rng(4)
+    x, b = 1e9 + rng.integers(0, 1000, 3000) / 8, rng.random(3000) < 0.995
+    t = pa.table({"id": range(3000), "x": x, "b": b})
+    out = pm.sql(
+        "SELECT stddev_pop(x) OVER w AS s, bool_and(b) OVER w AS a, var_pop(x) OVER (ORDER BY id) AS r FROM t"
+        " WINDOW w AS (ORDER BY id ROWS BETWEEN 700 PRECEDING AND 300 FOLLOWING) ORDER BY id",
+        t=t,
+    ).to_arrow().to_pydict()
+    for row in range(0, 3000, 97):
+        frame = slice(max(0, row - 700), row + 301)
+        assert out["s"][row] == pytest.approx((x[frame] - 1e9).std())
+        assert out["a"][row] == b[frame].all()
+        assert out["r"][row] == pytest.approx((x[: row + 1] - 1e9).var())
