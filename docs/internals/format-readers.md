@@ -63,10 +63,12 @@ damaged input: [Fuzzing](fuzzing.md).
 
 - Bit-packed runs, which hold dictionary codes and levels, unpack 32 values at a time: 32 values of `w` bits
   fill exactly `4w` bytes, and `unpack32` (`hybrid.blood`) has one copy of the loop per width from 1 to 32, so
-  the shifts are constants. Values go into a buffer the reader keeps across pages. A run that starts in the
-  middle of a byte, and the last few values of a page, take the one-value-at-a-time path. Codes are checked
-  against the size of the dictionary once per page, so a corrupt code is an error and never an index out of
-  bounds.
+  the shifts are constants. Inside a block, one load of 8 bytes serves the `64 / w` values that do not cross
+  its end, so a wide code is read with a fraction of the loads. Values go into a buffer the reader keeps
+  across pages; when the reader collects codes, the runs are unpacked straight into the key buffer, without
+  a detour through a scratch slice. A run that starts in the middle of a byte, and the last few values of a
+  page, take the one-value-at-a-time path. Codes are checked against the size of the dictionary once per
+  page, so a corrupt code is an error and never an index out of bounds.
 - A PLAIN page of INT32, INT64, FLOAT or DOUBLE values gets room for all its values at once, and they are
   written in place. Blood has no copy of little-endian bytes into a typed buffer, so this loop is the
   closest to a single copy; INT96 and FIXED_LEN_BYTE_ARRAY pages are one byte copy.
@@ -83,6 +85,15 @@ damaged input: [Fuzzing](fuzzing.md).
   row then meets the checks if its code does, and a null row if a null would. Dictionary values that do not
   make an array, such as strings that are not UTF-8, send the batch down the usual path, so only rows that
   use them fail.
+- The rows a filter keeps are a bitmap, never a list of booleans: codes map through the per-dictionary
+  verdict table one 64-bit word at a time (`coded_rows`), the kept runs of a bitmap become row ranges
+  without looking at a single row (`narrow`), and the checks of several parts of a condition join a byte
+  at a time, which is eight rows at once. A page whose values are not dictionary-coded is checked where
+  they lie too: `values_meeting` (`late.blood`) compares the decoded values in place — integers against an
+  i64 bound, floats with NaN larger than every other float, strings by their bytes — so a filter column
+  the read does not select never becomes an array at all. Only a key filter, a 96-bit timestamp, a
+  fixed-length byte array, or a key that does not fit in an i64 makes the reader fall back to building the
+  array and checking it row by row.
 
 ## Tests
 
