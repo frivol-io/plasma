@@ -110,7 +110,17 @@ unknown:
   a null. Use `NOT EXISTS`, or leave the nulls out with `WHERE y IS NOT NULL`.
 - If the query returns no rows, `IN` and `ANY` are false and `ALL` is true, even if `x` is null.
 
-`x [NOT] [I]LIKE ANY (query)` and `ALL` are not supported yet.
+`LIKE ANY` and `LIKE ALL` compare a text with each pattern that the query returns. `ILIKE` ignores
+letter case, and `NOT LIKE` works too:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT 'apple' LIKE ANY (
+...         SELECT pattern FROM (VALUES ('a%'), ('b%')) AS p(pattern)
+...     ) AS v
+... """).to_arrow().to_pydict()
+{'v': [True]}
+```
 
 ## Columns of the outer query
 
@@ -147,7 +157,7 @@ reported even if no row needs its value.
 - An aggregate in a subquery that only uses columns of the outer query, such as
   `(SELECT max(o.x) FROM t)`
 - comparing several columns at once with `ANY` and `ALL`
-- `x [NOT] [I]LIKE ANY (query)`
+- An aggregate on the left of `IN`, `ANY` or `ALL` in the select list, such as `count(*) IN (query)`. It works in `HAVING`
 - Some subqueries need the rows of the outer query twice. They give an error if its tables come
   from a subquery with `LIMIT`, with a sum or average of `real` or `double precision`, or with a
   window function such as `row_number` whose result depends on the order of ties
