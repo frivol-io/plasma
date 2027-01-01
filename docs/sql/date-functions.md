@@ -130,6 +130,70 @@ returns a microsecond `timestamp`. The stride must be greater than zero. Null in
 {'v': ['2024-02-29 10:22:30']}
 ```
 
+## DATE_DIFF
+
+`date_diff(field, a, b)` counts the borders of `field` between `a` and `b`, as a `bigint`. It is negative when `b` is
+earlier, and null when one of them is null. `datediff` is the same function. The values are dates or timestamps
+without time zone, and the fields are those of `DATE_TRUNC`.
+
+It counts borders, not full periods: from 23:59 to 00:00 is one day.
+
+| Expression | Result |
+|---|---|
+| `date_diff('day', DATE '2024-02-01', DATE '2024-03-01')` | `29` |
+| `date_diff('year', DATE '2023-12-31', DATE '2024-01-01')` | `1` |
+| `date_diff('week', DATE '2024-01-07', DATE '2024-01-08')` | `1`, because weeks start on Monday |
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         date_diff('month', DATE '2024-01-31',
+...             DATE '2024-03-01') AS months,
+...         date_diff('hour', TIMESTAMP '2024-01-01 10:59',
+...             TIMESTAMP '2024-01-01 12:00') AS hours
+... """).to_arrow().to_pydict()
+{'months': [2], 'hours': [2]}
+```
+
+DuckDB counts weeks and centuries in another way: there, the last expression in the table is `0`.
+
+## STRFTIME
+
+`strftime(value, format)` writes a `date` or a `timestamp` without time zone as text. In `format`, these codes stand
+for a part of the value:
+
+| Code | Part | Example |
+|---|---|---|
+| `%Y`, `%y` | the year, with four or two digits | `2024`, `24` |
+| `%m`, `%d` | the month and the day of the month | `03`, `05` |
+| `%e` | the day of the month with a space in front instead of a zero | ` 5` |
+| `%B`, `%b` or `%h` | the name of the month, in full or in three letters | `March`, `Mar` |
+| `%A`, `%a` | the name of the day, in full or in three letters | `Tuesday`, `Tue` |
+| `%j` | the day of the year | `065` |
+| `%H`, `%M`, `%S` | the hour from 0 to 23, the minute and the second | `16`, `07`, `09` |
+| `%I`, `%p` | the hour from 1 to 12, and `AM` or `PM` | `04`, `PM` |
+| `%f` | the microseconds | `250000` |
+| `%G`, `%V` | the year and the number of the ISO 8601 week | `2024`, `10` |
+| `%U`, `%W` | the week of the year, where the first Sunday or Monday starts week 1 | `09`, `10` |
+| `%u`, `%w` | the day of the week, from 1 (Monday) to 7 or from 0 (Sunday) to 6 | `2`, `2` |
+| `%F`, `%T` | the same as `%Y-%m-%d` and `%H:%M:%S` | `2024-03-05`, `16:07:09` |
+| `%%` | a percent sign | `%` |
+
+A minus sign leaves out the zeros in front of a number: `%-d` gives `5`. Any other code is an error.
+
+`dayname(value)` and `monthname(value)` are the same as `%A` and `%B`.
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         strftime(t, '%d/%m/%Y %H:%M') AS a,
+...         strftime(t, '%-d %B') AS b,
+...         dayname(t) AS c
+...     FROM (VALUES (TIMESTAMP '2024-03-05 16:07:09')) AS v(t)
+... """).to_arrow().to_pydict()
+{'a': ['05/03/2024 16:07'], 'b': ['5 March'], 'c': ['Tuesday']}
+```
+
 ## AT TIME ZONE
 
 `value AT TIME ZONE zone` converts between a clock in a time zone and a point in time. Which way it goes
