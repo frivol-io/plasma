@@ -169,6 +169,31 @@ The `Operators` part shows the physical plan again, now with what each step did:
 To find the slow part of a query, look for the pipeline with the most time, and then for the step in it with the
 most time.
 
+## A progress bar for long queries
+
+Put the query in a `pm.progress()` block:
+
+```{doctest}
+>>> with pm.progress():
+...     rows = lf.collect().to_pylist()
+```
+
+A query that takes longer than half a second then shows a line like this on standard error, also in a notebook:
+
+```text
+[###################...........]  65% of the rows read, step 1 of 3, 0.5 s
+```
+
+- **Rows read** is how much of the tables has been read. Work that comes after reading, such as sorting, is not part
+  of it, so the bar can stay at 100% for a while.
+- **Step** is the [pipeline](#the-physical-plan-tree) that runs.
+
+`collect()`, `to_arrow()`, `to_pandas()`, `sink_csv()`, `sink_parquet()` and `pm.sql` show a bar. `pm.sql` can return
+before all rows are read. `to_arrow()` on its result then shows a bar for the rest. Opening files, and reading a Delta
+table, happens before the bar starts.
+
+To send the bar somewhere else, use `pm.progress(file=...)`.
+
 ## Plans in a notebook
 
 `plan()` returns the plan as an object. Put it on the last line of a notebook cell to see it:

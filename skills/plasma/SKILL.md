@@ -28,6 +28,7 @@ self-contained: import what the block uses, and create any files it needs in a t
 | Interop: `pm.from_arrow`, `pm.from_pandas` in; `DataFrame.to_arrow()` (a `pyarrow.Table`), `to_pandas()`, `to_pylist()` out | available |
 | `LazyFrame.explain(analyze=..., format="text" \| "json")` | available |
 | `LazyFrame.plan(analyze=...)`: drawn in a notebook; `Plan.write_trace(path)` for Perfetto | available |
+| `with pm.progress():` shows a progress bar for queries over half a second | available |
 | Delta Lake reads: `scan_delta`/`read_delta`/`pm.DeltaTable` with `version=`/`at=`, deletion vectors, column mapping, file skipping | available |
 | SQL `INTERVAL` literals and date/timestamp arithmetic | available |
 | `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS` | parsed and planned, but they need an engine session; `pm.sql` refuses them (see below) |
