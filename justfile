@@ -58,6 +58,11 @@ delta-race *args:
     uv run --script tests/delta/concurrent.py {{args}}
 
 [group('check')]
+[doc('Run the S3 store against a local S3 server that checks signatures')]
+s3:
+    uv run --script tests/s3/integration.py
+
+[group('check')]
 [doc('Everything CI runs, except the commit checks')]
 ci:
     prek run --all-files
