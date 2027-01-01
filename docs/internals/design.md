@@ -233,6 +233,9 @@ expression trees serialize to versioned JSON ([plan JSON](plan-json.md)), so a f
 to another process and rebuilt there, and the supported subset also exports to Substrait
 ([substrait](substrait.md)) for interchange with other engines, and physical plans split into serializable fragments, and
 the executor has an Exchange (repartition) operator. Batches would cross the network as Arrow IPC.
+The design spike for coordinator-plus-workers execution over several machines — partitioned exchange
+over object storage, morsel-level fault tolerance, catalog-less plan shipping — is
+[multi-node execution](distributed.md) (#165); nothing there is built yet.
 
 (design-ai)=
 ## Agents
