@@ -50,26 +50,6 @@ priv fn new_id(mut state: Lowering) -> u64 {
     state.next
 }
 
-// Like `three_valued`, for a row of operands: unknown when any of them is null and nothing matched.
-priv fn three_valued_rows(move matched: plasma.plan.BoundExpr, move operands: Vec<plasma.plan.BoundExpr>, total: u64, filled: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
-    let holes = plasma.plan.BoundExpr.binary(.Comparison(.Gt), count_column(total), count_column(filled))?
-    let missing = plasma.plan.BoundExpr.binary(.And, row_any_null(move operands)?, positive(total)?)?
-    let holes = plasma.plan.BoundExpr.binary(.Or, move holes, move missing)?
-    let yes = plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(true))
-    let no = plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(false))
-    let unknown = plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(.Boolean))
-    plasma.plan.BoundExpr.case(.None, [(move matched, move yes), (move holes, move unknown)], .Some(move no))?
-}
-
-priv fn row_any_null(move operands: Vec<plasma.plan.BoundExpr>) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
-    let acc = plasma.plan.BoundExpr.is_null(operands[0].clone(), false)?
-    for i in 1..operands.len() {
-        let one = plasma.plan.BoundExpr.is_null(operands[i].clone(), false)?
-        acc = plasma.plan.BoundExpr.binary(.Or, move acc, move one)?
-    }
-    acc
-}
-
 priv fn placeholder(id: u64, name: str, data_type: plasma.types.SqlType, nullable: bool) -> plasma.plan.BoundExpr {
     plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: id, name: plasma.plan.ColumnName.new(name), data_type: data_type.clone(), nullable, outer: true })
 }
@@ -177,7 +157,7 @@ priv fn row_in_subquery(id: u64, move args: Vec<plasma.plan.BoundExpr>, negated:
         fail BindError { message: "a row value in IN needs a subquery with the same number of columns: ${args.len()} on the left, $columns in the subquery; select the same number of values", span }
     }
     let fields = plan.schema().fields.clone()
-    let nullable = negated
+    let nullable = false
     for f in fields.view_of() { if f.nullable { nullable = true } }
     for a in args.view_of() { if a.nullable() { nullable = true } }
     (.RowIn { operands: move args, negated }, placeholder(id, "?column?", .Boolean, nullable))
@@ -308,14 +288,27 @@ priv fn kept_rows(move plan: plasma.plan.Plan, move parts: Vec<plasma.plan.Bound
 }
 
 priv fn both_of(move parts: Vec<plasma.plan.BoundExpr>) -> Option<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    joined_parts(.And, move parts)?
+}
+
+priv fn joined_parts(op: plasma.plan.BinaryOp, move parts: Vec<plasma.plan.BoundExpr>) -> Option<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
     let out: Option<plasma.plan.BoundExpr> = .None
     for c in move parts {
         out = match std.mem.take(mut out) {
-            .Some(before) => .Some(plasma.plan.BoundExpr.binary(.And, move before, move c)?),
+            .Some(before) => .Some(plasma.plan.BoundExpr.binary(op, move before, move c)?),
             .None => .Some(move c),
         }
     }
     out
+}
+
+// Whether one of the values that can be null is null. None if they all have a value.
+priv fn any_null(values: [plasma.plan.BoundExpr]) -> Option<plasma.plan.BoundExpr> fails { plasma.types.TypeError } {
+    let checks: Vec<plasma.plan.BoundExpr> = []
+    for v in values {
+        if v.nullable() { checks.push(plasma.plan.BoundExpr.is_null(v.clone(), false)?) }
+    }
+    joined_parts(.Or, move checks)?
 }
 
 // Whether a condition is only `EXISTS` or `IN`, or `NOT` of one, and which rows it wants: those with a match or
@@ -461,28 +454,46 @@ priv fn request(sub: Found, move written: Option<plasma.plan.BoundExpr>, mut kno
             known.values.insert(id, move value)
         },
         .RowIn { operands, negated } => {
-            let own = operands.clone()
-            let constant = { let any = false; for o in own.view_of() { if plasma.plan.contains(o.clone(), { n => n.op() is .Column(_) | .Aggregate { .. } | .Window { .. } }) { any = true } }; !any }
             let compared_params = params.clone()
-            let inside = operands.clone()
-            if !constant {
-                for i in 0..own.len() {
+            let inside: Vec<plasma.plan.BoundExpr> = []
+            let left: Vec<plasma.plan.BoundExpr> = []
+            for operand in move operands {
+                let own = with_type_span(try substituted(move operand, known), span)?
+                left.push(own.clone())
+                if plasma.plan.contains(own, { n => n.op() is .Column(_) | .Aggregate { .. } | .Window { .. } }) {
                     let param = new_id(mut state)
-                    inside[i] = placeholder(param, "operand", own[i].data_type(), own[i].nullable())
-                    compared_params.push(plasma.plan.ApplyParam { id: param, value: own[i].clone() })
+                    inside.push(placeholder(param, "operand", own.data_type(), own.nullable()))
+                    compared_params.push(plasma.plan.ApplyParam { id: param, value: move own })
+                } else {
+                    inside.push(move own)
                 }
             }
-            let fields = plan.schema().fields.clone()
-            let nullable = negated || { let any = false; for f in fields.view_of() { if f.nullable { any = true } }; for o in own.view_of() { if o.nullable() { any = true } }; any }
             let condition = with_type_span(try row_compared(move inside, plan, 0), span)?
-            let matching = with_type_span(try plasma.plan.Plan.filter(plan.clone(), move condition), span)?
+            let matching = with_type_span(try plasma.plan.Plan.filter(plan.clone(), condition.clone()), span)?
             let matches = new_id(mut state)
             let value = with_type_span(try positive(matches), span)?
-            requests.push(Request { ids: [matches], plan: with_type_span(try counts(move matching, false), span)?, params: move compared_params, guard: guard.clone(), span })
-            if nullable {
-                let (total, filled) = (new_id(mut state), new_id(mut state))
-                requests.push(Request { ids: [total, filled], plan: with_type_span(try counts(move plan, true), span)?, params, guard, span })
-                value = with_type_span(try three_valued_rows(move value, move own, total, filled), span)?
+            requests.push(Request { ids: [matches], plan: with_type_span(try counts(move matching, false), span)?, params: compared_params.clone(), guard: guard.clone(), span })
+            // Only a row with a null can be unknown. Looking at those alone avoids comparing every pair of rows.
+            let open = with_type_span(try plasma.plan.BoundExpr.is_null(move condition, false), span)?
+            let holes: Vec<plasma.plan.BoundExpr> = []
+            let columns: Vec<plasma.plan.BoundExpr> = []
+            for i in 0..plan.schema().len() { columns.push(with_type_span(try plan.schema().column(i), span)?) }
+            if with_type_span(try any_null(columns), span)? is .Some(hole) {
+                let some = new_id(mut state)
+                let rows = with_type_span(try kept_rows(plan.clone(), [move hole, open.clone()]), span)?
+                requests.push(Request { ids: [some], plan: with_type_span(try counts(move rows, false), span)?, params: compared_params.clone(), guard: guard.clone(), span })
+                holes.push(with_type_span(try positive(some), span)?)
+            }
+            if with_type_span(try any_null(left), span)? is .Some(hole) {
+                let some = new_id(mut state)
+                let parts: Vec<plasma.plan.BoundExpr> = [move hole]
+                if move guard is .Some(g) { parts.push(move g) }
+                let rows = with_type_span(try plasma.plan.Plan.filter(move plan, move open), span)?
+                requests.push(Request { ids: [some], plan: with_type_span(try counts(move rows, false), span)?, params: move compared_params, guard: with_type_span(try both_of(move parts), span)?, span })
+                holes.push(with_type_span(try positive(some), span)?)
+            }
+            if with_type_span(try joined_parts(.Or, move holes), span)? is .Some(unknown) {
+                value = with_type_span(try true_or_unknown(move value, move unknown), span)?
             }
             if negated { value = with_type_span(try plasma.plan.BoundExpr.not(move value), span)? }
             known.values.insert(id, move value)
@@ -516,6 +527,10 @@ priv fn three_valued(move matched: plasma.plan.BoundExpr, operand: plasma.plan.B
         let missing = plasma.plan.BoundExpr.binary(.And, plasma.plan.BoundExpr.is_null(operand.clone(), false)?, positive(total)?)?
         holes = plasma.plan.BoundExpr.binary(.Or, move holes, move missing)?
     }
+    true_or_unknown(move matched, move holes)?
+}
+
+priv fn true_or_unknown(move matched: plasma.plan.BoundExpr, move holes: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
     let yes = plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(true))
     let no = plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(false))
     let unknown = plasma.plan.BoundExpr.literal(plasma.plan.Literal.null(.Boolean))
@@ -541,20 +556,13 @@ priv fn guards_of(exprs: [plasma.plan.BoundExpr], found: [Found], mut state: Low
     // The left side of IN can have subqueries too. They come before the IN in `found`.
     for back in 0..found.len() {
         let at = found.len() - 1 - back
-        let operand = match found[at].kind {
-            .Any { operand, .. } => operand,
-            .AnyLike { operand, .. } => operand,
-            _ => continue,
-        }
-        if out[at].clone() is .Some(guard) { note_guards(operand, move guard, found, mut out, mut state)? }
-        let kind = found[at].kind.clone()
-        let operands: Vec<plasma.plan.BoundExpr> = match move kind {
-            .Any { operand, .. } => { let v = Vec.with_capacity<plasma.plan.BoundExpr>(1); v.push(operand); v }
-            .RowIn { operands, .. } => operands.clone(),
-            _ => continue,
-        }
-        if out[at].clone() is .Some(guard) {
-            for operand in move operands { note_guards(operand, guard.clone(), found, mut out, mut state)? }
+        let .Some(guard) = out[at].clone() else { continue }
+        match found[at].kind {
+            .Any { operand, .. } | .AnyLike { operand, .. } => note_guards(operand, move guard, found, mut out, mut state)?,
+            .RowIn { operands, .. } => {
+                for operand in operands { note_guards(operand, guard.clone(), found, mut out, mut state)? }
+            },
+            .Value | .Exists => {},
         }
     }
     out

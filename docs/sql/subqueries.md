@@ -110,6 +110,9 @@ unknown:
   a null. Use `NOT EXISTS`, or leave the nulls out with `WHERE y IS NOT NULL`.
 - If the query returns no rows, `IN` and `ANY` are false and `ALL` is true, even if `x` is null.
 
+In `(a, b) IN (query)`, a null only matters if the other values of the row are equal: `(1, null)` is
+not in a query that returns `(2, 5)`, but it may be in one that returns `(1, 5)`.
+
 `LIKE ANY` and `LIKE ALL` compare a text with each pattern that the query returns. `ILIKE` ignores
 letter case, and `NOT LIKE` works too:
 
