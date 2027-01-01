@@ -27,6 +27,7 @@ self-contained: import what the block uses, and create any files it needs in a t
 | File writes: `pm.write_csv`, `pm.write_parquet`, `LazyFrame.sink_csv`, `LazyFrame.sink_parquet` | available |
 | Interop: `pm.from_arrow`, `pm.from_pandas` in; `DataFrame.to_arrow()` (a `pyarrow.Table`), `to_pandas()`, `to_pylist()` out | available |
 | `LazyFrame.explain(analyze=..., format="text" \| "json")` | available |
+| `LazyFrame.plan(analyze=...)`: drawn in a notebook; `Plan.write_trace(path)` for Perfetto | available |
 | Delta Lake reads: `scan_delta`/`read_delta`/`pm.DeltaTable` with `version=`/`at=`, deletion vectors, column mapping, file skipping | available |
 | SQL `INTERVAL` literals and date/timestamp arithmetic | available |
 | `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS` | parsed and planned, but they need an engine session; `pm.sql` refuses them (see below) |
@@ -181,6 +182,9 @@ print(doc["version"], [p["title"] for p in doc["parts"]])
 # 2 ['Logical plan', 'Optimized plan', 'Physical plan']
 print(lf.collect().to_pylist())   # [{'city': 'Lima', 'qty': 5}, {'city': 'Oslo', 'qty': 3}]
 ```
+
+In a notebook, end a cell with `lf.plan(analyze=True)` to draw the steps with their rows and time.
+`lf.plan(analyze=True).write_trace("trace.json")` saves them for https://ui.perfetto.dev.
 
 ## Delta Lake tables
 
