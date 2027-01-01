@@ -19,6 +19,7 @@ import os
 from plasma import _native
 from plasma._delta import DeltaTable
 from plasma._plan import Plan
+from plasma._progress import Tracker
 from plasma._sql import (
     Result,
     SqlError,
@@ -517,7 +518,7 @@ class LazyFrame:
     def _with_op(self, op: dict) -> "LazyFrame":
         return LazyFrame(self._files, self._tables, self._results, self._exported, self._ops + [op], self._blobs, self._delta, _owner=self._owner)
 
-    def _request(self, sink=None, explain=None) -> bytes:
+    def _request(self, sink=None, explain=None, progress=0) -> bytes:
         req = {
             "source": _SOURCE,
             "ops": self._ops,
@@ -526,6 +527,7 @@ class LazyFrame:
             "tables": self._tables,
             "results": self._results,
             "blobs": self._blobs,
+            "progress": progress,
         }
         if sink is not None:
             req["sink"] = sink
@@ -543,7 +545,14 @@ class LazyFrame:
         return schemas, arrays, count
 
     def _call(self, name: str, sink=None):
-        request = self._request(sink)
+        tracker = Tracker()
+        try:
+            with tracker.shown():
+                return self._run(name, self._request(sink, progress=tracker.handle))
+        finally:
+            tracker.close()
+
+    def _run(self, name: str, request: bytes):
         schemas, arrays, count = self._inputs()
         if name == "plasma_frame":
             lib = _native.library()

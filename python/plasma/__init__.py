@@ -10,6 +10,7 @@ from importlib.metadata import version as _distribution_version
 
 from plasma._delta import DeltaTable
 from plasma._plan import Plan
+from plasma._progress import progress
 from plasma._sql import Result, SqlError, run_script, sql
 from plasma.frame import (
     DataFrame,
@@ -53,6 +54,7 @@ __all__ = [
     "lit",
     "max",
     "min",
+    "progress",
     "read_csv",
     "read_delta",
     "read_parquet",

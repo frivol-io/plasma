@@ -1,3 +1,4 @@
+import contextlib
 import ctypes
 import json
 import os
@@ -6,6 +7,7 @@ import sys
 
 from plasma import _native
 from plasma._delta import DeltaTable, is_delta_path
+from plasma._progress import Tracker
 
 _SCHEMA_SLOTS = 9
 _ARRAY_SLOTS = 10
@@ -48,7 +50,7 @@ class Result:
     (1, ['one', 'letter'])
     """
 
-    def __init__(self, handle: int):
+    def __init__(self, handle: int, tracker=None):
         """Take ownership of a result handle from ``plasma_sql_open``; :func:`sql` makes these.
 
         >>> import plasma as pm
@@ -56,6 +58,7 @@ class Result:
         True
         """
         self._handle = handle
+        self._tracker = tracker
         self._table = None
         self._read = False
 
@@ -70,7 +73,8 @@ class Result:
         if self._table is not None:
             return self._table.num_rows
         rows = ctypes.c_uint64()
-        _engine("plasma_result_rows", self._handle, ctypes.byref(rows))
+        with self._shown():
+            _engine("plasma_result_rows", self._handle, ctypes.byref(rows))
         return rows.value
 
     @property
@@ -102,7 +106,8 @@ class Result:
         {'one': [1]}
         """
         if self._table is None:
-            self._table = self.to_reader().read_all()
+            with self._shown():
+                self._table = self.to_reader().read_all()
             self._close()
         return self._table
 
@@ -183,10 +188,15 @@ class Result:
                 return
             yield pa.RecordBatch._import_from_c(ctypes.addressof(array), schema)
 
+    def _shown(self):
+        return self._tracker.shown() if self._tracker else contextlib.nullcontext()
+
     def _close(self):
         if self._handle:
             _native.call("plasma_result_close", self._handle)
             self._handle = 0
+        if self._tracker:
+            self._tracker.close()
 
     def __del__(self):
         self._close()
@@ -314,13 +324,15 @@ def _run(query: str, tables: dict) -> Result:
 
 
 def _call(query, files, delta, names, results, exported) -> Result:
-    request = json.dumps({"query": query, "files": files, "delta": delta, "tables": names, "results": results}).encode()
+    tracker = Tracker()
+    request = json.dumps({"query": query, "files": files, "delta": delta, "tables": names, "results": results, "progress": tracker.handle}).encode()
     count = len(exported)
     schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _, _ in exported])
     arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a, _ in exported])
     handle = ctypes.c_uint64()
-    _engine("plasma_sql_open", request, len(request), schemas, count, arrays, count, ctypes.byref(handle))
-    return Result(handle.value)
+    with tracker.shown():
+        _engine("plasma_sql_open", request, len(request), schemas, count, arrays, count, ctypes.byref(handle))
+    return Result(handle.value, tracker)
 
 
 def _engine(name: str, *args) -> None:
