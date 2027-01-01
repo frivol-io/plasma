@@ -799,6 +799,10 @@ several phases, because of a `LIMIT` or a join that spilled. `Meter` says at whi
 **Memory.** `memory_bytes` is the `recent_peak` of the query's memory manager, restarted when a pipeline starts. It includes
 what earlier pipelines still hold.
 
+**Progress.** With a handle in `Settings.progress`, a worker also writes the rows of its pipeline to that handle when a unit
+ends (`pkg/exec/operators/progress.blood`). Only one thread can hold a handle at a time. A worker that finds it taken
+goes on, because the next unit writes newer numbers.
+
 **Cost.** TPC-H at scale factor 1 took 2199.0 ms with the counting and 2197.5 ms without it: the sum of the median times of
 the 22 queries over 10 alternating rounds of 5 runs, on a 4-core Linux machine. Single queries differed by up to 7% in either
 direction, which is the noise of that machine.

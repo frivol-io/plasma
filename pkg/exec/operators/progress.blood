@@ -1,0 +1,72 @@
+namespace plasma.exec.operators
+
+/// How far one query is.
+@derive(Copy, Eq, Show)
+pub struct QueryProgress {
+    pub pipelines: u64 = 0,
+    /// The pipelines that are done.
+    pub finished: u64 = 0,
+    /// The rows of all tables that the query scans, counted once for each scan. 0 before the query runs.
+    pub rows: u64 = 0,
+    /// The part of `rows` that is done. It counts rows that a scan skipped when that scan ends.
+    pub rows_done: u64 = 0,
+}
+
+/// A handle for `Settings.progress`, or `None` if too many are open. Any thread may read it while the query runs.
+/// Use it for one query, and close it after that query.
+pub fn open_progress() -> Option<u64> {
+    match std.hot.try_box_new_shared(QueryProgress {}) {
+        .Ok(handle) => .Some(handle),
+        .Err(_) => .None,
+    }
+}
+
+/// `None` if `handle` is not open, or if a worker is writing to it at this moment.
+pub fn read_progress(handle: u64) -> Option<QueryProgress> {
+    std.hot.try_with_box<QueryProgress, QueryProgress>(handle) { p => p }
+}
+
+pub fn close_progress(handle: u64) {
+    let _ = std.hot.try_box_into_inner<QueryProgress>(handle)
+}
+
+// Where one pipeline writes how far it is. `before` is the part of `rows` that earlier pipelines scan.
+@derive(Copy)
+priv struct Watch {
+    handle: u64,
+    pipelines: u64,
+    index: u64,
+    rows: u64,
+    before: u64,
+    scanned: u64,
+}
+
+priv fn watches(plan: PhysicalPlan, tables: Tables, handle: u64) -> Vec<Watch> {
+    let sizes = [scan_rows(p.source, tables) for p in plan.pipelines]
+    let rows = sizes.fold(0u64) { n, size => n + size }
+    let out = Vec.with_capacity<Watch>(sizes.len())
+    let before: u64 = 0
+    for i in 0..sizes.len() {
+        out.push(Watch { handle, pipelines: sizes.len(), index: i, rows, before, scanned: sizes[i] })
+        before += sizes[i]
+    }
+    out
+}
+
+priv fn scan_rows(s: Source, tables: Tables) -> u64 {
+    if s is .Scan { source, .. } && tables.statistics_of(source) is .Some(known) { known.rows } else { 0 }
+}
+
+// Only one thread can hold the handle at a time. A worker that finds it taken goes on: the next unit writes the
+// newer numbers anyway. A later write can have older numbers, so the handle keeps the highest.
+priv fn report_progress(w: Watch, read: u64, finished: bool) {
+    let rows_done = w.before + if finished { w.scanned } else { std.num.min(read, w.scanned) }
+    let done = if finished { w.index + 1 } else { w.index }
+    let _ = std.hot.try_with_box_mut<QueryProgress, bool>(w.handle) { mut p =>
+        p.pipelines = w.pipelines
+        p.rows = w.rows
+        p.finished = std.num.max(p.finished, done)
+        p.rows_done = std.num.max(p.rows_done, rows_done)
+        true
+    }
+}
