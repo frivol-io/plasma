@@ -140,6 +140,20 @@ pub fn fitted_morsel_rows(s: Settings, rows: u64) -> u64 needs { std.tasks.Tasks
     fit_morsel_rows(s.morsel_rows, rows, worker_count(s, std.u64.MAX)?)
 }
 
+/// How to cut `rows` into morsels for `workers`: the size of each and how many there are. The size follows
+/// the input — `fit_morsel_rows` — so a small input still gives every worker `MIN_MORSELS_PER_WORKER`
+/// morsels, and no morsel is larger than `morsel_rows`.
+@derive(Copy, Eq, Show)
+pub struct MorselPlan {
+    pub size: u64,
+    pub count: u64,
+}
+
+pub fn plan_morsels(rows: u64, morsel_rows: u64, workers: u64) -> MorselPlan requires morsel_rows > 0 {
+    let size = fit_morsel_rows(morsel_rows, rows, workers)
+    MorselPlan { size, count: morsel_count(rows, size) }
+}
+
 priv fn bad_memory_limit(v: str) -> SettingsError {
     SettingsError { message: "PLASMA_MEMORY_LIMIT must be a size above 0 such as 512MB or 8GB, got \"$v\"; unset it for the default of 80% of memory" }
 }
@@ -154,24 +168,40 @@ pub trait MorselWork<S> {
 }
 
 pub fn run<W: MorselWork<S> + std.Shareable, S: std.Portable + std.Storable>(job: W, s: Settings, rows: u64) -> Vec<S> needs { std.tasks.Tasks, std.sys.Env } fails { SettingsError } requires s.morsel_rows > 0 {
-    let total = morsel_count(rows, s.morsel_rows)
+    let morsel_rows = s.morsel_rows
+    let total = morsel_count(rows, morsel_rows)
     let workers = worker_count(s, total)?
-    let next = std.sync.Atomic.new(0u64)
-    let stopped = std.sync.Atomic.new(false)
+    if workers == 1 {
+        // One worker runs on this thread: no scope and no handoff to a pool thread, which a run of few
+        // morsels would otherwise pay for.
+        let state = job.start(0)
+        let i: u64 = 0
+        while i < total {
+            if job.step(mut state, morsel_at(rows, morsel_rows, i)) == .Stop {
+                break
+            }
+            i += 1
+        }
+        let out = Vec.with_capacity<S>(1)
+        out.push(move state)
+        return out
+    }
+    let next = std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    let stopped = std.sync.CachePadded.new(std.sync.Atomic.new(false))
     scope {
         let token = std.tasks.scope_token()
         std.tasks.for_n_bounded(workers, workers, { w =>
             let state = job.start(w)
             loop {
-                if stopped.load(.Acquire) || token.is_cancelled() {
+                if stopped.value.load(.Acquire) || token.is_cancelled() {
                     break
                 }
-                let i = next.fetch_add(1, .Relaxed)
+                let i = next.value.fetch_add(1, .Relaxed)
                 if i >= total {
                     break
                 }
-                if job.step(mut state, morsel_at(rows, s.morsel_rows, i)) == .Stop {
-                    stopped.store(true, .Release)
+                if job.step(mut state, morsel_at(rows, morsel_rows, i)) == .Stop {
+                    stopped.value.store(true, .Release)
                     break
                 }
             }
@@ -183,25 +213,37 @@ pub fn run<W: MorselWork<S> + std.Shareable, S: std.Portable + std.Storable>(job
 /// Runs `job` like `run`, but on `states` from an earlier run, so that one pipeline can run in rounds.
 /// With no states it starts one per worker, as `run` does.
 pub fn run_on<W: MorselWork<S> + std.Shareable, S: std.Portable + std.Storable>(job: W, s: Settings, rows: u64, mut states: Vec<S>) needs { std.tasks.Tasks, std.sys.Env } fails { SettingsError } requires s.morsel_rows > 0 {
-    let total = morsel_count(rows, s.morsel_rows)
+    let morsel_rows = s.morsel_rows
+    let total = morsel_count(rows, morsel_rows)
     if states.is_empty() {
         for w in 0..worker_count(s, total)? {
             states.push(job.start(w))
         }
     }
-    let next = std.sync.Atomic.new(0u64)
-    let stopped = std.sync.Atomic.new(false)
-    std.tasks.par_for_chunks_mut(mut states, 1, { _, mut one =>
-        loop {
-            if stopped.load(.Acquire) {
+    if states.len() == 1 {
+        // As in `run`, one worker runs on this thread.
+        let i: u64 = 0
+        while i < total {
+            if job.step(mut states[0], morsel_at(rows, morsel_rows, i)) == .Stop {
                 break
             }
-            let i = next.fetch_add(1, .Relaxed)
+            i += 1
+        }
+        return
+    }
+    let next = std.sync.CachePadded.new(std.sync.Atomic.new(0u64))
+    let stopped = std.sync.CachePadded.new(std.sync.Atomic.new(false))
+    std.tasks.par_for_chunks_mut(mut states, 1, { _, mut one =>
+        loop {
+            if stopped.value.load(.Acquire) {
+                break
+            }
+            let i = next.value.fetch_add(1, .Relaxed)
             if i >= total {
                 break
             }
-            if job.step(mut one[0], morsel_at(rows, s.morsel_rows, i)) == .Stop {
-                stopped.store(true, .Release)
+            if job.step(mut one[0], morsel_at(rows, morsel_rows, i)) == .Stop {
+                stopped.value.store(true, .Release)
                 break
             }
         }

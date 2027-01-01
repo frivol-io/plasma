@@ -1,0 +1,136 @@
+namespace plasma.memory
+
+test "size classes step by quarters of a power of two" {
+    assert class_bytes(0) == MIN_KEPT_BYTES
+    assert class_bytes(1) == MIN_KEPT_BYTES + MIN_KEPT_BYTES / 4
+    assert class_bytes(2) == MIN_KEPT_BYTES + MIN_KEPT_BYTES / 2
+    assert class_bytes(3) == MIN_KEPT_BYTES + MIN_KEPT_BYTES * 3 / 4
+    assert class_bytes(4) == MIN_KEPT_BYTES * 2
+    assert class_bytes(CLASSES - 1) == (MIN_KEPT_BYTES << ((CLASSES - 1) / 4)) * 7 / 4
+}
+
+test "class_of picks the smallest class that holds the bytes" {
+    assert class_of(0) == 0
+    assert class_of(1) == 0
+    assert class_of(MIN_KEPT_BYTES) == 0
+    assert class_of(MIN_KEPT_BYTES + 1) == 1
+    assert class_of(class_bytes(CLASSES - 1)) == CLASSES - 1
+    assert class_of(std.u64.MAX) == CLASSES - 1
+    for i in 0..CLASSES - 1 {
+        assert class_of(class_bytes(i)) == i
+        assert class_of(class_bytes(i) + 1) == i + 1
+    }
+}
+
+test "a taken buffer holds what was asked, and a given one comes back" {
+    let p = Pool.new(1 << 30)
+    let (p, l) = Pool.take(move p, 200 * 1024)
+    assert l.cap() >= 200 * 1024
+    assert l.len() == 0
+    let p = Pool.give(move p, move l)
+    assert Pool.held(p) >= 200 * 1024
+    assert Pool.count(p) == 1
+    let (p, l) = Pool.take(move p, 200 * 1024)
+    assert l.cap() >= 200 * 1024
+    let p = Pool.give(move p, move l)
+    assert Pool.count(p) == 1
+}
+
+test "taking again after giving does not allocate" {
+    let p = Pool.new(1 << 30)
+    let (p, l) = Pool.take(move p, 300 * 1024)
+    let p = Pool.give(move p, move l)
+    let before = std.perf.heap_allocs()
+    let (p, l) = Pool.take(move p, 300 * 1024)
+    assert std.perf.heap_allocs() == before
+    let p = Pool.give(move p, move l)
+    assert Pool.count(p) == 1
+}
+
+test "a request may get a buffer one class larger, and not two" {
+    let p = Pool.new(1 << 30)
+    let (p, big) = Pool.take(move p, class_bytes(2))
+    let p = Pool.give(move p, move big)
+    assert Pool.count(p) == 1
+    // class 1 is empty, so a request of class 1 gets the class 2 buffer
+    let (p, l) = Pool.take(move p, class_bytes(1))
+    assert l.cap() == class_bytes(2)
+    let p = Pool.give(move p, move l)
+    // class 0 and class 1 are empty, so a request of class 0 gets a fresh buffer
+    let (p, l) = Pool.take(move p, class_bytes(0))
+    assert l.cap() == class_bytes(0)
+    let p = Pool.give(move p, move l)
+    // class 3 is empty, so a request of class 3 gets a fresh buffer, not the class 2 one
+    let (p, l) = Pool.take(move p, class_bytes(3))
+    assert l.cap() == class_bytes(3)
+    let p = Pool.give(move p, move l)
+    // the class 2 buffer is still held, and now the class 0 and class 3 ones too
+    assert Pool.count(p) == 3
+}
+
+test "buffers smaller than MIN_KEPT_BYTES are dropped, not kept" {
+    let p = Pool.new(1 << 30)
+    let small = Lease.from_vec([1u8, 2, 3].to_vec(), 3)
+    let p = Pool.give(move p, move small)
+    assert Pool.count(p) == 0
+    assert Pool.held(p) == 0
+}
+
+test "the pool drops the oldest of the largest class once it holds more than its cap" {
+    let p = Pool.new(3 * MIN_KEPT_BYTES)
+    let p = give_n(move p, 0, 3)
+    assert Pool.held(p) == 3 * class_bytes(0)
+    assert Pool.count(p) == 3
+    // the fourth overflows the cap: the largest class loses its oldest
+    let p = give_n(move p, 0, 1)
+    assert Pool.held(p) == 3 * class_bytes(0)
+    assert Pool.count(p) == 3
+    // a buffer of a larger class is evicted from its own class first
+    let p = give_n(move p, 4, 1)
+    assert Pool.held(p) == 3 * class_bytes(0)
+    assert Pool.count(p) == 3
+    assert Pool.peak(p) >= 4 * class_bytes(0)
+}
+
+test "the cap also follows the most the pool ever held" {
+    let p = Pool.new(MIN_KEPT_BYTES)
+    let p = give_n(move p, 0, 8)
+    // each give overflows the tiny cap and evicts, so one buffer stays
+    assert Pool.held(p) == class_bytes(0)
+    assert Pool.count(p) == 1
+    assert Pool.peak(p) == 2 * class_bytes(0)
+}
+
+test "a boxed pool hands buffers out and takes them back, one task at a time" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let raw = box_pool_for(.Some(16 * 1024 * 1024 * 1024))
+        assert held_boxed(raw) == 0
+        // tasks on pool threads take one after another, not at the same time
+        let leases = Vec.with_capacity<Lease>(8)
+        for i in 0..8u64 {
+            scope {
+                let t = fork { take_boxed(raw, 200 * 1024 + i) }
+                leases.push(std.tasks.Task.join(move t)?)
+            }
+        }
+        for l in move leases {
+            give_boxed(raw, move l)
+        }
+        assert held_boxed(raw) == 8 * class_bytes(class_of(200 * 1024))
+        assert peak_boxed(raw) == 8 * class_bytes(class_of(200 * 1024))
+        // a buffer taken as a Vec is gone from the pool
+        let v = take_vec_boxed(raw, 200 * 1024)
+        assert v.len() == 0
+        assert held_boxed(raw) == 7 * class_bytes(class_of(200 * 1024))
+    }
+}
+
+priv fn give_n(move p: Pool, ci: u64, n: u64) -> Pool {
+    let out = p
+    for _ in 0..n {
+        let size = class_bytes(ci)
+        let l = Lease { bytes: std.bytes.Bytes.with_capacity(size), cap: size }
+        out = Pool.give(move out, move l)
+    }
+    out
+}
