@@ -169,6 +169,47 @@ The `Operators` part shows the physical plan again, now with what each step did:
 To find the slow part of a query, look for the pipeline with the most time, and then for the step in it with the
 most time.
 
+## Plans in a notebook
+
+`plan()` returns the plan as an object. Put it on the last line of a notebook cell to see it:
+
+```{doctest}
+>>> plan = lf.plan(analyze=True)
+>>> plan
+Plan: 2 rows in ... ms
+```
+
+The notebook shows a table with each step, the rows it returned and its worker time: the time spent in it, added up
+over all workers. The bar is its share of the worker time of the whole query. Below the table you can open the
+logical, optimized and physical plan. Without `analyze=True` the query does not run, and you see only the plans.
+
+`plan.data` is the dictionary that [`explain(format="json")`](../sql/explain-json.md) describes:
+
+```{doctest}
+>>> plan.data["execution"]["rows"]
+2
+```
+
+## Open a run in Perfetto
+
+[Perfetto](https://ui.perfetto.dev) shows a run on a timeline. Save the run to a file:
+
+```{doctest}
+>>> import os, tempfile
+>>> path = os.path.join(tempfile.mkdtemp(), "trace.json")
+>>> lf.plan(analyze=True).write_trace(path)
+```
+
+Open <https://ui.perfetto.dev>, choose **Open trace file** and pick the file. You see:
+
+- **Pipelines**: when each pipeline ran. Click one for its memory and the bytes it spilled.
+- **Steps, by share of worker time**: how the time of a pipeline was divided over its steps. Steps run at the same
+  time and Plasma adds up their time over all workers, so the order and the exact start of a step are not measured.
+  Click one for its rows and its time.
+- **Reserved memory**: the most memory the query had reserved during each pipeline.
+
+Plasma does not send the file anywhere.
+
 ## EXPLAIN ANALYZE in SQL
 
 In a session that runs statements, `EXPLAIN query` prints the plan and `EXPLAIN ANALYZE query` also runs the

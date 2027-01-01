@@ -18,6 +18,7 @@ import os
 
 from plasma import _native
 from plasma._delta import DeltaTable
+from plasma._plan import Plan
 from plasma._sql import (
     Result,
     SqlError,
@@ -824,6 +825,18 @@ class LazyFrame:
             if needed <= size:
                 return out.raw[:needed].decode()
             size = needed
+
+    def plan(self, analyze: bool = False) -> Plan:
+        """The plan of this frame as an object that a notebook draws. With ``analyze=True`` the frame also runs,
+        and the drawing shows the rows and the time of each step. ``Plan.write_trace`` saves those times for
+        Perfetto. Like :meth:`explain`, this does not use the frame up.
+
+        >>> import plasma as pm
+        >>> plan = pm.DataFrame({"a": [1, 2]}).lazy().plan(analyze=True)
+        >>> [step["operator"] for step in plan.data["execution"]["pipelines"][0]["operators"]]
+        ['Scan frame_src (a)', 'Result']
+        """
+        return Plan(json.loads(self.explain(analyze=analyze, format="json")))
 
     def sink_csv(self, path) -> None:
         """Write the result to a CSV file with a header, batch by batch.
