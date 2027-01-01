@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 blood_version := `sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood`
-lib_ext := if os() == "macos" { "dylib" } else { "so" }
+lib_ext := if os() == "macos" { "dylib" } else if os() == "windows" { "dll" } else { "so" }
 
 [private]
 default:

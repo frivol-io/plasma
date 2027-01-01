@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SUFFIX = "dylib" if sys.platform == "darwin" else "so"
+SUFFIX = {"darwin": "dylib", "win32": "dll"}.get(sys.platform, "so")
 DRIVER = ROOT / "build" / f"libplasma_adbc.{SUFFIX}"
 
 ADBC_VERSION_1_1_0 = 1001000
