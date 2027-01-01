@@ -87,7 +87,8 @@ plasma._sql.SqlError: Plasma cannot cast unknown to time(6) yet;
 ```
 
 Time zones are UTC or a fixed offset such as `+02:00`. A column in a named zone such as `Europe/Amsterdam`, which can
-come from Parquet or Arrow data, casts to other zones, but a cast that needs its offset is an error naming the zone.
+come from Parquet or Arrow data, casts to other zones, but a cast that needs its offset is an error naming the zone. To read such a
+column as its local time, use [`AT TIME ZONE`](date-functions.md#at-time-zone).
 
 ## Differences from PostgreSQL
 

@@ -479,7 +479,7 @@ These give an error that names the feature:
 - recursive queries that use columns of an outer query or refer to each other
 - `SEARCH DEPTH FIRST` and `CYCLE`
 - arrays and field selection
-- `COLLATE`, `AT TIME ZONE`, `CURRENT_DATE` and similar words
+- `COLLATE`, `AT LOCAL`, `CURRENT_TIME` and similar words
 - an `ORDER BY` inside a call, `WITHIN GROUP`, and named arguments
 - aggregates with `FILTER (WHERE ...)`
 - parameters such as `$1`
