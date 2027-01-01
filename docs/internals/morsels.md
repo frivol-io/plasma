@@ -37,6 +37,28 @@ the work:
   fails. The other workers finish the morsel they hold and take no more. Cancelling the enclosing
   task scope stops the run the same way.
 
+## Small inputs
+
+A short query loses its time in fixed costs, not in work, so the dispatch is shaped to keep them low:
+
+- **One worker runs inline.** When a run fits on one worker (`plan_workers` never starts more workers
+  than there are morsels), `run` and `run_on` run the loop on the calling thread: no scope, no handoff
+  to a pool thread. A query with many tiny pipelines — the small tables of a join — pays that per
+  pipeline, so it runs where the caller already is.
+- **The cursor is padded.** Workers take morsels from one atomic counter; it sits in a
+  `std.sync.CachePadded` so that workers pulling morsels do not fight over its cache line.
+- **Unit sizing follows the input.** `plan_morsels(rows, morsel_rows, workers)` returns the fitted size
+  and count for an input: `fit_morsel_rows` cuts a small input into a whole number of morsels per worker
+  (at least `MIN_MORSELS_PER_WORKER` each) so that every worker gets work and fast cores take more, with
+  no morsel above `morsel_rows` and none below `MIN_MORSEL_ROWS`. Scans cut their tables with the fitted
+  size (`scan_morsel_rows`), so a small table still uses every core. A scan of Parquet row groups is the
+  exception: its units are whole row groups, split further only by column and by row range when a file
+  has too few row groups to keep every worker busy (`plan_tasks` in `parquet_read.blood`).
+- **Freed read buffers stay for the next scan.** A scan that reads a whole file takes its buffer from the
+  table's pool and gives it back after decoding, so the next scan — of the same pipeline, the next
+  pipeline, or the next query on the same registered table — reuses the mapped pages instead of faulting
+  new ones in. See [freed memory stays](memory.md#freed-memory-stays).
+
 ## How a query drives it
 
 - `plan_pipelines` (`pkg/exec/operators/planner.blood`) turns a logical plan into a `PhysicalPlan`:

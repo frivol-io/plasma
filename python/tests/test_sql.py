@@ -332,3 +332,23 @@ def test_dictionary_encoded_string_columns_answer_queries(tmp_path):
 
     out = pm.sql("SELECT tag FROM t WHERE tag IS NOT NULL ORDER BY tag, id LIMIT 5", t=str(path)).to_arrow().column("tag").to_pylist()
     assert out == sorted(t for t in tags if t is not None)[:5]
+
+
+def test_repeated_scans_of_one_file_in_one_session(tmp_path):
+    parquet = tmp_path / "sales.parquet"
+    pq.write_table(pa.table({"item": ["a", "b", "a", "b"], "qty": [2, 5, 3, 7]}), parquet)
+    script = tmp_path / "q.sql"
+    script.write_text(
+        "SELECT sum(qty) AS total FROM sales;\n"
+        "SELECT item, sum(qty) AS s FROM sales GROUP BY item ORDER BY item;\n"
+        "SELECT count(*) AS n FROM sales WHERE qty > 2;\n"
+    )
+    out = pm.run_script(script, dir=str(tmp_path / "data"), files=[{"name": "sales", "path": str(parquet)}])
+    assert out.to_pydict() == {"n": [3]}
+    assert pm.sql("SELECT sum(qty) AS total FROM sales", sales=parquet).to_arrow().to_pydict() == {"total": [17]}
+    assert (
+        pm.sql("SELECT item, sum(qty) AS s FROM sales GROUP BY item ORDER BY item", sales=parquet)
+        .to_arrow()
+        .to_pydict()
+        == {"item": ["a", "b"], "s": [5, 12]}
+    )
