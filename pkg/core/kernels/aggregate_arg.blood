@@ -1,0 +1,169 @@
+namespace plasma.kernels
+
+// For ARG_MIN, the row of each group with the smallest sort key so far. Rows are copied out of their batch in chunks,
+// and `places` has the chunk and the row in it for each group.
+priv struct BestRows {
+    chunks: Vec<BestChunk>,
+    places: Vec<Place>,
+    rows: u64,
+    bytes: u64,
+}
+
+priv struct BestChunk {
+    values: plasma.columnar.Array,
+    keys: plasma.columnar.VarBinaryArray<i32>,
+}
+
+@derive(Copy)
+priv struct Place {
+    chunk: u64,
+    row: u64,
+}
+
+priv fn BestRows.add(mut b: BestRows, move values: plasma.columnar.Array, move keys: plasma.columnar.VarBinaryArray<i32>) {
+    b.rows += values.len()
+    b.bytes += values.byte_size() + plasma.columnar.Array.Offsets32(keys.clone()).byte_size()
+    b.chunks.push(BestChunk { values, keys })
+}
+
+// The values and keys of `groups`, which all have a row.
+priv fn BestRows.of_groups(b: BestRows, groups: [u64]) -> (plasma.columnar.Array, plasma.columnar.VarBinaryArray<i32>) fails { plasma.columnar.InvalidArray } {
+    let starts: Vec<u64> = []
+    let values: Vec<plasma.columnar.Array> = []
+    let keys: Vec<plasma.columnar.Array> = []
+    let total: u64 = 0
+    for c in b.chunks {
+        starts.push(total)
+        total += c.values.len()
+        values.push(c.values.clone())
+        keys.push(.Offsets32(c.keys.clone()))
+    }
+    let rows = [(starts[b.places[g].chunk] + b.places[g].row).to_u32() for g in groups]
+    let all_values = concat_arrays(values, values[0].data_type(), total)?
+    let all_keys = concat_arrays(keys, .Binary, total)?
+    let .Offsets32(kept_keys) = take(all_keys, rows.view_of())? else { fail no_sort_keys() }
+    (take(all_values, rows.view_of())?, kept_keys)
+}
+
+priv fn no_sort_keys() -> plasma.columnar.InvalidArray {
+    plasma.columnar.InvalidArray { message: "ARG_MIN has no sort keys. This is a bug in Plasma; please report it with the query" }
+}
+
+// Keys that come back from disk have another layout than those from `sort_keys`.
+priv fn with_offsets(keys: plasma.columnar.Array) -> plasma.columnar.VarBinaryArray<i32> fails { plasma.columnar.InvalidArray } {
+    match keys {
+        .Offsets32(x) => x.clone(),
+        .Offsets64(x) => copied_keys(keys.len(), { r => x.get(r) })?,
+        .Views(x) => copied_keys(keys.len(), { r => x.get(r) })?,
+        _ => fail plasma.columnar.InvalidArray { message: "ARG_MIN has sort keys of type ${type_label(keys.data_type())}, not bytes. This is a bug in Plasma; please report it with the query" },
+    }
+}
+
+priv fn copied_keys(n: u64, key: u64 -> Option<[u8]>) -> plasma.columnar.VarBinaryArray<i32> fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n)
+    for r in 0..n {
+        if key(r) is .Some(k) { b.push(k)? } else { b.push_null() }
+    }
+    b.finish(.Binary)?
+}
+
+// Rows where the value or the key is null don't count. Of equal keys, the first row stays.
+priv fn add_best(mut acc: Accumulator, groups: [u64], values: plasma.columnar.Array, keys: plasma.columnar.Array) fails { plasma.columnar.InvalidArray } {
+    if groups.is_empty() { return }
+    let k = with_offsets(keys)?
+    while acc.best.places.len() < acc.counts.len() { acc.best.places.push(Place { chunk: 0, row: 0 }) }
+    let here = acc.best.chunks.len()
+    let changed: Vec<u64> = []
+    for r in 0..groups.len() {
+        let g = groups[r]
+        let key = k.get(r) ?? continue
+        if !values.is_valid(r) { continue }
+        if acc.counts[g] > 0 {
+            let p = acc.best.places[g]
+            let old = if p.chunk == here { k.get(p.row) } else { acc.best.chunks[p.chunk].keys.get(p.row) }
+            if old is .Some(o) && std.bytes.cmp(key, o) != .Less { continue }
+            if p.chunk != here { changed.push(g) }
+        } else {
+            changed.push(g)
+        }
+        acc.counts[g] = 1
+        acc.best.places[g] = Place { chunk: here, row: r }
+    }
+    if changed.is_empty() { return }
+    let rows = [acc.best.places[g].row.to_u32() for g in changed]
+    let .Offsets32(kept) = take(.Offsets32(k), rows.view_of())? else { fail no_sort_keys() }
+    acc.best.add(take(values, rows.view_of())?, kept)
+    for i in 0..changed.len() { acc.best.places[changed[i]] = Place { chunk: here, row: i } }
+    if acc.best.rows > 2 * acc.best.places.len() + 4096 { drop_old_rows(mut acc)? }
+}
+
+// Most rows belong to no group any more, because a better one came after them.
+priv fn drop_old_rows(mut acc: Accumulator) fails { plasma.columnar.InvalidArray } {
+    let groups = [g for g in 0..acc.counts.len() if acc.counts[g] > 0]
+    let (values, keys) = acc.best.of_groups(groups.view_of())?
+    acc.best.chunks.clear()
+    acc.best.rows = 0
+    acc.best.bytes = 0
+    acc.best.add(move values, move keys)
+    for i in 0..groups.len() { acc.best.places[groups[i]] = Place { chunk: 0, row: i } }
+}
+
+priv fn merge_best(mut acc: Accumulator, other: Accumulator, ids: [u64]) fails { plasma.columnar.InvalidArray } {
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    for g in 0..std.num.min(ids.len(), other.counts.len()) {
+        if ids[g] == NOT_IN_PARTITION || other.counts[g] == 0 { continue }
+        from.push(g)
+        to.push(ids[g])
+    }
+    if from.is_empty() { return }
+    let (values, keys) = other.best.of_groups(from.view_of())?
+    add_best(mut acc, to.view_of(), values, .Offsets32(keys))?
+}
+
+// The values of `groups` and the keys they were chosen by, null for a group without rows.
+priv fn best_of(acc: Accumulator, groups: [u64]) -> (plasma.columnar.Array, plasma.columnar.Array) fails { AggregateError } {
+    let found = [g for g in groups if g < acc.counts.len() && acc.counts[g] > 0]
+    try {
+        if found.is_empty() {
+            let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(groups.len())
+            for _ in groups { b.push_null() }
+            return (only_nulls(acc, groups.len())?, .Offsets32(b.finish(.Binary)?))
+        }
+        let (values, keys) = acc.best.of_groups(found.view_of())?
+        if found.len() == groups.len() { return (values, .Offsets32(keys)) }
+        let rows: Vec<u32> = []
+        let valid = plasma.columnar.BitmapBuilder.with_capacity(groups.len())
+        let next: u32 = 0
+        for g in groups {
+            let has = g < acc.counts.len() && acc.counts[g] > 0
+            rows.push(if has { next } else { 0 })
+            valid.push(has)
+            if has { next += 1 }
+        }
+        let bits = valid.finish()
+        (take_nullable(values, rows.view_of(), bits.view())?, take_nullable(.Offsets32(keys), rows.view_of(), bits.view())?)
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail AggregateError { message },
+        GroupError { message } => fail AggregateError { message },
+    }
+}
+
+priv fn only_nulls(acc: Accumulator, n: u64) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray, GroupError } {
+    match acc.kind {
+        .Bytes => {
+            let b = plasma.columnar.ViewBuilder.with_capacity(n)
+            for _ in 0..n { b.push_null() }
+            to_bytes_type(b.finish(if acc.input.is_utf8() { .Utf8View } else { .BinaryView })?, acc.input)?
+        },
+        .Decimal => {
+            let b = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
+            for _ in 0..n { b.push_null() }
+            .I128(b.finish(acc.input.clone())?)
+        },
+        _ => {
+            let bits: Vec<Option<u64>> = Vec.filled(n, .None)
+            from_bits(bits, acc.input)?
+        },
+    }
+}

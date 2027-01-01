@@ -23,6 +23,8 @@ pub enum AggFunc {
     Product,
     Mode,
     StringAgg,
+    // The value in the row with the smallest sort key. ARG_MAX gives it keys in descending order.
+    ArgMin,
 }
 
 pub struct AggregateError {
@@ -38,9 +40,11 @@ priv enum Kind {
     Bytes,
     Decimal,
     // State layouts only, never the kind of an input: a variance of floats spills sum and sum of
-    // squares as two float columns, corr spills its five sums.
+    // squares as two float columns, corr spills its five sums, and ARG_MIN
+    // the value and the sort key.
     VarFloat,
     CorrSums,
+    BestRow,
 }
 
 // What CORR(x, y) and the covariances keep for a group, with the number of rows in `counts`. The last three are sums of products of
@@ -133,6 +137,7 @@ pub struct Accumulator {
     priv pieces: Pieces,
     priv separator: str,
     priv text_bytes: u64,
+    priv best: BestRows,
 }
 
 pub fn AggFunc.name(f: AggFunc) -> str {
@@ -158,6 +163,7 @@ pub fn AggFunc.name(f: AggFunc) -> str {
         .Product => "PRODUCT",
         .Mode => "MODE",
         .StringAgg => "STRING_AGG",
+        .ArgMin => "ARG_MIN",
     }
 }
 
@@ -166,7 +172,7 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
     let numeric = kind == .Signed || kind == .Unsigned || kind == .Float || kind == .Decimal
     let plain_number = numeric && !is_temporal(input)
     let ok = match func {
-        .CountStar | .Count | .CountDistinct | .Mode => true,
+        .CountStar | .Count | .CountDistinct | .Mode | .ArgMin => true,
         .Sum | .Avg | .Median | .VarSamp | .VarPop | .StddevSamp | .StddevPop | .Corr | .CovarPop | .CovarSamp => plain_number,
         .Min | .Max => true,
         .BitAnd | .BitOr | .BitXor => plain_number && (kind == .Signed || kind == .Unsigned),
@@ -212,6 +218,7 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
         pieces: Pieces { groups: [], texts: [], text_ends: [], keys: [], key_ends: [] },
         separator: "",
         text_bytes: 0,
+        best: BestRows { chunks: [], places: [], rows: 0, bytes: 0 },
     }
 }
 
@@ -246,6 +253,7 @@ pub fn Accumulator.growth(acc: Accumulator, groups: u64) -> u64 {
     if is_var(acc.func) && acc.kind == .Float { n += vec_growth(len, acc.sumsqs.cap(), add, 8) }
     if is_pair(acc.func) { n += vec_growth(len, acc.corr.cap(), add, 40) }
     if acc.func == .Median { n += vec_growth(len, acc.medians.cap(), add, 24) }
+    if acc.func == .ArgMin { n += vec_growth(len, acc.best.places.cap(), add, 16) }
     if groups >= 2 && 2 * groups <= LANE_SLOTS {
         if acc.lane_counts.cap() == 0 { n += 8 * LANE_SLOTS }
         let state = if acc.func == .Sum || acc.func == .Avg { if acc.kind == .Decimal { acc.lane_decimals.cap() == 0 } else { acc.lane_ints.cap() + acc.lane_uints.cap() + acc.lane_floats.cap() == 0 } } else { false }
@@ -267,7 +275,7 @@ pub fn Accumulator.byte_size(acc: Accumulator) -> u64 {
     let texts = 24 * acc.texts.cap() + acc.text_bytes + lanes
     let decimals = 16 * (acc.decimals.cap() + acc.dsums.cap())
     let distinct = if acc.distinct is .Some(t) { t.byte_size() } else { 0 }
-    values + texts + decimals + distinct
+    values + texts + decimals + distinct + 16 * acc.best.places.cap() + acc.best.bytes
 }
 
 pub fn Accumulator.output_type(acc: Accumulator) -> plasma.columnar.DataType {
@@ -284,7 +292,7 @@ priv fn output_of(func: AggFunc, kind: Kind, input: plasma.columnar.DataType) ->
             .Float => .Float64,
             _ => .Int64,
         },
-        .Min | .Max | .BitAnd | .BitOr | .BitXor | .Mode | .StringAgg => input.clone(),
+        .Min | .Max | .BitAnd | .BitOr | .BitXor | .Mode | .StringAgg | .ArgMin => input.clone(),
     }
 }
 
@@ -327,7 +335,7 @@ priv fn update_values(mut acc: Accumulator, groups: [u64], group_count: u64, val
         let owned = plasma.kernels.slice(values, 0, values.len()) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
         return add_values(mut acc, groups, owned, .None)?
     }
-    if is_pair(acc.func) {
+    if is_pair(acc.func) || acc.func == .ArgMin {
         fail AggregateError { message: "${acc.func.name()} takes two arguments; aggregate both at once" }
     }
     if group_count == 1 && (acc.func == .Sum || acc.func == .Min || acc.func == .Max) && values is .I64(x) && x.validity() is .None && x.len() < 2147483648 {
@@ -361,12 +369,16 @@ priv fn update_values(mut acc: Accumulator, groups: [u64], group_count: u64, val
 }
 
 // CORR and the covariances take two arguments; both must be numeric, and each is read as double precision, as PostgreSQL does.
-/// Two values for each row: the arguments of CORR and the covariances, or the texts of STRING_AGG and the keys from `sort_keys`
-/// to put them in order.
+/// Two values for each row: the arguments of CORR and the covariances, or the values of STRING_AGG and ARG_MIN with their
+/// keys from `sort_keys`.
 pub fn Accumulator.update_pair(mut acc: Accumulator, groups: [u64], group_count: u64, move x: plasma.columnar.Array, move y: plasma.columnar.Array) fails { AggregateError } requires groups.len() == x.len() && groups.len() == y.len() {
     if acc.func == .StringAgg && x.data_type() == acc.input {
         ensure_groups(mut acc, group_count)
         return add_pieces(mut acc, groups, x, .Some(y))
+    }
+    if acc.func == .ArgMin && x.data_type() == acc.input {
+        ensure_groups(mut acc, group_count)
+        return add_best(mut acc, groups, x, y) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
     }
     if !is_pair(acc.func) {
         fail AggregateError { message: "${acc.func.name()} takes one argument, not two" }
@@ -430,6 +442,10 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
         },
         .Mode => most_common(acc, n)?,
         .StringAgg => joined_pieces(acc, n)?,
+        .ArgMin => {
+            let (values, _) = best_of(acc, [g for g in 0..n].view_of())?
+            values
+        },
         .Product => {
             let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
             for g in 0..n {
@@ -569,6 +585,7 @@ pub fn Accumulator.merge(mut acc: Accumulator, other: Accumulator, ids: [u64], g
         return merge_distinct(mut acc, other, ids)?
     }
     if acc.func == .StringAgg { return merge_pieces(mut acc, other, ids) }
+    if acc.func == .ArgMin { return merge_best(mut acc, other, ids) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } } }
     for i in 0..ids.len() {
         merge_entry(mut acc, other, i, ids[i])?
     }
@@ -582,7 +599,7 @@ pub fn Accumulator.merge_groups(mut acc: Accumulator, other: Accumulator, source
         fail AggregateError { message: "got ${sources.len()} source groups but ${ids.len()} target groups; pass one target per source" }
     }
     ensure_groups(mut acc, group_count)
-    if is_by_value(acc.func) || acc.func == .StringAgg {
+    if is_by_value(acc.func) || acc.func is .StringAgg | .ArgMin {
         let width: u64 = 0
         for s in sources {
             width = std.num.max(width, s + 1)
@@ -592,6 +609,7 @@ pub fn Accumulator.merge_groups(mut acc: Accumulator, other: Accumulator, source
             dense[sources[j]] = ids[j]
         }
         if acc.func == .StringAgg { return merge_pieces(mut acc, other, dense.view_of()) }
+        if acc.func == .ArgMin { return merge_best(mut acc, other, dense.view_of()) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } } }
         return merge_distinct(mut acc, other, dense.view_of())?
     }
     for j in 0..sources.len() {
@@ -661,7 +679,7 @@ priv fn merge_entry(mut acc: Accumulator, other: Accumulator, i: u64, g: u64) fa
                     acc.text_bytes += acc.texts[g].cap() - before
                 }
             },
-            .Decimal | .VarFloat | .CorrSums => {},
+            .Decimal | .VarFloat | .CorrSums | .BestRow => {},
         }
     }
 }

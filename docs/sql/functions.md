@@ -32,6 +32,7 @@ doctest.
 | | `decimal(p, s)` | the type of `sum(x) / count(x)`: `decimal(38, max(s, 6))` | |
 | `min(x)`, `max(x)` | any type but `boolean` | the type of `x` | every input is null |
 | `any_value(x)` | any type | the type of `x`, from any row | every input is null |
+| `arg_max(x, y)`, `arg_min(x, y)` | any type, and any type to compare by | the type of `x`, from the row with the largest or smallest `y` | no row has both `x` and `y` |
 | `bool_and(x)`, `every(x)` | `boolean` | `boolean`: whether every input is true | every input is null |
 | `bool_or(x)` | `boolean` | `boolean`: whether any input is true | every input is null |
 | `bit_and(x)`, `bit_or(x)`, `bit_xor(x)` | any integer | the type of `x` | every input is null |
@@ -117,6 +118,21 @@ standard:
 ...     FROM (VALUES ('M'), ('S'), ('M'), ('L'), ('S')) AS orders(size)
 ... """).to_arrow().to_pydict()
 {'size': ['M']}
+```
+
+`arg_max(x, y)` gives the `x` of the row with the largest `y`, and `arg_min` of the row with the smallest. Rows where `x`
+or `y` is null don't count. If several rows have the same `y`, it can be any of them. `max_by` and `argmax` are the same
+as `arg_max`, and `min_by` and `argmin` the same as `arg_min`:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         arg_max(name, born) AS youngest,
+...         arg_min(name, born) AS oldest
+...     FROM (VALUES ('Ada', 1815), ('Alan', 1912), ('Grace', 1906))
+...         AS people(name, born)
+... """).to_arrow().to_pydict()
+{'youngest': ['Alan'], 'oldest': ['Ada']}
 ```
 
 `string_agg` puts texts together with a separator between them. `ORDER BY` sets their order, and takes the same
@@ -271,6 +287,7 @@ arguments. `start` and `length` are `integer`.
 ## Differences from PostgreSQL
 
 - `ORDER BY` inside a call works in `string_agg` only, and the separator of `string_agg` has to be a constant. It does not take `bytea`.
+- `arg_max`, `arg_min` and their other names are additions.
 - `quantile_cont(x, p)` and `mode(x)` are additions; PostgreSQL only has the forms with `WITHIN GROUP`.
 - `mode() WITHIN GROUP` does not take `DESC`, which in PostgreSQL gives the largest of the most common values.
 - The fraction of `percentile_cont` has to be one constant. PostgreSQL also takes null, which gives null, and an array.
