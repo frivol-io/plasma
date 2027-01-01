@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 
-suffix = "dylib" if sys.platform == "darwin" else "so"
+suffix = {"darwin": "dylib", "win32": "dll"}.get(sys.platform, "so")
 build = pathlib.Path("build")
 build.mkdir(exist_ok=True)
 library = build / f"libplasma.{suffix}"

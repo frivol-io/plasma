@@ -5,7 +5,9 @@ import sys
 import threading
 
 ABI_VERSION = 12
-LIBRARY = pathlib.Path(__file__).parent / "_lib" / ("libplasma.dylib" if sys.platform == "darwin" else "libplasma.so")
+LIBRARY = pathlib.Path(__file__).parent / "_lib" / (
+    {"darwin": "libplasma.dylib", "win32": "plasma.dll"}.get(sys.platform, "libplasma.so")
+)
 
 _thread = threading.local()
 
