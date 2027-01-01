@@ -1,5 +1,7 @@
+import datetime
 import gc
 import os
+import zoneinfo
 from pathlib import Path
 
 import numpy as np
@@ -352,3 +354,19 @@ def test_repeated_scans_of_one_file_in_one_session(tmp_path):
         .to_pydict()
         == {"item": ["a", "b"], "s": [5, 12]}
     )
+
+
+@pytest.mark.parametrize("name", ["Europe/Amsterdam", "America/Sao_Paulo", "Africa/Casablanca", "Asia/Gaza", "Pacific/Apia"])
+def test_at_time_zone_agrees_with_zoneinfo(name):
+    zone = zoneinfo.ZoneInfo(name)
+    start = datetime.datetime(1900, 1, 1, tzinfo=datetime.timezone.utc)
+    points = [start + datetime.timedelta(hours=2503 * i) for i in range(2000)]
+    t = pa.table({"at": pa.array(points, pa.timestamp("us", tz="UTC"))})
+    clock = [p.astimezone(zone).replace(tzinfo=None, fold=0) for p in points]
+    # Python's fold=1 is the second of two equal local times, which SQL takes.
+    back = [c.replace(tzinfo=zone, fold=1).astimezone(datetime.timezone.utc) for c in clock]
+    got = pa.table(
+        pm.sql(f"SELECT at AT TIME ZONE '{name}' AS clock, at AT TIME ZONE '{name}' AT TIME ZONE '{name}' AS back FROM t", t=t)
+    )
+    assert got["clock"].to_pylist() == clock
+    assert got["back"].to_pylist() == back
