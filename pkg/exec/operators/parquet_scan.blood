@@ -388,8 +388,8 @@ priv fn scan_parquet(t: ParquetTable, table: [plasma.plan.Field], columns: [u64]
     let ParquetPlan { options, table: fields, columns: places, key_filters, selectivity: _ } = parquet_plan(t, table, columns, filter, settings)?
     let batches: Vec<plasma.columnar.RecordBatch> = []
     let counts = plasma.formats.parquet.ReadCounts {}
-    for f in t.files.view_of() {
-        let read = scan_file(t, f, options, key_filters.view_of(), settings)?
+    for i in 0..t.files.len() {
+        let read = scan_file(t, i, options, key_filters.view_of(), settings)?
         let ParquetRead { batches: read_batches, counts: read_counts } = move read
         add_counts(mut counts, read_counts)
         for b in move read_batches { batches.push(move b) }
@@ -397,28 +397,134 @@ priv fn scan_parquet(t: ParquetTable, table: [plasma.plan.Field], columns: [u64]
     ParquetScan { batches, table: fields, columns: places, counts }
 }
 
-// Reads one file whole into a buffer of the table's pool, so that the next scan of a file of this size
-// reuses the pages instead of faulting new ones in, and gives the buffer back once the rows are decoded.
-priv fn scan_file(t: view ParquetTable, f: view ParquetFile, options: plasma.formats.parquet.ReadOptions, key_filters: [plasma.kernels.KeyFilter], settings: plasma.exec.scheduler.Settings) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
-    let fd = std.sys.Fs.open(f.path.clone(), .Read) catch { e => fail Error { message: "${f.path}: cannot read the file again to scan it: $e" } }
-    defer std.sys.Fs.close_quiet(move fd)
-    let len = try { std.sys.Fs.stat_fd(fd)?.len } catch { e => fail Error { message: "${f.path}: cannot read the file again to scan it: $e" } }
-    let lease = plasma.memory.take_boxed(t.pool, len)
-    lease.clear()
-    let got: u64 = 0
-    while got < len {
-        let n = lease.read_at(fd, got, len - got) catch { e => fail Error { message: "${f.path}: cannot read the file again to scan it: $e" } }
-        if n == 0 {
-            fail Error { message: "${f.path}: the file ends early at byte $got; check that it did not change after it was registered" }
+// The most bytes `scan_file` reads of a file before it decodes what it read and reads on. A wave of row
+// groups whose ranges together fit the budget is read and decoded before the next one is read, so that a
+// scan holds one wave of a wide file at a time rather than the whole file.
+priv const SCAN_READ_BUDGET: u64 = 1 << 28
+
+// The ranges of each row group of file `i` of `t` that a scan with `options` reads from disk, in the
+// file's own address space: the chunks of the columns the scan reads, and nothing of a row group that the
+// statistics rule out for the condition.
+priv fn scan_ranges(t: view ParquetTable, i: u64, options: plasma.formats.parquet.ReadOptions) -> Vec<Vec<(u64, u64)>> fails { Error } {
+    let known = plasma.formats.parquet.FileBytes.parts(t.parts[2 * i].view_of(), 0, t.parts[2 * i + 1].view_of(), t.files[i].tail_at, t.files[i].len)
+    let out: Vec<Vec<(u64, u64)>> = []
+    for g in 0..t.files[i].metadata.row_groups.len() {
+        let ranges = t.files[i].metadata.needed_ranges(known, g, options) catch {
+            plasma.formats.parquet.Error { message, .. } => fail Error { message: "${t.files[i].path}: $message" },
         }
-        got += n
+        out.push(ranges)
     }
-    let bytes: [u8] = lease.view_of()
-    let read = read_keyed_row_groups(bytes, f.metadata, options, key_filters, settings) catch {
-        plasma.formats.parquet.Error { message, .. } => fail Error { message: "${f.path}: $message" },
+    out
+}
+
+// The options of one wave of a scan: `options`, read only for the row groups `from` to `to`.
+priv fn wave_options(options: plasma.formats.parquet.ReadOptions, from: u64, to: u64) -> plasma.formats.parquet.ReadOptions {
+    plasma.formats.parquet.ReadOptions {
+        columns: options.columns.clone(),
+        row_groups: .Some([g for g in from..to]),
+        row_range: options.row_range,
+        batch_rows: options.batch_rows,
+        verify_checksums: options.verify_checksums,
+        max_memory: options.max_memory,
+        wide_timestamp_unit: options.wide_timestamp_unit,
+        condition: options.condition.clone(),
+        filter_rows: options.filter_rows,
+        group_rows: options.group_rows,
+        string_views: options.string_views,
+    }
+}
+
+// Reads one file of a table on all workers. Only the byte ranges that the projection and the condition
+// need are read from disk, in waves of at most SCAN_READ_BUDGET bytes, so a narrow projection of a wide
+// file never reads the whole file. The buffers of a wave come from the table's pool and go back to it once
+// their rows are decoded, so the next scan of the file reuses them instead of faulting new pages in.
+priv fn scan_file(t: view ParquetTable, i: u64, options: plasma.formats.parquet.ReadOptions, key_filters: [plasma.kernels.KeyFilter], settings: plasma.exec.scheduler.Settings) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    scan_file_budget(t, i, options, key_filters, settings, SCAN_READ_BUDGET)?
+}
+
+// Like `scan_file`, with the most bytes a wave reads before it is decoded and the next wave is read.
+priv fn scan_file_budget(t: view ParquetTable, i: u64, options: plasma.formats.parquet.ReadOptions, key_filters: [plasma.kernels.KeyFilter], settings: plasma.exec.scheduler.Settings, budget: u64) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = t.files[i].path.clone()
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail Error { message: "$path: cannot read the file again to scan it: $e" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let ranges = scan_ranges(t, i, options)?
+    let batches: Vec<plasma.columnar.RecordBatch> = []
+    let counts = plasma.formats.parquet.ReadCounts {}
+    let at: u64 = 0
+    while at < ranges.len() {
+        // The wave: the row groups from `at` on whose ranges together fit the budget, at least one.
+        let end = at
+        let bytes: u64 = 0
+        while end < ranges.len() {
+            let size: u64 = 0
+            for (start, stop) in ranges[end].view_of() { size += stop - start }
+            if end > at && bytes + size > budget { break }
+            bytes += size
+            end += 1
+        }
+        let ParquetRead { batches: read_batches, counts: read_counts } = move scan_wave(t, i, fd, ranges.view_of(), at, end, options, key_filters, settings)?
+        add_counts(mut counts, read_counts)
+        for b in move read_batches { batches.push(move b) }
+        at = end
+    }
+    ParquetRead { batches, counts }
+}
+
+// Reads the ranges of the row groups `from` to `to` of file `i` into buffers of the table's pool, decodes
+// them on all workers, and gives the buffers back to the pool.
+priv fn scan_wave(t: view ParquetTable, i: u64, fd: std.os.Fd, ranges: [Vec<(u64, u64)>], from: u64, to: u64, options: plasma.formats.parquet.ReadOptions, key_filters: [plasma.kernels.KeyFilter], settings: plasma.exec.scheduler.Settings) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = t.files[i].path.clone()
+    // The buffers of the wave, per row group, with the pool class of each, to file it back under.
+    let parts: Vec<Vec<Vec<u8>>> = []
+    let offsets: Vec<Vec<u64>> = []
+    let caps: Vec<Vec<u64>> = []
+    for g in from..to {
+        let group_parts: Vec<Vec<u8>> = []
+        let group_offsets: Vec<u64> = []
+        let group_caps: Vec<u64> = []
+        for (start, end) in ranges[g].view_of() {
+            if end <= start { continue }
+            let lease = plasma.memory.take_boxed(t.pool, end - start)
+            let cap = lease.cap()
+            lease.clear()
+            let got: u64 = 0
+            while got < end - start {
+                let n = lease.read_at(fd, start + got, end - start - got) catch { e => fail Error { message: "$path: cannot read the file again to scan it: $e" } }
+                if n == 0 {
+                    fail Error { message: "$path: the file ends early at byte ${start + got}; check that it did not change after it was registered" }
+                }
+                got += n
+            }
+            group_parts.push(lease.into_vec())
+            group_offsets.push(start)
+            group_caps.push(cap)
+        }
+        parts.push(move group_parts)
+        offsets.push(move group_offsets)
+        caps.push(move group_caps)
+    }
+    // The ranges of each row group of the file, as views of the wave's buffers; the groups outside the
+    // wave have none.
+    let no_parts: Vec<Vec<u8>> = []
+    let no_offsets: Vec<u64> = []
+    let groups: Vec<GroupRanges> = []
+    for g in 0..t.files[i].metadata.row_groups.len() {
+        groups.push(GroupRanges { parts: no_parts.view_of(), offsets: no_offsets.view_of() })
+    }
+    for g in from..to {
+        groups[g] = GroupRanges { parts: parts[g - from].view_of(), offsets: offsets[g - from].view_of() }
+    }
+    let bytes = ReadBytes { whole: NO_BYTES, is_whole: false, groups: move groups, tail: t.parts[2 * i + 1].view_of(), tail_at: t.files[i].tail_at, len: t.files[i].len }
+    let read = read_keyed_row_groups(move bytes, t.files[i].metadata, wave_options(options, from, to), key_filters, settings) catch {
+        plasma.formats.parquet.Error { message, .. } => fail Error { message: "$path: $message" },
         plasma.exec.scheduler.SettingsError { message } => fail Error { message },
     }
-    plasma.memory.give_boxed(t.pool, move lease)
+    // Give the wave's buffers back to the pool, so the next wave and the next scan of the file reuse them.
+    for g in 0..parts.len() {
+        for k in 0..parts[g].len() {
+            plasma.memory.give_boxed(t.pool, plasma.memory.Lease.from_vec(std.mem.take(mut parts[g][k]), caps[g][k]))
+        }
+    }
     read
 }
 
