@@ -87,20 +87,22 @@ The `bench-tpch` workflow (`.github/workflows/bench-tpch.yml`) runs this suite o
 
 - **On a pull request with the `ci:bench` label** (and on every push to `main`, and nightly at 03:17 UTC):
   SF1 with the release build (`--release --lto full`), median of `--runs 5` after one warm-up. All 22 answers must
-  be right (`run.py` exits 1 otherwise, so the job fails). The workflow worktrees the PR's base SHA, reads the
-  committed baseline there (`bench/results/tpch/plasma-sf1-*.md` or `.json`, the newest one), and `bench/tpch/ci.py`
-  posts a PR comment with per-query times and % vs base. **The job fails when the total SF1 time regresses more
-  than 5% vs that baseline** (the rule in `bench/AGENTS.md`); a single query above 1.5x is only flagged in the
-  comment. A maintainer can still merge with the `perf:accepted` label and a reason.
+  be right (`run.py` exits 1 otherwise, so the job fails). The workflow worktrees the PR's base SHA, runs the same
+  suite on it on the same runner, and `bench/tpch/ci.py` compares the two runs directly and posts a PR comment with
+  per-query times and % vs base. **The job fails when the total SF1 time regresses more than 5% vs the base run**
+  (the rule in `bench/AGENTS.md`); a single query above 1.5x is only flagged in the
+  comment. A maintainer can still merge with the `perf:accepted` label and a reason. If the base run is unavailable
+  (it failed to build or run), the gate falls back to the committed baseline in `bench/results/tpch/` and does not
+  gate at all when that is missing too.
 - **Nightly on `main` only**: SF10 as well, too slow for every PR. No gate, no comment.
 - Reference engines are **not** re-run in CI: their numbers are pinned in `bench/results/tpch/references-ci-ubuntu-sf1.json` (SF1 on the ubuntu-24.04 runner, saved from the last `tpch-references` job before it was removed) and `references-apple-m4-sf10.json` (SF10 on the dev machine). PR tables use `bench/results/pr_table.py` with those files.
 - The SF1 data generation (`prepare.py`, under 2 minutes) is cached with `actions/cache`; SF10 is several GB of
   Parquet and is generated fresh.
 - Nothing is committed from CI. On `main`, the run's JSON record (`plasma-sf1-<timestamp>.json`, written by
-  `bench/tpch/ci.py`) and the raw Markdown are uploaded as workflow artifacts and printed in the log. To make a new
-  committed baseline, download the artifact of a run on `main` and commit it under `bench/results/tpch/` in a PR —
-  then the per-PR gate compares runner against runner. Until then the committed baseline is from a dev machine, so
-  only the ratios, not the absolute times, mean anything.
+  `bench/tpch/ci.py`) and the raw Markdown are uploaded as workflow artifacts and printed in the log. Committed
+  baselines under `bench/results/tpch/` are now only a fallback for the per-PR gate (used when the same-runner
+  base run is unavailable) and the record nightly runs compare against; a maintainer can still commit a run
+  record there to refresh that fallback.
 
 Reading a CI result: open the PR comment (or the artifact's `ci-sf1-run.md` for the raw table with machine, OS,
 commit and peak memory above it, as above). The comment's table has the base median, the run's median, the delta in
