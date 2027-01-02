@@ -270,8 +270,9 @@ When clocks change, one local time does not exist or happens twice. In Amsterdam
 ## Current date and time
 
 `now()`, `current_timestamp` and `localtimestamp` are one value: the time when the statement started, as a
-microsecond `timestamp`, the same everywhere in that statement. `current_date` is that day as a `date`, and
-`localtime` is the time of day as a `time(6)`. There is no session time zone, so all of them are in UTC.
+microsecond `timestamp`, the same everywhere in that statement. `current_date` and `today()` are that day as a
+`date`, and `localtime` is the time of day as a `time(6)`. There is no session time zone, so all of them are in
+UTC.
 
 ```{doctest}
 >>> pm.sql("""
@@ -320,6 +321,25 @@ minutes and seconds.
 ...             = INTERVAL '31 days 01:00:00' AS just
 ... """).to_arrow().to_pydict()
 {'made': [True], 'days': [True], 'hours': [True], 'just': [True]}
+```
+
+## Timestamps from numbers
+
+These turn a number since 1970-01-01 00:00:00 UTC into a timestamp. Null gives null.
+
+| Function | Number of | Result | Example | Gives |
+|---|---|---|---|---|
+| `to_timestamp(x)` | seconds, with a fraction if you want | `timestamp with time zone` | `to_timestamp(0.5)` | `1970-01-01 00:00:00.5+00` |
+| `epoch_ms(n)`, `make_timestamp_ms(n)` | milliseconds | `timestamp` | `epoch_ms(1700000000123)` | `2023-11-14 22:13:20.123` |
+| `make_timestamp(n)` | microseconds | `timestamp` | `make_timestamp(1700000000000000)` | `2023-11-14 22:13:20` |
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         CAST(epoch_ms(1700000000123) AS text) AS a,
+...         CAST(make_timestamp(1700000000000000) AS text) AS b
+... """).to_arrow().to_pylist()
+[{'a': '2023-11-14 22:13:20.123', 'b': '2023-11-14 22:13:20'}]
 ```
 
 ## TO_DATE and TO_TIMESTAMP

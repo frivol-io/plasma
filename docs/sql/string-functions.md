@@ -81,6 +81,12 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `hex(v)` | the bytes of a text or `bytea`, or an integer, in uppercase hexadecimal | `hex('abc')` | `'616263'` |
 | `unhex(s)`, `from_hex(s)` | the same as `decode(s, 'hex')` | `hex(unhex('ff'))` | `'FF'` |
 | `unicode(s)`, `ord(s)` | like `ascii(s)`, but -1 for an empty string | `unicode('é')` | `233` |
+| `bin(v)` | an integer in binary, or the bytes of a text with 8 digits each; a negative integer has 64 digits | `bin(5)` | `'101'` |
+| `format_bytes(n)` | a number of bytes in the largest unit that fits, from `KiB` (1,024 bytes) to `PiB`, cut off after one decimal | `format_bytes(1535)` | `'1.4 KiB'` |
+| `parse_filename(path)` | what follows the last `/` or `\` | `parse_filename('in/2024/a.csv')` | `'a.csv'` |
+| `parse_filename(path, true)` | the same without the extension | `parse_filename('in/2024/a.csv', true)` | `'a'` |
+| `parse_dirpath(path)` | everything before the last `/` or `\` | `parse_dirpath('in/2024/a.csv')` | `'in/2024'` |
+| `parse_dirname(path)` | the first folder, or the `/` or `\` that the path starts with | `parse_dirname('in/2024/a.csv')` | `'in'` |
 
 `concat_ws` is null only if the separator is. The three similarities are 0 if one of the texts is empty.
 
