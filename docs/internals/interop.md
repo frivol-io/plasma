@@ -54,6 +54,17 @@ when there are no rows. An optional `"memory_limit"` in the request caps the byt
 to 80% of the machine's memory. The call returns 0, or the length of the message it wrote into `error` for a
 syntax error, an unknown table, an unreadable file or a malformed request.
 
+A request may also plan a dataframe into the query as a table, so the query and the frame optimize
+and run together instead of the frame being collected first: `"frames": [{"name": "t", "source":
+"frame_src", "ops": [...]}]` binds the frame's plan — the same `source` and `ops` a `plasma_frame`
+request takes, see below — as a view of `name`. The binder substitutes the plan for the table, with
+its columns renamed to `name` as `CREATE VIEW` stores them. The inputs the plan reads are the
+request's own `files`, `delta`, `results` and `tables`, plus inline tables in `"blobs":
+[{"name": "...", "format": "ndjson", "data": "..."}]`, under the names `source` and the join
+operations name. The Python package sends a `LazyFrame` passed to `pm.sql` this way; a
+`plasma_session_sql_open` request takes no `frames`, and the package collects a LazyFrame passed to
+a connection instead.
+
 ## Plans as Substrait
 
 A logical plan also crosses engine boundaries as a [Substrait](https://substrait.io) protobuf `Plan`:
@@ -98,7 +109,8 @@ The Python `Result` holds a handle. `to_reader()` wraps `plasma_result_next` in 
 `DataFrame` and `LazyFrame` export the same way: the frame's one exported record batch is imported
 into pyarrow (`Schema._import_from_c` / `RecordBatch._import_from_c`, which shares the engine's
 buffers), wrapped in a one-batch `RecordBatchReader`, and handed out through the reader's
-`__arrow_c_stream__`. `LazyFrame.__arrow_c_stream__` collects first. The Python package still builds
+`__arrow_c_stream__`. `LazyFrame.__arrow_c_stream__` collects first; the one exception is passing a
+`LazyFrame` to `pm.sql`, which plans it into the query as above. The Python package still builds
 its streams with pyarrow instead of `plasma_result_stream`. `plasma_frame` also takes one batch per table name, unlike
 `plasma_sql`, which groups several batches under one name, so `from_arrow` combines a multi-batch
 table into one batch on the Python side.

@@ -544,6 +544,43 @@ class LazyFrame:
         arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a in exported])
         return schemas, arrays, count
 
+    def _sql_source(self, name: str, taken: set) -> dict:
+        """The frame as a table `name` of a SQL request, planned into the query instead of
+        collected: its plan, and the inputs the plan reads. Every input name that clashes with
+        the `taken` names of the request is renamed, in the plan and in the inputs alike, and
+        added to `taken`. The exported batches stay owned by the frame."""
+        if any(not array[_ARRAY_RELEASE] for _, array in self._exported):
+            raise SqlError(_TAKEN)
+        renamed = {}
+
+        def _renamed(old: str) -> str:
+            new = renamed.get(old)
+            if new is None:
+                new = old
+                suffix = 2
+                while new in taken:
+                    new = f"{old}_{suffix}"
+                    suffix += 1
+                renamed[old] = new
+                taken.add(new)
+            return new
+
+        def _ops(ops: list) -> list:
+            return [
+                {"join": {**op["join"], "source": _renamed(op["join"]["source"]), "ops": _ops(op["join"]["ops"])}} if "join" in op else op
+                for op in ops
+            ]
+
+        return {
+            "frame": {"name": name, "source": _renamed(_SOURCE), "ops": _ops(self._ops)},
+            "files": [{**f, "name": _renamed(f["name"])} for f in self._files],
+            "delta": [{**d, "name": _renamed(d["name"])} for d in self._delta],
+            "results": [{**r, "name": _renamed(r["name"])} for r in self._results],
+            "blobs": [{**b, "name": _renamed(b["name"])} for b in self._blobs],
+            "tables": [_renamed(t) for t in self._tables],
+            "exported": list(self._exported),
+        }
+
     def _call(self, name: str, sink=None):
         tracker = Tracker()
         try:
