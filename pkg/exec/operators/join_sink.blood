@@ -76,14 +76,16 @@ impl plasma.exec.scheduler.MorselWork<KeyState> for KeyJob {
         if state.error is .Some(_) {
             return .Stop
         }
-        let keys = key_arrays(job.keys, job.types, job.batches[m.index]) catch {
+        let owned = Vec.new<plasma.columnar.Array>()
+        let views = Vec.new<view plasma.columnar.Array>()
+        key_views(job.keys, job.types, job.batches[m.index].view(), mut owned, mut views) catch {
             Error { message } => {
                 state.error = .Some(message)
                 return .Stop
             },
         }
         if std.mem.take(mut state.builder) is .Some(b) {
-            b.insert(plasma.columnar.Array.views_of(keys.view_of()), job.starts[m.index]) catch {
+            b.insert(views.view_of(), job.starts[m.index]) catch {
                 plasma.kernels.JoinError { message } => {
                     state.error = .Some(message)
                     return .Stop
@@ -220,8 +222,10 @@ priv fn probe_batch(probe: Probe, built: BuiltJoin, batch: plasma.columnar.Recor
     let order = if built.swapped { plasma.plan.JoinKind.Right } else { probe.kind }
     if probe.kind == .Anti && built.batch.rows() == 0 { return batch.clone() }
     let .Some(index) = built.index else { fail Error { message: "a hash probe found no index to look its keys up in" } }
-    let keys = key_arrays(probe.keys, built.key_types, batch)?
-    index.seek(plasma.columnar.Array.views_of(keys.view_of()), mut matches) catch {
+    let owned = Vec.new<plasma.columnar.Array>()
+    let views = Vec.new<view plasma.columnar.Array>()
+    key_views(probe.keys, built.key_types, batch.view(), mut owned, mut views)?
+    index.seek(views.view_of(), mut matches) catch {
         plasma.kernels.JoinError { message } => fail Error { message },
     }
     if probe.leftover is .Some(condition) {
@@ -455,17 +459,37 @@ priv fn merge_worker_marks(mut built: BuiltJoin, marks: [[bool]], settings: plas
     built.matched = move matched
 }
 
-priv fn key_arrays(keys: [JoinKey], types: [plasma.columnar.DataType], batch: plasma.columnar.RecordBatch) -> Vec<plasma.columnar.Array> fails { Error } {
-    let out = Vec.with_capacity<plasma.columnar.Array>(keys.len())
+/// The key of every row of `batch` as a view, without copying a plain column key. Keys that are not a
+/// plain column, or whose type differs, are evaluated into `owned` and cast there.
+priv fn key_views(keys: [JoinKey], types: [plasma.columnar.DataType], batch: plasma.columnar.BatchView, mut owned: Vec<plasma.columnar.Array>, mut views: Vec<view plasma.columnar.Array>) fails { Error } {
+    views.reserve(keys.len())
+    let plain: Vec<u64> = Vec.filled(keys.len(), std.u64.MAX)
     for i in 0..keys.len() {
-        let a = evaluate(keys[i].expr, batch)?
-        if a.data_type() == types[i] {
-            out.push(move a)
+        let e = keys[i].expr
+        if plasma.plan.BoundExpr.args(e).len() == 0 {
+            if plasma.plan.BoundExpr.op(e) is .Column(c) {
+                if batch.column(c.index).data_type() == types[i] {
+                    plain[i] = c.index
+                    continue
+                }
+            }
+        }
+        let a = evaluate_view(e, batch)?
+        let a = if a.data_type() == types[i] { a } else { plasma.kernels.cast(a, types[i].clone()) catch { plasma.kernels.CastError { message } => fail Error { message: "join key ${i + 1}: $message" } } }
+        owned.push(move a)
+    }
+    let owned_slice = owned.view_of()
+    let next = 0u64
+    for i in 0..keys.len() {
+        if plain[i] != std.u64.MAX {
+            let k: view plasma.columnar.Array = batch.column(plain[i])
+            views.push(move k)
         } else {
-            out.push(plasma.kernels.cast(a, types[i].clone()) catch { plasma.kernels.CastError { message } => fail Error { message: "join key ${i + 1}: $message" } })
+            let k: view plasma.columnar.Array = owned_slice[next]
+            views.push(move k)
+            next += 1
         }
     }
-    out
 }
 
 priv fn empty_batch(schema: plasma.plan.Schema) -> plasma.columnar.RecordBatch fails { Error } {
