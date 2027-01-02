@@ -1,3 +1,4 @@
+import shutil
 import threading
 import time
 
@@ -240,3 +241,50 @@ def test_an_error_in_a_statement_keeps_the_connection_usable(con):
     with pytest.raises(pm.SqlError, match="syntax error"):
         con.sql("SELEC 1")
     assert rows(con.sql("SELECT x FROM t")) == {"x": [1]}
+
+
+@pytest.fixture
+def large(tmp_path):
+    """A Parquet file of 800,000 rows and about 50 MB in memory, in small row groups."""
+    path = tmp_path / "large.parquet"
+    ids = pa.array(range(800_000))
+    table = pa.table({"id": ids, "text": pa.array([f"a text that is not stored inline {i}" for i in range(800_000)])})
+    pq.write_table(table, path, row_group_size=50_000)
+    return str(path)
+
+
+def test_statements_write_results_larger_than_the_memory_limit(tmp_path, large):
+    data = tmp_path / "data"
+    data.mkdir()
+    for name in ("a", "b", "c"):
+        shutil.copy(large, data / f"{name}.parquet")
+    with pm.connect(data, memory_limit=24 << 20) as con:
+        assert rows(con.sql(f"COPY a TO '{tmp_path / 'out.parquet'}'"))["rows"] == [800_000]
+        assert rows(con.sql(f"COPY a TO '{tmp_path / 'out.csv'}'"))["rows"] == [800_000]
+        assert rows(con.sql("CREATE TABLE made AS SELECT * FROM a"))["rows"] == [800_000]
+        assert rows(con.sql("INSERT INTO b SELECT -id - 1, text FROM a"))["rows"] == [800_000]
+        assert rows(con.sql(f"COPY c FROM '{tmp_path / 'out.csv'}'"))["rows"] == [800_000]
+    source = pq.read_table(large).column("id").to_pylist()
+    assert pq.read_table(tmp_path / "out.parquet").column("id").to_pylist() == source
+    assert pq.read_table(data / "made.parquet").column("id").to_pylist() == source
+    assert pq.read_table(data / "b.parquet").column("id").to_pylist() == source + [-i - 1 for i in source]
+    assert pq.read_table(data / "c.parquet").column("id").to_pylist() == source + source
+
+
+@pytest.mark.parametrize("statement", ["CREATE OR REPLACE TABLE t AS", "INSERT INTO t", "COPY"])
+def test_a_statement_that_fails_halfway_keeps_the_old_rows_and_leaves_no_file(tmp_path, large, statement):
+    data = tmp_path / "data"
+    with pm.connect(data) as con:
+        con.sql("CREATE TABLE t AS SELECT 1 AS x")
+        query = "SELECT 1 / (id - 790000) AS x FROM l"
+        full = f"COPY ({query}) TO '{data / 'out.parquet'}'" if statement == "COPY" else f"{statement} {query}"
+        with pytest.raises(pm.SqlError, match="division by zero"):
+            con.sql(full, l=large)
+        assert rows(con.sql("SELECT x FROM t")) == {"x": [1]}
+    assert [p.name for p in data.iterdir()] == ["t.parquet"]
+
+
+def test_a_statement_writes_rows_of_information_schema(con):
+    con.sql("CREATE TABLE names AS SELECT table_name FROM information_schema.tables WHERE table_schema = 'information_schema'")
+    con.sql("INSERT INTO names SELECT schema_name FROM information_schema.schemata")
+    assert rows(con.sql("SELECT table_name FROM names"))["table_name"] == ["public"]

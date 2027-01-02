@@ -33,6 +33,9 @@ query takes longer. This works for:
 - `UNION ALL`
 - the rows of a large result
 
+`CREATE TABLE AS`, `INSERT INTO ... SELECT` and `COPY` write their rows as they are made, so the new table can be larger
+than the limit.
+
 To keep a large result out of Python's memory as well, read it with
 [`to_reader()`](sql-from-python.md#results).
 
@@ -51,6 +54,8 @@ Some queries cannot be split into parts that fit:
 - a window function with a partition that is larger than the limit. Without `PARTITION BY`, all rows are
   one partition
 - a sort with a limit of only a few MiB
+- a query that reads a Parquet file without a sort or `GROUP BY`, if one row group of the file is larger than the
+  limit. Plasma writes up to 1,048,576 rows in a row group
 
 They stop with an error that says how much was needed:
 
