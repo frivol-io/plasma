@@ -330,9 +330,12 @@ chunks and spilled chunks.
 Only one round of spilled rows is in memory at once.
 As each round ends the merged groups are reserved while half the limit stays free, which leaves the merge
 room, and once a batch does not fit `write_spool` writes the rest of them to a run per round. When the merge is
-done it frees what the workers' tables reserved. The runs go to `spools` of the pipeline whose source is
+done it frees what the workers' tables reserved, and the merged output's own reservation is released too: the
+driver accounts the output batches through `done.held`, so holding both the merge's reservation and the
+driver's accounting would count the same bytes twice against the limit and spill the output of an aggregate
+that fits. The runs go to `spools` of the pipeline whose source is
 `Aggregated`, which then reads its input through `spooled_input`: the groups still in memory are written to a
-run too, their reservation is freed, and the runs feed the pipeline like a [spilled union](#spilling-a-union).
+run too, and the runs feed the pipeline like a [spilled union](#spilling-a-union).
 
 The number of partitions is fixed when workers start to scatter, so with many groups one partition can be too
 large on its own. `merge_oversized` then writes that partition's in-memory chunks to its file and keeps it as a

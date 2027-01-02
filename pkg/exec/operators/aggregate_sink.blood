@@ -1187,7 +1187,9 @@ priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: pla
     // the merge runs, and the output reserves itself as keep_merged keeps it. Holding both
     // reservations would count the same bytes twice and spill the output of an aggregate that
     // fits, so the scan reservations are released here. The scattered chunks keep theirs until
-    // merge_rounds releases them, because the merge still reads them.
+    // merge_rounds releases them, because the merge still reads them. The merged output's own
+    // reservation is released at the end of merge_rounds, since the driver accounts the output
+    // batches through `done.held` and holding both would count the same bytes twice.
     let scanned: u64 = 0
     for w in 0..workers.len() {
         scanned += workers[w].table_bytes + workers[w].flushed_bytes
@@ -1515,6 +1517,10 @@ priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.sch
         end = start
     }
     memory.free(reserved)
+    // The merged output's reservation is released here, not left for the next pipeline: the driver
+    // accounts the output batches through `done.held`, and holding both would count the same bytes
+    // twice against the limit.
+    if limited { memory.free(held) }
     let out = Vec.with_capacity<plasma.columnar.RecordBatch>(partitions)
     for i in 0..partitions {
         for b in move std.mem.take(mut slots[i]) {
@@ -1792,15 +1798,20 @@ priv fn read_partials(run: plasma.memory.SpillRun, mut out: Vec<Partial>) needs 
 }
 
 // Keeps `batch` in `slot` while the output kept so far and this batch together leave half of the budget
-// free, and puts it in `over` once they do not. The kept bytes stay reserved after the merge, and the next
-// pipeline can reserve as much again for its result, so keeping more than half makes a query fail that fits.
-// `held` is what was kept before, which the caller carries over the rounds. Answers the kept bytes after
-// this batch.
+// free, and puts it in `over` once they do not. The kept bytes are reserved while the merge runs and
+// released when the merge ends: the driver holds the merged output after the merge and accounts it
+// through `done.held`, so a reservation that stayed would count the same bytes twice against the limit
+// and spill the output of an aggregate that fits. `held` is what was reserved before, which the caller
+// carries over the rounds and frees at the end. Answers the reserved bytes after this batch.
 priv fn keep_merged(move batch: plasma.columnar.RecordBatch, mut slot: Vec<plasma.columnar.RecordBatch>, mut over: Vec<plasma.columnar.RecordBatch>, mut spilling: bool, held: u64, limited: bool, memory: plasma.memory.Manager) -> u64 {
     let bytes = batch.byte_size()
-    if !limited || batch.rows() == 0 {
+    if !limited {
         slot.push(move batch)
         return held + bytes
+    }
+    if batch.rows() == 0 {
+        slot.push(move batch)
+        return held
     }
     if !spilling {
         let room = memory.budget() / 2
