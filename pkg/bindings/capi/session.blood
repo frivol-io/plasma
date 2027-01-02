@@ -386,9 +386,11 @@ priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPl
             let old = s.replaced_by(name.view_of(), or_replace, "choose another name, or write CREATE OR REPLACE TABLE")?
             let schema = arrow_schema(plan.schema().fields)
             let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
-            let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
-            let rows = s.write_table(name.view_of(), move schema, batches.view_of(), move old)?
-            .TableCreated { path: path_of(s, name.view_of())?, name, rows }
+            let path = path_of(s, name.view_of())?
+            let tmp = "$path.plasma-new"
+            let rows = sink_statement(mut s, move physical, move schema, .Parquet { path: tmp.clone(), options: plasma.formats.parquet.WriteOptions {} })?
+            s.finish_table(name.view_of(), tmp, move path.clone(), move old, rows)?
+            .TableCreated { path, name, rows }
         },
         .Insert { name, plan } => {
             let table = target_table(s, name)?
@@ -401,13 +403,11 @@ priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPl
         .CopyTo { plan, path, options } => {
             let io = copy_io(move options, path)?
             let fields = plan.schema().fields.clone()
-            let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
-            let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
             let schema = arrow_schema(fields.view_of())
-            check_batches(batches.view_of(), schema.fields.view_of(), "the copied rows")?
+            let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
             let rows = match io.kind {
-                .Parquet => plasma.exec.operators.write_parquet(path, move schema, plasma.formats.parquet.WriteOptions {}, batches.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } },
-                .Csv => plasma.exec.operators.write_csv(path, move schema, io.dialect, batches.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } },
+                .Parquet => sink_statement(mut s, move physical, move schema, .Parquet { path: path.clone(), options: plasma.formats.parquet.WriteOptions {} })?,
+                .Csv => sink_statement(mut s, move physical, move schema, .Csv { path: path.clone(), dialect: io.dialect })?,
             }
             .RowsCopied { path, rows }
         },
@@ -643,20 +643,68 @@ priv fn Session.check_views(s: Session, name: [str], old: Option<plasma.plan.Tab
 
 // Writes the batches to the file of the table `name` and registers it in the place of `old`. The old file stays until the
 // new one is complete, and if a view would no longer fit the new columns. Returns the number of rows.
+// Where a statement that writes its result streams the rows to.
+priv enum StatementSink {
+    Parquet { path: str, options: plasma.formats.parquet.WriteOptions },
+    Csv { path: str, dialect: plasma.formats.csv.Dialect },
+}
+
+// Runs `physical` and streams its result into `sink` as the batches come, so the result is never whole in
+// memory. The session's tables are lent to the query and taken back whatever happens; when the query fails
+// to start, they are rebuilt from the entries, which keep the rows of memory tables and the paths of file
+// tables. Returns the rows written.
+priv fn sink_statement(mut s: Session, move physical: plasma.exec.operators.PhysicalPlan, move schema: plasma.columnar.Schema, move sink: StatementSink) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let taken = std.mem.replace(mut s.tables, plasma.exec.operators.Tables.new())
+    let running = plasma.exec.operators.start_query(physical, move taken, s.settings) catch { plasma.exec.operators.Error { message } => {
+        rebuild_quiet(mut s)
+        fail QueryError { code: .Execution, message }
+    } }
+    let rows = try {
+        match sink {
+            .Parquet { path, options } => {
+                // The sink holds batches until a row group is full; under a memory limit a row group is
+                // capped at a quarter of the limit, so what the sink holds stays within it too.
+                let o = options
+                if s.settings.memory_limit > 0 {
+                    o.row_group_bytes = std.num.min(o.row_group_bytes, std.num.max(s.settings.memory_limit / 4, 4096))
+                }
+                plasma.exec.operators.sink_parquet(path, move schema, o, mut running, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
+            },
+            .Csv { path, dialect } => plasma.exec.operators.sink_csv(path, move schema, dialect, mut running, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } },
+        }
+    } catch { QueryError { message, code } => {
+        s.tables = plasma.exec.operators.Running.close_tables(move running)
+        fail QueryError { code, message }
+    } }
+    s.tables = plasma.exec.operators.Running.close_tables(move running)
+    rows
+}
+
+// Puts the session's tables back from its entries after a query that took them failed to start.
+priv fn rebuild_quiet(mut s: Session) needs { std.sys.Fs } {
+    let _ = try { rebuild(mut s)?; true } catch { _ => false }
+}
+
 priv fn Session.write_table(mut s: Session, name: [str], move schema: plasma.columnar.Schema, batches: [plasma.columnar.RecordBatch], move old: Option<plasma.plan.Table>) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
     let path = path_of(s, name)?
     let tmp = "$path.plasma-new"
     let rows = plasma.exec.operators.write_parquet(tmp, move schema, plasma.formats.parquet.WriteOptions {}, batches, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
-    // A Parquet file cannot hold every type, such as a time in seconds, so the columns are those of the file.
+    s.finish_table(name, tmp, move path, move old, rows)?
+}
+
+// The work after the rows of a table are in `tmp`: the columns of the file (Parquet cannot hold every
+// type), the views that read the table, the rename over the old file and the new entry. A failure removes
+// `tmp`, so a statement that fails halfway leaves no file behind and keeps the old table.
+priv fn Session.finish_table(mut s: Session, name: [str], tmp: str, move path: str, move old: Option<plasma.plan.Table>, rows: u64) -> u64 needs { std.sys.Fs } fails { QueryError } {
     let columns = try {
         let written = plasma.exec.operators.file_table_as(path.clone(), tmp, .Parquet, plasma.formats.csv.ReadOptions {})?
         s.check_views(name, old, written.columns)?
         written.columns.clone()
     } catch {
         QueryError { message, code } => { let _ = try std.sys.Fs.remove(tmp); fail QueryError { code, message } },
-        plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message },
-        plasma.types.TypeError { message } => fail QueryError { code: .Query, message },
-        std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot read $tmp: ${kind.message()}" },
+        plasma.exec.operators.Error { message } => { let _ = try std.sys.Fs.remove(tmp); fail QueryError { code: .Execution, message } },
+        plasma.types.TypeError { message } => { let _ = try std.sys.Fs.remove(tmp); fail QueryError { code: .Query, message } },
+        std.sys.IoError { kind, .. } => { let _ = try std.sys.Fs.remove(tmp); fail QueryError { code: .Io, message: "cannot read $tmp: ${kind.message()}" } },
     }
     std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot replace $path: ${kind.message()}" } }
     // Views find a table by its source, so a replaced table keeps it.
