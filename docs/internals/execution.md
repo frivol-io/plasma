@@ -402,20 +402,28 @@ batch of each takes at most a quarter of the free memory. It counts every run as
 as those of the run with the biggest ones, since the runs it writes have bigger batches than the many small
 runs of a top-N sort.
 
-A **Window** sink collects its rows and [computes the calls](#window-functions). The `Windowed` source passes the
-result on.
+A **Window** sink collects its rows and [computes the calls](#window-functions). A window with partition keys
+that does not evaluate whole partitions hash-partitions its rows on the partition keys only, instead of sorting
+them globally; the others sort by the partition and order keys. The `Windowed` source passes the result on.
 
 (spilling-a-window)=
 #### Spilling a window
 
-A window with partition or order keys has a `Sort` sink on those keys, so under a memory limit it spills
-[like a sort](#spilling-a-sort). `window_merged` then reads the merge one batch at a time and reserves three
-times each batch's size: the rows, the columns `window_rows` evaluates from them and the window columns. When
-a reservation fails, `window_whole` computes the window over every partition it holds that is whole, that is
-all but the last one, whose rows may go on in the next batch. It writes the rows with their window columns to a
-new run and keeps only the last partition. After the last batch it computes the rest. The `Windowed` source then
-reads that one run through a merge of its own, like the `Sorted` source of a spilled sort. A partition that
-doesn't fit on its own fails with an error.
+A window that hash-partitions files its rows by bucket, one run per bucket, when they do not fit in memory,
+into as many buckets as a quarter of the budget allows files of at least 1 MiB, at least 16. Each bucket is then
+read back, sorted by the partition and order keys and [evaluated](#window-functions) on its own, in batches of
+buckets that together fit half the memory budget, the largest first. A bucket that needs too
+much memory is split again with new hashes, at most three times into at most 64 parts at once, and kept whole
+when all its rows land in one part again, as with a single key. The evaluated rows are written to new runs in
+bucket order, which the `Windowed` source reads. A bucket that still does not fit fails with an error.
+
+A window that sorts globally spills [like a sort](#spilling-a-sort). `window_merged` then reads the merge one
+batch at a time and reserves three times each batch's size: the rows, the columns `window_rows` evaluates from
+them and the window columns. When a reservation fails, `window_whole` computes the window over every partition
+it holds that is whole, that is all but the last one, whose rows may go on in the next batch. It writes the rows
+with their window columns to a new run and keeps only the last partition. After the last batch it computes the
+rest. The `Windowed` source then reads that one run through a merge of its own, like the `Sorted` source of a
+spilled sort. A partition that doesn't fit on its own fails with an error.
 
 (spilling-a-union)=
 #### Spilling a union
@@ -572,7 +580,10 @@ A round that scans a file takes fewer units when their arrays would need more th
 `window_rows` computes the calls of one `Window` node in these steps. Each runs on all workers, also if there is
 only one partition:
 
-1. Sort the rows by the partition keys and the order, as the `Sort` sink does. Without keys they stay as they are.
+1. Sort the rows by the partition keys and the order. A window with partition keys that does not evaluate
+   whole partitions instead hash-partitions the rows on the partition keys only, sorts each bucket by the
+   partition and order keys on its own in batches that fit the memory budget, and maps the results back to the
+   input rows with a row id column, so its output keeps the input order. Without keys the rows stay as they are.
 2. Evaluate the arguments of the calls, one batch at a time, and put them side by side.
 3. Find the rows where a partition or a group of ties starts.
 4. Build a tree of totals for each aggregate that needs one, or `RowRanks` for a quantile.
@@ -599,7 +610,8 @@ A sum of `bigint` or `ubigint` is computed as a decimal and converted at the end
 range where the result is not. Sums of floats can differ in their last digits when the frame is long, because the
 additions happen in another order than in PostgreSQL.
 
-All rows are in memory, at most 2^32.
+Each bucket is evaluated in memory, at most 2^32 rows, and so is a window without partition keys, whose rows
+are all in memory at once.
 
 ### Scans of Parquet files
 
