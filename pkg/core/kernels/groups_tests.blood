@@ -803,3 +803,231 @@ test "a cardinality sketch sizes a fresh table once instead of rehashing as keys
     }
     assert r
 }
+
+test "evicting groups tombstones their slots and keeps every other group findable" {
+    let r = try {
+        // 3000 distinct keys, scrambled and far apart, so the table hashes them from the first batch.
+        let keys = [i64_keys([.Some(((i * 7919) % 3000) * 1000 - 1500000) for i in 0i64..3000])?]
+        let t = GroupTable.new([.Int64])?
+        let ids = ids_of(mut t, keys)?
+        assert t.len() == 3000
+        assert t.can_evict()
+        // Every third group leaves; its slot becomes a tombstone and no other group moves.
+        let evicted = Vec.new<u64>()
+        for g in 0..3000u64 { if g % 3 == 0 { evicted.push(g) } }
+        let rehashes = t.rehashes()
+        t.evict(evicted.view_of())?
+        assert t.len() == 3000
+        assert t.live_len() == 2000
+        // The keys come back: kept ones keep their group, evicted ones open fresh groups, and nothing
+        // is rehashed to make room for them.
+        let again = ids_of(mut t, keys)?
+        for r in 0..3000u64 {
+            if ids[r] % 3 == 0 { assert again[r] >= 3000 } else { assert again[r] == ids[r] }
+        }
+        assert t.rehashes() == rehashes
+        assert t.live_len() == 3000
+        // A second pass finds every key where the first pass left it, tombstones and all.
+        let third = ids_of(mut t, keys)?
+        assert third == again
+        // The groups the table still holds are exactly the ones partition_groups hands out.
+        let parts = t.partition_groups(4)?
+        let kept: u64 = 0
+        for p in parts { kept += p.len() }
+        assert kept == t.live_len()
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "evict refuses a table that finds its groups without hashing, and a group twice" {
+    let r = try {
+        // Ascending keys keep their order instead of hashing.
+        let rising = GroupTable.with_ranges([.Int64], [])?
+        let _ = ids_of(mut rising, [i64_keys([.Some(1), .Some(2), .Some(3)])?])?
+        assert rising.is_rising()
+        assert !rising.can_evict()
+        let refused = try { rising.evict([0])?; false } catch { GroupError { .. } => true }
+        assert refused
+        // Keys close together find their group in an array.
+        let direct = GroupTable.with_ranges([.Int64], [])?
+        let _ = ids_of(mut direct, [i64_keys([.Some(20), .Some(100), .Some(50)])?])?
+        assert !direct.can_evict()
+        // A slot for every key of a range.
+        let slotted = GroupTable.with_slots([.Int64], [.Some(KeyRange { low: 0, high: 100 })])?
+        assert slotted.slots() > 0
+        assert !slotted.can_evict()
+        // A group that already left cannot leave again.
+        let t = GroupTable.new([.Int64])?
+        let _ = ids_of(mut t, [i64_keys([.Some(7), .Some(9)])?])?
+        t.evict([0])?
+        let twice = try { t.evict([0])?; false } catch { GroupError { .. } => true }
+        assert twice
+        assert t.live_len() == 1
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "evicting string keys keeps the rest findable and reinserts the evicted ones" {
+    let r = try {
+        let keys = [str_keys([.Some("key-${(i * 7919) % 2000}") for i in 0i64..2000])?]
+        let t = GroupTable.new([.Utf8View])?
+        let ids = ids_of(mut t, keys)?
+        assert t.can_evict()
+        let evicted = Vec.new<u64>()
+        for g in 0..2000u64 { if g % 2 == 0 { evicted.push(g) } }
+        t.evict(evicted.view_of())?
+        assert t.live_len() == 1000
+        let again = ids_of(mut t, keys)?
+        for r in 0..2000u64 {
+            if ids[r] % 2 == 0 { assert again[r] >= 2000 } else { assert again[r] == ids[r] }
+        }
+        // The evicted keys are still readable as rows, to spill with their partial states.
+        let rows = t.key_rows(evicted.view_of())
+        assert rows.len() == 1000
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "merging a table with evicted groups skips them" {
+    let r = try {
+        let keys = [i64_keys([.Some(((i * 7919) % 1000) * 1000) for i in 0i64..1000])?]
+        let other = GroupTable.new([.Int64])?
+        let ids = ids_of(mut other, keys)?
+        let evicted = Vec.new<u64>()
+        for g in 0..1000u64 { if g % 2 == 0 { evicted.push(g) } }
+        other.evict(evicted.view_of())?
+        // A whole merge maps the evicted groups nowhere and takes the rest.
+        let into = GroupTable.new([.Int64])?
+        let mapping = Vec.new<u64>()
+        into.merge(other, mut mapping)?
+        assert mapping.len() == 1000
+        for g in 0..1000u64 {
+            if g % 2 == 0 { assert mapping[g] == NOT_IN_PARTITION } else { assert mapping[g] != NOT_IN_PARTITION }
+        }
+        assert into.len() == 500
+        // A merge of named groups skips the evicted ones among them.
+        let groups = Vec.new<u64>()
+        for g in 0..1000u64 { groups.push(g) }
+        let into2 = GroupTable.new([.Int64])?
+        let mapping2 = Vec.new<u64>()
+        into2.merge_groups(other, groups.view_of(), mut mapping2)?
+        assert mapping2 == mapping
+        assert into2.len() == 500
+        // Every kept key finds the group the merge gave it.
+        let back = ids_of(mut into2, keys)?
+        for r in 0..1000u64 {
+            if ids[r] % 2 == 0 { assert back[r] >= 500 } else { assert back[r] == mapping2[ids[r]] }
+        }
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "a table with evicted groups gives no whole keys or reach" {
+    let r = try {
+        let t = GroupTable.new([.Int64])?
+        let _ = ids_of(mut t, [i64_keys([.Some(((i * 7919) % 100) * 1000) for i in 0i64..100])?])?
+        t.evict([0, 1])?
+        let no_keys = try { t.keys()?; false } catch { GroupError { .. } => true }
+        assert no_keys
+        let no_range = try { t.keys_in(0, 10)?; false } catch { GroupError { .. } => true }
+        assert no_range
+        assert t.reach() is .None
+        true
+    } catch {
+        GroupError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+// A batch of `n` keys no earlier batch has, scrambled so the table hashes them.
+priv fn fresh_keys(from: u64, n: u64) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    i64_keys([.Some(((from + r) * 2654435761 % 1000000007).to_i64() - 500000000) for r in 0..n])?
+}
+
+// Insert-heavy and uniform: every step adds 1024 keys never seen before, into a table that starts
+// fresh every 32 steps so the run stays bounded.
+pub fn bench_group_insert_uniform(mut b: std.perf.Bencher) -> u64 {
+    let batches = Vec.with_capacity<plasma.columnar.Array>(32)
+    for j in 0..32u64 {
+        batches.push(fresh_keys(j * 1024, 1024) catch { plasma.columnar.InvalidArray { .. } => return 0 })
+    }
+    let views = plasma.columnar.Array.views_of(batches)
+    let tables = [GroupTable.new([.Int64]) catch { GroupError { .. } => return 0 }]
+    let ids = Vec.with_capacity<u64>(1024)
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        let j = step % 32
+        if j == 0 { tables[0] = GroupTable.new([.Int64]) catch { GroupError { .. } => return 0 } }
+        tables[0].insert(views[j..j + 1], mut ids) catch { GroupError { .. } => return 0 }
+        acc = acc.wrapping_add(ids[17])
+        step += 1
+    }
+    acc
+}
+
+// Insert-heavy and skewed: half of every step's keys are new, half hit a hot set of 64 keys.
+pub fn bench_group_insert_skewed(mut b: std.perf.Bencher) -> u64 {
+    let hot = Vec.with_capacity<Option<i64>>(64)
+    for h in 0..64u64 { hot.push(.Some((h * 2654435761 % 1000000007).to_i64() - 500000000)) }
+    let batches = Vec.with_capacity<plasma.columnar.Array>(32)
+    for j in 0..32u64 {
+        let values = Vec.with_capacity<Option<i64>>(1024)
+        for r in 0..512u64 { values.push(hot[r % 64]) }
+        for r in 0..512u64 { values.push(.Some(((j * 512 + r) * 2654435761 % 1000000007).to_i64() - 500000000)) }
+        batches.push(i64_keys(values.view_of()) catch { plasma.columnar.InvalidArray { .. } => return 0 })
+    }
+    let views = plasma.columnar.Array.views_of(batches)
+    let tables = [GroupTable.new([.Int64]) catch { GroupError { .. } => return 0 }]
+    let ids = Vec.with_capacity<u64>(1024)
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        let j = step % 32
+        if j == 0 { tables[0] = GroupTable.new([.Int64]) catch { GroupError { .. } => return 0 } }
+        tables[0].insert(views[j..j + 1], mut ids) catch { GroupError { .. } => return 0 }
+        acc = acc.wrapping_add(ids[17])
+        step += 1
+    }
+    acc
+}
+
+// Lookup-heavy and skewed: 90% of the rows hit 10 hot keys, 10% hit 1024 cold ones, and the table
+// already holds every key.
+pub fn bench_group_lookup_skewed(mut b: std.perf.Bencher) -> u64 {
+    let values = Vec.with_capacity<Option<i64>>(4096)
+    for r in 0..4096u64 {
+        if r % 10 < 9 {
+            values.push(.Some(((r % 10) * 2654435761 % 1000000007).to_i64() - 500000000))
+        } else {
+            values.push(.Some(((r / 10) * 2654435761 % 1000000007).to_i64() - 500000000))
+        }
+    }
+    let keys = [i64_keys(values.view_of()) catch { plasma.columnar.InvalidArray { .. } => return 0 }]
+    let t = GroupTable.new([.Int64]) catch { GroupError { .. } => return 0 }
+    let ids = Vec.with_capacity<u64>(4096)
+    t.insert(plasma.columnar.Array.views_of(keys), mut ids) catch { GroupError { .. } => return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        t.insert(plasma.columnar.Array.views_of(keys), mut ids) catch { GroupError { .. } => return 0 }
+        acc = acc.wrapping_add(ids[17])
+    }
+    acc
+}
