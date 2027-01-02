@@ -63,59 +63,141 @@ priv fn whole_ndjson(move source: str, text: [u8], move options: plasma.formats.
     out
 }
 
-test "an NDJSON buffer read in chunks on 1 and on N workers gives the same batches in the same order" {
+test "an NDJSON file read in chunks on 1 and on N workers gives the same batches in the same order" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-json")?
+        defer tmp.close_quiet()
+        let path = tmp.join("notes.ndjson")?
         let text = json_notes_text(2000)
-        let data = std.bytes.of_str(text).view_of()
-        let want = whole_ndjson("notes.ndjson", data, plasma.formats.json.ReadOptions {})?
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        let want = whole_ndjson("notes.ndjson", std.bytes.of_str(text).view_of(), plasma.formats.json.ReadOptions {})?
         assert want.len() == 2000
-        let by_one = read_ndjson("notes.ndjson", data.to_vec(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 16 })?
-        let by_four = read_ndjson("notes.ndjson", data.to_vec(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 16 })?
-        let by_all = read_ndjson("notes.ndjson", data.to_vec(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { morsel_rows: 16 })?
+        let limited = 8192u64
+        let by_one = read_ndjson("notes.ndjson", path, plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 1, morsel_rows: 16, memory_limit: limited })?
+        let by_four = read_ndjson("notes.ndjson", path, plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 16, memory_limit: limited })?
+        let by_all = read_ndjson("notes.ndjson", path, plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { morsel_rows: 16, memory_limit: limited })?
         std.test.assert_eq("1 worker gives the whole read", json_rows_text(by_one.view_of()), want)
         std.test.assert_eq("4 workers give the 1-worker batches", json_batches_text(by_four.view_of()), json_batches_text(by_one.view_of()))
         std.test.assert_eq("all workers give the 1-worker batches", json_batches_text(by_all.view_of()), json_batches_text(by_one.view_of()))
-        std.test.assert_eq("the whole read gives the 1-worker rows", json_rows_text(by_one.view_of()), want)
         for b in by_four {
             assert b.rows() <= 16
         }
     }
 }
 
-test "a top-level JSON array is read on one worker, as a whole read does" {
+test "a top-level JSON array file gives the same rows on 1 and on 4 workers" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
-        let text = "[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2}, {\"a\": 3, \"b\": \"z\"}]"
-        let data = std.bytes.of_str(text).view_of()
+        let tmp = std.r#test.TempDir.with_prefix("plasma-json")?
+        defer tmp.close_quiet()
+        let path = tmp.join("t.json")?
+        let text = "[\n"
+        for i in 0..2000u64 {
+            text.push("  {\"a\": $i, \"b\": \"x${i % 7}\", \"nest\": {\"k\": [1, 2]}},\n")
+        }
+        text.push("  {\"a\": 2000}\n]\n")
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
         let options = plasma.formats.json.ReadOptions { format: .Array }
-        let want = whole_ndjson("t.json", data, options.clone())?
+        let want = whole_ndjson("t.json", std.bytes.of_str(text).view_of(), options.clone())?
+        assert want.len() == 2001
+        let limited = 8192u64
         for workers in [1u64, 4] {
-            let got = read_ndjson("t.json", data.to_vec(), options.clone(), plasma.exec.scheduler.Settings { workers, morsel_rows: 2 })?
+            let got = read_ndjson("t.json", path, options.clone(), plasma.exec.scheduler.Settings { workers, morsel_rows: 2, memory_limit: limited })?
             std.test.assert_eq("$workers workers", json_rows_text(got.view_of()), want)
         }
+        let layout = plasma.formats.json.FileLayout.open("t.json", path, options, limited / 8)?
+        assert layout.chunks.len() > 4
     }
 }
 
-test "an error in a late chunk of an NDJSON buffer names its line in the file" {
+test "an NDJSON file larger than its memory limit scans under the limit" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-json")?
+        defer tmp.close_quiet()
+        let path = tmp.join("big.ndjson")?
+        let text = json_notes_text(20000)
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        let limit = 64 * 1024u64
+        assert std.sys.Fs.stat(path)?.len > limit
+        let got = read_ndjson("big.ndjson", path, plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 16, memory_limit: limit })?
+        let want = whole_ndjson("big.ndjson", std.bytes.of_str(text).view_of(), plasma.formats.json.ReadOptions {})?
+        assert want.len() == 20000
+        std.test.assert_eq("rows under the limit", json_rows_text(got.view_of()), want)
+    }
+}
+
+test "a row larger than the memory limit fails and says how to raise it" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-json")?
+        defer tmp.close_quiet()
+        let path = tmp.join("wide.ndjson")?
+        let text = "{\"a\": \""
+        for _ in 0..8192u64 {
+            text.push("x")
+        }
+        text.push("\"}\n")
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        let outcome = try {
+            let _ = read_ndjson("wide.ndjson", path, plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 16, memory_limit: 4096 })?
+            "ok"
+        } catch {
+            Error { message } => message,
+            std.sys.IoError { .. } => "io error",
+        }
+        assert outcome.contains("needs more memory than its limit of 4096 bytes")
+        assert outcome.contains("Raise memory_limit or PLASMA_MEMORY_LIMIT")
+    }
+}
+
+test "an error in a late chunk of an NDJSON file names its line in the file" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-json")?
+        defer tmp.close_quiet()
+        let path = tmp.join("bad.ndjson")?
         let text = ""
         for i in 0..1200u64 {
             text.push("{\"a\": $i, \"note\": \"x\"}\n")
         }
         text.push("{\"a\": broken}\n")
-        let data = std.bytes.of_str(text).view_of()
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
         let outcome = try {
-            let _ = read_ndjson("bad.ndjson", data.to_vec(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 16 })?
+            let _ = read_ndjson("bad.ndjson", path, plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 16, memory_limit: 8192 })?
             "ok"
         } catch {
             Error { message } => message,
+            std.sys.IoError { .. } => "io error",
         }
         assert outcome == "bad.ndjson:1201: expected a JSON value, but found invalid input" || outcome.starts_with("bad.ndjson:1201:")
     }
 }
 
-test "an empty NDJSON buffer reads as no batches" {
+test "an NDJSON file with CRLF line ends and blank lines reads as a whole read does" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
-        let got = read_ndjson("empty.ndjson", Vec.new<u8>(), plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 16 })?
+        let tmp = std.r#test.TempDir.with_prefix("plasma-json")?
+        defer tmp.close_quiet()
+        let path = tmp.join("crlf.ndjson")?
+        let text = ""
+        for i in 0..300u64 {
+            if i % 7 == 0 { text.push("\r\n") }
+            text.push("{\"a\": $i, \"b\": \"x\"}\r\n")
+        }
+        text.push("{\"a\": 300, \"b\": \"y\"}")
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        let want = whole_ndjson("crlf.ndjson", std.bytes.of_str(text).view_of(), plasma.formats.json.ReadOptions {})?
+        assert want.len() == 301
+        for workers in [1u64, 4] {
+            let got = read_ndjson("crlf.ndjson", path, plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers, morsel_rows: 8, memory_limit: 4096 })?
+            std.test.assert_eq("$workers workers", json_rows_text(got.view_of()), want)
+        }
+    }
+}
+
+test "an empty NDJSON file reads as no batches" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-json")?
+        defer tmp.close_quiet()
+        let path = tmp.join("empty.ndjson")?
+        std.sys.Fs.write(path, std.bytes.of_str(""))?
+        let got = read_ndjson("empty.ndjson", path, plasma.formats.json.ReadOptions {}, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 16 })?
         std.test.assert_eq("no batches", got.len(), 0u64)
     }
 }

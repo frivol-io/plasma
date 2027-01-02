@@ -1,24 +1,29 @@
 namespace plasma.exec.operators
 
-// Where an NDJSON buffer is cut before the workers parse it. A scan joins chunks into morsels of one
-// chunk each, so every worker parses whole lines.
-priv const NDJSON_READ_CHUNK_BYTES: u64 = 1 << 20
+// Where a scan of a JSON file cuts it before the workers parse it, when no memory limit asks for
+// smaller pieces. A scan joins chunks into morsels of one chunk each, so every worker parses whole rows.
+priv const JSON_READ_CHUNK_BYTES: u64 = 1 << 20
 
 priv struct NdjsonPiece {
     index: u64,
     batches: Vec<plasma.columnar.RecordBatch>,
 }
 
-priv struct NdjsonJob {
-    source: str,
-    data: [u8],
-    layout: plasma.formats.json.Layout,
-    batch_rows: u64,
-}
-
 priv struct NdjsonState {
     pieces: Vec<NdjsonPiece>,
     error: Option<str>,
+}
+
+// One round of a scan: the chunks `first..first + chunks.len()` of the file and their bytes, read from
+// disk before the round runs.
+priv struct NdjsonJob {
+    source: str,
+    schema: plasma.columnar.Schema,
+    options: plasma.formats.json.ReadOptions,
+    chunks: Vec<plasma.formats.json.Chunk>,
+    parts: Vec<Vec<u8>>,
+    first: u64,
+    batch_rows: u64,
 }
 
 impl plasma.exec.scheduler.MorselWork<NdjsonState> for NdjsonJob {
@@ -29,8 +34,8 @@ impl plasma.exec.scheduler.MorselWork<NdjsonState> for NdjsonJob {
     fn step(job: NdjsonJob, mut state: NdjsonState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow {
         let batches: Vec<plasma.columnar.RecordBatch> = []
         try {
-            let chunk = job.layout.chunks[m.index]
-            let r = plasma.formats.json.ChunkReader.new(job.source.clone(), job.data, job.layout, chunk, job.batch_rows)
+            let i = m.index
+            let r = plasma.formats.json.ChunkReader.over(job.source.clone(), job.parts[i].view_of(), job.schema.clone(), job.options, job.chunks[i].line, job.batch_rows)
             while r.next_batch()? is .Some(b) {
                 batches.push(b)
             }
@@ -40,44 +45,109 @@ impl plasma.exec.scheduler.MorselWork<NdjsonState> for NdjsonJob {
                 return .Stop
             },
         }
-        state.pieces.push(NdjsonPiece { index: m.index, batches })
+        state.pieces.push(NdjsonPiece { index: job.first + m.index, batches })
         .Continue
     }
 }
 
-/// Reads an NDJSON buffer with one chunk per morsel, so every worker parses, with all workers by default.
-/// The batches come back in chunk order, as one `plasma.formats.json.Reader` over the whole buffer
-/// would return them. A top-level JSON array is one chunk and stays on one worker.
-pub fn read_ndjson(move source: str, move data: Vec<u8>, move options: plasma.formats.json.ReadOptions, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
-    let layout = plasma.formats.json.Layout.of(source.clone(), data.view_of(), options, NDJSON_READ_CHUNK_BYTES) catch {
+// One past the last chunk from `from` on whose bytes fit in `bytes`, but at least one chunk and at most `to`.
+priv fn fitting_chunks(chunks: [plasma.formats.json.Chunk], from: u64, to: u64, bytes: u64) -> u64 {
+    let end = from + 1
+    let total = chunks[from].end - chunks[from].start
+    while end < to {
+        total += chunks[end].end - chunks[end].start
+        if total > bytes {
+            break
+        }
+        end += 1
+    }
+    end
+}
+
+// Reads the bytes of `chunks[from..to]` from disk, one task per chunk on all cores at once, instead of
+// one read after the other.
+priv fn load_parts(path: str, chunks: [plasma.formats.json.Chunk], from: u64, to: u64, settings: plasma.exec.scheduler.Settings) -> Vec<Vec<u8>> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let workers = plasma.exec.scheduler.worker_count(settings, to - from) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let parts = try { std.tasks.all_n(to - from, workers, { i =>
+        let c = chunks[from + i]
+        let fd = std.sys.Fs.open(path, .Read) catch { e => return .Err(Error { message: "$path: cannot open the file to read its rows: $e" }) }
+        defer std.sys.Fs.close_quiet(move fd)
+        let part = std.sys.Fs.read_exact_at(fd, c.start, c.end - c.start) catch { e => return .Err(Error { message: "$path: cannot read bytes ${c.start} to ${c.end}: $e; check that the file did not change during the scan" }) }
+        .Ok(part)
+    })? } catch { Error { message } => fail Error { message } }
+    parts
+}
+
+/// Reads the JSON file at `path` in chunks on the scheduler's workers, reporting errors against `source`.
+/// The file is laid out once, a block at a time, and each round reads the bytes of a few chunks from
+/// disk, so a file larger than the memory limit scans under it: a round holds at most half of what the
+/// limit has left and a chunk at most an eighth of it. NDJSON is cut at line ends and a top-level JSON
+/// array at its element boundaries, so every worker parses whole rows and an array splits across workers
+/// like NDJSON does. The batches come back in chunk order, as one `plasma.formats.json.Reader` over the
+/// whole file would return them.
+pub fn read_ndjson(move source: str, path: str, move options: plasma.formats.json.ReadOptions, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if settings.morsel_rows == 0 {
+        fail Error { message: "morsel_rows must be above 0" }
+    }
+    let limit = plasma.exec.scheduler.memory_limit(settings) catch {
+        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    let chunk_bytes = if limit == 0 { JSON_READ_CHUNK_BYTES } else { std.num.max(std.num.min(JSON_READ_CHUNK_BYTES, limit / 8), 1) }
+    let layout = plasma.formats.json.FileLayout.open(source.clone(), path, options, chunk_bytes) catch {
         plasma.formats.json.Error { source: json_source, line, message } => fail Error { message: "$json_source:$line: $message" },
+        _ => ?,
     }
     let count = layout.chunks.len()
     let out = Vec.new<plasma.columnar.RecordBatch>()
     if count == 0 {
         return out
     }
-    if settings.morsel_rows == 0 {
-        fail Error { message: "morsel_rows must be above 0" }
-    }
-    let batch_rows = settings.morsel_rows
-    let job = NdjsonJob { source, data: data.view_of(), layout, batch_rows }
-    let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count) catch {
+    let memory = plasma.memory.Manager.new(if limit == 0 { std.u64.MAX } else { limit })
+    let workers = plasma.exec.scheduler.worker_count(settings, count) catch {
         plasma.exec.scheduler.SettingsError { message } => fail Error { message },
     }
     let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(count)
     for _ in 0..count {
         slots.push(Vec.new<plasma.columnar.RecordBatch>())
     }
-    for s in 0..states.len() {
-        if std.mem.take(mut states[s].error) is .Some(message) {
-            fail Error { message }
+    let first = 0u64
+    while first < count {
+        let round = std.num.min(count, first + GROUPS_PER_WORKER * workers)
+        let to = fitting_chunks(layout.chunks.view_of(), first, round, memory.available() / 2)
+        let parts = load_parts(path, layout.chunks.view_of(), first, to, settings)?
+        let bytes = 0u64
+        for p in parts.view_of() {
+            bytes += p.len()
         }
-        let pieces = std.mem.take(mut states[s].pieces)
-        for piece in move pieces {
-            let NdjsonPiece { index, batches } = move piece
-            slots[index] = move batches
+        let _ = memory.reserve(bytes) catch {
+            plasma.memory.OutOfMemory { requested, used, budget } => fail Error { message: "$source: the scan needs more memory than its limit of ${show_bytes(budget)}: it holds ${show_bytes(used)} and needs ${show_bytes(requested)} more. Raise memory_limit or PLASMA_MEMORY_LIMIT" },
         }
+        let job = NdjsonJob {
+            source: source.clone(),
+            schema: layout.schema.clone(),
+            options: layout.options.clone(),
+            chunks: layout.chunks[first..to].to_vec(),
+            parts: move parts,
+            first,
+            batch_rows: settings.morsel_rows,
+        }
+        let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, to - first) catch {
+            plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+        }
+        memory.free(bytes)
+        for s in 0..states.len() {
+            if std.mem.take(mut states[s].error) is .Some(message) {
+                fail Error { message }
+            }
+            let pieces = std.mem.take(mut states[s].pieces)
+            for piece in move pieces {
+                let NdjsonPiece { index, batches } = move piece
+                slots[index] = move batches
+            }
+        }
+        first = to
     }
     for batches in move slots {
         out.append_move(move batches)
