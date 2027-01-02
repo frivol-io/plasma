@@ -6,8 +6,7 @@ against the built `libplasma_adbc`. The suite is not on PyPI, so the just recipe
 the `justfile`) on Python 3.13 (the suite needs >= 3.13; the repo itself pins 3.11).
 
 - `plasma.py` — the `DriverQuirks` for Plasma: which features the driver has, the `uri` database
-  option (from `PLASMA_ADBC_URI`), `$n` bind parameters, and the drop/teardown shims (Plasma has no
-  `DROP TABLE`; a table of the `uri` directory is its `.parquet` file, so cleanup removes the file).
+  option (from `PLASMA_ADBC_URI`) and `$n` bind parameters.
 - `conftest.py` — provides the `driver`/`driver_path` fixtures the suite expects and re-exports the
   suite's own fixtures. `PLASMA_ADBC_DRIVER` points at the built library.
 - `test_query.py`, `test_statement.py`, `test_connection.py`, `test_ingest.py` — subclass the suite's

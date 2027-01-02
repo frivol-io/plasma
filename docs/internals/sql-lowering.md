@@ -8,7 +8,7 @@ span it is about. `lower` does the same for a parsed statement. The code is in
 ## Statements and views
 
 `parse_statement` accepts the DDL and DML statements besides a query: `CREATE VIEW`, `DROP VIEW`,
-`CREATE TABLE AS`, `INSERT INTO` and `COPY`. `plan_statement(source, catalog, views)` lowers any of them
+`CREATE TABLE AS`, `DROP TABLE`, `INSERT INTO` and `COPY`. `plan_statement(source, catalog, views)` lowers any of them
 to a `StatementPlan` (`pkg/frontend/sql/statement.blood`): a query's plan, the view to store, the names to
 drop, the plan of a `CREATE TABLE AS`, the plan whose rows an `INSERT` appends, or the plan and file of a
 `COPY`. `EXPLAIN` is refused there, because it shows plans instead of running them.

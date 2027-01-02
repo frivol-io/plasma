@@ -46,5 +46,5 @@ plasma._sql.SqlError: syntax error: INSERT INTO adds rows to a
 
 - No `DEFAULT VALUES`, `ON CONFLICT` or `RETURNING`; rows are only appended, and a `SELECT` after the
   `INSERT` shows them.
-- No `UPDATE` or `DELETE`; to replace a table, drop its file and run `CREATE TABLE AS` again.
+- No `UPDATE` or `DELETE`; to replace a table, use [`CREATE OR REPLACE TABLE`](create-table-as.md#replacing-a-table).
 - The column list is positional: `INSERT INTO t (b, a) VALUES (1, 2)` puts `1` in `b` and `2` in `a`.

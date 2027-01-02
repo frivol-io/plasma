@@ -58,6 +58,7 @@ These statements return no rows. They need an engine session, so `pm.sql` refuse
 
 - [`CREATE VIEW` and `DROP VIEW`](views.md)
 - [`CREATE TABLE AS`](create-table-as.md)
+- [`DROP TABLE`](drop-table.md)
 - [`INSERT INTO`](insert.md)
 - [`COPY`](copy.md)
 
@@ -94,7 +95,7 @@ Traceback (most recent call last):
   ...
 plasma._sql.SqlError: syntax error: expected SELECT, but found
     `DELETE`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW, CREATE
-    TABLE AS, INSERT and COPY are supported so far
+    TABLE AS, DROP TABLE, INSERT and COPY are supported so far
 ```
 
 Tables come from Python instead: pass them to `pm.sql` as keyword arguments or name them as
@@ -117,8 +118,9 @@ plasma._sql.SqlError: parameter $1 has no value, because
 
 ## Differences from PostgreSQL
 
-- One statement per call. `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `INSERT INTO` and `COPY` need a
-  session to run in (see [views](views.md), [create-table-as](create-table-as.md), [INSERT](insert.md) and
+- One statement per call. `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `DROP TABLE`, `INSERT INTO` and
+  `COPY` need a session to run in (see [views](views.md), [create-table-as](create-table-as.md),
+  [DROP TABLE](drop-table.md), [INSERT](insert.md) and
   [COPY](copy.md)); `pm.sql` refuses them because it has none. No other DDL, DML or transaction statements;
   PostgreSQL accepts all of them. Tables are registered from the host language, not created in SQL.
 - No positional parameters yet.

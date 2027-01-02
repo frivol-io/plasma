@@ -52,3 +52,16 @@ def test_run_script_ddl_only_returns_a_text_row(tmp_path):
     table = pm.run_script(script, dir=str(tmp_path / "data"))
     assert table.num_rows == 1
     assert "created view v" in table.column("result").to_pylist()[0]
+
+
+def test_run_script_drops_and_replaces_tables_of_an_earlier_run(tmp_path):
+    data = tmp_path / "data"
+    make = _write(tmp_path, "make.sql", "CREATE TABLE a AS SELECT 1 AS x; CREATE TABLE b AS SELECT 1 AS x;\n")
+    pm.run_script(make, dir=str(data))
+    again = _write(
+        tmp_path,
+        "again.sql",
+        "CREATE OR REPLACE TABLE a AS SELECT 2 AS x; DROP TABLE IF EXISTS b, c; SELECT x FROM a;\n",
+    )
+    assert pm.run_script(again, dir=str(data)).to_pydict() == {"x": [2]}
+    assert sorted(p.name for p in data.iterdir()) == ["a.parquet"]

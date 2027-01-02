@@ -22,8 +22,8 @@ plasma._sql.SqlError: syntax error: found a second statement; run
 ## What to use instead
 
 Other statements do not work in `pm.sql`. From the `plasma` command, they do: `plasma sql script.sql`
-runs a whole file statement by statement on one session (so `CREATE VIEW`, `CREATE TABLE AS`, `INSERT`
-and `COPY` work and later statements see them), printing the last statement's outcome:
+runs a whole file statement by statement on one session (so `CREATE VIEW`, `CREATE TABLE AS`, `DROP TABLE`,
+`INSERT` and `COPY` work and later statements see them), printing the last statement's outcome:
 
 ```sh
 plasma sql setup.sql --dir .plasma --table events=events.parquet
@@ -57,7 +57,7 @@ plasma._sql.SqlError: parameter $1 has no value, because
 ```
 
 :::{note}
-The engine itself can run `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `INSERT INTO` and `COPY`, but only
-in a session, which keeps tables between statements. Python has no sessions yet. The
+The engine itself can run `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `DROP TABLE`, `INSERT INTO` and `COPY`,
+but only in a session, which keeps tables between statements. Python has no sessions yet. The
 [SQL reference](../sql/statements.md) describes these statements.
 :::
