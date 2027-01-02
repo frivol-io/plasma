@@ -17,10 +17,30 @@ priv struct Instruction {
     done_selections: Vec<u64>,
 }
 
+// Where one operand of a fused step comes from: a leaf input of the fused instruction, or the output of
+// an earlier step.
+@derive(Copy, Eq)
+priv enum FusedSource {
+    Leaf(u64),
+    Step(u64),
+}
+
+priv struct FusedStep {
+    op: plasma.kernels.ArithOp,
+    data_type: plasma.columnar.DataType,
+    left: FusedSource,
+    right: FusedSource,
+}
+
 priv enum Action {
     Column(u64),
     Constant(plasma.columnar.Array),
     Arithmetic { op: plasma.kernels.ArithOp, data_type: plasma.columnar.DataType },
+    // A chain of elementwise arithmetic whose intermediates each have one consumer, computed in one pass
+    // over the rows. The runner falls back to the separate steps when an overflow check trips, so a
+    // chain raises the very errors the unfused program would raise. `linear` says every step reads the
+    // previous step's output and one leaf, which lets the runner process the rows in cache-sized blocks.
+    Fused { steps: Vec<FusedStep>, linear: bool },
     DecimalArithmetic { op: plasma.kernels.ArithOp, left: plasma.types.DecimalType, right: plasma.types.DecimalType },
     Compare(plasma.kernels.CmpOp),
     Not,
@@ -192,6 +212,10 @@ priv fn compile(move root: plasma.plan.BoundExpr) -> Program fails { Error } {
 /// Compiles several expressions into one program, so a subexpression two of them share is computed once.
 /// Returns the program and the value index of each root, in the order given.
 pub fn compile_many(move roots: Vec<plasma.plan.BoundExpr>) -> (Program, Vec<u64>) fails { Error } {
+    compile_many_fused(roots, true)?
+}
+
+priv fn compile_many_fused(move roots: Vec<plasma.plan.BoundExpr>, fuse: bool) -> (Program, Vec<u64>) fails { Error } {
     let root_nodes: Vec<u64> = [i for i in 0..roots.len()]
     let nodes: Vec<view plasma.plan.BoundExpr> = []
     for i in 0..roots.len() {
@@ -271,7 +295,11 @@ pub fn compile_many(move roots: Vec<plasma.plan.BoundExpr>) -> (Program, Vec<u64
     let Compiler { program, stack, .. } = move c
     // The tasks pop last first, so the stack holds the roots in reverse order.
     let slots: Vec<u64> = [stack[stack.len() - 1 - i] for i in 0..stack.len()]
-    let program = program
+    let (program, slots) = if fuse {
+        fuse_chains(move program, slots.view_of())?
+    } else {
+        (move program, move slots)
+    }
     mark_last_uses(mut program, slots.view_of())
     (move program, move slots)
 }
@@ -673,6 +701,234 @@ priv fn mark_last_uses(mut p: Program, protect: [u64]) {
             selection_seen[x] = true
         }
     }
+}
+
+// The width of the stored values of a data type, so a chain only joins steps that work on the same
+// width. Times are left out: the compiler refuses time arithmetic before this runs.
+priv fn arith_width(t: plasma.columnar.DataType) -> Option<u64> {
+    match t {
+        .Int8 | .UInt8 => .Some(1),
+        .Int16 | .UInt16 => .Some(2),
+        .Int32 | .UInt32 | .Float32 | .Date32 => .Some(4),
+        .Int64 | .UInt64 | .Float64 | .Date64 | .Timestamp { .. } | .Duration { .. } => .Some(8),
+        _ => .None,
+    }
+}
+
+// The width an arithmetic instruction works on, when it can join a fused chain at all. Every op in a
+// chain must have a wrapped fast path that detects each overflow the checked path would raise, so the
+// fused runner can fall back to the separate steps and raise the very same error. Integer `*` and `/`
+// have no such fast path, and neither has `%`, so chains break at those instructions.
+priv fn fusible_width(action: Action) -> Option<u64> {
+    if action is .Arithmetic { op, data_type } {
+        let w = arith_width(data_type)
+        if w is .None { return .None }
+        match op {
+            .Add | .Sub => w,
+            .Mul | .Div => if data_type is .Float32 | .Float64 { w } else { .None },
+            .Rem => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn arith_parts(action: Action) -> Option<(plasma.kernels.ArithOp, plasma.columnar.DataType)> {
+    if action is .Arithmetic { op, data_type } { .Some((op, data_type.clone())) } else { .None }
+}
+
+// Whether the steps form a single path: the first step reads two leaves and every later step reads the
+// previous step's output and one leaf. Such a chain runs in cache-sized blocks with the operator choice
+// made once per block instead of once per row.
+priv fn steps_linear(steps: [FusedStep]) -> bool {
+    if steps.len() < 2 { return false }
+    if steps[0].left is .Step(_) || steps[0].right is .Step(_) { return false }
+    for s in 1..steps.len() {
+        let left = steps[s].left
+        let right = steps[s].right
+        let ok = (left == .Step(s - 1) && right is .Leaf(_)) || (right == .Step(s - 1) && left is .Leaf(_))
+        if !ok { return false }
+    }
+    true
+}
+
+// Whether running this instruction can raise an error on some batch. A fused chain runs at its root's
+// position, so it may not span an instruction that can raise: when several errors exist in one batch,
+// the one surfaced must stay the one the unfused program raises.
+priv fn can_raise(p: Program, i: u64) -> bool {
+    match p.code[i].action {
+        .Column(_) | .Constant(_) | .Narrow { .. } | .Compare(_) | .Not | .IsNull { .. } | .Restrict { .. } | .Merge { .. } | .Pick { .. } => false,
+        .Cast { target, or_null } => {
+            if or_null { return false }
+            // A strict cast of a constant is decided once and for all: try it on the value itself.
+            let input = p.code[i].inputs[0]
+            if p.code[input].action is .Constant(a) {
+                let _ = plasma.kernels.cast(a, target) catch { plasma.kernels.CastError { .. } => return true }
+                return false
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+// The operand of a fused step: an earlier step of the same chain, or a leaf value, added to `inputs` on
+// first use.
+priv fn fused_source(v: u64, c: u64, in_chain: [bool], chain_of: [u64], position: [u64], mut leaf_at: Map<u64, u64>, mut inputs: Vec<u64>) -> FusedSource {
+    if in_chain[v] && chain_of[v] == c { return .Step(position[v]) }
+    if leaf_at.get_cloned(v) is .Some(k) { return .Leaf(k) }
+    let k = inputs.len()
+    leaf_at.insert(v, k)
+    inputs.push(v)
+    .Leaf(k)
+}
+
+/// Rewrites every maximal chain of elementwise arithmetic into one fused instruction. A chain is a set
+/// of arithmetic instructions on the same selection and width where no intermediate value is read
+/// outside the chain; the leaves stay separate values. Returns the program and the root slots, remapped.
+priv fn fuse_chains(move p: Program, slots: [u64]) -> (Program, Vec<u64>) fails { Error } {
+    let n = p.code.len()
+    if n < 2 { return (move p, slots.to_vec()) }
+    // Who reads each value. `shared` says two different instructions read it; several reads by the one
+    // consumer are fine, since a fused step can read an earlier step twice.
+    let edges: Vec<u64> = Vec.filled(n, 0)
+    let sole: Vec<u64> = Vec.filled(n, 0)
+    let shared: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        for v in p.code[i].inputs.view_of() {
+            if edges[v] > 0 && sole[v] != i { shared[v] = true }
+            edges[v] += 1
+            sole[v] = i
+        }
+    }
+    // The expression roots and the last value, which run_program hands back, stay separate values.
+    let keep: Vec<bool> = Vec.filled(n, false)
+    for s in slots { if s < n { keep[s] = true } }
+    keep[n - 1] = true
+    // Grow each chain from its root, the last instruction first, so a chain reaches as far back as the
+    // single-consumer rule allows.
+    let in_chain: Vec<bool> = Vec.filled(n, false)
+    let chains: Vec<Vec<u64>> = []
+    for back in 0..n {
+        let r = n - 1 - back
+        if in_chain[r] || fusible_width(p.code[r].action) is .None { continue }
+        let members: Vec<u64> = [r]
+        in_chain[r] = true
+        let frontier: Vec<u64> = [r]
+        while !frontier.is_empty() {
+            let i = frontier.pop() catch { std.NotFound { .. } => break }
+            for v in p.code[i].inputs.view_of() {
+                let j = v
+                if in_chain[j] || keep[j] || shared[j] { continue }
+                if fusible_width(p.code[j].action) != fusible_width(p.code[i].action) { continue }
+                if p.code[j].selection != p.code[r].selection { continue }
+                in_chain[j] = true
+                members.push(j)
+                frontier.push(j)
+            }
+        }
+        if members.len() < 2 {
+            for m in members.view_of() { in_chain[m] = false }
+            continue
+        }
+        std.sort.sort_by_key<u64, u64>(mut members, { x => x })
+        chains.push(move members)
+    }
+    if chains.is_empty() { return (move p, slots.to_vec()) }
+    // A chain may not span an instruction that can raise: the fused instruction runs at the root's
+    // position, so an error raised between two members would surface ahead of a member's error and
+    // change which error a batch raises when several exist. Instructions of the chain itself are fine:
+    // the fallback runs the steps in program order, as the unfused program does.
+    let raises: Vec<bool> = []
+    for i in 0..n { raises.push(can_raise(p, i)) }
+    let marker: Vec<bool> = Vec.filled(n, false)
+    let kept: Vec<Vec<u64>> = []
+    for c in 0..chains.len() {
+        let members = std.mem.replace(mut chains[c], [])
+        for m in members.view_of() { marker[m] = true }
+        let first = members[0]
+        let root = members[members.len() - 1]
+        let ok = for i in first + 1..root {
+            if raises[i] && !marker[i] { break false }
+        } else { true }
+        for m in members.view_of() { marker[m] = false }
+        if ok { kept.push(move members) }
+    }
+    let chains = kept
+    if chains.is_empty() { return (move p, slots.to_vec()) }
+    // Rebuild the membership marks from the chains that survived the interval check.
+    for i in 0..n { in_chain[i] = false }
+    for c in 0..chains.len() {
+        for m in chains[c].view_of() { in_chain[m] = true }
+    }
+    let chain_of: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let position: Vec<u64> = Vec.filled(n, 0)
+    for c in 0..chains.len() {
+        for k in 0..chains[c].len() {
+            chain_of[chains[c][k]] = c
+            position[chains[c][k]] = k
+        }
+    }
+    // A value no instruction may lose is an intermediate of a chain.
+    let removed: Vec<bool> = Vec.filled(n, false)
+    for c in 0..chains.len() {
+        for k in 0..chains[c].len() - 1 { removed[chains[c][k]] = true }
+    }
+    // The steps of each chain, in program order, with the leaf values they read.
+    let all_steps: Vec<Vec<FusedStep>> = []
+    let all_linear: Vec<bool> = []
+    let all_inputs: Vec<Vec<u64>> = []
+    for c in 0..chains.len() {
+        let steps: Vec<FusedStep> = []
+        let inputs: Vec<u64> = []
+        let leaf_at: Map<u64, u64> = Map.new<u64, u64>()
+        for m in chains[c].view_of() {
+            let (op, data_type) = arith_parts(p.code[m].action) ?? fail Error { message: "a fused chain holds a step that is not arithmetic. This is a bug in Plasma; please report it with the query" }
+            let left = fused_source(p.code[m].inputs[0], c, in_chain.view_of(), chain_of.view_of(), position.view_of(), mut leaf_at, mut inputs)
+            let right = fused_source(p.code[m].inputs[1], c, in_chain.view_of(), chain_of.view_of(), position.view_of(), mut leaf_at, mut inputs)
+            steps.push(FusedStep { op, data_type, left, right })
+        }
+        all_linear.push(steps_linear(steps.view_of()))
+        all_steps.push(move steps)
+        all_inputs.push(move inputs)
+    }
+    // Nothing outside a chain may read a value the chain removes; a root reads its leaves instead.
+    for i in 0..n {
+        if removed[i] || in_chain[i] { continue }
+        for v in p.code[i].inputs.view_of() {
+            if removed[v] { fail Error { message: "a fused chain lost value $v read by instruction $i of $n. This is a bug in Plasma; please report it with the query" } }
+        }
+    }
+    for c in 0..chains.len() {
+        for v in all_inputs[c].view_of() {
+            if removed[v] { fail Error { message: "a fused chain lost leaf value $v. This is a bug in Plasma; please report it with the query" } }
+        }
+    }
+    for s in slots {
+        if s < n && removed[s] { fail Error { message: "a fused chain lost an expression root. This is a bug in Plasma; please report it with the query" } }
+    }
+    let remap: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let code: Vec<Instruction> = []
+    for i in 0..n {
+        if removed[i] { continue }
+        if in_chain[i] {
+            let c = chain_of[i]
+            let inputs: Vec<u64> = []
+            for v in all_inputs[c].view_of() { inputs.push(remap[v]) }
+            let steps = std.mem.replace(mut all_steps[c], [])
+            let linear = all_linear[c]
+            code.push(Instruction { action: .Fused { steps: move steps, linear }, inputs: move inputs, selection: p.code[i].selection, done_values: [], done_selections: [] })
+        } else {
+            let action = std.mem.replace(mut p.code[i].action, .Column(0))
+            let inputs: Vec<u64> = []
+            for v in p.code[i].inputs.view_of() { inputs.push(remap[v]) }
+            code.push(Instruction { action: move action, inputs: move inputs, selection: p.code[i].selection, done_values: [], done_selections: [] })
+        }
+        remap[i] = code.len() - 1
+    }
+    let new_slots: Vec<u64> = []
+    for s in slots { new_slots.push(remap[s]) }
+    (Program { code: code, selections: p.selections }, new_slots)
 }
 
 priv fn num_function(name: str, inputs: u64) -> Option<NumFunction> {

@@ -1,0 +1,457 @@
+namespace plasma.exec.operators
+
+// Tests for the fusion pass over compiled programs: chains of elementwise arithmetic whose
+// intermediates have one consumer are computed in one pass, and must give bit-identical results and
+// the very same errors as the separate steps.
+
+priv fn int_batch(cols: [Vec<Option<i64>>], t: plasma.types.SqlType) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let arrow = t.to_arrow()
+    let columns: Vec<plasma.columnar.Array> = []
+    let fields: Vec<plasma.columnar.Field> = []
+    for c in 0..cols.len() {
+        let n = cols[c].len()
+        let col: plasma.columnar.Array = match arrow {
+            .Int8 => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<i8>(n)
+                for v in cols[c].view_of() { if v is .Some(x) { b.push(x.to_i8()) } else { b.push_null() } }
+                .I8(b.finish(arrow.clone())?)
+            },
+            .Int16 => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<i16>(n)
+                for v in cols[c].view_of() { if v is .Some(x) { b.push(x.to_i16()) } else { b.push_null() } }
+                .I16(b.finish(arrow.clone())?)
+            },
+            .Int32 | .Date32 => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(n)
+                for v in cols[c].view_of() { if v is .Some(x) { b.push(x.to_i32()) } else { b.push_null() } }
+                .I32(b.finish(arrow.clone())?)
+            },
+            .Int64 => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+                for v in cols[c].view_of() { b.push_option(v) }
+                .I64(b.finish(arrow.clone())?)
+            },
+            .UInt8 => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<u8>(n)
+                for v in cols[c].view_of() { if v is .Some(x) { b.push(x.to_u8()) } else { b.push_null() } }
+                .U8(b.finish(arrow.clone())?)
+            },
+            .UInt16 => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<u16>(n)
+                for v in cols[c].view_of() { if v is .Some(x) { b.push(x.to_u16()) } else { b.push_null() } }
+                .U16(b.finish(arrow.clone())?)
+            },
+            .UInt32 => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<u32>(n)
+                for v in cols[c].view_of() { if v is .Some(x) { b.push(x.to_u32()) } else { b.push_null() } }
+                .U32(b.finish(arrow.clone())?)
+            },
+            .UInt64 => {
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<u64>(n)
+                for v in cols[c].view_of() { if v is .Some(x) { b.push(x.to_u64()) } else { b.push_null() } }
+                .U64(b.finish(arrow.clone())?)
+            },
+            _ => fail plasma.columnar.InvalidArray { message: "no integer batch for $arrow" },
+        }
+        columns.push(move col)
+        fields.push(plasma.columnar.Field { name: "c$c", data_type: arrow.clone() })
+    }
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: move fields }, move columns)?
+}
+
+priv fn f64_batch(cols: [Vec<Option<f64>>]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let columns: Vec<plasma.columnar.Array> = []
+    let fields: Vec<plasma.columnar.Field> = []
+    for c in 0..cols.len() {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(cols[c].len())
+        for v in cols[c].view_of() { b.push_option(v) }
+        columns.push(.F64(b.finish(.Float64)?))
+        fields.push(plasma.columnar.Field { name: "c$c", data_type: .Float64 })
+    }
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: move fields }, move columns)?
+}
+
+priv fn int_cols(a: [Option<i64>], b: [Option<i64>], c: [Option<i64>]) -> Vec<Vec<Option<i64>>> {
+    let cols: Vec<Vec<Option<i64>>> = []
+    cols.push(a.to_vec())
+    cols.push(b.to_vec())
+    cols.push(c.to_vec())
+    cols
+}
+
+priv fn f64_cols(a: [Option<f64>], b: [Option<f64>], c: [Option<f64>]) -> Vec<Vec<Option<f64>>> {
+    let cols: Vec<Vec<Option<f64>>> = []
+    cols.push(a.to_vec())
+    cols.push(b.to_vec())
+    cols.push(c.to_vec())
+    cols
+}
+
+// Runs one expression with the fusion pass on or off, the way a query runs it.
+priv fn run_with(e: plasma.plan.BoundExpr, batch: plasma.columnar.RecordBatch, fuse: bool) -> plasma.columnar.Array fails { Error } {
+    let (p, slots) = compile_many_fused([e.clone()], fuse)?
+    if slots.len() != 1 { fail Error { message: "one expression compiled to ${slots.len()} values" } }
+    let c = Compiled { program: p, ty: e.data_type().to_arrow() }
+    run_compiled_view(c, batch.view())?
+}
+
+priv fn run_error(e: plasma.plan.BoundExpr, batch: plasma.columnar.RecordBatch, fuse: bool) -> str {
+    try {
+        let _ = run_with(e, batch, fuse)?
+        ""
+    } catch {
+        Error { message } => message,
+    }
+}
+
+priv fn run_value(e: plasma.plan.BoundExpr, batch: plasma.columnar.RecordBatch, fuse: bool) -> Option<plasma.columnar.Array> {
+    try {
+        .Some(run_with(e, batch, fuse)?)
+    } catch {
+        Error { .. } => .None,
+    }
+}
+
+priv fn same_int<T: plasma.columnar.Native + Copy + Eq>(x: plasma.columnar.PrimitiveView<T>, y: plasma.columnar.PrimitiveView<T>) -> bool {
+    for i in 0..x.len() {
+        if x.is_valid(i) != y.is_valid(i) { return false }
+        if x.is_valid(i) && x.values[i] != y.values[i] { return false }
+    }
+    true
+}
+
+priv fn same_f64(x: plasma.columnar.PrimitiveView<f64>, y: plasma.columnar.PrimitiveView<f64>) -> bool {
+    for i in 0..x.len() {
+        if x.is_valid(i) != y.is_valid(i) { return false }
+        if x.is_valid(i) && std.f64.to_bits(x.values[i]) != std.f64.to_bits(y.values[i]) { return false }
+    }
+    true
+}
+
+priv fn same_f32(x: plasma.columnar.PrimitiveView<f32>, y: plasma.columnar.PrimitiveView<f32>) -> bool {
+    for i in 0..x.len() {
+        if x.is_valid(i) != y.is_valid(i) { return false }
+        if x.is_valid(i) && std.f32.to_bits(x.values[i]) != std.f32.to_bits(y.values[i]) { return false }
+    }
+    true
+}
+
+// Bit-identical means the same type, the same nulls and the same value in every valid row.
+priv fn same_array(a: plasma.columnar.Array, b: plasma.columnar.Array) -> bool {
+    if a.data_type() != b.data_type() || a.len() != b.len() { return false }
+    match (a, b) {
+        (.I8(x), .I8(y)) => same_int<i8>(x.view(), y.view()),
+        (.I16(x), .I16(y)) => same_int<i16>(x.view(), y.view()),
+        (.I32(x), .I32(y)) => same_int<i32>(x.view(), y.view()),
+        (.I64(x), .I64(y)) => same_int<i64>(x.view(), y.view()),
+        (.U8(x), .U8(y)) => same_int<u8>(x.view(), y.view()),
+        (.U16(x), .U16(y)) => same_int<u16>(x.view(), y.view()),
+        (.U32(x), .U32(y)) => same_int<u32>(x.view(), y.view()),
+        (.U64(x), .U64(y)) => same_int<u64>(x.view(), y.view()),
+        (.F32(x), .F32(y)) => same_f32(x.view(), y.view()),
+        (.F64(x), .F64(y)) => same_f64(x.view(), y.view()),
+        _ => false,
+    }
+}
+
+// The fused run must raise the very error the separate steps raise, or give bit-identical values.
+priv fn check_same(e: plasma.plan.BoundExpr, batch: plasma.columnar.RecordBatch) -> bool {
+    let fe = run_error(e, batch, true)
+    let pe = run_error(e, batch, false)
+    if fe != pe { return false }
+    if fe != "" { return true }
+    let fv = run_value(e, batch, true)
+    let pv = run_value(e, batch, false)
+    let f = fv ?? return false
+    let p = pv ?? return false
+    same_array(f, p)
+}
+
+priv fn random_i64(mut d: Dice) -> Option<i64> {
+    match roll(mut d, 16) {
+        0 => .None,
+        1 => .Some(0i64),
+        2 => .Some(1i64),
+        3 => .Some(-1i64),
+        4 => .Some(std.i64.MAX),
+        5 => .Some(std.i64.MIN),
+        6 => .Some(std.i64.MAX - 1),
+        7 => .Some(std.i64.MIN + 1),
+        8 => .Some(2i64),
+        9 => .Some(-2i64),
+        _ => .Some(roll(mut d, 41).to_i64() - 20),
+    }
+}
+
+priv fn random_f64(mut d: Dice) -> Option<f64> {
+    match roll(mut d, 16) {
+        0 => .None,
+        1 => .Some(0.0),
+        2 => .Some(-0.0),
+        3 => .Some(1.0),
+        4 => .Some(-1.0),
+        5 => .Some(0.5),
+        6 => .Some(std.f64.MAX),
+        7 => .Some(-std.f64.MAX),
+        8 => .Some(std.f64.INFINITY),
+        9 => .Some(std.f64.NEG_INFINITY),
+        10 => .Some(std.f64.NAN),
+        11 => .Some(1.0e300),
+        12 => .Some(1.0e-300),
+        _ => .Some(roll(mut d, 41).to_f64() - 20.0),
+    }
+}
+
+// A random tree of arithmetic over `cols` columns of type `t`, with small constants mixed in.
+priv fn random_chain(mut d: Dice, depth: u64, t: plasma.types.SqlType, cols: u64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    if depth == 0 || roll(mut d, 4) == 0 {
+        if roll(mut d, 3) == 0 {
+            if t is .Double {
+                let v = random_f64(mut d) ?? 1.0
+                return plasma.plan.BoundExpr.literal(plasma.plan.Literal.double(if v == 0.0 { 1.0 } else { v }))
+            }
+            return number(roll(mut d, 7))?
+        }
+        return e_column(roll(mut d, cols), t.clone())?
+    }
+    let ops: [plasma.types.ArithmeticOp; 5] = [.Add, .Sub, .Mul, .Div, .Rem]
+    let op = if t is .Double { ops[roll(mut d, 4)] } else { ops[roll(mut d, 5)] }
+    plasma.plan.BoundExpr.binary(.Arithmetic(op), random_chain(mut d, depth - 1, t, cols)?, random_chain(mut d, depth - 1, t, cols)?)?
+}
+
+test "fused chains are bit-identical to the separate steps on integers" {
+    let d = Dice { state: 31 }
+    let compared: u64 = 0
+    let raised: u64 = 0
+    for round in 0..400 {
+        let e = random_chain(mut d, round % 4 + 1, .BigInt, 3)?
+        let cols: Vec<Vec<Option<i64>>> = []
+        for c in 0..3 {
+            let col: Vec<Option<i64>> = []
+            for r in 0..8 { col.push(random_i64(mut d)) }
+            cols.push(move col)
+        }
+        let batch = int_batch(cols.view_of(), .BigInt)?
+        if run_error(e, batch, true) != "" { raised += 1 } else { compared += 1 }
+        if !check_same(e, batch) { return std.test.fail_msg("fused and separate steps disagree on ${e.to_sql()}") }
+    }
+    assert compared > 100 && raised > 50
+}
+
+test "fused chains are bit-identical to the separate steps on doubles" {
+    let d = Dice { state: 77 }
+    let compared: u64 = 0
+    let raised: u64 = 0
+    for round in 0..400 {
+        let e = random_chain(mut d, round % 4 + 1, .Double, 3)?
+        let cols: Vec<Vec<Option<f64>>> = []
+        for c in 0..3 {
+            let col: Vec<Option<f64>> = []
+            for r in 0..8 { col.push(random_f64(mut d)) }
+            cols.push(move col)
+        }
+        let batch = f64_batch(cols.view_of())?
+        if run_error(e, batch, true) != "" { raised += 1 } else { compared += 1 }
+        if !check_same(e, batch) { return std.test.fail_msg("fused and separate steps disagree on ${e.to_sql()}") }
+    }
+    assert compared > 100 && raised > 20
+}
+
+test "fused chains keep every integer width exact" {
+    let widths: Vec<(plasma.types.SqlType, i64, i64, str)> = [
+        (.TinyInt, 127, -128, "Int8"),
+        (.SmallInt, 32767, -32768, "Int16"),
+        (.Integer, 2147483647, -2147483648, "Int32"),
+        (.BigInt, std.i64.MAX, std.i64.MIN, "Int64"),
+        (.UTinyInt, 255, 0, "UInt8"),
+        (.USmallInt, 65535, 0, "UInt16"),
+        (.UInteger, 4294967295, 0, "UInt32"),
+        (.UBigInt, std.i64.MAX, 0, "UInt64"),
+    ]
+    for w in widths.view_of() {
+        let t = w.0.clone()
+        let hi = w.1
+        let lo = w.2
+        let name = w.3
+        // Small values: the fused pass and the separate steps give bit-identical results.
+        let safe = int_batch(int_cols([.Some(1), .Some(2), .Some(0), .None, .Some(3)], [.Some(2), .Some(1), .Some(1), .Some(4), .None], [.Some(1), .Some(1), .Some(2), .Some(1), .Some(1)]).view_of(), t)?
+        let c0 = e_column(0, t.clone())?
+        let c1 = e_column(1, t.clone())?
+        let c2 = e_column(2, t.clone())?
+        let e = e_arithmetic(.Add, e_arithmetic(.Sub, e_arithmetic(.Add, c0, c1)?, c2.clone())?, c2)?
+        if !check_same(e, safe) { return std.test.fail_msg("width $name disagrees on small values") }
+        // Boundary values: the overflow error names the width and the operator, fused or not.
+        // Signed widths overflow at hi + 1, unsigned widths underflow at 0 - 1.
+        let d0 = e_column(0, t.clone())?
+        let d1 = e_column(1, t.clone())?
+        let d2 = e_column(2, t.clone())?
+        let (edge, over, symbol) = if lo < 0 {
+            (int_batch(int_cols([.Some(hi), .Some(lo), .Some(0), .None], [.Some(1), .Some(-1), .Some(0), .Some(2)], [.Some(0), .Some(0), .Some(0), .Some(1)]).view_of(), t)?,
+             e_arithmetic(.Add, e_arithmetic(.Add, d0, d1)?, d2)?, "+")
+        } else {
+            (int_batch(int_cols([.Some(0), .Some(hi), .Some(0), .None], [.Some(1), .Some(1), .Some(0), .Some(2)], [.Some(0), .Some(0), .Some(0), .Some(1)]).view_of(), t)?,
+             e_arithmetic(.Add, e_arithmetic(.Sub, d0, d1)?, d2)?, "-")
+        }
+        let fe = run_error(over, edge, true)
+        let pe = run_error(over, edge, false)
+        if fe != pe { return std.test.fail_msg("width $name raised '$fe' fused but '$pe' separate") }
+        if !fe.contains("$name out of range in `$symbol") { return std.test.fail_msg("width $name raised '$fe'") }
+    }
+}
+
+test "fused chains raise the same errors on the same rows" {
+    let c0 = e_column(0, .BigInt)?
+    let c1 = e_column(1, .BigInt)?
+    let c2 = e_column(2, .BigInt)?
+    // The first step overflows: the error names its operator.
+    let first = e_arithmetic(.Add, e_arithmetic(.Sub, c0.clone(), c1.clone())?, c2.clone())?
+    let b1 = int_batch(int_cols([.Some(std.i64.MIN), .Some(5)], [.Some(1), .Some(0)], [.Some(0), .Some(std.i64.MAX)]).view_of(), .BigInt)?
+    let e1 = run_error(first, b1, true)
+    if e1 != run_error(first, b1, false) { return std.test.fail_msg("first-step overflow differs") }
+    if !e1.contains("in `-`") { return std.test.fail_msg("first-step overflow gave '$e1'") }
+    // Only the second step overflows: the error names the second operator.
+    let second = e_arithmetic(.Add, e_arithmetic(.Sub, c0.clone(), c1.clone())?, c2.clone())?
+    let b2 = int_batch(int_cols([.Some(5)], [.Some(0)], [.Some(std.i64.MAX)]).view_of(), .BigInt)?
+    let e2 = run_error(second, b2, true)
+    if e2 != run_error(second, b2, false) { return std.test.fail_msg("second-step overflow differs") }
+    if !e2.contains("in `+`") { return std.test.fail_msg("second-step overflow gave '$e2'") }
+    // A zero divisor inside a chain raises division by zero, fused or not.
+    let f0 = e_column(0, .Double)?
+    let f1 = e_column(1, .Double)?
+    let f2 = e_column(2, .Double)?
+    let div = e_arithmetic(.Div, e_arithmetic(.Add, f0.clone(), f1.clone())?, f2.clone())?
+    let b3 = f64_batch(f64_cols([.Some(1.0), .None], [.Some(2.0), .Some(1.0)], [.Some(0.0), .Some(0.0)]).view_of())?
+    let e3 = run_error(div, b3, true)
+    if e3 != "division by zero" { return std.test.fail_msg("division gave '$e3'") }
+    if e3 != run_error(div, b3, false) { return std.test.fail_msg("division by zero differs") }
+    // An overflow only at null rows raises nothing, and the nulls stay null.
+    let masked = e_arithmetic(.Add, e_arithmetic(.Add, c0.clone(), c1.clone())?, c2.clone())?
+    let b4 = int_batch(int_cols([.None, .Some(5)], [.Some(1), .Some(1)], [.Some(std.i64.MAX), .Some(0)]).view_of(), .BigInt)?
+    if !check_same(masked, b4) { return std.test.fail_msg("null-masked overflow differs") }
+    if run_error(masked, b4, true) != "" { return std.test.fail_msg("null-masked overflow raised") }
+    // A date chain keeps the date error message.
+    let one = plasma.plan.BoundExpr.literal(plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(1), .Integer))?
+    let two = plasma.plan.BoundExpr.literal(plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(2), .Integer))?
+    let d = e_column(0, .Date)?
+    let dates = e_arithmetic(.Add, e_arithmetic(.Add, d, one)?, two)?
+    let b5 = int_batch(int_cols([.Some(std.i32.MAX.to_i64()), .Some(0), .None], [.Some(0), .Some(0), .Some(0)], [.Some(0), .Some(0), .Some(0)]).view_of(), .Date)?
+    let e5 = run_error(dates, b5, true)
+    if e5 != run_error(dates, b5, false) { return std.test.fail_msg("date overflow differs") }
+    if !e5.contains("date out of range in `+") { return std.test.fail_msg("date overflow gave '$e5'") }
+    // An interval chain fuses and gives the same values.
+    let hour = plasma.plan.BoundExpr.literal(plasma.plan.Literal.interval(3_600_000_000, .Microsecond))
+    let iv = e_column(0, .Interval { unit: .Microsecond })?
+    let ivs = e_arithmetic(.Add, e_arithmetic(.Add, iv, hour.clone())?, hour)?
+    let b6 = one_column(.Interval { unit: .Microsecond }, [.Some("3 hours"), .None, .Some("-1 hour")])?
+    if !check_same(ivs, b6) { return std.test.fail_msg("interval chain differs") }
+    // A chain of constants stays one value for all rows.
+    let consts = plus(plus(number(1)?, number(2)?)?, number(3)?)?
+    let b7 = a_and_b([row([.Some(5), .None])])?
+    expect("constants", outcome(consts, b7), "6")
+}
+
+test "chains fuse only where every step has a fast path and one consumer" {
+    // Integer multiply has no wrapped fast path, so the chain breaks at it.
+    let mul = e_arithmetic(.Mul, e_column(0, .BigInt)?, e_column(1, .BigInt)?)?
+    let broken = e_arithmetic(.Add, mul, e_column(0, .BigInt)?)?
+    let p = compile(broken)?
+    for i in 0..p.code.len() {
+        if p.code[i].action is .Fused { .. } { return std.test.fail_msg("an integer multiply chain fused") }
+    }
+    // Two expressions sharing a subexpression keep it as a separate value.
+    let sum = plus(e_column(0, .BigInt)?, e_column(1, .BigInt)?)?
+    let (shared, slots) = compile_many_fused([plus(sum.clone(), e_column(0, .BigInt)?)?, plus(sum, e_column(1, .BigInt)?)?], true)?
+    if slots.len() != 2 { return std.test.fail_msg("two roots gave ${slots.len()} slots") }
+    for i in 0..shared.code.len() {
+        if shared.code[i].action is .Fused { .. } { return std.test.fail_msg("a shared intermediate fused") }
+    }
+    // The same subexpression with one consumer fuses into one instruction.
+    let solo = compile(plus(plus(e_column(0, .BigInt)?, e_column(1, .BigInt)?)?, e_column(0, .BigInt)?)?)?
+    let fused = false
+    for i in 0..solo.code.len() {
+        if solo.code[i].action is .Fused { steps } { fused = steps.len() == 2 }
+    }
+    assert fused
+}
+
+test "a fused chain allocates one output instead of one per step" {
+    let c0 = e_column(0, .BigInt)?
+    let c1 = e_column(1, .BigInt)?
+    let e = e_arithmetic(.Add, e_arithmetic(.Sub, e_arithmetic(.Add, e_arithmetic(.Sub, c0.clone(), c1.clone())?, c0.clone())?, c1.clone())?, c0)?
+    let cols: Vec<Vec<Option<i64>>> = []
+    for c in 0..2 {
+        let col: Vec<Option<i64>> = []
+        for r in 0..4096 { col.push(.Some(r.to_i64() % 7)) }
+        cols.push(move col)
+    }
+    let batch = int_batch(cols.view_of(), .BigInt)?
+    let (pf, _) = compile_many_fused([e.clone()], true)?
+    let (pp, _) = compile_many_fused([e], false)?
+    let ty = plasma.types.SqlType.BigInt.to_arrow()
+    let cf = Compiled { program: pf, ty: ty.clone() }
+    let cp = Compiled { program: pp, ty: ty }
+    let _ = run_compiled_view(cf, batch.view())?
+    let _ = run_compiled_view(cp, batch.view())?
+    let before = std.perf.heap_allocs()
+    for _ in 0..20 { let _ = run_compiled_view(cf, batch.view())? }
+    let fused = (std.perf.heap_allocs() - before) / 20
+    let before = std.perf.heap_allocs()
+    for _ in 0..20 { let _ = run_compiled_view(cp, batch.view())? }
+    let plain = (std.perf.heap_allocs() - before) / 20
+    assert fused < plain
+}
+
+priv fn chain_batch(rows: u64) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let columns: Vec<plasma.columnar.Array> = []
+    let fields: Vec<plasma.columnar.Field> = []
+    for c in 0..2 {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+        for r in 0..rows { b.push((r + c).to_i64() % 7) }
+        columns.push(.I64(b.finish(.Int64)?))
+        fields.push(plasma.columnar.Field { name: "c$c", data_type: .Int64 })
+    }
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: move fields }, move columns)?
+}
+
+// ((((c0 + c1) - c0) + c1) - c0) + c1: five ops over two columns, no overflow on the bench values.
+priv fn chain_expr() -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let c0 = e_column(0, .BigInt)?
+    let c1 = e_column(1, .BigInt)?
+    let e = e_arithmetic(.Add, c0.clone(), c1.clone())?
+    let e = e_arithmetic(.Sub, e, c0.clone())?
+    let e = e_arithmetic(.Add, e, c1.clone())?
+    let e = e_arithmetic(.Sub, e, c0)?
+    e_arithmetic(.Add, e, c1)?
+}
+
+pub fn bench_fused_chain(mut b: std.perf.Bencher) -> u64 {
+    let batch = chain_batch(50_000_000) catch {
+        plasma.columnar.InvalidArray { .. } => return 0,
+        plasma.columnar.InvalidBatch { .. } => return 0,
+    }
+    let e = chain_expr() catch { plasma.types.TypeError { .. } => return 0 }
+    let (p, _) = compile_many_fused([e.clone()], true) catch { Error { .. } => return 0 }
+    let c = Compiled { program: p, ty: e.data_type().to_arrow() }
+    let acc: u64 = 0
+    while b.step() {
+        let a = run_compiled_view(c, batch.view()) catch { Error { .. } => return 0 }
+        acc = acc.wrapping_add(a.len())
+    }
+    acc
+}
+
+pub fn bench_plain_chain(mut b: std.perf.Bencher) -> u64 {
+    let batch = chain_batch(50_000_000) catch {
+        plasma.columnar.InvalidArray { .. } => return 0,
+        plasma.columnar.InvalidBatch { .. } => return 0,
+    }
+    let e = chain_expr() catch { plasma.types.TypeError { .. } => return 0 }
+    let (p, _) = compile_many_fused([e.clone()], false) catch { Error { .. } => return 0 }
+    let c = Compiled { program: p, ty: e.data_type().to_arrow() }
+    let acc: u64 = 0
+    while b.step() {
+        let a = run_compiled_view(c, batch.view()) catch { Error { .. } => return 0 }
+        acc = acc.wrapping_add(a.len())
+    }
+    acc
+}
