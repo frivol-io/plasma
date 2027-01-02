@@ -612,3 +612,152 @@ test "a cardinality-heavy group-by gives the same groups on one and four workers
         assert one == agg_sorted(run_plan(plan, tables, 4, 333))
     }
 }
+
+// A worker with a hot table: at most `limit` live groups stay in the table, and the coldest leave as
+// partial states by partition once it holds twice that.
+priv fn hot_limit_worker(plan: AggPlan, limit: u64) -> WorkerAgg fails { Error } {
+    let w = new_worker_agg(plan)?
+    w.partitions = 4
+    w.hot_limit = limit
+    w
+}
+
+// A plan that groups by the k column as it is, so a test chooses the key spread itself.
+priv fn hot_key_plan() -> AggPlan fails { plasma.types.TypeError, Error } {
+    let t = driver_scan("t")?
+    let groups: Vec<plasma.plan.BoundExpr> = [col(t, 0)?]
+    let calls: Vec<plasma.plan.BoundExpr> = [
+        agg_call("count", [], false)?,
+        agg_call("sum", [col(t, 1)?], false)?,
+        agg_call("max", [col(t, 0)?], false)?,
+        agg_call("avg", [col(t, 1)?], false)?,
+    ]
+    let p = plasma.plan.Plan.aggregate(move t, move groups, move calls)?
+    let .Aggregate { groups, aggregates } = p.op() else { fail Error { message: "not an aggregate" } }
+    agg_plan(groups, aggregates, [])?
+}
+
+test "a skewed group-by keeps frequent keys in the hot table and evicts only the tail" {
+    // 90% of the rows have one of 10 frequent keys; 10% are a long tail of one-time keys, far enough
+    // apart that the table hashes them.
+    let units = unit_batches(50000, 1000) { i => if i % 10 < 9 { ((i % 10) * 100000).to_i64() } else { (1000000 + i * 7).to_i64() } }?
+    let plan = hot_key_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let workers: Vec<WorkerAgg> = [hot_limit_worker(plan, 16)?, hot_limit_worker(plan, 16)?, hot_limit_worker(plan, 16)?, hot_limit_worker(plan, 16)?]
+        for i in 0..units.len() {
+            let w = i % 4
+            aggregate_into(mut workers[w], plan, units[i].view())?
+            maybe_grow_hot(mut workers[w], plan, memory)?
+        }
+        // The hot table bounds each worker's live groups, and the tail left as partial states.
+        let evicted: u64 = 0
+        for w in workers.view_of() {
+            assert w.hot_limit > 0
+            evicted += w.grouped
+            if w.table is .Some(t) { assert t.live_len() <= 2 * w.hot_limit }
+        }
+        assert evicted > 100
+        std.test.assert_eq("merged", hot_merged(move workers, plan), want)
+    }
+}
+
+test "the hot table grows when repeatedly evicted keys dominate the evictions" {
+    // 200 keys, each in 80 rows: every key is evicted many times before the table grows to hold them.
+    let units = unit_batches(16000, 1000) { i => (((i * 37) % 200) * 100000).to_i64() }?
+    let plan = hot_key_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let workers: Vec<WorkerAgg> = [hot_limit_worker(plan, 4)?, hot_limit_worker(plan, 4)?]
+        for i in 0..units.len() {
+            let w = i % 2
+            aggregate_into(mut workers[w], plan, units[i].view())?
+            maybe_grow_hot(mut workers[w], plan, memory)?
+        }
+        let grew = false
+        for w in workers.view_of() { grew = grew || w.hot_limit > 4 }
+        assert grew
+        std.test.assert_eq("merged", hot_merged(move workers, plan), want)
+    }
+}
+
+test "a uniform group-by does not grow the hot table and gives the same groups" {
+    // Every key appears once: no key is missed repeatedly, so the hot table must not grow.
+    let units = unit_batches(20000, 1000) { i => ((i * 7919 % 20000) * 1000).to_i64() }?
+    let plan = hot_key_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let workers: Vec<WorkerAgg> = [hot_limit_worker(plan, 16)?, hot_limit_worker(plan, 16)?]
+        for i in 0..units.len() {
+            let w = i % 2
+            aggregate_into(mut workers[w], plan, units[i].view())?
+            maybe_grow_hot(mut workers[w], plan, memory)?
+        }
+        for w in workers.view_of() { assert w.hot_limit == 16 }
+        std.test.assert_eq("merged", hot_merged(move workers, plan), want)
+    }
+}
+
+test "evicting the coldest groups moves their partial states to flushed without rebuilding the table" {
+    let units = unit_batches(10000, 1000) { i => ((i % 100) * 100000).to_i64() }?
+    let plan = hot_key_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let w = hot_limit_worker(plan, 8)?
+        // Aggregate without evicting, so the table grows past the limit.
+        for b in units { aggregate_into(mut w, plan, b.view())? }
+        let before_groups = if w.table is .Some(t) { t.live_len() } else { 0 }
+        assert before_groups > 8
+        let before_rehashes = if w.table is .Some(t) { t.rehashes() } else { 0 }
+        evict_to_limit(mut w, plan, memory)?
+        assert w.grouped == before_groups - 8
+        if w.table is .Some(t) {
+            assert t.live_len() == 8
+            // No key was rehashed to evict: the kept groups stayed where they were.
+            assert t.rehashes() == before_rehashes
+        } else {
+            assert false
+        }
+        // The result is unchanged: the evicted groups' states are merged back from `flushed`.
+        std.test.assert_eq("merged", hot_merged([move w], plan), want)
+    }
+}
+
+test "eviction preserves the groups on one and on four workers" {
+    // 90% of the rows have one of 10 frequent keys; 10% are a long tail of one-time keys.
+    let units = unit_batches(40000, 1000) { i => if i % 10 < 9 { ((i % 10) * 100000).to_i64() } else { (1000000 + i * 7).to_i64() } }?
+    let plan = hot_key_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let one: Vec<WorkerAgg> = [hot_limit_worker(plan, 64)?]
+        let four: Vec<WorkerAgg> = [hot_limit_worker(plan, 64)?, hot_limit_worker(plan, 64)?, hot_limit_worker(plan, 64)?, hot_limit_worker(plan, 64)?]
+        for i in 0..units.len() {
+            aggregate_into(mut one[0], plan, units[i].view())?
+            maybe_grow_hot(mut one[0], plan, memory)?
+            let w = i % 4
+            aggregate_into(mut four[w], plan, units[i].view())?
+            maybe_grow_hot(mut four[w], plan, memory)?
+        }
+        let evicted: u64 = 0
+        for w in one.view_of() { evicted += w.grouped }
+        for w in four.view_of() { evicted += w.grouped }
+        assert evicted > 100
+        std.test.assert_eq("one worker", hot_merged(move one, plan), want)
+        std.test.assert_eq("four workers", hot_merged(move four, plan), want)
+    }
+}
