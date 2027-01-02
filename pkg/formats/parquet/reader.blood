@@ -62,6 +62,8 @@ pub struct Reader {
     priv counts: ReadCounts,
     priv filters: Vec<FilterColumn>,
     priv key_filters: Option<[plasma.kernels.KeyFilter]>,
+    /// The scan-shared filter selectivity, when the reader is one of many of a scan.
+    priv selectivity: Option<view ScanSelectivity>,
     /// Rows of the open row group that went through the filter columns, and how many they kept.
     priv filtered: u64,
     priv filter_kept: u64,
@@ -85,6 +87,21 @@ pub fn Reader.over(file: FileBytes, metadata: FileMetadata, options: ReadOptions
 /// them and lends it to the readers of all its row groups, as it does its `FileMetadata`.
 pub fn Reader.with_key_filters(file: FileBytes, metadata: FileMetadata, options: ReadOptions, key_filters: [plasma.kernels.KeyFilter]) -> Reader fails { Error } {
     Reader.open(file, metadata, options, .Some(key_filters))?
+}
+
+/// Like `Reader.with_key_filters`, with the scan-shared filter selectivity that persists the rows each filter
+/// column kept across the row groups of a scan, so the filter decode order improves instead of resetting.
+pub fn Reader.with_scan_state(file: FileBytes, metadata: FileMetadata, options: ReadOptions, key_filters: [plasma.kernels.KeyFilter], selectivity: view ScanSelectivity) -> Reader fails { Error } {
+    let r = Reader.open(file, metadata, options, .Some(key_filters))?
+    if r.filters.len() > 0 && r.filters.len() <= selectivity.len() {
+        for f in 0..r.filters.len() {
+            let (seen, kept) = ScanSelectivity.load(selectivity, f)
+            r.filters[f].seen = seen
+            r.filters[f].kept = kept
+        }
+    }
+    r.selectivity = .Some(selectivity)
+    r
 }
 
 priv fn Reader.open(file: FileBytes, metadata: FileMetadata, options: ReadOptions, key_filters: Option<[plasma.kernels.KeyFilter]>) -> Reader fails { Error } {
@@ -171,6 +188,7 @@ priv fn Reader.open(file: FileBytes, metadata: FileMetadata, options: ReadOption
         counts: ReadCounts {},
         filters,
         key_filters,
+        selectivity: .None,
         filtered: 0,
         filter_kept: 0,
         cursors: [],
@@ -314,12 +332,14 @@ priv fn Reader.read_filtered(mut r: Reader, ranges: Vec<RowRange>, rows: u64) ->
     let decoded_at: Vec<Vec<RowRange>> = [[] for _ in 0..r.selected.len()]
     let kept = ranges.clone()
     let left = rows
+    let deltas: Vec<(u64, u64)> = [(0u64, 0u64) for _ in 0..r.filters.len()]
     for f in filter_order(r.filters) {
         let (array, keep) = r.read_filter(f, kept, left)?
         let next = narrow(kept, keep)
         let n = row_count(next)
         r.filters[f].seen += left
         r.filters[f].kept += n
+        deltas[f] = (left, n)
         if r.filters[f].selected is .Some(i) {
             decoded[i] = move array
             decoded_at[i] = std.mem.replace(mut kept, move next)
@@ -328,6 +348,13 @@ priv fn Reader.read_filtered(mut r: Reader, ranges: Vec<RowRange>, rows: u64) ->
         }
         left = n
         if left == 0 { break }
+    }
+    if r.selectivity is .Some(s) {
+        for f in 0..r.filters.len() {
+            if deltas[f].0 > 0 || deltas[f].1 > 0 {
+                ScanSelectivity.save(s, f, deltas[f].0, deltas[f].1)
+            }
+        }
     }
     r.filtered += rows
     r.filter_kept += left
@@ -391,9 +418,11 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
     r.filtered = 0
     r.filter_kept = 0
     r.lead = 0
-    for k in 0..r.filters.len() {
-        r.filters[k].seen = 0
-        r.filters[k].kept = 0
+    if r.selectivity.is_none() {
+        for k in 0..r.filters.len() {
+            r.filters[k].seen = 0
+            r.filters[k].kept = 0
+        }
     }
     if rows == 0 { return }
     if r.row_range is .Some(w) && w.end > rows {
@@ -525,9 +554,25 @@ priv fn Reader.take_rows(mut r: Reader) -> Vec<RowRange> {
 /// A dictionary index takes 4 bytes, and narrow types are decoded as INT32 first.
 priv const DECODE_BYTES_PER_ROW: u64 = 8
 
-/// A string column stays a dictionary only when every row has at least this many rows per dictionary
-/// value, so that copying the dictionary per batch costs less than decoding the strings would.
-priv const MIN_ROWS_PER_CODE: u64 = 4
+/// A dictionary-coded column is only kept when the dictionary has at most one value per this many
+/// rows of the column chunk; a larger dictionary saves too little.
+priv const MIN_ROWS_PER_DICTIONARY_VALUE: u64 = 8
+/// The same for values that fit in a view (12 bytes), which are cheap to hash and compare.
+priv const MIN_ROWS_PER_SHORT_DICTIONARY_VALUE: u64 = 32
+
+/// Whether `num_rows` rows of a column chunk are worth decoding as codes into a dictionary of
+/// `dict_len` values whose text takes `dict_bytes` bytes (without the 4-byte length each PLAIN
+/// encoding adds). Short values need more rows per value, as hashing and comparing them is cheap.
+priv fn dictionary_pays_off(num_rows: u64, dict_len: u64, dict_bytes: u64) -> bool {
+    if dict_len == 0 { return false }
+    let avg_len = dict_bytes / dict_len
+    let min_rows_per_value = if avg_len <= plasma.columnar.MAX_INLINE {
+        MIN_ROWS_PER_SHORT_DICTIONARY_VALUE
+    } else {
+        MIN_ROWS_PER_DICTIONARY_VALUE
+    }
+    dict_len * min_rows_per_value <= num_rows
+}
 
 priv fn read_array(file: FileBytes, data_type: plasma.columnar.DataType, ranges: Vec<RowRange>, rows: u64, mut c: Cursor, mut indices: Vec<u32>, mut memory: Memory) -> plasma.columnar.Array fails { Error } {
     let read = decode_rows(file, data_type, ranges, rows, false, mut c, mut indices, mut memory)?
@@ -571,18 +616,53 @@ priv fn finish_array(data_type: plasma.columnar.DataType, rows: u64, mut c: Curs
     let ColumnRead { valid, values, codes } = move read
     if codes.len() > 0 {
         let len = c.dictionary_len ?? fail malformed("the page uses a dictionary but the column chunk has none")
-        if c.leaf.physical is .ByteArray && data_type.is_utf8() && len > 0 && rows >= MIN_ROWS_PER_CODE * len {
+        if c.dictionary_pays.is_none() {
+            c.dictionary_pays = .Some(c.leaf.physical is .ByteArray && data_type.is_utf8() && dictionary_pays_off(c.values, len, c.dictionary.bytes.len()))
+        }
+        // The chunk must pay off, and so must this batch: a filtered batch with few rows reads as
+        // plain values, so that downstream operators see the same type however many rows remain.
+        if c.dictionary_pays == .Some(true) && len > 0 && dictionary_pays_off(rows, len, c.dictionary.bytes.len()) {
             let entries = if data_type == .Utf8View {
                 ensure_views(mut c, mut memory)?
                 dictionary_views(data_type, c.views, mut memory)?
             } else {
                 dictionary_strings(data_type, c.dictionary.bytes.view_of(), c.dictionary.ends.view_of(), mut memory)?
             }
-            return keyed(rows, c.leaf.optional, valid, move codes, move entries)?
+            return keyed_compact(rows, c.leaf.optional, valid, move codes, move entries, len)?
         }
         look_up_rows(mut c, codes, mut memory, mut values)?
     }
     to_array(c.leaf, data_type, rows, valid, mut memory, mut values)?
+}
+
+/// A dictionary array of `rows` rows, with the values copied out to just the entries `codes`
+/// references when they are a small fraction of the dictionary, so a filtered batch does not keep
+/// a whole dictionary alive.
+priv fn keyed_compact(rows: u64, optional: bool, valid: Bits, move codes: Vec<u32>, move values: plasma.columnar.Array, dict_len: u64) -> plasma.columnar.Array fails { Error } {
+    // Below this fraction of the dictionary referenced, the copy is worth it.
+    let distinct: Vec<u32> = []
+    let seen = Vec.filled(dict_len, false)
+    for code in codes.view_of() {
+        let at = code.to_u64()
+        if !seen[at] {
+            seen[at] = true
+            distinct.push(code)
+        }
+    }
+    if distinct.len() * 4 >= dict_len || distinct.len() == dict_len {
+        return keyed(rows, optional, valid, move codes, move values)?
+    }
+    let remap = Vec.filled(dict_len, 0u32)
+    for i in 0..distinct.len() {
+        remap[distinct[i].to_u64()] = i.to_u32()
+    }
+    let compacted = plasma.kernels.take(values, distinct.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail malformed("${message}")
+    }
+    for i in 0..codes.len() {
+        codes[i] = remap[codes[i].to_u64()]
+    }
+    keyed(rows, optional, valid, move codes, move compacted)?
 }
 
 priv fn held(cursors: Vec<Cursor>) -> u64 {
