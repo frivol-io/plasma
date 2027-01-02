@@ -42,25 +42,12 @@ A source is one of these:
 - a [subquery](subqueries.md). With `LATERAL` it can read the columns of the sources to its left:
   `FROM a, LATERAL (SELECT ... WHERE b.id = a.id) s`
 - a [join](joins.md)
-- `generate_series(start, stop [, step])`, the integers from `start` to `stop`. The step is 1 if you leave it
-  out, and the column is named `generate_series`
+- [`generate_series(start, stop [, step])`](#generate_series), a list of integers, dates or times
 
 Each source can have an alias, `lineitem AS l` or `lineitem l`, which can also rename the columns:
 `lineitem AS l (order_key, part_key)`.
 
 ```{doctest}
->>> pm.sql("""
-...     SELECT generate_series
-...     FROM generate_series(1, 5)
-...     ORDER BY 1
-... """).to_arrow().to_pydict()
-{'generate_series': [1, 2, 3, 4, 5]}
->>> pm.sql("""
-...     SELECT generate_series AS g
-...     FROM generate_series(10, 2, -3)
-...     ORDER BY 1
-... """).to_arrow().to_pydict()
-{'g': [4, 7, 10]}
 >>> pm.sql("""
 ... SELECT i.kind, s.doubled
 ... FROM items AS i, LATERAL (SELECT i.price * 2 AS doubled) AS s
@@ -69,8 +56,44 @@ Each source can have an alias, `lineitem AS l` or `lineitem l`, which can also r
 {'kind': ['a', 'a', 'b'], 'doubled': [14, 20, 10]}
 ```
 
-`generate_series` is a table source, not a scalar function: `SELECT generate_series(1, 3)` is an
-error that says so.
+### generate_series
+
+`generate_series(start, stop [, step])` makes a table with one column, named `generate_series`. It counts from
+`start` to `stop`, and includes `stop` if a step ends there. Without a step it counts by 1:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT generate_series
+...     FROM generate_series(1, 5)
+... """).to_arrow().to_pydict()
+{'generate_series': [1, 2, 3, 4, 5]}
+>>> pm.sql("""
+...     SELECT n
+...     FROM generate_series(10, 2, -3) AS t(n)
+... """).to_arrow().to_pydict()
+{'n': [10, 7, 4]}
+```
+
+With dates or timestamps, the step is an interval and the result is a `timestamp`. To make a calendar, cast it to
+`date`:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT CAST(CAST(t.day AS date) AS text) AS day,
+...            dayname(t.day) AS name
+...     FROM generate_series(
+...         DATE '2024-02-28', DATE '2024-03-01', INTERVAL '1 day'
+...     ) AS t(day)
+... """).to_arrow().to_pydict()
+{'day': ['2024-02-28', '2024-02-29', '2024-03-01'],
+ 'name': ['Wednesday', 'Thursday', 'Friday']}
+```
+
+- The arguments must be constant. Integers and the step are written as numbers and an interval. A date can also be
+  calculated, as in `current_date - 30`.
+- A step cannot be a number of months, because an [interval](data-types.md) has no months. Make every day, and keep the
+  first of each month: `WHERE day(t.day) = 1`.
+- It is a source in `FROM`, not a function for the select list: `SELECT generate_series(1, 3)` is an error.
 
 ## Select list
 
@@ -495,4 +518,5 @@ These give an error that names the feature:
 - The size or precision of a type must be a whole number, not an expression.
 - The type of a constant such as `DATE '2024-01-31'` can have a size only if it is a built-in type,
   as in `NUMERIC(10, 2) '1.5'`.
-- `generate_series` is only a table source in `FROM`; PostgreSQL also allows it in the select list.
+- `generate_series` is only a table source in `FROM`; PostgreSQL also allows it in the select list. For two dates,
+  PostgreSQL returns `timestamp with time zone`.

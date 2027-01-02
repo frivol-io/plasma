@@ -257,54 +257,29 @@ priv fn plan_nodes(p: plasma.plan.Plan) -> u64 {
     nodes
 }
 
-// generate_series(start, stop [, step]) runs as a recursive query: the first round is the start, and
-// every round adds the step while it has not passed the stop.
+// generate_series(start, stop [, step]) numbers its rows from 0 with a recursive query, and row n is start + n * step.
+// Every round gives each row of the one before it SERIES_FANOUT new ones, so a few rounds are enough.
+priv const SERIES_FANOUT: u64 = 16
+
 priv fn series_source(ast: Ast, t: TableRef, args: Vec<ExprId>, mut state: Lowering) -> Source fails { BindError } {
     let span = t.span
     if args.len() < 2 || args.len() > 3 {
         fail BindError { message: "generate_series takes a start, a stop and, if you want, a step; got ${args.len()} arguments", span }
     }
-    let empty = plasma.plan.Scope.empty()
     let bound: Vec<plasma.plan.BoundExpr> = []
-    let values: Vec<i64> = []
-    for i in 0..args.len() {
-        let e = bind_expr(ast, args[i], empty, .Where, [], mut state)?
-        let at = ast.expr(args[i]).span
-        if !(e.data_type().is_integer() || e.data_type() is .Unknown) {
-            fail BindError { message: "generate_series takes integers, not ${e.data_type().name()}; the timestamp form needs intervals, which are not supported yet", span: at }
+    for a in args {
+        let e = bind_expr(ast, a, plasma.plan.Scope.empty(), .Where, [], mut state)?
+        let same_kind = bound.is_empty() || is_moment(e) == is_moment(bound[0]) || bound.len() == 2
+        if !(is_moment(e) || e.data_type().is_integer() || e.data_type() is .Unknown | .Interval { .. }) || !same_kind {
+            fail BindError { message: "generate_series takes integers, or two dates or timestamps and an interval, not ${e.data_type().name()} here", span: ast.expr(a).span }
         }
-        let .Some(v) = series_value(e.clone()) else {
-            fail BindError { message: "the arguments of generate_series must be constant numbers, because the table is read once", span: at }
-        }
-        values.push(v)
         bound.push(e)
     }
-    let step = if values.len() == 3 { values[2] } else { 1 }
-    if step == 0 { fail BindError { message: "the step of generate_series cannot be zero", span } }
-    let int_type: plasma.types.SqlType = if bound[0].data_type() is .Unknown { .Integer } else { bound[0].data_type().to_owned() }
-    let cast0 = with_type_span(try plasma.plan.BoundExpr.cast(bound[0].clone(), int_type.clone(), false), span)?
-    let cast1 = with_type_span(try plasma.plan.BoundExpr.cast(bound[1].clone(), int_type.clone(), false), span)?
-    let cast2 = if values.len() == 3 {
-        with_type_span(try plasma.plan.BoundExpr.cast(bound[2].clone(), int_type.clone(), false), span)?
-    } else {
-        with_type_span(try plasma.plan.BoundExpr.cast(plasma.plan.BoundExpr.literal(with_type_span(try plasma.plan.Literal.number("1"), span)?), int_type, false), span)?
-    }
+    let series = if is_moment(bound[0]) { moment_series(ast, args, move bound, span)? } else { integer_series(ast, args, move bound, span)? }
     let id = new_id(mut state)
-    let seed = with_type_span(try plasma.plan.Plan.values([[cast0.clone()]]), span)?
-    // The first row counts only if it has not passed the stop yet, as in PostgreSQL.
-    let seed_cond = with_type_span(try plasma.plan.BoundExpr.binary(.Comparison(if step > 0 { .LtEq } else { .GtEq }), cast0.clone(), cast1.clone()), span)?
-    let first = with_type_span(try plasma.plan.Plan.filter(move seed, move seed_cond), span)?
-    let first = with_type_span(try plasma.plan.Plan.rename(move first, "generate_series", ["generate_series"]), span)?
-    let last = with_type_span(try plasma.plan.Plan.last_round(first.clone(), id, "generate_series"), span)?
-    let col = with_type_span(try last.schema().column(0), span)?
-    let next_of = with_type_span(try plasma.plan.BoundExpr.binary(.Arithmetic(.Add), col.clone(), cast2.clone()), span)?
-    let cond = with_type_span(try plasma.plan.BoundExpr.binary(.Comparison(if step > 0 { .LtEq } else { .GtEq }), move next_of, cast1.clone()), span)?
-    let filtered = with_type_span(try plasma.plan.Plan.filter(move last, move cond), span)?
-    let col = with_type_span(try filtered.schema().column(0), span)?
-    let next = with_type_span(try plasma.plan.BoundExpr.binary(.Arithmetic(.Add), move col, move cast2), span)?
-    let rounds = with_type_span(try plasma.plan.Plan.project(move filtered, [move next]), span)?
-    let plan = with_type_span(try plasma.plan.Plan.recursive(move first, move rounds, id, "generate_series", false), span)?
-    let table = plasma.plan.Table { name: ["generate_series"], source: "", columns: [plasma.plan.TableColumn { name: "generate_series", data_type: int_type, nullable: false }] }
+    let plan = with_type_span(try series_plan(series, id), span)?
+    let data_type = plan.schema().fields[0].data_type.clone()
+    let table = plasma.plan.Table { name: ["generate_series"], source: "", columns: [plasma.plan.TableColumn { name: "generate_series", data_type, nullable: false }] }
     let scope = match t.alias {
         .None => with_span(try plasma.plan.Scope.table(table, .None, []), span)?,
         .Some(a) => aliased(table, a)?,
@@ -312,18 +287,128 @@ priv fn series_source(ast: Ast, t: TableRef, args: Vec<ExprId>, mut state: Lower
     Source { scope: move scope, plan: move plan }
 }
 
+priv struct Series {
+    start: plasma.plan.BoundExpr,
+    // In the type that `start` is computed in.
+    step: plasma.plan.BoundExpr,
+    end: SeriesEnd,
+    // The type of the result, or nothing if it is the type of `start + step`.
+    result: Option<plasma.types.SqlType>,
+}
+
+priv enum SeriesEnd {
+    // The number of the last row, -1 if there are none.
+    Row(i64),
+    Stop { value: plasma.plan.BoundExpr, down: bool },
+}
+
+priv fn is_moment(e: plasma.plan.BoundExpr) -> bool {
+    e.data_type() is .Date | .Timestamp { .. }
+}
+
+priv fn integer_series(ast: Ast, args: [ExprId], move bound: Vec<plasma.plan.BoundExpr>, span: Span) -> Series fails { BindError } {
+    let values: Vec<i64> = []
+    let types: Vec<plasma.types.SqlType> = []
+    for i in 0..bound.len() {
+        let at = ast.expr(args[i]).span
+        if bound[i].data_type() is .Interval { .. } {
+            fail BindError { message: "generate_series of integers takes an integer as its step, not an interval", span: at }
+        }
+        let .Some(v) = series_value(bound[i]) else {
+            fail BindError { message: "the arguments of generate_series must be constant numbers, because the table is read once", span: at }
+        }
+        values.push(v)
+        types.push(bound[i].data_type().to_owned())
+    }
+    let (start, stop, step) = (values[0], values[1], if values.len() == 3 { values[2] } else { 1 })
+    if step == 0 { fail zero_step(span) }
+    let last: i64 = -1
+    if (step > 0 && start <= stop) || (step < 0 && start >= stop) {
+        let distance = std.i64.checked_sub(std.num.max(start, stop), std.num.min(start, stop)) catch {
+            std.Overflow { .. } => fail BindError { message: "generate_series cannot go from $start to $stop, because the distance does not fit in a bigint; use numbers that are closer together", span }
+        }
+        last = (distance.to_u64() / std.i64.unsigned_abs(step)).to_i64()
+    }
+    let common = with_type_span(try plasma.types.common_type(types), span)?
+    Series {
+        start: with_type_span(try big(start), span)?,
+        step: with_type_span(try big(step), span)?,
+        end: .Row(last),
+        result: .Some(if common is .Unknown { .Integer } else { common }),
+    }
+}
+
+priv fn moment_series(ast: Ast, args: [ExprId], move bound: Vec<plasma.plan.BoundExpr>, span: Span) -> Series fails { BindError } {
+    for i in 0..2 {
+        if !is_constant(bound[i]) {
+            fail BindError { message: "the arguments of generate_series must be constant, because the table is read once", span: ast.expr(args[i]).span }
+        }
+    }
+    if bound.len() == 2 {
+        fail BindError { message: "generate_series of dates or timestamps needs a step; add one, for example INTERVAL '1 day'", span }
+    }
+    let .Some(step) = interval_value(bound[2]) else {
+        fail BindError { message: "the step of generate_series of dates or timestamps must be a constant interval, for example INTERVAL '1 day'", span: ast.expr(args[2]).span }
+    }
+    if step == 0 { fail zero_step(span) }
+    Series { start: bound[0].clone(), step: bound[2].clone(), end: .Stop { value: bound[1].clone(), down: step < 0 }, result: .None }
+}
+
+priv fn zero_step(span: Span) -> BindError {
+    BindError { message: "the step of generate_series cannot be zero", span }
+}
+
+priv fn series_plan(s: Series, id: u64) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let name = "generate_series"
+    let first = plasma.plan.Plan.values([[big(0)?]])?
+    let first = plasma.plan.Plan.filter(move first, wanted(s, big(0)?)?)?
+    let first = plasma.plan.Plan.rename(move first, name, ["n"])?
+    let branches = Vec.with_capacity<Vec<plasma.plan.BoundExpr>>(SERIES_FANOUT)
+    for k in 1..SERIES_FANOUT + 1 { branches.push([big(k.to_i64())?]) }
+    let pairs = plasma.plan.Plan.join(plasma.plan.Plan.last_round(first, id, name)?, plasma.plan.Plan.values(move branches)?, .Inner, .None)?
+    let scaled = plasma.plan.BoundExpr.binary(.Arithmetic(.Mul), pairs.schema().column(0)?, big(SERIES_FANOUT.to_i64())?)?
+    let child = plasma.plan.BoundExpr.binary(.Arithmetic(.Add), move scaled, pairs.schema().column(1)?)?
+    let children = plasma.plan.Plan.project(move pairs, [move child])?
+    let more = wanted(s, children.schema().column(0)?)?
+    let rounds = plasma.plan.Plan.filter(move children, move more)?
+    let numbers = plasma.plan.Plan.recursive(move first, move rounds, id, name, false)?
+    let n = numbers.schema().column(0)?
+    let sorted = plasma.plan.Plan.sort(move numbers, [plasma.plan.SortKey { expr: n, descending: false, nulls_first: false }])?
+    let value = series_row(s, sorted.schema().column(0)?)?
+    if s.result is .Some(t) { value = plasma.plan.BoundExpr.cast(move value, t, false)? }
+    let out = plasma.plan.Plan.project(move sorted, [move value])?
+    plasma.plan.Plan.rename(move out, name, [name.clone()])?
+}
+
+priv fn series_row(s: Series, move n: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.binary(.Arithmetic(.Add), s.start.clone(), plasma.plan.BoundExpr.binary(.Arithmetic(.Mul), s.step.clone(), move n)?)?
+}
+
+priv fn wanted(s: Series, move n: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    match s.end {
+        .Row(last) => plasma.plan.BoundExpr.binary(.Comparison(.LtEq), move n, big(last)?)?,
+        .Stop { value, down } => plasma.plan.BoundExpr.binary(.Comparison(if down { .GtEq } else { .LtEq }), series_row(s, move n)?, value.clone())?,
+    }
+}
+
+priv fn big(v: i64) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.BoundExpr.literal(plasma.plan.Literal.exact(plasma.columnar.Int128.from_i64(v), .BigInt)?)
+}
+
+priv fn is_constant(e: plasma.plan.BoundExpr) -> bool {
+    if !(e.op() is .Literal(_) | .Negate | .Cast { .. } | .Binary(.Arithmetic(_)) | .Function(_)) { return false }
+    for a in e.args() { if !is_constant(a) { return false } }
+    true
+}
+
 priv fn series_value(e: plasma.plan.BoundExpr) -> Option<i64> {
-    let (negated, inner) = match e.op() {
-        .Literal(_) => (false, e.clone()),
-        .Negate => (true, e.args()[0].clone()),
-        _ => return .None,
-    }
-    if inner.op() is .Literal(l) && l.value() is .Exact(n) && n.hi == 0 {
-        let v = n.lo.to_i64()
-        .Some(if negated { -v } else { v })
-    } else {
-        .None
-    }
+    if e.op() is .Negate { return .Some(std.i64.checked_neg(series_value(e.args()[0])?) catch { std.Overflow { .. } => return .None }) }
+    if e.op() is .Literal(l) && l.value() is .Exact(n) && n.hi == 0 && n.lo <= std.i64.MAX.to_u64() { .Some(n.lo.to_i64()) } else { .None }
+}
+
+priv fn interval_value(e: plasma.plan.BoundExpr) -> Option<i64> {
+    if e.op() is .Negate { return .Some(std.i64.checked_neg(interval_value(e.args()[0])?) catch { std.Overflow { .. } => return .None }) }
+    if e.op() is .Literal(l) && l.value() is .Interval(v) { .Some(v) } else { .None }
 }
 
 // The subquery cannot use the columns of the tables next to it, which is what LATERAL is for.
