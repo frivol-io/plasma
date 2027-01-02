@@ -31,8 +31,28 @@ priv struct PartitionWork {
     level: u64,
 }
 
-// The probe side of a spilled join, which runs from its `HashProbe` on, one partition at a time. Pipeline
-// `build` holds each partition's hash table while it runs.
+// Several partitions whose build rows are held at once: one hash table is built over all of them and their probe
+// rows go through the operators in one pass.
+priv struct PartitionGroup {
+    works: Vec<PartitionWork>,
+    batches: Vec<plasma.columnar.RecordBatch>,
+    held: u64,
+}
+
+// The next group of partitions, already popped and reserved, whose build rows are read while the current group runs.
+priv struct Prefetch {
+    works: Vec<PartitionWork>,
+    reserved: u64,
+}
+
+// What reading a prefetched group's build rows gave, and the error if a read failed.
+priv struct GroupRead {
+    batches: Vec<plasma.columnar.RecordBatch>,
+    error: Option<str>,
+}
+
+// The probe side of a spilled join, which runs from its `HashProbe` on, a group of partitions at a time. Pipeline
+// `build` holds the hash table over the group's partitions while it runs.
 priv struct PartitionedProbe {
     build: u64,
     keys: Vec<JoinKey>,
@@ -268,26 +288,70 @@ priv fn ready_batch_bytes(src: RunSource) -> u64 {
     n
 }
 
-// Runs the probe side of a spilled join one partition at a time: builds the partition's hash table, then sends
-// the partition's probe rows through the operators. A partition whose build rows take more than half of the free
-// memory is split again first. Removes the files of each partition when it is done, and all of them if it fails.
+// Runs the probe side of a spilled join a group of partitions at a time: one hash table is built over the build
+// rows of every partition in the group, and their probe rows go through the operators in one pass, while the
+// build rows of the next group are read on another task. A partition whose build rows take more than half of the
+// free memory is split again first. Removes the files of each group when it is done, and all of them if it fails.
 priv fn run_partitions(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, move pp: PartitionedProbe) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     swap_sides(mut job, mut pp)?
+    let kind = if job.operators[job.first_operator] is .HashProbe(probe) { probe.kind } else { plasma.plan.JoinKind.Inner }
+    let matched_only = needs_match(kind)
+    let unmatched_out = kind is .Full | .RightAnti
+    // A full join sends the unmatched build rows of a partition out right after its probe rows, so its partitions
+    // still run one at a time; every other kind probes a whole group in one pass.
+    let one_only = kind == .Full
     let failure = ""
+    let ready: Option<PartitionGroup> = .None
     while failure.is_empty() {
-        let work = pp.stack.pop() catch { std.NotFound { .. } => break }
-        failure = try {
-            run_partition(mut job, mut states, settings, mut files, mut runs, mut pp, mut work)?
-            ""
-        } catch { Error { message } => message }
+        if ready is .None {
+            if pp.stack.is_empty() { break }
+            let avail = job.memory.available()
+            let step = try {
+                let works = take_group(mut job, mut pp, avail / 4, avail / 2, one_only, false, true, matched_only, unmatched_out)?
+                if !works.is_empty() {
+                    ready = .Some(prepare_group(mut job, mut states, mut files, mut runs, move works)?)
+                }
+                ""
+            } catch { Error { message } => message }
+            if !step.is_empty() { failure = step; break }
+            if ready is .None { continue }
+        }
+        let current = std.mem.take(mut ready) ?? fail Error { message: "no group of partitions was prepared. This is a bug in Plasma; please report it with the query" }
+        // The next group is popped and reserved now, and its build rows are read while this one runs, as long as
+        // both tables together still take at most half of what was free when this group was reserved.
+        let ahead: Option<Prefetch> = .None
+        let free = job.memory.available()
+        if !one_only && !pp.stack.is_empty() && free > current.held {
+            let step = try {
+                let works = take_group(mut job, mut pp, (free - current.held) / 2, free / 2, false, true, false, matched_only, unmatched_out)?
+                if !works.is_empty() {
+                    let bytes: u64 = 0
+                    for w in works { bytes += run_bytes(w.build) }
+                    if reserves(job.memory, bytes) {
+                        ahead = .Some(Prefetch { works, reserved: bytes })
+                    } else {
+                        put_back(mut pp, move works)
+                    }
+                }
+                ""
+            } catch { Error { message } => message }
+            if !step.is_empty() {
+                drop_group(mut job, move current)
+                failure = step
+                break
+            }
+        }
+        let (next, ran) = run_with_ahead(mut job, mut states, settings, mut files, mut runs, mut pp, move current, move ahead)
+        failure = ran
+        ready = move next
         if std.mem.take(mut job.spilled) is .Some(src) { for r in src.runs { let _ = r.remove() } }
         if failure.is_empty() && job.memory.available() < job.memory.budget() / 2 {
             failure = try { spill_all(mut states, mut files, mut runs, job)?; "" } catch { Error { message } => message }
         }
-        remove_work(work)
         if has_error(states) || job.emitted.load(.Acquire) >= job.needed { break }
     }
-    job.spilled = .None
+    if std.mem.take(mut ready) is .Some(group) { drop_group(mut job, move group) }
+    if std.mem.take(mut job.spilled) is .Some(src) { for r in src.runs { let _ = r.remove() } }
     job.joins[pp.build] = .None
     remove_partitions(move pp)
     if !failure.is_empty() {
@@ -369,43 +433,193 @@ priv fn needs_match(kind: plasma.plan.JoinKind) -> bool {
     kind is .Inner | .Semi | .RightSemi | .RightAnti
 }
 
-priv fn run_partition(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, mut pp: PartitionedProbe, mut work: PartitionWork) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
-    let matched_only = if job.operators[job.first_operator] is .HashProbe(probe) { needs_match(probe.kind) } else { false }
-    let kind = if job.operators[job.first_operator] is .HashProbe(probe) { probe.kind } else { plasma.plan.JoinKind.Inner }
-    let full = marks_build(kind)
-    let unmatched_out = kind is .Full | .RightAnti
-    if work.probe.is_empty() && !unmatched_out || work.build.is_empty() && (matched_only || work.probe.is_empty()) {
-        return
-    }
-    if run_bytes(work.build) > job.memory.available() / 2 && work.level + 1 < JOIN_SPILL_LEVELS {
-        let build = repartition(work.build, pp.keys, pp.types, pp.parts, work.level + 1, job.memory)?
-        let probe = try { repartition(work.probe, pp.probe_keys, pp.types, pp.parts, work.level + 1, job.memory)? } catch { Error { message } => {
+// Whether a partition holds no rows to probe or to send unmatched, so it is dropped without being read.
+priv fn skipped_work(work: PartitionWork, matched_only: bool, unmatched_out: bool) -> bool {
+    work.probe.is_empty() && !unmatched_out || work.build.is_empty() && (matched_only || work.probe.is_empty())
+}
+
+// Splits a partition whose build rows take more than half of the free memory into `pp.parts` smaller ones at the
+// next level, and removes its own files.
+priv fn split_work(mut job: PhaseJob, mut pp: PartitionedProbe, move w: PartitionWork) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let failed = try {
+        let build = repartition(w.build, pp.keys, pp.types, pp.parts, w.level + 1, job.memory)?
+        let probe = try { repartition(w.probe, pp.probe_keys, pp.types, pp.parts, w.level + 1, job.memory)? } catch { Error { message } => {
             for side in build { for r in side { let _ = r.remove() } }
             fail Error { message }
         } }
         for p in 0..pp.parts {
             let q = pp.parts - 1 - p
-            pp.stack.push(PartitionWork { build: std.mem.take(mut build[q]), probe: std.mem.take(mut probe[q]), level: work.level + 1 })
+            pp.stack.push(PartitionWork { build: std.mem.take(mut build[q]), probe: std.mem.take(mut probe[q]), level: w.level + 1 })
         }
-        return
+        ""
+    } catch { Error { message } => message }
+    remove_work(w)
+    if !failed.is_empty() {
+        fail Error { message: failed }
     }
+}
+
+// Pops works off `pp.stack` into one group whose build rows together take at most `room` bytes on disk, in the
+// order they were popped, which is the order the partitions ran in before. Works that hold nothing to probe or
+// send unmatched are dropped, and one whose build rows take more than `half` bytes is split again first, unless
+// `allow_split` is false: a group taken ahead of time must not split partitions that would run whole later. The
+// first work is taken even over `room`, unless `must_fit`, which leaves it on the stack for a later group.
+priv fn take_group(mut job: PhaseJob, mut pp: PartitionedProbe, room: u64, half: u64, one_only: bool, must_fit: bool, allow_split: bool, matched_only: bool, unmatched_out: bool) -> Vec<PartitionWork> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let works = Vec.new<PartitionWork>()
+    let bytes: u64 = 0
+    while !pp.stack.is_empty() {
+        let w = pp.stack.pop() catch { std.NotFound { .. } => break }
+        if skipped_work(w, matched_only, unmatched_out) {
+            remove_work(w)
+            continue
+        }
+        if allow_split && run_bytes(w.build) > half && w.level + 1 < JOIN_SPILL_LEVELS {
+            let split = try { split_work(mut job, mut pp, w)?; "" } catch { Error { message } => message }
+            if !split.is_empty() {
+                for x in move works { remove_work(x) }
+                fail Error { message: split }
+            }
+            continue
+        }
+        let w_bytes = run_bytes(w.build)
+        if !works.is_empty() && (one_only || bytes + w_bytes > room) {
+            pp.stack.push(move w)
+            break
+        }
+        if works.is_empty() && must_fit && w_bytes > room {
+            pp.stack.push(move w)
+            break
+        }
+        bytes += w_bytes
+        works.push(move w)
+    }
+    works
+}
+
+// Puts popped works back on the stack in the order they were popped.
+priv fn put_back(mut pp: PartitionedProbe, move works: Vec<PartitionWork>) {
+    works.reverse()
+    for w in move works { pp.stack.push(move w) }
+}
+
+// Reads the build batches of a group's partitions and reserves their bytes, spilling what the sink holds when
+// they do not fit. A group that cannot be read or reserved is dropped and its files removed.
+priv fn prepare_group(mut job: PhaseJob, mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, move works: Vec<PartitionWork>) -> PartitionGroup needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let batches = Vec.new<plasma.columnar.RecordBatch>()
     let held: u64 = 0
-    for r in work.build {
-        for b in 0..r.batches() {
-            let batch = read_run(r, b)?
-            held += batch.byte_size()
-            batches.push(batch)
+    let step = try {
+        for w in works {
+            for r in w.build {
+                for b in 0..r.batches() {
+                    let batch = read_run(r, b)?
+                    held += batch.byte_size()
+                    batches.push(batch)
+                }
+            }
         }
+        hold_spilling(mut job, mut states, mut files, mut runs, held)?
+        ""
+    } catch { Error { message } => message }
+    if !step.is_empty() {
+        for w in move works { remove_work(w) }
+        fail Error { message: step }
     }
-    hold_spilling(mut job, mut states, mut files, mut runs, held)?
+    PartitionGroup { works, batches, held }
+}
+
+// Reads the build batches of a prefetched group, giving the error instead of failing so the works stay with the
+// caller.
+priv fn read_group_builds(works: [PartitionWork]) -> GroupRead needs { std.sys.Fs } {
+    let batches = Vec.new<plasma.columnar.RecordBatch>()
+    let failed = try {
+        for w in works {
+            for r in w.build {
+                for b in 0..r.batches() {
+                    batches.push(read_run(r, b)?)
+                }
+            }
+        }
+        ""
+    } catch { Error { message } => message }
+    GroupRead { batches, error: if failed.is_empty() { .None } else { .Some(failed) } }
+}
+
+// Makes a prefetched group ready to run, adjusting its reservation to the bytes its batches hold. A spill file
+// writes every buffer with its length, so the reserved disk bytes cover them; a group that cannot be reserved is
+// dropped, its files removed and its reservation freed.
+priv fn finish_prefetch(mut job: PhaseJob, mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, move works: Vec<PartitionWork>, reserved: u64, move batches: Vec<plasma.columnar.RecordBatch>) -> (Option<PartitionGroup>, str) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    let held: u64 = 0
+    for b in batches { held += b.byte_size() }
+    if held <= reserved {
+        job.memory.free(reserved - held)
+        return (.Some(PartitionGroup { works, batches, held }), "")
+    }
+    let more = try { hold_spilling(mut job, mut states, mut files, mut runs, held - reserved)?; "" } catch { Error { message } => message }
+    if !more.is_empty() {
+        job.memory.free(reserved)
+        for w in move works { remove_work(w) }
+        return (.None, more)
+    }
+    (.Some(PartitionGroup { works, batches, held }), "")
+}
+
+// Drops a group that will not run: its files are removed and its reservation freed.
+priv fn drop_group(mut job: PhaseJob, move group: PartitionGroup) needs { std.sys.Fs } {
+    job.memory.free(group.held)
+    for w in move group.works { remove_work(w) }
+}
+
+// Runs one group of partitions, reading the build rows of `ahead` on another task while it runs. Gives back the
+// group to run next and the first error, if any.
+priv fn run_with_ahead(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, mut pp: PartitionedProbe, move current: PartitionGroup, move ahead: Option<Prefetch>) -> (Option<PartitionGroup>, str) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    match move ahead {
+        .None => {
+            let ran = try { run_partition_group(mut job, mut states, settings, mut files, mut runs, mut pp, move current)?; "" } catch { Error { message } => message }
+            (.None, ran)
+        },
+        .Some(Prefetch { works, reserved }) => {
+            let failure = ""
+            let read: GroupRead = GroupRead { batches: [], error: .None }
+            scope {
+                let task = fork { read_group_builds(works) }
+                failure = try { run_partition_group(mut job, mut states, settings, mut files, mut runs, mut pp, move current)?; "" } catch { Error { message } => message }
+                read = std.tasks.Task.join_ok(move task)
+            }
+            let next: Option<PartitionGroup> = .None
+            if read.error is .Some(message) {
+                job.memory.free(reserved)
+                for w in move works { remove_work(w) }
+                if failure.is_empty() { failure = message.clone() }
+            } else {
+                let (group, message) = finish_prefetch(mut job, mut states, mut files, mut runs, move works, reserved, move read.batches)
+                next = move group
+                if failure.is_empty() { failure = message }
+            }
+            (move next, failure)
+        },
+    }
+}
+
+// Builds one hash table over the build rows of all the partitions in `group` and sends their probe rows through
+// the operators in one pass. Equal keys never land in different partitions, so a probe row can only match build
+// rows of its own partition, and the one table answers exactly what the separate tables answered. The files of
+// the group are removed however it ends.
+priv fn run_partition_group(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut runs: Vec<plasma.memory.SpillRun>, mut pp: PartitionedProbe, move group: PartitionGroup) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let PartitionGroup { works, batches, held } = move group
+    let kind = if job.operators[job.first_operator] is .HashProbe(probe) { probe.kind } else { plasma.plan.JoinKind.Inner }
+    let full = marks_build(kind)
     let built = try { build_join_with_types(move batches, pp.keys, clone_types(pp.types.view_of()), pp.schema, settings)? } catch { Error { message } => {
         job.memory.free(held)
+        for w in move works { remove_work(w) }
         fail Error { message }
     } }
     built.swapped = pp.flipped
     job.joins[pp.build] = .Some(move built)
-    job.spilled = .Some(run_source(std.mem.take(mut work.probe)))
+    let probe_runs = Vec.new<plasma.memory.SpillRun>()
+    for i in 0..works.len() {
+        probe_runs.append_move(std.mem.take(mut works[i].probe))
+    }
+    job.spilled = .Some(run_source(move probe_runs))
     for s in 0..states.len() { states[s].scratch.marks[job.first_operator] = [] }
     let ran = try {
         run_units(mut job, mut states, settings, mut files, mut runs)?
@@ -414,6 +628,7 @@ priv fn run_partition(mut job: PhaseJob, mut states: Vec<PhaseState>, settings: 
     } catch { Error { message } => message }
     job.joins[pp.build] = .None
     job.memory.free(held)
+    for w in move works { remove_work(w) }
     if !ran.is_empty() {
         fail Error { message: ran }
     }
