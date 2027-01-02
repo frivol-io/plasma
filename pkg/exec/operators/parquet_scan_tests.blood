@@ -488,3 +488,159 @@ test "a whole-file scan gives its read buffer back to the table's pool for the n
         }
     }
 }
+
+// A wide file: `columns` Int64 columns of `rows` rows in row groups of `group_rows`, uncompressed so that
+// the sizes of its parts are predictable, the values of column `c` offset by `c` from one base.
+priv fn wide_scan_table(rows: u64, columns: u64, group_rows: u64) -> (Vec<u8>, plasma.columnar.RecordBatch) fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error } {
+    let fields: Vec<plasma.columnar.Field> = []
+    let arrays: Vec<plasma.columnar.Array> = []
+    for c in 0..columns {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+        for i in 0..rows { b.push((i % 997).to_i64() * 7919 + c.to_i64()) }
+        fields.push(plasma.columnar.Field { name: "v$c", data_type: .Int64 })
+        arrays.push(.I64(b.finish(.Int64)?))
+    }
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move arrays)?
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { compression: .Uncompressed, row_group_rows: group_rows })?
+    w.write(batch)?
+    (w.finish()?, batch)
+}
+
+// The bytes of the ranges of each row group, added up.
+priv fn ranges_bytes(ranges: [Vec<(u64, u64)>]) -> u64 {
+    let total: u64 = 0
+    for i in 0..ranges.len() {
+        for (start, end) in ranges[i].view_of() { total += end - start }
+    }
+    total
+}
+
+test "a whole-file scan reads only the byte ranges of its projection" {
+    let (file, batch) = wide_scan_table(100_000, 16, 100_000) catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-ranges")?
+        defer tmp.close_quiet()
+        let path = tmp.join("wide.parquet")?
+        std.sys.Fs.write(path, file)?
+        let files = Tables.new()
+        files.add_file("t", path)?
+        let catalog = plasma.plan.MemoryCatalog.new()
+        catalog.add(plasma.plan.Table { name: ["t"], source: "t", columns: [plasma.plan.TableColumn { name: "v$c", data_type: .BigInt, nullable: false } for c in 0..16] })?
+        let memory = Tables.new()
+        memory.add("t", [batch])
+        if files.files[0] is .Some(t) {
+            let len = t.files[0].len
+            let narrow = scan_ranges(t, 0, plasma.formats.parquet.ReadOptions { columns: .Some(["v0"]) })?
+            let all = scan_ranges(t, 0, plasma.formats.parquet.ReadOptions {})?
+            let few = ranges_bytes(narrow.view_of())
+            let many = ranges_bytes(all.view_of())
+            assert few > 0 && few * 4 < many
+            assert few * 2 < len
+            // A condition that the statistics rule out for the row group reads no range at all.
+            let ruled_out = plasma.formats.parquet.Condition.Compare { column: "v0", comparison: .Less, value: .Exact { unscaled: plasma.columnar.Int128.from_i64(-1), scale: 0 } }
+            let none = scan_ranges(t, 0, plasma.formats.parquet.ReadOptions { columns: .Some(["v0"]), condition: .Some(ruled_out) })?
+            assert ranges_bytes(none.view_of()) == 0
+            // The scan reads the ranges into buffers of the table's pool and gives them back, so what the
+            // pool holds afterwards is a small part of the file, not the whole file.
+            let keys: Vec<plasma.kernels.KeyFilter> = []
+            let settings = plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 1024 }
+            let scan = scan_file(t, 0, plasma.formats.parquet.ReadOptions { columns: .Some(["v0"]), batch_rows: 1024 }, keys.view_of(), settings)?
+            let want: i64 = 0
+            for i in 0..100_000 { want += (i % 997).to_i64() * 7919 }
+            assert digest(scan.batches.view_of()) == "100000:$want"
+            assert plasma.memory.held_boxed(t.pool) > 0
+            assert plasma.memory.held_boxed(t.pool) * 4 < len
+        }
+        // The rows are the same as the table in memory gives, through the whole driver.
+        for workers in [1u64, 4] {
+            let (got, _) = ran("SELECT sum(v0), sum(v15) FROM t", catalog, files, false, workers)
+            let (want, _) = ran("SELECT sum(v0), sum(v15) FROM t", catalog, memory, false, workers)
+            expect("sums on $workers workers", got, want)
+        }
+        // Cut off everything after the ranges the projection needs: the scan still answers, because it
+        // never reads what lies beyond them, and a scan of a column beyond the cut fails.
+        if files.files[0] is .Some(t) {
+            let narrow = scan_ranges(t, 0, plasma.formats.parquet.ReadOptions { columns: .Some(["v0"]) })?
+            let keep: u64 = 0
+            for i in 0..narrow.len() {
+                for (start, end) in narrow[i].view_of() { keep = std.num.max(keep, end) }
+            }
+            let cut = std.sys.Fs.read(path)?
+            std.sys.Fs.write(path, cut[0..keep].to_vec())?
+            let (got, _) = ran("SELECT sum(v0) FROM t", catalog, files, false, 2)
+            let (want, _) = ran("SELECT sum(v0) FROM t", catalog, memory, false, 2)
+            expect("sum(v0) of the cut file", got, want)
+            let (other, _) = ran("SELECT sum(v1) FROM t", catalog, files, false, 2)
+            assert other.starts_with("error: ")
+        }
+    }
+}
+
+test "a whole-file scan reads its file in waves, and splits a large row group into ranges" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-waves")?
+        defer tmp.close_quiet()
+        // Four row groups, read one per wave with a budget of one byte: the same rows and counts as one wave.
+        let (file, batch) = wide_scan_table(20_000, 4, 5_000) catch { _ => return assert false }
+        let path = tmp.join("waves.parquet")?
+        std.sys.Fs.write(path, file)?
+        let files = Tables.new()
+        files.add_file("t", path)?
+        if files.files[0] is .Some(t) {
+            let keys: Vec<plasma.kernels.KeyFilter> = []
+            let settings = plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 1024 }
+            let options = plasma.formats.parquet.ReadOptions { columns: .Some(["v0", "v2"]), batch_rows: 1024 }
+            let whole = scan_file(t, 0, options, keys.view_of(), settings)?
+            let waves = scan_file_budget(t, 0, options, keys.view_of(), settings, 1)?
+            assert batch_sizes(waves.batches.view_of()) == batch_sizes(whole.batches.view_of())
+            assert digest(waves.batches.view_of()) == digest(whole.batches.view_of())
+            assert counts_text(waves.counts) == counts_text(whole.counts)
+            assert whole.counts.row_groups_read == 4
+        }
+        // One row group of two million rows, one column projected, four workers: the row group splits into
+        // ranges of rows, planned over the ranges read for it, and reads the same rows as a whole read.
+        let (wide, wide_batch) = wide_scan_table(2_000_000, 2, 2_000_000) catch { _ => return assert false }
+        let wide_path = tmp.join("wide.parquet")?
+        std.sys.Fs.write(wide_path, wide)?
+        let wide_files = Tables.new()
+        wide_files.add_file("t", wide_path)?
+        if wide_files.files[0] is .Some(t) {
+            let metadata = plasma.formats.parquet.read_metadata(wide, 1 << 30)?
+            let options = plasma.formats.parquet.ReadOptions { columns: .Some(["v0"]), batch_rows: 1024 }
+            let reader = plasma.formats.parquet.Reader.new(wide, metadata, options)?
+            let schema = reader.schema().to_owned()
+            // The ranges of the row group, cut out of the file in memory, with its tail behind them.
+            let ranges = scan_ranges(t, 0, options)?
+            let all_parts: Vec<Vec<Vec<u8>>> = []
+            let all_offsets: Vec<Vec<u64>> = []
+            for i in 0..ranges.len() {
+                let parts: Vec<Vec<u8>> = []
+                let offsets: Vec<u64> = []
+                for (start, end) in ranges[i].view_of() {
+                    parts.push(wide[start..end].to_vec())
+                    offsets.push(start)
+                }
+                all_parts.push(move parts)
+                all_offsets.push(move offsets)
+            }
+            let groups: Vec<GroupRanges> = []
+            for g in 0..all_parts.len() {
+                groups.push(GroupRanges { parts: all_parts[g].view_of(), offsets: all_offsets[g].view_of() })
+            }
+            let tail_at = t.files[0].tail_at
+            let bytes = ReadBytes { whole: NO_BYTES, is_whole: false, groups: move groups, tail: wide[tail_at..wide.len()], tail_at, len: wide.len() }
+            let plan = plan_tasks(bytes, metadata, options, schema, [0], 4, RANGE_ROWS)
+            assert plan.shape.len() == 1 && plan.shape[0] > 1
+            let keys: Vec<plasma.kernels.KeyFilter> = []
+            let settings = plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 1 }
+            let ranged = read_keyed_tasks(bytes, metadata, options, keys.view_of(), settings, 4, RANGE_ROWS)?
+            let whole = read_tasks(wide, metadata, options, settings, 4, RANGE_ROWS)?
+            assert batch_sizes(ranged.batches.view_of()) == batch_sizes(whole.batches.view_of())
+            assert digest(ranged.batches.view_of()) == digest(whole.batches.view_of())
+            assert counts_text(ranged.counts) == counts_text(whole.counts)
+            let want: i64 = 0
+            for i in 0..2_000_000 { want += (i % 997).to_i64() * 7919 }
+            assert digest(ranged.batches.view_of()) == "2000000:$want"
+        }
+    }
+}
