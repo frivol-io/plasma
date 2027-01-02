@@ -12,16 +12,12 @@ every request must carry ``Authorization: Bearer TOKEN`` or it gets ``401``.
 ('127.0.0.1', 8000)
 """
 
-import contextlib
 import hmac
 import ipaddress
 from collections.abc import Mapping
 
 import uvicorn
-from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from starlette.applications import Starlette
 from starlette.responses import JSONResponse
-from starlette.routing import Route
 
 from plasma.mcp.session import Session
 
@@ -125,18 +121,10 @@ def create_asgi_app(session: Session, token: str | None = None):
     """
     from plasma.mcp.server import create_server  # local import: server.py imports this module
 
-    manager = StreamableHTTPSessionManager(create_server(session), stateless=True, json_response=True)
-
-    @contextlib.asynccontextmanager
-    async def _lifespan(_app):
-        async with manager.run():
-            yield
-
-    app = Starlette(
-        # manager.asgi_app is an ASGI app (not a function), so the route calls it with (scope, receive, send)
-        routes=[Route(MCP_PATH, endpoint=manager.asgi_app, methods=["POST"])],
-        lifespan=_lifespan,
+    app = create_server(session).streamable_http_app(
+        streamable_http_path=MCP_PATH, json_response=True, stateless_http=True
     )
+    app = _AcceptJson(app)
     if token is not None:
         return _BearerAuth(app, token)
     return app
@@ -156,6 +144,49 @@ async def serve_http(session: Session, host: str, port: int, token: str | None =
     app = create_asgi_app(session, token=token)
     config = uvicorn.Config(app, host=host, port=port, log_level="info", access_log=False)
     await uvicorn.Server(config).serve()
+
+
+class _AcceptJson:
+    """Answer 406 to POSTs whose `Accept` allows neither JSON responses nor SSE streams.
+
+    The MCP specification has the client send `Accept: application/json, text/event-stream`. Without
+    the check a web page could POST JSON-RPC to a loopback server: browser forms cannot set that
+    header, so requiring it keeps cross-site requests out. The mcp 2.x transport no longer enforces
+    it, so the server keeps it here.
+    """
+
+    def __init__(self, app):
+        """Wrap ``app`` so POSTs without a usable `Accept` header get a 406.
+
+        >>> _AcceptJson(None)._app is None
+        True
+        """
+        self._app = app
+
+    def __getattr__(self, name):
+        return getattr(self._app, name)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["method"] == "POST":
+            accept = ""
+            for key, value in scope.get("headers", []):
+                if key.decode("latin-1").lower() == "accept":
+                    accept = value.decode("latin-1")
+                    break
+            if "application/json" not in accept or "text/event-stream" not in accept:
+                response = JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "error": {
+                            "code": -32000,
+                            "message": "send `Accept: application/json, text/event-stream` with the POST",
+                        },
+                    },
+                    status_code=406,
+                )
+                await response(scope, receive, send)
+                return
+        await self._app(scope, receive, send)
 
 
 class _BearerAuth:
