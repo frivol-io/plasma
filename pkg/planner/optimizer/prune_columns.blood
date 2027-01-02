@@ -7,6 +7,11 @@ priv struct Part {
     inputs: Vec<u64>,
     needed: Vec<bool>,
     exact: bool,
+    // The share id of a `Share` node, so that nodes with one id are pruned to the union of the columns
+    // their readers need and stay equal for the physical planner to run once.
+    share_id: Option<u64>,
+    // The number of columns this node returns.
+    width: u64,
 }
 
 // A rebuilt node, and where it has each column of the original.
@@ -25,6 +30,9 @@ priv fn prune(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan>
 }
 
 // Goes down once to collect the columns each node uses, then builds the nodes again from the bottom up.
+// Nodes that share a `Share` id are pruned to the union of the columns their readers need, so that they
+// stay equal and the physical planner runs them once, the way the reference engine reconciles the
+// projections of the readers of one cached scan.
 priv fn without_unused_columns(move p: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
     let parts: Vec<Part> = []
     let width = p.schema().len()
@@ -33,20 +41,25 @@ priv fn without_unused_columns(move p: plasma.plan.Plan) -> plasma.plan.Plan fai
         let (node, needed, exact, parent) = pending.pop() catch { NotFound => break }
         let id = parts.len()
         if parent is .Some(above) { parts[above].inputs.push(id) }
+        let node_width = node.schema().len()
         let widths = [i.schema().len() for i in node.inputs()]
         let (op, inputs) = node.into_parts()
+        let share_id: Option<u64> = if op is .Share { id: sid } { .Some(sid) } else { .None }
         let wanted = needed_below(op, needed, widths)
         let whole_rows = op is .Join { .. } | .Union | .Sort { .. } | .Window { .. }
-        parts.push(Part { op: .Some(move op), inputs: [], needed: move needed, exact })
+        parts.push(Part { op: .Some(move op), inputs: [], needed: move needed, exact, share_id, width: node_width })
         while !inputs.is_empty() {
             let input = inputs.pop() catch { NotFound => break }
             let columns = wanted.pop() catch { NotFound => break }
             pending.push((move input, move columns, whole_rows, .Some(id)))
         }
     }
+    // Reconcile the columns below shared subtrees: each `Share` id is pruned to the union of the columns
+    // its readers need, so the subtrees below nodes with one id stay equal.
+    reconcile_shared(mut parts)
     let built: Vec<Pruned> = []
     while !parts.is_empty() {
-        let Part { op, inputs, needed, exact } = parts.pop() catch { NotFound => break }
+        let Part { op, inputs, needed, exact, .. } = parts.pop() catch { NotFound => break }
         let below: Vec<Pruned> = []
         for _ in inputs { below.push(built.pop() catch { NotFound => break }) }
         if move op is .Some(own) {
@@ -55,6 +68,57 @@ priv fn without_unused_columns(move p: plasma.plan.Plan) -> plasma.plan.Plan fai
         }
     }
     taken(mut built, 0)?.plan
+}
+
+// Prunes each group of `Share` nodes with one id to the union of the columns their readers need. The
+// `needed` vector of a `Share` node says which of its output columns its reader uses; the union across
+// the group says which columns the shared subtree must provide. The input of each `Share` node is then
+// pruned to that union, and the change is propagated down.
+priv fn reconcile_shared(mut parts: Vec<Part>) {
+    // Collect the Share nodes by id.
+    let groups: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new()
+    for i in 0..parts.len() {
+        if parts[i].share_id is .Some(sid) {
+            let members = groups.get_cloned(sid) ?? []
+            members.push(i)
+            groups.insert(sid, move members)
+        }
+    }
+    groups.for_each { sid, members =>
+        if members.len() < 2 { return }
+        // The union of the columns the readers need from the shared subtree, and whether any reader
+        // combines whole rows (then every copy drops the columns it does not use, so they stay equal).
+        let union = parts[members[0]].needed.clone()
+        let exact = parts[members[0]].exact
+        for m in members[1..] {
+            for c in 0..union.len() { union[c] = union[c] || parts[m].needed[c] }
+            exact = exact || parts[m].exact
+        }
+        // Each Share node now needs the union from its input, not just what its own reader needs.
+        for m in members {
+            if parts[m].needed != union {
+                parts[m].needed = union.clone()
+                repropagate_below(mut parts, m)
+            }
+            parts[m].exact = exact
+        }
+    }
+}
+
+// Recomputes the columns needed below `at` after its `needed` grew, and updates the descendants whose
+// own needed columns changed.
+priv fn repropagate_below(mut parts: Vec<Part>, at: u64) {
+    if parts[at].op is .Some(op) {
+        let widths = [parts[i].width for i in parts[at].inputs]
+        let wanted = needed_below(op, parts[at].needed, widths)
+        for i in 0..parts[at].inputs.len() {
+            let child = parts[at].inputs[i]
+            if parts[child].needed != wanted[i] {
+                parts[child].needed = wanted[i].clone()
+                repropagate_below(mut parts, child)
+            }
+        }
+    }
 }
 
 // An aggregate keeps its groups, because they decide which rows there are. Without groups it returns a row
@@ -114,6 +178,9 @@ priv fn needed_below(op: plasma.plan.Operation, needed: [bool], widths: [u64]) -
             [move out]
         },
         .Apply { .. } => [Vec.filled(w, true) for w in widths],
+        // A shared subtree passes its readers' columns through; `reconcile_shared` has already unioned
+        // them across the nodes with one share id, so the subtrees below stay equal.
+        .Share { .. } => [needed.to_vec()],
         .Join { kind, condition } => {
             let both = if kind is .RightSemi | .RightAnti { Vec.filled(widths[0], false) } else { Vec.new<bool>() }
             both.append_move(needed.to_vec())
@@ -205,6 +272,7 @@ priv fn rebuilt(move op: plasma.plan.Operation, move below: Vec<Pruned>, needed:
             Pruned { plan: plasma.plan.Plan.from_parts(.LastRound { id, name, fields }, [])?, moved: move same }
         },
         .Limit { count, offset } => Pruned { plan: plasma.plan.Plan.from_parts(.Limit { count, offset }, move inputs)?, moved },
+        .Share { id } => Pruned { plan: plasma.plan.Plan.from_parts(.Share { id }, move inputs)?, moved },
     }
 }
 
