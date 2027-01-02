@@ -394,10 +394,7 @@ priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPl
         },
         .Insert { name, plan } => {
             let table = target_table(s, name)?
-            let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
-            let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
-            let rows = batch_rows(batches.view_of())
-            append_rows(mut s, table, move batches)?
+            let rows = append_rows(mut s, table, move plan)?
             .RowsInserted { name, rows }
         },
         .CopyTo { plan, path, options } => {
@@ -433,10 +430,7 @@ priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPl
             let positions: Vec<u64> = [i for i in 0..fields.len()]
             let scan = plasma.plan.Plan.scan(source, move fields, move positions) catch { plasma.types.TypeError { message } => fail QueryError { code: .Query, message } }
             let plan = plasma.sql.append_plan(move scan, table, columns.view_of(), plasma.sql.Span { start: 0, end: 0 }) catch { plasma.sql.BindError { message, .. } => fail QueryError { code: .Query, message } }
-            let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
-            let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
-            let rows = batch_rows(batches.view_of())
-            append_rows(mut s, table, move batches)?
+            let rows = append_rows(mut s, table, move plan)?
             .RowsLoaded { name, path, rows }
         },
     }
@@ -495,11 +489,7 @@ pub fn Session.ingest(mut s: Session, name: Vec<str>, columns: [str], move batch
     let positions: Vec<u64> = [i for i in 0..fields.len()]
     let scan = plasma.plan.Plan.scan(source, move fields, move positions) catch { plasma.types.TypeError { message } => fail QueryError { code: .Query, message } }
     let plan = plasma.sql.append_plan(move scan, table, columns, plasma.sql.Span { start: 0, end: 0 }) catch { plasma.sql.BindError { message, .. } => fail QueryError { code: .Query, message } }
-    let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
-    let out = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
-    let rows = batch_rows(out.view_of())
-    append_rows(mut s, table, out)?
-    rows
+    append_rows(mut s, table, move plan)?
 }
 
 // The file that the table `name` is stored in.
@@ -652,8 +642,8 @@ priv enum StatementSink {
 // Runs `physical` and streams its result into `sink` as the batches come, so the result is never whole in
 // memory. The session's tables are lent to the query and taken back whatever happens; when the query fails
 // to start, they are rebuilt from the entries, which keep the rows of memory tables and the paths of file
-// tables. Returns the rows written.
-priv fn sink_statement(mut s: Session, move physical: plasma.exec.operators.PhysicalPlan, move schema: plasma.columnar.Schema, move sink: StatementSink) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+// tables. The rows of `old` are written first. Returns the rows that `physical` gave.
+priv fn sink_statement(mut s: Session, move physical: plasma.exec.operators.PhysicalPlan, move schema: plasma.columnar.Schema, move sink: StatementSink, move old: Option<plasma.exec.operators.Running> = .None) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
     let taken = std.mem.replace(mut s.tables, plasma.exec.operators.Tables.new())
     let running = plasma.exec.operators.start_query(physical, move taken, s.settings) catch { plasma.exec.operators.Error { message } => {
         rebuild_quiet(mut s)
@@ -668,9 +658,9 @@ priv fn sink_statement(mut s: Session, move physical: plasma.exec.operators.Phys
                 if s.settings.memory_limit > 0 {
                     o.row_group_bytes = std.num.min(o.row_group_bytes, std.num.max(s.settings.memory_limit / 4, 4096))
                 }
-                plasma.exec.operators.sink_parquet(path, move schema, o, mut running, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
+                plasma.exec.operators.sink_parquet(path, move schema, o, mut running, s.settings, move old) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
             },
-            .Csv { path, dialect } => plasma.exec.operators.sink_csv(path, move schema, dialect, mut running, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } },
+            .Csv { path, dialect } => plasma.exec.operators.sink_csv(path, move schema, dialect, mut running, s.settings, move old) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } },
         }
     } catch { QueryError { message, code } => {
         s.tables = plasma.exec.operators.Running.close_tables(move running)
@@ -854,44 +844,48 @@ priv fn add_rows_of(mut tables: plasma.exec.operators.Tables, e: Entry) needs { 
     }
 }
 
-// Appends `batches`, whose columns are the table's, to the table: in memory by extending its batches, from a
-// file by reading the file, appending and writing it back under a temporary name that is renamed over the old one.
-priv fn append_rows(mut s: Session, table: plasma.plan.Table, move batches: Vec<plasma.columnar.RecordBatch>) -> () needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
-    let arrow = arrow_schema_of(table.columns.view_of())
-    check_batches(batches.view_of(), arrow.view_of(), "the inserted rows")?
+// Appends the rows of `plan`, whose columns are the table's, and returns how many. A table in memory gets more
+// batches. A file is written again under a temporary name, its old rows first, while both are read.
+priv fn append_rows(mut s: Session, table: plasma.plan.Table, move plan: plasma.plan.Plan) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
     let at: Option<u64> = .None
     for i in 0..s.entries.len() {
         if s.entries[i].table.source == table.source { at = .Some(i) }
     }
     let .Some(i) = at else { fail QueryError { code: .NotFound, message: "table ${plasma.plan.shown_path(table.name)} is not in the session" } }
-    let shown = plasma.plan.shown_path(table.name)
-    match s.entries[i].kind.clone() {
-        .Memory(existing) => {
-            let all = existing
+    let arrow = arrow_schema_of(table.columns.view_of())
+    let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
+    let rows = match s.entries[i].kind.clone() {
+        .Memory(all) => {
+            let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
+            check_batches(batches.view_of(), arrow.view_of(), "the inserted rows")?
+            let rows = batch_rows(batches.view_of())
             for b in move batches { all.push(move b) }
             s.entries[i].kind = EntryKind.Memory(move all)
+            rows
         },
         .File(path) => {
-            let kind = plasma.exec.operators.FileKind.of_path(path)
-            let all = plasma.exec.operators.read_file_as(path, kind, plasma.formats.csv.ReadOptions {}) catch {
-                plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message: "cannot read $path to append to `$shown`: $message" },
-                std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot read $path to append to `$shown`: ${kind.message()}" },
+            let old = old_rows(s, s.entries[i])?
+            let sink: StatementSink = match plasma.exec.operators.FileKind.of_path(path) {
+                .Parquet => .Parquet { path, options: plasma.formats.parquet.WriteOptions {} },
+                .Csv => .Csv { path, dialect: plasma.formats.csv.Dialect {} },
             }
-            check_batches(all.view_of(), arrow.view_of(), "the rows of $path")?
-            for b in move batches { all.push(move b) }
-            let tmp = "$path.plasma-new"
-            match kind {
-                .Parquet => {
-                    let _ = plasma.exec.operators.write_parquet(tmp, plasma.columnar.Schema { fields: arrow.clone() }, plasma.formats.parquet.WriteOptions {}, all.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message: "cannot rewrite $path to append to `$shown`: $message" } }
-                },
-                .Csv => {
-                    let _ = plasma.exec.operators.write_csv(tmp, plasma.columnar.Schema { fields: arrow.clone() }, plasma.formats.csv.Dialect {}, all.view_of(), s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message: "cannot rewrite $path to append to `$shown`: $message" } }
-                },
-            }
-            std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot replace $path to append to `$shown`: ${kind.message()}" } }
+            sink_statement(mut s, move physical, plasma.columnar.Schema { fields: move arrow }, move sink, .Some(move old))?
         },
     }
     rebuild(mut s)?
+    rows
+}
+
+// A query that gives the rows of a table. It has its own table store, because the session's is lent to the query
+// whose rows come after these.
+priv fn old_rows(s: Session, e: Entry) -> plasma.exec.operators.Running needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    let fields: Vec<plasma.plan.Field> = [plasma.plan.Field { name: plasma.plan.ColumnName.new(c.name), data_type: c.data_type.clone(), nullable: c.nullable } for c in e.table.columns]
+    let positions: Vec<u64> = [c for c in 0..fields.len()]
+    let scan = plasma.plan.Plan.scan(e.table.source.clone(), move fields, move positions) catch { plasma.types.TypeError { message } => fail QueryError { code: .Query, message } }
+    let tables = plasma.exec.operators.Tables.new()
+    add_rows_of(mut tables, e)?
+    let physical = prepare(move scan, tables, [], s.settings)?
+    plasma.exec.operators.start_query(move physical, move tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
 }
 
 // The Arrow schema of table columns, with every column nullable: a file written from it accepts NULLs anywhere.
