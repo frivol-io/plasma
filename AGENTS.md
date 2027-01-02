@@ -115,6 +115,12 @@ Bug fixes start with a failing test that reproduces the bug.
 - **Performance is a feature.** Hot loops work on slices of whole batches, avoid per-row allocation,
   and use `std.simd` where it measurably helps. Check `heap_allocs()` stays flat in hot paths.
   Back performance claims with `blood bench --compare` numbers in the PR.
+- **Performance work starts from source, not intuition.** Before changing a hot path, read the
+  reference implementation's actual source for that subsystem, write down the concrete mechanism
+  differences with file citations, and put them in the PR. Never ticket or implement performance
+  work from memory. Measure before and after on the relevant shapes (in-memory and streaming,
+  small and large) and revert changes that measure slower. Check existing tests before changing
+  behavior.
 - **Run targeted tests locally, not the full suite.** `blood test pkg/<package>` and the pytest file you
   touched are enough while working; CI runs the full suite on every PR. Run the full suite locally only
   before merging a change that crosses package boundaries.
