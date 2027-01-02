@@ -1,15 +1,6 @@
 namespace plasma.exec.operators
 
-// The table of this many values fits in the cache of a core.
-priv const PART_VALUES: u64 = 16384
 priv const MAX_PARTS: u64 = 1024
-
-// The partitions and values that one unit of the sorted rows has, and the first row of each.
-priv struct UnitValues {
-    table: plasma.kernels.GroupTable,
-    types: Vec<plasma.columnar.DataType>,
-    rows: Vec<u32>,
-}
 
 // The partition columns and the one at `at`.
 priv fn key_columns(plan: WindowPlan, at: u64) -> Vec<u64> {
@@ -18,92 +9,10 @@ priv fn key_columns(plan: WindowPlan, at: u64) -> Vec<u64> {
     out
 }
 
-@derive(Copy)
-priv struct FindRanges {
-    keys: view Vec<u64>,
-    columns: view plasma.columnar.RecordBatch,
-    starts: view Vec<u64>,
-}
-
-// The range of the integers of each key in one unit, or none for a key of another type or with nulls only.
-impl PartWork<Vec<Option<plasma.kernels.KeyRange>>> for FindRanges {
-    fn part(job: FindRanges, index: u64) -> Vec<Option<plasma.kernels.KeyRange>> fails { Error } {
-        let (from, to) = (job.starts[index], job.starts[index + 1])
-        let out: Vec<Option<plasma.kernels.KeyRange>> = []
-        for c in job.keys {
-            let part = plasma.kernels.slice(job.columns.column(c), from, to - from) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
-            out.push(if integer_range(part) is .Some((low, high)) { .Some(plasma.kernels.KeyRange { low, high }) } else { .None })
-        }
-        out
-    }
-}
-
 priv fn wider(a: Option<plasma.kernels.KeyRange>, b: Option<plasma.kernels.KeyRange>) -> Option<plasma.kernels.KeyRange> {
     let .Some(x) = a else { return b }
     let .Some(y) = b else { return a }
     .Some(plasma.kernels.KeyRange { low: std.num.min(x.low, y.low), high: std.num.max(x.high, y.high) })
-}
-
-@derive(Copy)
-priv struct FindValues {
-    keys: view Vec<u64>,
-    ranges: view Vec<Option<plasma.kernels.KeyRange>>,
-    columns: view plasma.columnar.RecordBatch,
-    starts: view Vec<u64>,
-}
-
-impl PartWork<UnitValues> for FindValues {
-    fn part(job: FindValues, index: u64) -> UnitValues fails { Error } {
-        let (from, to) = (job.starts[index], job.starts[index + 1])
-        try {
-            let keys: Vec<plasma.columnar.Array> = []
-            for c in job.keys { keys.push(plasma.kernels.slice(job.columns.column(c), from, to - from)?) }
-            let types = [k.data_type() for k in keys]
-            let table = plasma.kernels.GroupTable.with_ranges(types.clone(), job.ranges.view_of())?
-            let views = Vec.new<view plasma.columnar.Array>()
-            for i in 0..keys.len() {
-                let key: view plasma.columnar.Array = keys[i]
-                views.push(key)
-            }
-            let ids: Vec<u64> = []
-            table.insert(views.view_of(), mut ids)?
-            // New groups get the next number.
-            let rows: Vec<u32> = []
-            for i in 0..ids.len() { if ids[i] == rows.len() { rows.push((from + i).to_u32()) } }
-            UnitValues { table, types, rows }
-        } catch {
-            plasma.columnar.InvalidArray { message } => fail Error { message },
-            plasma.kernels.GroupError { message } => fail Error { message },
-        }
-    }
-}
-
-@derive(Copy)
-priv struct MergeValues {
-    found: view Vec<UnitValues>,
-    ranges: view Vec<Option<plasma.kernels.KeyRange>>,
-    // For each unit and part, the values of the unit that the part merges.
-    split: view Vec<Vec<Vec<u64>>>,
-}
-
-// The first rows of the values in one part.
-impl PartWork<Vec<u32>> for MergeValues {
-    fn part(job: MergeValues, index: u64) -> Vec<u32> fails { Error } {
-        let out: Vec<u32> = []
-        try {
-            let table = plasma.kernels.GroupTable.with_ranges(job.found[0].types.clone(), job.ranges.view_of())?
-            let most: u64 = 0
-            for u in 0..job.found.len() { most += job.split[u][index].len() }
-            table.reserve(most)
-            let ids: Vec<u64> = []
-            for u in 0..job.found.len() {
-                let own = job.split[u][index]
-                table.merge_groups(job.found[u].table, own, mut ids)?
-                for i in 0..ids.len() { if ids[i] == out.len() { out.push(job.found[u].rows[own[i]]) } }
-            }
-        } catch { plasma.kernels.GroupError { message } => fail Error { message } }
-        out
-    }
 }
 
 @derive(Copy)
@@ -166,9 +75,10 @@ impl PartWork<UnitScatter> for Scatter {
     }
 }
 
-// One row of each pair of one shard, as global rows.
-impl PartWork<Vec<u32>> for ShardOf {
-    fn part(job: ShardOf, index: u64) -> Vec<u32> fails { Error } {
+// One row of each pair of one shard, as global rows, grouped by the unit they came from: the rows are inserted in
+// unit order, so a first row belongs to the unit its position falls in, and no search for the unit is needed.
+impl PartWork<Vec<Vec<u32>>> for ShardOf {
+    fn part(job: ShardOf, index: u64) -> Vec<Vec<u32>> fails { Error } {
         try {
             let rows: Vec<u32> = []
             for unit in job.scattered { for r in unit.rows[index] { rows.push(r) } }
@@ -180,20 +90,25 @@ impl PartWork<Vec<u32>> for ShardOf {
             for i in 0..keys.len() { let key: view plasma.columnar.Array = keys[i]; views.push(key) }
             let ids: Vec<u64> = []
             table.insert(views.view_of(), mut ids)?
-            let first: Vec<u32> = []
-            for i in 0..ids.len() { if ids[i] == first.len() { first.push(rows[i]) } }
-            first
+            // New groups get the next number.
+            let out: Vec<Vec<u32>> = []
+            for _ in 0..job.scattered.len() { out.push(Vec.new<u32>()) }
+            let marked: u64 = 0
+            let u: u64 = 0
+            let end: u64 = job.scattered[0].rows[index].len()
+            for i in 0..ids.len() {
+                while i >= end && u + 1 < job.scattered.len() {
+                    u += 1
+                    end += job.scattered[u].rows[index].len()
+                }
+                if ids[i] == marked { out[u].push(rows[i]); marked += 1 }
+            }
+            out
         } catch {
             plasma.columnar.InvalidArray { message } => fail Error { message },
             plasma.kernels.GroupError { message } => fail Error { message },
         }
     }
-}
-
-priv fn unit_of(starts: view Vec<u64>, row: u64) -> u64 {
-    let u: u64 = 0
-    while u + 1 < starts.len() && starts[u + 1] <= row { u += 1 }
-    u
 }
 
 // Scatter the rows once and deduplicate per shard; no merge pass.
@@ -210,8 +125,8 @@ priv fn pair_shards(columns: view plasma.columnar.RecordBatch, at: u64, plan: Wi
     let firsts = in_parallel(ShardOf { keys, columns, ranges, scattered }, parts, settings)?
     let unit_rows: Vec<Vec<u32>> = []
     for _ in 0..units { unit_rows.push(Vec.new<u32>()) }
-    for shard in firsts {
-        for r in shard { unit_rows[unit_of(starts, r.to_u64())].push(r) }
+    for s in 0..firsts.len() {
+        for u in 0..units { unit_rows[u].append_move(std.mem.take(mut firsts[s][u])) }
     }
     DistinctPairs { unit_rows }
 }
@@ -225,23 +140,14 @@ priv struct ShardOf {
 }
 
 // The columns and after them the one at `at`, with null where the partition has the value in an earlier row. An
-// aggregate over the rows from the start of the partition then uses each value once.
+// aggregate over the rows from the start of the partition then uses each value once. The first rows come from the
+// same single scatter pass as `pair_shards`: each row is hashed by its (partition, value) key into one shard and
+// each shard deduplicates directly, so every pair is inserted once and no merge pass re-inserts them.
 priv fn with_firsts(move columns: plasma.columnar.RecordBatch, at: u64, plan: WindowPlan, starts: view Vec<u64>, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     let units = starts.len() - 1
-    let keys = key_columns(plan, at)
-    let ranges: Vec<Option<plasma.kernels.KeyRange>> = Vec.filled(keys.len(), .None)
-    for unit in in_parallel(FindRanges { keys, columns, starts }, units, settings)? {
-        for k in 0..keys.len() { ranges[k] = wider(ranges[k], unit[k]) }
-    }
-    let found = in_parallel(FindValues { keys, ranges, columns, starts }, units, settings)?
-    let values: u64 = 0
-    for unit in found { values += unit.rows.len() }
-    let workers = plasma.exec.scheduler.worker_count(settings, 8) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
-    let parts = std.num.min(std.num.min(values / PART_VALUES + 1, MAX_PARTS), workers * 4)
-    let split = Vec.with_capacity<Vec<Vec<u64>>>(units)
-    for unit in found { split.push(unit.table.partition_groups(parts) catch { plasma.kernels.GroupError { message } => fail Error { message } }) }
+    let pairs = pair_shards(columns, at, plan, starts, settings)?
     let first: Vec<bool> = Vec.filled(columns.rows(), false)
-    for rows in move in_parallel(MergeValues { found, ranges, split }, parts, settings)? { for r in rows { first[r.to_u64()] = true } }
+    for rows in pairs.unit_rows { for r in rows { first[r.to_u64()] = true } }
     let kept = concat_parallel(move in_parallel(KeepFirsts { values: columns.column(at), first, starts }, units, settings)?, settings)?
     let count = columns.rows()
     let fields = columns.schema().fields.clone()
