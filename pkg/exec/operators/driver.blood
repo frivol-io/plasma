@@ -375,13 +375,15 @@ priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: Unit, index: 
     lap_input(mut state.scratch.laps, job, rows)
     let next: Option<Unit> = .Some(move input)
     while move next is .Some(ready) {
-        let (batch, reached) = run_operators(job.operators, from, move ready, job.joins, mut state.scratch)?
+        let (unit, reached) = run_operators(job.operators, from, move ready, job.joins, mut state.scratch)?
         if reached < job.operators.len() && job.operators[reached] is .NestedLoop(spec) {
+            let batch = owned_of(move unit)?
             loops.push(WorkAt { operator: reached, work: .Pairs(start_pairs(spec, built_join(job.joins, spec.build)?, move batch)?) })
         } else if reached < job.operators.len() && job.operators[reached] is .Copies { except, distinct, .. } {
+            let batch = owned_of(move unit)?
             loops.push(WorkAt { operator: reached, work: .Copies(start_copies(move batch, except, distinct)?) })
         } else {
-            let flow = sink_batch(job, mut state, move batch, index)?
+            let flow = sink_batch(job, mut state, move unit, index)?
             lap_sink(mut state.scratch.laps)
             if flow == .Stop { return }
         }
@@ -412,12 +414,44 @@ priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: Unit, index: 
     }
 }
 
+priv fn owned_of(move unit: Unit) -> plasma.columnar.RecordBatch fails { Error } {
+    match move unit {
+        .Owned(b) => b,
+        .View(v) => plasma.kernels.materialize_view(v) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        },
+    }
+}
+
 priv fn built_join(joins: [Option<BuiltJoin>], build: u64) -> view BuiltJoin fails { Error } {
     if joins[build] is .Some(built) { built } else { fail Error { message: "pipeline ${build + 1} has no rows to join with" } }
 }
 
 // `Stop` if the unit has returned all rows that are needed of it.
-priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.columnar.RecordBatch, index: u64) -> plasma.exec.scheduler.Flow fails { Error } {
+// The aggregate sink reads its input as a view, so a scan window that no operator materialized reaches it
+// without a copy.
+priv fn agg_sink_batch(job: PhaseJob, mut state: PhaseState, batch: plasma.columnar.BatchView, index: u64) -> plasma.exec.scheduler.Flow fails { Error } {
+    let .Aggregate(plan) = job.sink else { fail Error { message: "not an aggregate sink" } }
+    if std.mem.take(mut state.agg) is .Some(w) {
+        start_unit(mut w, plan, index)?
+        if w.limited { reserve_growth(mut w, batch.rows(), job.memory) }
+        aggregate_into(mut w, plan, batch)?
+        flush_hot(mut w, plan, job.memory)?
+        if w.limited { account_agg(mut w, job.memory) }
+        state.agg = .Some(w)
+    }
+    .Continue
+}
+
+priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move unit: Unit, index: u64) -> plasma.exec.scheduler.Flow fails { Error } {
+    if job.sink is .Aggregate(_) {
+        match move unit {
+            .View(v) => return agg_sink_batch(job, mut state, v, index)?,
+            .Owned(b) => return agg_sink_batch(job, mut state, b.view(), index)?,
+        }
+    }
+    let batch = owned_of(move unit)?
     match job.sink {
         .Sort(plan) => {
             let ranks: Vec<Option<u64>> = []
@@ -441,16 +475,7 @@ priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.colu
             state.sorted.push(SortedPiece { index, batch, run })
             if state.sorted.len() - state.unit_start >= MAX_UNIT_PIECES { keep_first_held(plan, mut state, job.memory)? }
         },
-        .Aggregate(plan) => {
-            if std.mem.take(mut state.agg) is .Some(w) {
-                start_unit(mut w, plan, index)?
-                if w.limited { reserve_growth(mut w, batch.rows(), job.memory) }
-                aggregate_into(mut w, plan, batch)?
-                flush_hot(mut w, plan, job.memory)?
-                if w.limited { account_agg(mut w, job.memory) }
-                state.agg = .Some(w)
-            }
-        },
+        .Aggregate(_) => fail Error { message: "handled above" },
         .Partition(_) | .Spool(_) => {
             let left = job.needed - state.unit_rows
             let kept = if batch.rows() > left { slice_batch(batch, 0, left)? } else { move batch }
@@ -1328,10 +1353,13 @@ priv fn has_error(states: [PhaseState]) -> bool {
 
 // Stops at the first nested loop or `Copies` and returns its position, or the number of operators if there is
 // none.
-priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins: [Option<BuiltJoin>], mut scratch: ProbeScratch) -> (plasma.columnar.RecordBatch, u64) fails { Error } {
+priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins: [Option<BuiltJoin>], mut scratch: ProbeScratch) -> (Unit, u64) fails { Error } {
     // An owned unit can be consumed directly; a borrowed window is read until an operator materializes rows.
     let view = match move input {
-        .Owned(b) => return run_operators_owned(operators, from, b, joins, mut scratch)?,
+        .Owned(b) => {
+            let (batch, reached) = run_operators_owned(operators, from, b, joins, mut scratch)?
+            return (.Owned(move batch), reached)
+        },
         .View(v) => v,
     }
     // Expression evaluation reads whole columns, so a window that starts past row 0 is made owned first.
@@ -1391,7 +1419,7 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
             .Limit { .. } => {},
             .NestedLoop(_) | .Copies { .. } => {
                 let batch = collect_view(view, filtered, sel.view_of())?
-                return (batch, i)
+                return (.Owned(move batch), i)
             },
             .HashProbe(probe) => {
                 if joins[probe.build] is .Some(built) {
@@ -1407,9 +1435,15 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
         i = i + 1
         if owned is .Some(_) { break }
     }
+    if owned is .None && (!filtered || sel.len() == view.rows()) {
+        // No operator materialized rows and the filter kept them all, so the sink can read the window.
+        lap(mut scratch.laps, i, 0)
+        return (.View(view), i)
+    }
     let batch = if owned is .Some(b) { b } else { collect_view(view, filtered, sel.view_of())? }
     lap(mut scratch.laps, i, 0)
-    run_operators_owned(operators, i, batch, joins, mut scratch)?
+    let (batch, reached) = run_operators_owned(operators, i, batch, joins, mut scratch)?
+    (.Owned(move batch), reached)
 }
 
 // The window gathered through the selection: all rows when `sel` is empty, the selected ones otherwise.
