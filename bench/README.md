@@ -10,6 +10,7 @@ Plasma is measured against other leading engines on the same machine, with the s
 | [ClickBench](#clickbench) | 1M rows by default, up to 100M | 42 of 43 queries run |
 | [H2O db-benchmark](#h2o-db-benchmark) (groupby, join) | 0.5 GB, 5 GB, 50 GB | 13 of 15 questions give the right answer at 0.5 GB; 6 and 9 need functions Plasma lacks |
 | [Out-of-core](#out-of-core) | 1M rows by default, multi-GB with more | sort, join and group-by workloads run under a memory limit below the data size, spilling |
+| [Streaming](#streaming) | TPC-H SF1 by default, any scale | Plasma, DuckDB (`SET memory_limit`) and Polars (`engine="streaming"`) run the same queries under one memory limit, with peak memory per engine |
 | [Real-world data sets](#real-world-data-sets) | the example bundle has 200k rows; any local bundle | 6 of 6 example queries give the right answer |
 | [Other engines](#other-engines) | the same data as above | DuckDB and Polars run the same TPC-H and ClickBench queries |
 
@@ -296,6 +297,68 @@ as JSON:
 
 ```sh
 uv run --no-sync pytest tests/bench/test_outofcore.py -q
+```
+
+## Streaming
+
+`bench/streaming` runs the TPC-H queries under a memory limit too small to hold the data, on Plasma
+and on the reference engines in their streaming modes, so their out-of-core behaviour can be compared
+on the same machine, data and queries. Plasma runs its own TPC-H binary with `--memory-limit` (it
+spills what does not fit), DuckDB runs with `SET memory_limit` (it spills to disk past the limit) and
+Polars runs with `collect(engine="streaming")` (it processes the data in morsels instead of
+materializing it, so it needs no explicit limit). You need [uv](https://docs.astral.sh/uv/) and the
+Blood compiler.
+
+```sh
+uv run --script bench/tpch/prepare.py --scale 1   # data, queries and answers in bench/data/tpch/sf1
+bench/streaming/run.py --scale 1 --memory-limit 64MiB  # run all three engines, print the table
+```
+
+`run.py --queries 1,6` runs only those two, `--engines duckdb` runs only one reference engine,
+`--runs` sets the timed runs per query (3 by default, after one warm-up), `--workers` caps Plasma's
+worker threads, and `--build debug` builds the Plasma binary without `--release --lto full`.
+`run.py --help` lists them all.
+
+Every engine runs in its own process, so the peak memory of each (`os.wait4`'s `ru_maxrss`) is
+recorded next to its times — this is the number that shows whether an engine actually stayed under
+the limit. The query texts, data files, run protocol and answer checks are the ones of the TPC-H and
+compare suites, so `ok` and `WRONG` mean the same here as there. The exit code is 1 when any engine
+gave a wrong answer or failed a query.
+
+**Results.** `run.py` prints the machine, OS, Plasma commit, data, runs and memory limit above a
+Markdown table with one median column per engine, then a table of the engine versions, their
+streaming settings and their peak memory in MiB. It saves a JSON record with the same numbers and
+provenance to `bench/results/streaming/streaming-<date>-<time>.json`:
+
+```json
+{
+  "suite": "streaming", "version": 1, "date": "...", "machine": "...", "os": "...", "plasma": "...",
+  "compiler": "...", "build": "--release --lto full",
+  "engines": {"duckdb": {"version": "2.0.1", "settings": "memory_limit=64.0 MiB, 8 threads"},
+              "polars": {"version": "2.2.0", "settings": "engine=streaming, 8 threads"}},
+  "data": {"scale": "1", "format": "parquet", "folder": "bench/data/tpch/sf1"},
+  "runs": 3, "warmup": 1, "workers": "0", "memory_limit": "64MiB",
+  "peak_rss_bytes": {"plasma": 123456789, "duckdb": 234567890, "polars": 345678901},
+  "queries": [{"query": 1, "engines": {
+    "plasma": {"result": "ok", "note": "", "rows": 4, "median_ns": 1500000000,
+               "fastest_ns": 1400000000, "slowest_ns": 1600000000},
+    "duckdb": {"result": "ok", "note": "", "rows": 4, "nanoseconds": [1000000000, 2000000000],
+               "median_ns": 1500000000, "fastest_ns": 1000000000, "slowest_ns": 2000000000},
+    "polars": {"result": "ok", "note": "", "rows": 4, "nanoseconds": [3000000000, 4000000000],
+               "median_ns": 3500000000, "fastest_ns": 3000000000, "slowest_ns": 4000000000}}}]
+}
+```
+
+Plasma's entry has no `nanoseconds` array: its binary prints the median, fastest and slowest run of
+each query as a Markdown table, which the runner parses, rather than one JSON line per run like the
+out-of-core binary does. The reference engines emit JSON lines from
+`bench/streaming/engine_runner.py`, so their individual run times are recorded.
+
+**Smoke test.** `tests/bench/test_streaming.py` runs queries 1 and 6 at scale factor 0.01 under a
+16 MiB limit on all three engines and checks the answers and the JSON record:
+
+```sh
+uv run --no-sync pytest tests/bench/test_streaming.py -q
 ```
 
 ## Real-world data sets
