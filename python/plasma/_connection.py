@@ -84,7 +84,7 @@ class Connection:
             return result
 
     def close(self) -> None:
-        """Close the connection. Its views are gone; its tables stay in the data directory. Results that you
+        """Close the connection. Its tables and views stay in the data directory. Results that you
         have already can still be read. Closing twice does nothing.
 
         >>> import plasma as pm, tempfile
