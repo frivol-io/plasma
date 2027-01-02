@@ -38,6 +38,8 @@ doctest.
 | `bool_or(x)` | `boolean` | `boolean`: whether any input is true | every input is null |
 | `bit_and(x)`, `bit_or(x)`, `bit_xor(x)` | any integer | the type of `x` | every input is null |
 | `product(x)` | any number | `double precision` | every input is null |
+| `geometric_mean(x)` | numbers above 0 | `double precision` | every input is null |
+| `weighted_avg(x, w)` | a number, and its weight | `double precision`: `sum(x * w) / sum(w)` over the rows that have `x` | every input is null, or the weights add up to 0 |
 | `median(x)` | any number | `double precision` | every input is null |
 | `mode(x)`, `mode() WITHIN GROUP (ORDER BY x)` | any type | the type of `x` | every input is null |
 | `percentile_cont(p) WITHIN GROUP (ORDER BY x)`, `quantile_cont(x, p)` | any number, and a constant from 0 to 1 | `double precision` | every input is null |
@@ -258,6 +260,32 @@ plasma._sql.SqlError: min takes one number, text, bytea, date or
 The functions that only work with `OVER`, such as `rank` and `lag`, are on the page about
 [window functions](window-functions.md#functions).
 
+## Linear regression
+
+These fit the line `y = slope * x + intercept` through the rows that have both `y` and `x`. They take two
+numbers, `y` first, and work with `GROUP BY`, `FILTER` and `OVER`, but not with `DISTINCT`. All but
+`regr_count` return `double precision`, and null when no row has both values.
+
+| Function | Result |
+|---|---|
+| `regr_slope(y, x)`, `regr_intercept(y, x)` | the slope and the intercept of the line; null if every `x` is the same |
+| `regr_r2(y, x)` | how well the line fits, from 0 to 1: the square of `corr(y, x)`; 1 if every `y` is the same, and null if every `x` is |
+| `regr_count(y, x)` | the number of rows that have both values, as a `bigint` |
+| `regr_avgx(y, x)`, `regr_avgy(y, x)` | the average of `x` and of `y` |
+| `regr_sxx(y, x)`, `regr_syy(y, x)` | the sum of the squared distances of `x` and of `y` to their average |
+| `regr_sxy(y, x)` | the sum of the products of those distances |
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         regr_slope(y, x) AS slope,
+...         regr_intercept(y, x) AS intercept,
+...         regr_r2(y, x) AS r2, regr_count(y, x) AS n
+...     FROM (VALUES (1, 3), (2, 5), (3, 7), (4, NULL)) AS t(x, y)
+... """).to_arrow().to_pydict()
+{'slope': [2.0], 'intercept': [1.0], 'r2': [1.0], 'n': [3]}
+```
+
 ## Other names
 
 Some functions also have the name that they have in DuckDB. Both names do the same.
@@ -267,6 +295,8 @@ Some functions also have the name that they have in DuckDB. Both names do the sa
 | `mean` | `avg` |
 | `max_by`, `argmax` | `arg_max` |
 | `min_by`, `argmin` | `arg_min` |
+| `geomean` | `geometric_mean` |
+| `wavg` | `weighted_avg` |
 | `len` | `length` |
 | `strlen` | `octet_length` |
 | `substr` | `substring` |
