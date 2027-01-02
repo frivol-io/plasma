@@ -36,6 +36,12 @@ pub struct GroupTable {
     // have them or not, and `hit` says which do.
     priv slot_count: u64,
     priv hit: Vec<bool>,
+    // The cardinality sketch of the keys the table has seen, and how many times every key was
+    // rehashed into a new slot array. The sketch is fed only while `sketch_on` says a merge will
+    // read it, so a table that is never merged pays nothing.
+    priv sketch: Vec<u8>,
+    priv sketch_on: bool,
+    priv rehashes: u64,
 }
 
 /// The smallest and largest value that a key column is expected to hold, from statistics. A value outside it is
@@ -57,6 +63,11 @@ priv struct Packed {
 priv const FIXED_WIDTH: u64 = 9
 priv const DECIMAL_WIDTH: u64 = 17
 priv const INITIAL_SLOTS: u64 = 1024
+// The cardinality sketch: the top SKETCH_BITS of a key's hash pick one of 1024 registers, which
+// keeps the number of leading zeros of the rest plus one. The registers estimate how many distinct
+// keys the table has seen to a few percent, in a kilobyte, and combine with a max per register.
+priv const SKETCH_BITS: u64 = 10
+priv const SKETCH_REGISTERS: u64 = 1024
 // A slot holds the top 31 bits of its key's hash above the group id plus one, so a probe passes
 // slots of other keys without loading their keys.
 priv const ID_BITS: u64 = 33
@@ -116,6 +127,9 @@ pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable f
         valid: Vec.new<bool>(),
         slot_count: 0,
         hit: Vec.new<bool>(),
+        sketch: Vec.filled<u8>(SKETCH_REGISTERS, 0),
+        sketch_on: false,
+        rehashes: 0,
     }
 }
 
@@ -378,7 +392,11 @@ priv fn insert_encoded(mut t: GroupTable, n: u64, mut ids: Vec<u64>) {
     while s < n {
         let e = std.num.min(s + BLOCK, n)
         t.block.clear()
-        for r in s..e { t.block.push(hash_bytes(t.scratch[t.offsets[r]..t.offsets[r + 1]])) }
+        for r in s..e {
+            let h = hash_bytes(t.scratch[t.offsets[r]..t.offsets[r + 1]])
+            t.block.push(h)
+            feed_sketch(mut t, h)
+        }
         reserve_slots(mut t, e - s)
         for r in s..e { ids.push(group_or_add(mut t, t.scratch[t.offsets[r]..t.offsets[r + 1]], t.block[r - s])) }
         s = e
@@ -460,15 +478,27 @@ priv fn insert_words(mut t: GroupTable, n: u64, nulls: bool, packed: bool, order
         let e = std.num.min(s + BLOCK, n)
         t.block.clear()
         if packed {
-            for r in s..e { t.block.push(packed_hash(t.words[r])) }
+            for r in s..e {
+                let h = packed_hash(t.words[r])
+                t.block.push(h)
+                feed_sketch(mut t, h)
+            }
             reserve_slots(mut t, e - s)
             for r in s..e { ids.push(packed_group_or_add(mut t, t.words[r], t.block[r - s])) }
         } else if nulls {
-            for r in s..e { t.block.push(fixed_hash(t.valid[r], t.words[r])) }
+            for r in s..e {
+                let h = fixed_hash(t.valid[r], t.words[r])
+                t.block.push(h)
+                feed_sketch(mut t, h)
+            }
             reserve_slots(mut t, e - s)
             for r in s..e { ids.push(fixed_group_or_add(mut t, t.valid[r], t.words[r], t.block[r - s])) }
         } else {
-            for r in s..e { t.block.push(fixed_hash(true, t.words[r])) }
+            for r in s..e {
+                let h = fixed_hash(true, t.words[r])
+                t.block.push(h)
+                feed_sketch(mut t, h)
+            }
             reserve_slots(mut t, e - s)
             for r in s..e { ids.push(fixed_group_or_add(mut t, true, t.words[r], t.block[r - s])) }
         }
@@ -927,6 +957,7 @@ pub fn GroupTable.scatter(mut t: GroupTable, keys: [view plasma.columnar.Array],
     let sizes = Vec.filled<u64>(partitions, 0)
     for r in 0..n {
         let h = hash_bytes(t.scratch[t.offsets[r]..t.offsets[r + 1]])
+        feed_sketch(mut t, h)
         let p = partition_of(h, partitions)
         hashes.push(h)
         counts[p] += 1
@@ -1181,6 +1212,75 @@ priv fn array_width(a: plasma.columnar.Array) -> u64 {
     }
 }
 
+// Feeds one key hash to the cardinality sketch. Repeating a key changes nothing.
+priv fn sketch_add(mut registers: Vec<u8>, h: u64) {
+    let idx = h >> (64 - SKETCH_BITS)
+    let rest = h << SKETCH_BITS
+    let rank: u8 = if rest == 0 { (64 - SKETCH_BITS + 1).to_u8() } else { (rest.leading_zeros() + 1).to_u8() }
+    if registers[idx] < rank { registers[idx] = rank }
+}
+
+// Feeds one key hash while the table feeds its sketch at all.
+priv fn feed_sketch(mut t: GroupTable, h: u64) {
+    if t.sketch_on { sketch_add(mut t.sketch, h) }
+}
+
+// The distinct keys a sketch counts: linear counting while registers are still empty, the harmonic
+// mean of the registers once they are not.
+priv fn sketch_estimate(registers: [u8]) -> u64 {
+    let m = registers.len()
+    if m == 0 { return 0 }
+    let zeros: u64 = 0
+    let sum: f64 = 0.0
+    for r in registers {
+        if r == 0 { zeros += 1 }
+        sum += std.f64.pow(2.0, 0.0 - r.to_f64())
+    }
+    if zeros > 0 {
+        return (m.to_f64() * std.f64.ln(m.to_f64() / zeros.to_f64())).to_u64()
+    }
+    let alpha = 0.7213 / (1.0 + 1.079 / m.to_f64())
+    (alpha * m.to_f64() * m.to_f64() / sum).to_u64()
+}
+
+/// Feeds the cardinality sketch from the rows this table inserts, for a table whose groups are
+/// merged later, so the merge can size its tables once from the estimate.
+pub fn GroupTable.enable_sketch(mut t: GroupTable) {
+    t.sketch_on = true
+}
+
+/// The distinct keys the table has seen, estimated from its cardinality sketch.
+pub fn GroupTable.estimate(t: GroupTable) -> u64 {
+    sketch_estimate(t.sketch.view_of())
+}
+
+/// How many times the table rehashed every key it held into a new slot array.
+pub fn GroupTable.rehashes(t: GroupTable) -> u64 {
+    t.rehashes
+}
+
+/// Merges the cardinality sketch of `from` into the table's own, so a table that takes over another
+/// one's rows keeps the estimate of the keys it has seen, and keeps feeding it.
+pub fn GroupTable.inherit_sketch(mut t: GroupTable, from: GroupTable) {
+    for i in 0..t.sketch.len() {
+        if from.sketch[i] > t.sketch[i] { t.sketch[i] = from.sketch[i] }
+    }
+    t.sketch_on = t.sketch_on || from.sketch_on
+}
+
+/// Makes room in a fresh table for the groups `other` holds, once, at the size its cardinality
+/// sketch estimates with a margin, instead of doubling with a full rehash as they are added.
+/// `share` divides the estimate, for a table that takes only one of that many partitions.
+pub fn GroupTable.reserve_like(mut t: GroupTable, other: GroupTable, share: u64) {
+    for i in 0..t.sketch.len() {
+        if other.sketch[i] > t.sketch[i] { t.sketch[i] = other.sketch[i] }
+    }
+    let parts = if share > 0 { share } else { 1 }
+    let wanted = t.estimate() * 5 / 4 / parts
+    let more = if wanted > t.len() { wanted - t.len() } else { 0 }
+    if more > 0 { t.reserve(more) }
+}
+
 priv fn grow(mut t: GroupTable) {
     fill_slots(mut t, 2 * t.slots.len())
 }
@@ -1188,6 +1288,7 @@ priv fn grow(mut t: GroupTable) {
 priv fn fill_slots(mut t: GroupTable, size: u64) {
     let mask = size - 1
     let slots = Vec.filled<u64>(size, 0)
+    if t.hashes.len() > 0 { t.rehashes += 1 }
     for g in 0..t.hashes.len() {
         let slot = t.hashes[g] & mask
         while slots[slot] != 0 {
