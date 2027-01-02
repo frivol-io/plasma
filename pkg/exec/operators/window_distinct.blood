@@ -1,0 +1,104 @@
+namespace plasma.exec.operators
+
+// The partitions and values that one unit of the sorted rows has, and the first row of each.
+priv struct UnitValues {
+    table: plasma.kernels.GroupTable,
+    types: Vec<plasma.columnar.DataType>,
+    rows: Vec<u32>,
+}
+
+@derive(Copy)
+priv struct FindValues {
+    plan: view WindowPlan,
+    columns: view plasma.columnar.RecordBatch,
+    at: u64,
+    starts: view Vec<u64>,
+}
+
+impl PartWork<UnitValues> for FindValues {
+    fn part(job: FindValues, index: u64) -> UnitValues fails { Error } {
+        let (from, to) = (job.starts[index], job.starts[index + 1])
+        try {
+            let keys: Vec<plasma.columnar.Array> = []
+            for c in 0..job.plan.partitions { keys.push(plasma.kernels.slice(job.columns.column(c), from, to - from)?) }
+            keys.push(plasma.kernels.slice(job.columns.column(job.at), from, to - from)?)
+            let types = [k.data_type() for k in keys]
+            let table = plasma.kernels.GroupTable.new(types.clone())?
+            let views = Vec.new<view plasma.columnar.Array>()
+            for i in 0..keys.len() {
+                let key: view plasma.columnar.Array = keys[i]
+                views.push(key)
+            }
+            let ids: Vec<u64> = []
+            table.insert(views.view_of(), mut ids)?
+            // New groups get the next number.
+            let rows: Vec<u32> = []
+            for i in 0..ids.len() { if ids[i] == rows.len() { rows.push((from + i).to_u32()) } }
+            UnitValues { table, types, rows }
+        } catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.kernels.GroupError { message } => fail Error { message },
+        }
+    }
+}
+
+@derive(Copy)
+priv struct MergeValues {
+    found: view Vec<UnitValues>,
+    // For each unit and part, the values of the unit that the part merges.
+    split: view Vec<Vec<Vec<u64>>>,
+}
+
+// The first rows of the values in one part.
+impl PartWork<Vec<u32>> for MergeValues {
+    fn part(job: MergeValues, index: u64) -> Vec<u32> fails { Error } {
+        let out: Vec<u32> = []
+        try {
+            let table = plasma.kernels.GroupTable.new(job.found[0].types.clone())?
+            let ids: Vec<u64> = []
+            for u in 0..job.found.len() {
+                let own = job.split[u][index]
+                table.merge_groups(job.found[u].table, own, mut ids)?
+                for i in 0..ids.len() { if ids[i] == out.len() { out.push(job.found[u].rows[own[i]]) } }
+            }
+        } catch { plasma.kernels.GroupError { message } => fail Error { message } }
+        out
+    }
+}
+
+@derive(Copy)
+priv struct KeepFirsts {
+    values: view plasma.columnar.Array,
+    first: view Vec<bool>,
+    starts: view Vec<u64>,
+}
+
+impl PartWork<plasma.columnar.RecordBatch> for KeepFirsts {
+    fn part(job: KeepFirsts, index: u64) -> plasma.columnar.RecordBatch fails { Error } {
+        let (from, to) = (job.starts[index], job.starts[index + 1])
+        let bits = plasma.columnar.BitmapBuilder.with_capacity(to - from)
+        for r in from..to { bits.push(job.first[r]) }
+        let valid = bits.finish()
+        let kept = plasma.kernels.take_nullable(job.values, [r.to_u32() for r in from..to], valid.view()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+        new_batch([plasma.columnar.Field { name: "", data_type: kept.data_type(), nullable: true }], [move kept], to - from)?
+    }
+}
+
+// The columns and after them the one at `at`, with null where the partition has the value in an earlier row. An
+// aggregate over the rows from the start of the partition then uses each value once.
+priv fn with_firsts(move columns: plasma.columnar.RecordBatch, at: u64, plan: WindowPlan, starts: view Vec<u64>, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let units = starts.len() - 1
+    let found = in_parallel(FindValues { plan, columns, at, starts }, units, settings)?
+    let parts = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    let split = Vec.with_capacity<Vec<Vec<u64>>>(units)
+    for unit in found { split.push(unit.table.partition_groups(parts) catch { plasma.kernels.GroupError { message } => fail Error { message } }) }
+    let first: Vec<bool> = Vec.filled(columns.rows(), false)
+    for rows in move in_parallel(MergeValues { found, split }, parts, settings)? { for r in rows { first[r.to_u64()] = true } }
+    let kept = concat_parallel(move in_parallel(KeepFirsts { values: columns.column(at), first, starts }, units, settings)?, settings)?
+    let count = columns.rows()
+    let fields = columns.schema().fields.clone()
+    fields.append_move(kept.schema().fields.clone())
+    let all = columns.into_columns()
+    all.append_move(kept.into_columns())
+    new_batch(move fields, move all, count)?
+}

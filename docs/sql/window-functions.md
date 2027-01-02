@@ -120,8 +120,8 @@ function; it does not order the result of the query. Nulls sort as in
 {'x': [1, 2, 3], 'f': [1, 1, 1], 'l': [3, 3, 3], 'n': [2, 2, 2]}
 ```
 
-Every [aggregate function](functions.md#aggregate-functions) but `mode` also works with `OVER`, with the same types
-and nulls. It uses the rows in the frame.
+Every [aggregate function](functions.md#aggregate-functions) also works with `OVER`, with the same types
+and nulls. It uses the rows in the frame. `mode` needs a window without `ORDER BY`.
 
 ```{doctest}
 >>> pm.sql("""
@@ -150,6 +150,22 @@ short one:
 {'x': [1, 2, 10, 20],
  'mid': [1.0, 1.5, 2.0, 10.0],
  'names': ['a', 'a+b', 'a+b+c', 'a+b+c+d']}
+```
+
+With `DISTINCT`, an aggregate uses each value of the frame once. The frame has to start at the first row of the
+partition, as it does without a frame, and `corr` and the covariances don't take `DISTINCT`:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         day,
+...         count(DISTINCT visitor) OVER (ORDER BY day) AS so_far,
+...         count(DISTINCT visitor) OVER () AS total
+...     FROM (VALUES (1, 'ann'), (2, 'bo'), (3, 'ann'), (4, 'cy'))
+...         AS visits(day, visitor)
+...     ORDER BY day
+... """).to_arrow().to_pydict()
+{'day': [1, 2, 3, 4], 'so_far': [1, 2, 2, 3], 'total': [3, 3, 3, 3]}
 ```
 
 Rows that `ORDER BY` does not tell apart are *ties*. Their order is not fixed, so `row_number`,
@@ -256,9 +272,9 @@ null values when it steps; the default is `RESPECT NULLS`.
 
 These give an error:
 
-- `mode` with `OVER`
+- `mode` with `OVER` and an `ORDER BY` or a smaller frame
 - `string_agg` with an `ORDER BY` inside the call and `OVER`. Put the order in the window instead
-- `DISTINCT` in a call, such as `count(DISTINCT x) OVER ()`. PostgreSQL does not have it either
+- `DISTINCT` in a call with a frame that does not start at the first row of the partition, or with `EXCLUDE`
 - a subquery as the offset of a frame
 - a window function in a query with `GROUPING SETS`, `ROLLUP` or `CUBE`. Group in a subquery in
   `FROM` instead
@@ -272,3 +288,4 @@ These give an error:
 - In a text without a type, as in `RANGE '7 days' PRECEDING`, PostgreSQL finds an interval. Plasma
   needs `INTERVAL '7' DAY`.
 - `percentile_cont` and `percentile_disc` also work with `OVER`. In PostgreSQL they don't.
+- PostgreSQL does not have `DISTINCT` in a call with `OVER`.

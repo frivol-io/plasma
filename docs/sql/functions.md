@@ -394,5 +394,5 @@ arguments. `start` and `length` are `integer`.
 - `min` and `max` also take `bytea`, which PostgreSQL 16 refuses.
 - `length` does not take `bytea`, and `substring` with a regular-expression pattern is
   `regexp_substr` here; PostgreSQL reads a quoted second argument as a pattern too.
-- `DISTINCT` does not work in `corr` and `covar_pop`/`covar_samp`, nor in a call with `OVER`. PostgreSQL has it for
-  every aggregate, but not with `OVER` either.
+- `DISTINCT` does not work in `corr` and `covar_pop`/`covar_samp`. PostgreSQL has it for
+  every aggregate. With `OVER` it is the other way around: PostgreSQL has no `DISTINCT` there.
