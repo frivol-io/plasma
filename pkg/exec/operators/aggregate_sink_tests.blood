@@ -422,7 +422,7 @@ priv fn halves_plan() -> AggPlan fails { plasma.types.TypeError, Error } {
 
 // Units go to two workers in turns, as the scheduler hands them out.
 priv fn unit_workers(plan: AggPlan, units: [plasma.columnar.RecordBatch], order: [u64]) -> Vec<WorkerAgg> fails { Error } {
-    let workers: Vec<WorkerAgg> = [hot_worker(plan, 64)?, hot_worker(plan, 64)?]
+    let workers: Vec<WorkerAgg> = [hot_worker(plan, 8000)?, hot_worker(plan, 8000)?]
     for i in 0..order.len() {
         let u = order[i]
         start_unit(mut workers[i % 2], plan, u)?
@@ -487,7 +487,7 @@ test "workers with a slot for every key combine slot by slot, and keys outside t
         for b in units { aggregate_into(mut alone, plain, b.view())? }
         let want = hot_merged([move alone], plain)
         let plan = AggPlan { ranges: [.Some(plasma.kernels.KeyRange { low: -1, high: 15001 })], ..clone_plan(plain) }
-        let workers: Vec<WorkerAgg> = [hot_worker(plan, 64)?, hot_worker(plan, 64)?]
+        let workers: Vec<WorkerAgg> = [hot_worker(plan, 8000)?, hot_worker(plan, 8000)?]
         for w in 0..2 {
             use_slots(mut workers[w], plan, 4, 100000)?
             if workers[w].table is .Some(t) { assert t.slots() == 15004 } else { assert false }
@@ -500,3 +500,171 @@ test "workers with a slot for every key combine slot by slot, and keys outside t
         std.test.assert_eq("merged", hot_merged(move workers, plan), want)
     }
 }
+
+// A worker with a hot table: the table holds at most `limit` groups and rows whose keys are not in
+// it are stored raw.
+priv fn hot_limit_worker(plan: AggPlan, limit: u64) -> WorkerAgg fails { Error } {
+    let w = new_worker_agg(plan)?
+    w.partitions = 4
+    w.hot_limit = limit
+    w
+}
+
+test "a skewed group-by keeps frequent keys in the hot table and evicts only the tail" {
+    // 90% of the rows have one of 10 frequent keys; 10% are a long tail of one-time keys.
+    let units = unit_batches(50000, 1000) { i => if i % 10 < 9 { (i % 10).to_i64() } else { (1000 + i).to_i64() } }?
+    let plan = halves_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let workers: Vec<WorkerAgg> = [hot_limit_worker(plan, 16)?, hot_limit_worker(plan, 16)?, hot_limit_worker(plan, 16)?, hot_limit_worker(plan, 16)?]
+        for i in 0..units.len() {
+            let w = i % 4
+            aggregate_into(mut workers[w], plan, units[i].view())?
+            maybe_grow_hot(mut workers[w], plan, memory)?
+        }
+        // The hot table bounds each worker's table: after maybe_grow_hot, no table exceeds its
+        // limit, and the tail keys were evicted as partial states.
+        let evicted: u64 = 0
+        for w in workers.view_of() {
+            assert w.hot_limit > 0
+            evicted += w.grouped
+            if w.table is .Some(t) { assert t.len() <= w.hot_limit }
+        }
+        // The tail is long: thousands of one-time keys, most of them evicted.
+        assert evicted > 100
+        std.test.assert_eq("merged", hot_merged(move workers, plan), want)
+    }
+}
+
+test "the hot table grows when repeatedly evicted keys dominate the evictions" {
+    // 200 keys, each in 80 rows: every key is evicted many times before the table grows to hold them.
+    let units = unit_batches(16000, 1000) { i => ((i * 37) % 200).to_i64() }?
+    let plan = halves_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let workers: Vec<WorkerAgg> = [hot_limit_worker(plan, 4)?, hot_limit_worker(plan, 4)?]
+        for i in 0..units.len() {
+            let w = i % 2
+            aggregate_into(mut workers[w], plan, units[i].view())?
+            maybe_grow_hot(mut workers[w], plan, memory)?
+        }
+        // The limit grew past its start.
+        let grew = false
+        for w in workers.view_of() { grew = grew || w.hot_limit > 4 }
+        assert grew
+        std.test.assert_eq("merged", hot_merged(move workers, plan), want)
+    }
+}
+
+test "a uniform group-by does not grow the hot table and gives the same groups" {
+    // Every key appears once: no key is missed repeatedly, so the hot table must not grow.
+    let units = unit_batches(20000, 1000) { i => (i * 7919 % 20000).to_i64() }?
+    let plan = halves_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let workers: Vec<WorkerAgg> = [hot_limit_worker(plan, 16)?, hot_limit_worker(plan, 16)?]
+        for i in 0..units.len() {
+            let w = i % 2
+            aggregate_into(mut workers[w], plan, units[i].view())?
+            maybe_grow_hot(mut workers[w], plan, memory)?
+        }
+        for w in workers.view_of() { assert w.hot_limit == 16 }
+        std.test.assert_eq("merged", hot_merged(move workers, plan), want)
+    }
+}
+
+// A table with a skewed key: 90% of the rows have one of 10 frequent keys, 10% are a long tail.
+priv fn skewed_table() -> Vec<plasma.columnar.RecordBatch> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let rows: u64 = 40000
+    let cuts: Vec<u64> = [0, 10000, 20000, 30000, rows]
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    for c in 0..cuts.len() - 1 {
+        let k = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(cuts[c + 1] - cuts[c])
+        let v = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(cuts[c + 1] - cuts[c])
+        for i in cuts[c]..cuts[c + 1] {
+            k.push(if i % 10 < 9 { (i % 10).to_i64() } else { (1000 + i).to_i64() })
+            v.push((i % 7).to_i64())
+        }
+        let fields: Vec<plasma.columnar.Field> = [
+            plasma.columnar.Field { name: "k", data_type: .Int64 },
+            plasma.columnar.Field { name: "v", data_type: .Int64 },
+        ]
+        let columns: Vec<plasma.columnar.Array> = [.I64(k.finish(.Int64)?), .I64(v.finish(.Int64)?)]
+        out.push(plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?)
+    }
+    out
+}
+
+priv fn skewed_tables() -> Tables fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let t = Tables.new()
+    t.add("skewed", skewed_table()?)
+    t
+}
+
+priv fn skewed_scan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let fields: Vec<plasma.plan.Field> = [
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: false },
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("v"), data_type: .BigInt, nullable: false },
+    ]
+    plasma.plan.Plan.scan("skewed", move fields, [0, 1])?
+}
+
+test "a skewed group-by gives the same groups on one and four workers through the driver" {
+    let tables = skewed_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let t = skewed_scan() catch { plasma.types.TypeError { message } => { assert message == ""; return } }
+    let groups: Vec<plasma.plan.BoundExpr> = [col(t, 0)?]
+    let calls: Vec<plasma.plan.BoundExpr> = [
+        agg_call("count", [], false)?,
+        agg_call("sum", [col(t, 1)?], false)?,
+    ]
+    let plan = plasma.plan.Plan.aggregate(move t, move groups, move calls) catch { plasma.types.TypeError { message } => { assert message == ""; return } }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let one = agg_sorted(run_plan(plan, tables, 1, 1000))
+        let four = agg_sorted(run_plan(plan, tables, 4, 333))
+        std.test.assert_eq("1 vs 4 workers", four, one)
+        // 9 frequent keys (0-8, from i % 10 < 9) and 4000 one-time tail keys (1000 + i, from i % 10 == 9).
+        assert one.split(";").len() == 4009
+        // Each frequent key appears 4000 times; verify key 0.
+        let count0: u64 = 0
+        let sum0: u64 = 0
+        for i in 0..40000u64 {
+            if i % 10 == 0 { count0 += 1; sum0 += i % 7 }
+        }
+        assert one.contains("0,$count0,$sum0")
+    }
+}
+
+test "evicting the coldest groups moves their partial states to flushed by partition" {
+    let units = unit_batches(10000, 1000) { i => (i % 100).to_i64() }?
+    let plan = halves_plan()?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let alone = new_worker_agg(plan)?
+        for b in units { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        let memory = plasma.memory.Manager.new(std.u64.MAX)
+        let w = hot_limit_worker(plan, 8)?
+        // Aggregate without evicting, so the table grows past the limit.
+        for b in units { aggregate_into(mut w, plan, b.view())? }
+        let before_groups = if w.table is .Some(t) { t.len() } else { 0 }
+        assert before_groups > 8
+        evict_to_limit(mut w, plan, memory)?
+        assert w.grouped == before_groups - 8
+        let after_groups = if w.table is .Some(t) { t.len() } else { 0 }
+        assert after_groups == 8
+        // The result is unchanged: the evicted groups' states are merged back from `flushed`.
+        std.test.assert_eq("merged", hot_merged([move w], plan), want)
+    }
+}
+

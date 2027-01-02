@@ -39,6 +39,17 @@ priv struct WorkerAgg {
     flushed: Vec<Vec<Partial>>,
     grouped: u64,
     flushed_bytes: u64,
+    // A hot table keeps the table at most `hot_limit` groups: once it holds twice that, the groups with the
+    // fewest rows move to `flushed` as partial states by partition, and their key hashes go to the miss
+    // sketch. The limit grows when repeatedly evicted keys dominate the evictions. 0 means no hot table.
+    hot_limit: u64,
+    // Frequency sketch of the evicted keys: the distinct evicted key hashes, how often each was evicted, and
+    // the total evictions.
+    miss_keys: Vec<u64>,
+    miss_counts: Vec<u64>,
+    miss_total: u64,
+    // Rows that found their key in the hot table, for EXPLAIN ANALYZE.
+    hot_rows: u64,
     // Under a memory limit: bytes of the table and of `scattered` reserved so far, and whether the worker
     // holds more chunks than it could reserve and waits for the driver to spill them.
     limited: bool,
@@ -258,7 +269,7 @@ priv fn new_worker_agg(plan: AggPlan) -> WorkerAgg fails { Error } {
     }
     let args: Option<CompiledSet> = if arg_exprs.is_empty() { .None } else { .Some(compile_set(move arg_exprs)?) }
     let Groups { table, accs } = new_groups(plan)?
-    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs, args, arg_slot, arg2_slot, scratch: Scratch.new(), sealed: [], unit: std.u64.MAX }
+    WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: 1, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, hot_limit: 0, miss_keys: Vec.new<u64>(), miss_counts: Vec.new<u64>(), miss_total: 0, hot_rows: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs, args, arg_slot, arg2_slot, scratch: Scratch.new(), sealed: [], unit: std.u64.MAX }
 }
 
 priv fn new_groups(plan: AggPlan) -> Groups fails { Error } {
@@ -346,7 +357,7 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.B
         t.insert(keys.view_of(), mut w.ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
         group_count = t.len()
         w.seen = w.seen + n
-        if w.partitions > 1 && w.seen >= w.scatter_after && 2 * (w.grouped + group_count) > w.seen && !t.is_rising() && t.slots() == 0 {
+        if w.hot_limit == 0 && w.partitions > 1 && w.seen >= w.scatter_after && 2 * (w.grouped + group_count) > w.seen && !t.is_rising() && t.slots() == 0 {
             start_scatter(mut w)
         }
         w.table = .Some(t)
@@ -356,6 +367,7 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.B
             w.ids.push(0)
         }
     }
+    if w.hot_limit > 0 { w.hot_rows += n }
     // All arguments in one run, so equal argument expressions and the subexpressions they share are
     // computed once; `sum(x)` and `avg(x)` share `x`. A plain column argument is aggregated straight from
     // the batch's borrowed view, without copying it.
@@ -418,6 +430,21 @@ priv fn aggregate_into(mut w: WorkerAgg, plan: AggPlan, batch: plasma.columnar.B
     w.arg2_slot = arg2_slot
 }
 
+// Records one missed key hash in the frequency sketch.
+priv fn record_miss(mut w: WorkerAgg, h: u64) {
+    w.miss_total += 1
+    for i in 0..w.miss_keys.len() {
+        if w.miss_keys[i] == h {
+            w.miss_counts[i] += 1
+            return
+        }
+    }
+    if w.miss_keys.len() < MISS_SKETCH_CAP {
+        w.miss_keys.push(h)
+        w.miss_counts.push(1)
+    }
+}
+
 // One argument of a two-argument aggregate as an owned array, so that corr can read both of its inputs.
 priv fn pair_arg(v: Value, batch: plasma.columnar.BatchView, n: u64) -> plasma.columnar.Array fails { Error } {
     match v {
@@ -446,7 +473,7 @@ priv fn hot_groups(plan: AggPlan, partitions: u64, morsel_rows: u64) -> u64 {
 // Moves the table's groups to `flushed` as partial states by partition and starts an empty table. Under a memory
 // limit the states must fit next to the table, or the worker scatters its rows from then on instead.
 priv fn flush_hot(mut w: WorkerAgg, plan: AggPlan, memory: plasma.memory.Manager) fails { Error } {
-    if w.hot_groups == 0 || !w.scattered.is_empty() { return }
+    if w.hot_groups == 0 || w.hot_limit > 0 || !w.scattered.is_empty() { return }
     let t = std.mem.take(mut w.table) ?? return
     if t.len() <= w.hot_groups || t.is_rising() || t.slots() > 0 {
         w.table = .Some(t)
@@ -485,6 +512,139 @@ priv fn flush_hot(mut w: WorkerAgg, plan: AggPlan, memory: plasma.memory.Manager
     let fresh = new_groups(plan)?
     w.table = std.mem.take(mut fresh.table)
     w.accs = std.mem.take(mut fresh.accs)
+}
+
+// The most distinct missed keys the frequency sketch tracks; past this, misses are clearly not
+// dominated by a few repeated keys.
+priv const MISS_SKETCH_CAP: u64 = 1024
+// A missed key must be missed at least this many times to count as repeatedly missed.
+priv const HOT_GROW_MIN_REPEAT: u64 = 4
+// Repeatedly missed keys must make up at least this fraction of the missed rows for the hot table to grow.
+priv const HOT_GROW_MIN_HEAVY_SHARE: f64 = 0.5
+// The most groups the hot table grows to.
+priv const HOT_LIMIT_MAX: u64 = 65536
+
+// Grows the hot table when the frequently evicted keys dominate the evictions: each evicted at least
+// `HOT_GROW_MIN_REPEAT` times and together at least `HOT_GROW_MIN_HEAVY_SHARE` of the evicted rows.
+// While the table holds more than `hot_limit` groups, the coldest groups leave as partial states,
+// split by their partition, in one rebuild.
+priv fn maybe_grow_hot(mut w: WorkerAgg, plan: AggPlan, memory: plasma.memory.Manager) fails { Error } {
+    if w.hot_limit == 0 { return }
+    // Evict only once the table holds twice the limit, down to the limit, so that evictions are
+    // amortized over many batches instead of firing on every new key. Rising tables and slot tables
+    // keep their own order, so they are left alone.
+    if w.table is .Some(t) && t.len() > 2 * w.hot_limit && !t.is_rising() && t.slots() == 0 {
+        evict_to_limit(mut w, plan, memory)?
+    }
+    if w.miss_total == 0 { return }
+    let heavy_keys: u64 = 0
+    let heavy_rows: u64 = 0
+    for i in 0..w.miss_keys.len() {
+        if w.miss_counts[i] >= HOT_GROW_MIN_REPEAT {
+            heavy_keys += 1
+            heavy_rows += w.miss_counts[i]
+        }
+    }
+    let heavy_share = heavy_rows.to_f64() / w.miss_total.to_f64()
+    // Age the sketch only once it has seen many evictions, so that counts accumulate across batches
+    // but stale keys eventually fall out.
+    if w.miss_total >= 4 * MISS_SKETCH_CAP {
+        let kept_keys = Vec.new<u64>()
+        let kept_counts = Vec.new<u64>()
+        for i in 0..w.miss_keys.len() {
+            let c = w.miss_counts[i] / 2
+            if c > 0 {
+                kept_keys.push(w.miss_keys[i])
+                kept_counts.push(c)
+            }
+        }
+        w.miss_keys = kept_keys
+        w.miss_counts = kept_counts
+        w.miss_total = w.miss_total / 2
+    }
+    if heavy_keys == 0 || heavy_share < HOT_GROW_MIN_HEAVY_SHARE { return }
+    if w.hot_limit < HOT_LIMIT_MAX {
+        let table_groups: u64 = if w.table is .Some(t) { t.len() } else { 0 }
+        let want = table_groups + heavy_keys
+        let grown = std.num.min(HOT_LIMIT_MAX, std.num.max(w.hot_limit * 2, want + want / 2))
+        if grown > w.hot_limit { w.hot_limit = grown }
+    }
+}
+
+// Evicts every group beyond `hot_limit`, coldest first: their keys and partial states move to
+// `flushed` by partition, their hashes go to the miss sketch, and the hottest groups are rebuilt
+// into a fresh table in one pass. Groups below the average row count are evicted; if that leaves
+// more than `hot_limit` groups, the threshold rises until it does not.
+priv fn evict_to_limit(mut w: WorkerAgg, plan: AggPlan, memory: plasma.memory.Manager) fails { Error } {
+    let t = std.mem.take(mut w.table) ?? return
+    let n = t.len()
+    if n <= w.hot_limit { w.table = .Some(t); return }
+    // Row count per group, from the first accumulator's counts; groups past its end count as zero.
+    let counts = if w.accs.is_empty() { Vec.new<i64>() } else { w.accs[0].counts_of() }
+    let total: i64 = 0
+    for g in 0..n { total += if g < counts.len() { counts[g] } else { 0 } }
+    // Evict every group below the average row count; frequent keys sit above it and stay.
+    let threshold: i64 = if n > 0 { total / n.to_i64() } else { 0 }
+    let is_evicted = Vec.filled<bool>(n, false)
+    let evict_count: u64 = 0
+    for g in 0..n {
+        let c = if g < counts.len() { counts[g] } else { 0 }
+        if c < threshold { is_evicted[g] = true; evict_count += 1; record_miss(mut w, t.group_hash(g)) }
+    }
+    // If that leaves more than `hot_limit` groups, evict the rest in index order until the limit is met.
+    if n - evict_count > w.hot_limit {
+        for g in 0..n {
+            if n - evict_count <= w.hot_limit { break }
+            if !is_evicted[g] { is_evicted[g] = true; evict_count += 1; record_miss(mut w, t.group_hash(g)) }
+        }
+    }
+    let kept = Vec.with_capacity<u64>(n - evict_count)
+    for g in 0..n { if !is_evicted[g] { kept.push(g) } }
+    // The evicted groups leave as partial states, by partition.
+    let parts = t.partition_groups(w.partitions) catch { plasma.kernels.GroupError { message } => fail Error { message } }
+    let bytes: u64 = 0
+    let flushed = Vec.with_capacity<Partial>(w.partitions)
+    for p in 0..w.partitions {
+        let groups_p = Vec.new<u64>()
+        for g in parts[p] { if is_evicted[g] { groups_p.push(g) } }
+        if groups_p.is_empty() { flushed.push(Partial { keys: plasma.kernels.KeyRows.new(), states: Vec.new<plasma.columnar.Array>() }); continue }
+        let keys = t.key_rows(groups_p.view_of())
+        let states = Vec.new<plasma.columnar.Array>()
+        for a in w.accs {
+            for c in move (a.state(groups_p.view_of()) catch { plasma.kernels.AggregateError { message } => fail Error { message } }) {
+                bytes += c.byte_size()
+                states.push(move c)
+            }
+        }
+        bytes += keys.byte_size()
+        flushed.push(Partial { keys, states })
+    }
+    if w.limited && !(try { let _ = memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }) {
+        w.table = .Some(t)
+        start_scatter(mut w)
+        return
+    }
+    w.flushed_bytes += bytes
+    w.grouped += evict_count
+    while w.flushed.len() < w.partitions { w.flushed.push(Vec.new<Partial>()) }
+    let p: u64 = 0
+    for part in move flushed {
+        if part.keys.len() > 0 { w.flushed[p].push(move part) }
+        p += 1
+    }
+    // Rebuild the table with only the kept groups, remapping the accumulator states.
+    let fresh = new_groups(plan)?
+    let ft = std.mem.take(mut fresh.table) ?? { w.table = .Some(t); return }
+    let ids = Vec.new<u64>()
+    ft.merge_groups(t, kept.view_of(), mut ids) catch { plasma.kernels.GroupError { message } => fail Error { message } }
+    let faccs = fresh.accs
+    for k in 0..faccs.len() {
+        faccs[k].merge_groups(w.accs[k], kept.view_of(), ids.view_of(), ft.len()) catch {
+            plasma.kernels.AggregateError { message } => fail Error { message },
+        }
+    }
+    w.table = .Some(ft)
+    w.accs = faccs
 }
 
 impl plasma.exec.scheduler.MorselWork<MergeState> for MergeJob {
@@ -639,7 +799,8 @@ priv fn scatter_batch(mut w: WorkerAgg, mut t: plasma.kernels.GroupTable, keys: 
 }
 
 priv fn start_scatter(mut w: WorkerAgg) {
-    for _ in 0..w.partitions {
+    w.hot_limit = 0
+    while w.scattered.len() < w.partitions {
         w.scattered.push(Vec.new<Scattered>())
     }
 }
@@ -951,7 +1112,7 @@ priv fn apart_units(move workers: Vec<WorkerAgg>) -> Vec<WorkerAgg> {
     for w in move workers {
         for g in move std.mem.take(mut w.sealed) {
             let Groups { table, accs } = move g
-            out.push(WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: w.partitions, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs: [], args: .None, arg_slot: [], arg2_slot: [], scratch: Scratch.new(), sealed: [], unit: std.u64.MAX })
+            out.push(WorkerAgg { table, accs, ids: Vec.new<u64>(), partitions: w.partitions, seen: 0, scatter_after: std.u64.MAX, scattered: Vec.new<Vec<Scattered>>(), hot_groups: 0, flushed: Vec.new<Vec<Partial>>(), grouped: 0, flushed_bytes: 0, hot_limit: 0, miss_keys: Vec.new<u64>(), miss_counts: Vec.new<u64>(), miss_total: 0, hot_rows: 0, limited: false, table_bytes: 0, chunk_bytes: 0, chunk_rows: 0, chunk_reserved: 0, paused: false, key_progs: [], args: .None, arg_slot: [], arg2_slot: [], scratch: Scratch.new(), sealed: [], unit: std.u64.MAX })
         }
         out.push(move w)
     }
@@ -1501,6 +1662,7 @@ pub struct AggWorkerCounts {
     pub flushed_groups: u64,
     pub chunks: u64,
     pub chunk_rows: u64,
+    pub hot_rows: u64,
     pub keys_bytes: u64,
     pub acc_bytes: u64,
     pub chunk_bytes: u64,
@@ -1531,6 +1693,7 @@ priv fn worker_counts(workers: [WorkerAgg]) -> Vec<AggWorkerCounts> {
             flushed_groups: w.grouped,
             chunks,
             chunk_rows: w.chunk_rows,
+            hot_rows: w.hot_rows,
             keys_bytes,
             acc_bytes,
             chunk_bytes: w.chunk_bytes,
