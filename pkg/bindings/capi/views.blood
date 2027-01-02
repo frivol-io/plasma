@@ -1,0 +1,232 @@
+namespace plasma.capi
+
+// A view as the data directory keeps it: the statement that made it, in the file `<name>.view.sql`. A statement that
+// reads the view plans this query again, so the view follows its tables and its `now()` is that of the statement.
+priv struct SavedView {
+    // The schema and the name.
+    name: Vec<str>,
+    sql: str,
+    // The full names of the tables and views that the query reads.
+    reads: Vec<Vec<str>>,
+}
+
+priv const VIEW_END: str = ".view.sql"
+
+priv fn saved_view(move name: Vec<str>, sql: str) -> SavedView {
+    let reads: Vec<Vec<str>> = match try plasma.sql.parse_statement(sql) {
+        .Ok(s) => [plasma.plan.full_name(n) for n in s.table_names()],
+        // Planning says what is wrong with it.
+        .Err(_) => [],
+    }
+    SavedView { name, sql: sql.clone(), reads }
+}
+
+priv fn read_view(move name: Vec<str>, path: str) -> SavedView needs { std.sys.Fs } fails { QueryError } {
+    let sql = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot read the view in $path: ${kind.message()}" },
+        std.Malformed { .. } => fail QueryError { code: .Io, message: "the view in $path is not UTF-8 text; remove the file, or write the statement again" },
+    }
+    saved_view(move name, sql)
+}
+
+// The position of the view that `name` means. A file given to the session hides a view with the same name.
+priv fn view_at(s: Session, name: [str]) -> Option<u64> {
+    let full = plasma.plan.full_name(name)
+    if s.entries.view_of().any(|e: Entry| -> bool { e.table.name == full }) { return .None }
+    s.views.find_index { v => v.name == full }
+}
+
+priv fn is_view(s: Session, name: [str]) -> bool { view_at(s, name).is_some() }
+
+// The plans of the views that `names` mean and of those that they read.
+priv fn views_of(s: Session, names: [Vec<str>], now: i64) -> plasma.plan.MemoryViews {
+    let planned = plasma.plan.MemoryViews.with_schemas()
+    let started: std.Set<u64> = std.Set.new()
+    for name in names {
+        if view_at(s, name) is .Some(i) { plan_view(s, i, now, mut started, mut planned) }
+    }
+    planned
+}
+
+// A view that reads itself through other views, which only a file changed by hand can do, is not there for the last of them.
+priv fn plan_view(s: Session, i: u64, now: i64, mut started: std.Set<u64>, mut planned: plasma.plan.MemoryViews) {
+    if started.contains(i) { return }
+    started.insert(i)
+    for name in s.views[i].reads {
+        if view_at(s, name) is .Some(inner) { plan_view(s, inner, now, mut started, mut planned) }
+    }
+    let name = s.views[i].name.clone()
+    let statement = plasma.sql.plan_statement(s.views[i].sql, s.catalog, planned, .Some(now)) catch {
+        plasma.sql.SyntaxError { message, .. } => { planned.add_broken(name, "syntax error: $message"); return },
+        plasma.sql.BindError { message, .. } => { planned.add_broken(name, message); return },
+    }
+    match move statement {
+        .CreateView { view, .. } => {
+            let plasma.plan.View { columns, plan, .. } = move view
+            // A file may have been renamed by hand, so the name is the file's.
+            let named = plasma.plan.Plan.rename(move plan, name[1], []) catch { plasma.types.TypeError { message } => { planned.add_broken(name, message); return } }
+            planned.add(plasma.plan.View { name: name.clone(), columns, plan: named }) catch { plasma.plan.NameError { message, .. } => { planned.add_broken(name, message) } }
+        },
+        _ => planned.add_broken(name, "its file does not have a CREATE VIEW statement"),
+    }
+}
+
+// Why the view cannot be read, if it cannot.
+priv fn view_error(s: Session, name: [str], now: i64) -> Option<str> {
+    match try plasma.plan.Views.find_view(views_of(s, [name.to_vec()], now), name) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.message.clone()),
+    }
+}
+
+// The full names of the views that read one of the tables or views `names`, also through another view, without `names`.
+priv fn readers_of(s: Session, names: [Vec<str>]) -> Vec<Vec<str>> {
+    let changed = names.to_vec()
+    let out: Vec<Vec<str>> = []
+    let more = true
+    while more {
+        more = false
+        for v in s.views {
+            if changed.contains(v.name) || !v.reads.view_of().any(|n: Vec<str>| -> bool { changed.contains(n) }) { continue }
+            changed.push(v.name.clone())
+            out.push(v.name.clone())
+            more = true
+        }
+    }
+    out
+}
+
+priv fn shown_readers(views: [Vec<str>]) -> str {
+    "${if views.len() == 1 { "view" } else { "views" }} ${shown_names(short_names(views))} ${if views.len() == 1 { "reads" } else { "read" }}"
+}
+
+priv fn short_names(names: [Vec<str>]) -> Vec<Vec<str>> { [plasma.plan.short_name(n) for n in names] }
+
+priv fn view_path(s: Session, name: [str]) -> str fails { QueryError } { "${stem_of(s, name)?}$VIEW_END" }
+
+priv fn create_view(mut s: Session, move name: Vec<str>, or_replace: bool, sql: str, now: i64) -> Outcome needs { std.sys.Fs } fails { QueryError } {
+    let path = view_path(s, name)?
+    let shown = plasma.plan.shown_path(name)
+    if known_table(s.catalog, name)? is .Some(_) || file_exists(path_of(s, name)?)? {
+        fail QueryError { code: .Exists, message: "$shown is a table already; choose another name for the view" }
+    }
+    let at = view_at(s, name)
+    if !or_replace && (at is .Some(_) || file_exists(path)?) {
+        fail QueryError { code: .Exists, message: "view $shown already exists; use CREATE OR REPLACE VIEW to change it" }
+    }
+    let view = saved_view(plasma.plan.full_name(name), sql)
+    match at {
+        .Some(i) => {
+            let readers = readers_of(s, [view.name.clone()])
+            if view.reads.contains(view.name) || view.reads.view_of().any(|n: Vec<str>| -> bool { readers.contains(n) }) {
+                fail QueryError { code: .Query, message: "view $shown would read itself; change the query so that it does not" }
+            }
+            let working: Vec<Vec<str>> = [r.clone() for r in readers if view_error(s, r, now) is .None]
+            let old = std.mem.replace(mut s.views[i], move view)
+            for r in working {
+                if view_error(s, r, now) is .Some(why) {
+                    s.views[i] = move old
+                    fail QueryError { code: .Query, message: "$why; change or drop that view first" }
+                }
+            }
+            save_view(path, sql) catch { e => { s.views[i] = move old; fail e } }
+        },
+        .None => {
+            save_view(path, sql)?
+            s.views.push(move view)
+        },
+    }
+    .ViewCreated { name }
+}
+
+// Writes the file of a view, which has the old statement or the new one at any moment.
+priv fn save_view(path: str, sql: str) needs { std.sys.Fs } fails { QueryError } {
+    let tmp = "$path.plasma-new"
+    try {
+        std.sys.Fs.write(tmp, std.bytes.of_str(sql))?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot write the view to $path: ${kind.message()}" },
+    }
+}
+
+// Removes the views, or none of them if one is missing or another view reads one.
+priv fn drop_views(mut s: Session, move names: Vec<Vec<str>>, if_exists: bool, cascade: bool) -> Outcome needs { std.sys.Fs } fails { QueryError } {
+    let dropped: Vec<Vec<str>> = []
+    let full: Vec<Vec<str>> = []
+    for name in move names {
+        if is_view(s, name) {
+            let f = plasma.plan.full_name(name)
+            if full.contains(f) { continue }
+            full.push(move f)
+            dropped.push(move name)
+            continue
+        }
+        let shown = plasma.plan.shown_path(name)
+        if known_table(s.catalog, name)? is .Some(_) { fail QueryError { code: .Query, message: "$shown is a table, not a view; use DROP TABLE" } }
+        if !if_exists { fail QueryError { code: .NotFound, message: "view $shown does not exist" } }
+    }
+    let readers = readers_of(s, full)
+    if !readers.is_empty() && !cascade { fail still_read(readers, dropped) }
+    remove_views(mut s, full)?
+    remove_views(mut s, readers)?
+    for r in short_names(readers) { dropped.push(r.clone()) }
+    .ViewsDropped { names: dropped }
+}
+
+// The error for a table or view that cannot be dropped, because `readers` read it.
+priv fn still_read(readers: [Vec<str>], dropped: [Vec<str>]) -> QueryError {
+    let (that, them) = if readers.len() == 1 { ("that view", "it") } else { ("those views", "them") }
+    QueryError { code: .Query, message: "${shown_readers(readers)} ${plasma.plan.shown_path(dropped[0])}${if dropped.len() > 1 { " or another one in the list" } else { "" }}; drop $that first, or add CASCADE to drop $them too" }
+}
+
+// Removes the views with these full names and their files.
+priv fn remove_views(mut s: Session, names: [Vec<str>]) needs { std.sys.Fs } fails { QueryError } {
+    for name in names {
+        let path = view_path(s, name)?
+        std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => if kind != .NotFound { fail QueryError { code: .Io, message: "cannot remove $path: ${kind.message()}" } } }
+        s.views.retain(|v: SavedView| -> bool { v.name.view_of() != name })
+    }
+}
+
+// Gives a table or view another name in the same schema.
+priv fn rename_object(mut s: Session, view: bool, move name: Vec<str>, to: str) -> Outcome needs { std.sys.Fs } fails { QueryError } {
+    let shown = plasma.plan.shown_path(name)
+    let old = plasma.plan.full_name(name)
+    let what = if view { "view" } else { "table" }
+    let is_table = known_table(s.catalog, name)? is .Some(_)
+    let at = view_at(s, name)
+    if view && is_table { fail QueryError { code: .Query, message: "$shown is a table, not a view; use ALTER TABLE" } }
+    if !view && at.is_some() { fail QueryError { code: .Query, message: "$shown is a view, not a table; use ALTER VIEW" } }
+    if !is_table && at.is_none() { fail QueryError { code: .NotFound, message: "$what $shown does not exist" } }
+    let new: Vec<str> = [old[0].clone(), to.clone()]
+    let new_shown = plasma.plan.shown_path(plasma.plan.short_name(new))
+    if is_view(s, new) || file_exists(view_path(s, new)?)? { fail QueryError { code: .Exists, message: "view $new_shown already exists; choose another name" } }
+    if known_table(s.catalog, new)? is .Some(_) || file_exists(path_of(s, new)?)? { fail QueryError { code: .Exists, message: "table $new_shown already exists; choose another name" } }
+    let readers = readers_of(s, [old.clone()])
+    if !readers.is_empty() {
+        fail QueryError { code: .Query, message: "${shown_readers(readers)} $shown by this name; drop ${if readers.len() == 1 { "that view" } else { "those views" }} first" }
+    }
+    if at is .Some(i) {
+        move_file(view_path(s, old)?, view_path(s, new)?)?
+        s.views[i].name = new.clone()
+    } else {
+        let path = path_of(s, old)?
+        let new_path = path_of(s, new)?
+        for i in 0..s.entries.len() {
+            if s.entries[i].table.name != old { continue }
+            // A file from elsewhere keeps its name.
+            if s.entries[i].kind is .File(used) && used == path {
+                move_file(path, new_path)?
+                s.entries[i].kind = .File(new_path.clone())
+            }
+            s.entries[i].table = plasma.plan.Table { source: source_of(new), name: new.clone(), columns: s.entries[i].table.columns.clone() }
+        }
+        rebuild(mut s)?
+    }
+    .Renamed { view, name, to: plasma.plan.short_name(new) }
+}
+
+priv fn move_file(path: str, to: str) needs { std.sys.Fs } fails { QueryError } {
+    std.sys.Fs.rename(path, to) catch { std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot rename $path to $to: ${kind.message()}" } }
+}

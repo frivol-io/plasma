@@ -31,7 +31,7 @@ self-contained: import what the block uses, and create any files it needs in a t
 | `with pm.progress():` shows a progress bar for queries over half a second | available |
 | Delta Lake reads: `scan_delta`/`read_delta`/`pm.DeltaTable` with `version=`/`at=`, deletion vectors, column mapping, file skipping | available |
 | SQL `INTERVAL` literals and date/timestamp arithmetic | available |
-| `pm.connect(dir).sql(...)`: `CREATE TABLE AS`, `DROP TABLE`, `INSERT`, `CREATE VIEW`, `DROP VIEW`, `COPY`, `EXPLAIN` | available; `pm.sql` refuses them (see below) |
+| `pm.connect(dir).sql(...)`: `CREATE TABLE AS`, `CREATE VIEW`, `CREATE SCHEMA`, `DROP` of each, `ALTER ... RENAME TO`, `INSERT`, `COPY`, `EXPLAIN` | available; `pm.sql` refuses them (see below) |
 | Delta Lake writes and `DELETE`/`UPDATE`/`MERGE` | Blood API only (`plasma.formats.delta` `TableWriter`/`DmlWriter`); not exposed from Python yet |
 | `EXPLAIN` inside `pm.sql` | refused (a plan has no rows); use `LazyFrame.explain()` |
 | Object storage (S3, GCS, Azure) | planned (M5), not for production |
@@ -247,7 +247,7 @@ with tempfile.TemporaryDirectory() as d:
 ## Statements `pm.sql` refuses
 
 `pm.sql` runs one query per call and keeps nothing. Statements that make or change tables and views need a
-connection to a data directory. Each table is a Parquet file there; views are gone when it closes. Pass your
+connection to a data directory. Each table is a Parquet file there; views are saved too. Pass your
 own tables as keyword arguments: unlike `pm.sql`, a connection does not look at your variables.
 
 ```python
@@ -289,7 +289,7 @@ for stmt in [
 # 'CREATE TABLE t AS SELECT 1 AS x' -> syntax error: CREATE TABLE AS writes a file and returns no
 #   rows; run it as a statement on a session, not as a query
 # 'DELETE FROM t' -> syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN,
-#   CREATE VIEW, DROP VIEW, CREATE TABLE AS, DROP TABLE, INSERT and COPY are supported so far
+#   INSERT, COPY, ALTER ... RENAME, and CREATE and DROP of tables, views and schemas are supported so far
 # 'EXPLAIN SELECT 1' -> syntax error: EXPLAIN shows the plans of a query and has no result to use
 #   here; leave it out
 # 'SELECT 1; SELECT 2' -> syntax error: found a second statement; run one statement at a time

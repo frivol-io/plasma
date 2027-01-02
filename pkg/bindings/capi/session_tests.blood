@@ -17,7 +17,7 @@ priv fn run(mut s: Session, sql: str) -> str needs { std.tasks.Tasks, std.sys.En
         .ViewCreated { name } => "created view ${std.text.join(name, ".")}",
         .ViewsDropped { names } => "dropped ${std.text.join([std.text.join(n, ".") for n in names], ", ")}",
         .TablesDropped { names, views } => "dropped tables ${std.text.join([std.text.join(n, ".") for n in names], ", ")}|${std.text.join([std.text.join(n, ".") for n in views], ", ")}",
-        .SchemaCreated { .. } | .SchemasDropped { .. } => outcome_text(move o),
+        .SchemaCreated { .. } | .SchemasDropped { .. } | .Renamed { .. } => outcome_text(move o),
         .TableCreated { name, path, rows } => "created table ${std.text.join(name, ".")} at $path with $rows rows",
         .RowsInserted { name, rows } => "inserted $rows rows into ${std.text.join(name, ".")}",
         .RowsLoaded { name, path, rows } => "loaded $rows rows from $path into ${std.text.join(name, ".")}",
@@ -68,7 +68,9 @@ test "DROP VIEW removes the view, with IF EXISTS and list forms" {
         assert run(mut s, "DROP VIEW IF EXISTS nosuch") == "dropped "
         assert run(mut s, "CREATE VIEW v AS SELECT 1 AS a") == "created view v"
         assert run(mut s, "CREATE VIEW w AS SELECT a FROM v") == "created view w"
-        assert run(mut s, "DROP VIEW v, w") == "dropped v, w"
+        assert run(mut s, "CREATE VIEW x AS SELECT w.a FROM w, items") == "created view x"
+        assert run(mut s, "DROP VIEW v") == "error: views w, x read v; drop those views first, or add CASCADE to drop them too"
+        assert run(mut s, "DROP VIEW v, w CASCADE") == "dropped v, w, x"
         assert run(mut s, "SELECT * FROM w") == "error: table w does not exist; the tables are items"
         assert run(mut s, "DROP VIEW items") == "error: items is a table, not a view; use DROP TABLE"
     }
@@ -161,6 +163,94 @@ test "CREATE OR REPLACE TABLE replaces the rows and the columns" {
     }
 }
 
+test "views are there in the next session" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let first = session_in(tmp)?
+        let _ = run(mut first, "CREATE SCHEMA sales")
+        let _ = run(mut first, "CREATE TABLE t AS SELECT CAST(1 AS BIGINT) AS a")
+        let _ = run(mut first, "CREATE VIEW z (b) AS WITH z AS (SELECT a + 1 AS c FROM t) SELECT c FROM z")
+        let _ = run(mut first, "CREATE VIEW sales.a AS SELECT b * 10 AS n FROM z")
+        let _ = run(mut first, "CREATE VIEW lost AS SELECT id FROM items")
+        let _ = run(mut first, "CREATE VIEW lost2 AS SELECT * FROM lost")
+        let _ = run(mut first, "CREATE VIEW gone AS SELECT 1 AS x")
+        let _ = run(mut first, "DROP VIEW gone")
+        let s = Session.new(tmp.join("data")?, plasma.exec.scheduler.Settings {})?
+        assert run(mut s, "SELECT n, b FROM sales.a, z") == "rows n,b|20,2"
+        assert run(mut s, "INSERT INTO t VALUES (5)") == "inserted 1 rows into t"
+        assert run(mut s, "SELECT n FROM sales.a ORDER BY n") == "rows n|20;60"
+        assert run(mut s, "SELECT * FROM gone").starts_with("error: table gone does not exist")
+        assert run(mut s, "SELECT * FROM lost2").starts_with("error: view lost2 cannot be read: view lost cannot be read: table items does not exist")
+        assert run(mut s, "CREATE VIEW z AS SELECT 1 AS a") == "error: view z already exists; use CREATE OR REPLACE VIEW to change it"
+        assert run(mut s, "CREATE TABLE items AS SELECT CAST(7 AS BIGINT) AS id").starts_with("created table items at ")
+        assert run(mut s, "SELECT * FROM lost2") == "rows id|7"
+        assert run(mut s, "DROP TABLE t") == "error: views z, sales.a read t; drop those views first, or add CASCADE to drop them too"
+        assert run(mut s, "DROP TABLE t CASCADE") == "dropped tables t|z, sales.a"
+        assert !std.sys.Fs.exists(tmp.join("data/z.view.sql")?)? && !std.sys.Fs.exists(tmp.join("data/sales/a.view.sql")?)?
+    }
+}
+
+test "a view cannot be changed so that it or another view stops working" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let _ = run(mut s, "CREATE VIEW v AS SELECT id, name FROM items")
+        let _ = run(mut s, "CREATE VIEW w AS SELECT name FROM v")
+        assert run(mut s, "CREATE OR REPLACE VIEW v AS SELECT * FROM v") == "error: view v would read itself; change the query so that it does not"
+        assert run(mut s, "CREATE OR REPLACE VIEW v AS SELECT * FROM w") == "error: view v would read itself; change the query so that it does not"
+        assert run(mut s, "CREATE OR REPLACE VIEW v AS SELECT id FROM items").starts_with("error: view w cannot be read: ")
+        assert run(mut s, "SELECT count(*) AS n FROM w") == "rows n|4"
+        assert run(mut s, "CREATE OR REPLACE VIEW v AS SELECT 'x' AS name") == "created view v"
+        assert run(mut s, "SELECT * FROM w") == "rows name|x"
+    }
+}
+
+test "a file changed by hand gives an error when its view is read" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let _ = session_in(tmp)?
+        for file in [("a", "CREATE VIEW a AS SELECT * FROM b"), ("b", "CREATE VIEW b AS SELECT * FROM a"), ("c", "SELEC 1"), ("d", "SELECT 1 AS x"), ("e", "CREATE VIEW other AS SELECT CAST(1 AS BIGINT) AS x")] {
+            std.sys.Fs.write(tmp.join("data/${file.0}.view.sql")?, std.bytes.of_str(file.1))?
+        }
+        let s = session_in(tmp)?
+        assert run(mut s, "SELECT * FROM a").starts_with("error: view a cannot be read: view b cannot be read: table a does not exist")
+        assert run(mut s, "SELECT * FROM c").starts_with("error: view c cannot be read: syntax error: ")
+        assert run(mut s, "SELECT * FROM d") == "error: view d cannot be read: its file does not have a CREATE VIEW statement"
+        assert run(mut s, "SELECT e.x FROM e") == "rows x|1"
+        assert run(mut s, "DROP VIEW a, b, c, d, e") == "dropped a, b, c, d, e"
+    }
+}
+
+test "tables and views can be renamed within their schema" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let _ = run(mut s, "CREATE SCHEMA sales")
+        let _ = run(mut s, "CREATE TABLE sales.t AS SELECT CAST(1 AS BIGINT) AS a")
+        let _ = run(mut s, "CREATE TABLE sales.u AS SELECT CAST(2 AS BIGINT) AS a")
+        let _ = run(mut s, "CREATE VIEW v AS SELECT a FROM sales.u")
+        assert run(mut s, "ALTER TABLE sales.t RENAME TO u") == "error: table sales.u already exists; choose another name"
+        assert run(mut s, "ALTER TABLE sales.u RENAME TO old") == "error: view v reads sales.u by this name; drop that view first"
+        assert run(mut s, "ALTER TABLE sales.t RENAME TO \"a/b\"").starts_with("error: the name `a/b` cannot be the name of a file")
+        assert run(mut s, "ALTER TABLE sales.t RENAME TO new") == "renamed table sales.t to sales.new"
+        assert run(mut s, "ALTER TABLE items RENAME TO people") == "renamed table items to people"
+        assert run(mut s, "SELECT count(*) AS n FROM people, sales.new") == "rows n|4"
+        assert run(mut s, "ALTER VIEW v RENAME TO people") == "error: table people already exists; choose another name"
+        assert run(mut s, "ALTER TABLE v RENAME TO w") == "error: v is a view, not a table; use ALTER VIEW"
+        assert run(mut s, "ALTER VIEW sales.u RENAME TO w") == "error: sales.u is a table, not a view; use ALTER TABLE"
+        assert run(mut s, "ALTER VIEW nosuch RENAME TO w") == "error: view nosuch does not exist"
+        assert run(mut s, "ALTER VIEW v RENAME TO w") == "renamed view v to w"
+        let again = session_in(tmp)?
+        assert run(mut again, "SELECT w.a, new.a AS b FROM w, sales.new") == "rows a,b|2,1"
+        assert run(mut again, "SELECT * FROM v").starts_with("error: table v does not exist")
+        assert run(mut again, "CREATE TABLE sales.t AS SELECT 1 AS a").starts_with("created table sales.t at ")
+    }
+}
+
 test "tables with the same name live in different schemas" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
@@ -208,7 +298,7 @@ test "DROP SCHEMA removes an empty schema, or all of it with CASCADE" {
         let _ = run(mut s, "CREATE VIEW w AS SELECT a FROM sales.v")
         assert run(mut s, "DROP SCHEMA hr, sales") == "error: the schema is not empty: it has table sales.t and more; drop what is in it first, or add CASCADE to drop that too"
         std.sys.Fs.write(tmp.join("data/sales/notes.txt")?, std.bytes.of_str("mine"))?
-        assert run(mut s, "DROP SCHEMA sales CASCADE").ends_with("/data/sales has `notes.txt`, which is not a table; move or remove it first")
+        assert run(mut s, "DROP SCHEMA sales CASCADE").ends_with("/data/sales has `notes.txt`, which is not a table or view; move or remove it first")
         assert run(mut s, "SELECT a FROM w") == "rows a|1"
         std.sys.Fs.remove(tmp.join("data/sales/notes.txt")?)?
         assert run(mut s, "DROP SCHEMA hr, sales CASCADE") == "dropped schemas hr, sales, tables sales.t, views sales.v, w"
@@ -318,7 +408,7 @@ test "a DDL or DML statement through run_sql is refused with its reason, like pm
         let batches: Vec<plasma.columnar.RecordBatch> = [items()?]
         assert answer("COPY items TO 'out.csv'", [], ["items"], move batches) == "error: syntax error: COPY moves rows between a table and a file and returns no rows; run it as a statement on a session, not as a query"
         let batches: Vec<plasma.columnar.RecordBatch> = [items()?]
-        assert answer("DELETE FROM items", [], ["items"], move batches) == "error: syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN, INSERT, COPY, and CREATE and DROP of tables, views and schemas are supported so far"
+        assert answer("DELETE FROM items", [], ["items"], move batches) == "error: syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN, INSERT, COPY, ALTER ... RENAME, and CREATE and DROP of tables, views and schemas are supported so far"
     }
 }
 

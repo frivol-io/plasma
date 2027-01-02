@@ -8,10 +8,12 @@ pub enum Outcome {
     Explained { text: str },
     /// `CREATE VIEW` stored the view.
     ViewCreated { name: Vec<str> },
-    /// `DROP VIEW` removed these views; with `IF EXISTS` it may be fewer than asked for.
+    /// `DROP VIEW` removed these views: those that were there, and with `CASCADE` the views that read them.
     ViewsDropped { names: Vec<Vec<str>> },
     /// The tables that were there, and the views that read them and were dropped with `CASCADE`.
     TablesDropped { names: Vec<Vec<str>>, views: Vec<Vec<str>> },
+    /// `ALTER TABLE`, or `ALTER VIEW` with `view`, gave `name` the name `to`.
+    Renamed { view: bool, name: Vec<str>, to: Vec<str> },
     /// `CREATE SCHEMA`. `made` is false if the schema was there already, which `IF NOT EXISTS` allows.
     SchemaCreated { name: str, made: bool },
     /// The schemas that were there, and what was in them and was dropped with `CASCADE`. `views` may also have views of
@@ -41,14 +43,14 @@ priv enum EntryKind {
 }
 
 /// A session: the tables, views and data directory that the statements of one caller share. A query sees
-/// the tables and views registered so far; `CREATE VIEW` and `DROP VIEW` change the views, `CREATE TABLE name AS
+/// the tables and views registered so far; `CREATE VIEW` saves its statement as `<name>.view.sql`, `CREATE TABLE name AS
 /// query` writes `<dir>/<name>.parquet`, or `<dir>/<schema>/<name>.parquet` outside the schema `public`, and registers it
 /// as a table, `DROP TABLE` removes both, `INSERT INTO` appends rows to a table (in
 /// memory, or by rewriting its file) and `COPY` moves rows between a table or query and a local CSV or
 /// Parquet file.
 pub struct Session {
     priv catalog: plasma.plan.MemoryCatalog,
-    priv views: plasma.plan.MemoryViews,
+    priv views: Vec<SavedView>,
     priv tables: plasma.exec.operators.Tables,
     priv sources: Vec<str>,
     priv entries: Vec<Entry>,
@@ -67,23 +69,28 @@ pub fn Session.new(move dir: str, settings: plasma.exec.scheduler.Settings) -> S
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot create the data directory $dir: ${kind.message()}" } }
     let schemas: Vec<str> = []
     let entries: Vec<Entry> = []
+    let views: Vec<SavedView> = []
     for e in listed(dir)? {
-        if e.hidden { continue }
-        if e.kind is .File && std.text.ends_with(e.name, ".parquet") {
-            entries.push(stored_entry(["public", without_end(e.name, ".parquet")], "$dir/${e.name}")?)
-        } else if e.kind is .Dir && file_exists("$dir/${e.name}/$SCHEMA_MARK")? {
-            schemas.push(e.name.clone())
-        }
+        if !e.hidden && e.kind is .Dir && file_exists("$dir/${e.name}/$SCHEMA_MARK")? { schemas.push(e.name.clone()) }
     }
-    for schema in schemas {
-        for e in listed("$dir/$schema")? {
-            if e.hidden || !(e.kind is .File) || !std.text.ends_with(e.name, ".parquet") { continue }
-            entries.push(stored_entry([schema.clone(), without_end(e.name, ".parquet")], "$dir/$schema/${e.name}")?)
-        }
-    }
-    let s = Session { catalog: plasma.plan.MemoryCatalog.with_schemas(), views: plasma.plan.MemoryViews.with_schemas(), tables: plasma.exec.operators.Tables.new(), sources: [], entries, schemas, dir, settings }
+    load_schema("public", dir, mut entries, mut views)?
+    for schema in schemas { load_schema(schema, "$dir/$schema", mut entries, mut views)? }
+    let s = Session { catalog: plasma.plan.MemoryCatalog.with_schemas(), views, tables: plasma.exec.operators.Tables.new(), sources: [], entries, schemas, dir, settings }
     rebuild(mut s)?
     s
+}
+
+// Adds the tables and views whose files are in `folder`.
+priv fn load_schema(schema: str, folder: str, mut entries: Vec<Entry>, mut views: Vec<SavedView>) needs { std.sys.Fs } fails { QueryError } {
+    for e in listed(folder)? {
+        if e.hidden || !(e.kind is .File) { continue }
+        let path = "$folder/${e.name}"
+        if std.text.ends_with(e.name, ".parquet") {
+            entries.push(stored_entry([schema.clone(), without_end(e.name, ".parquet")], path)?)
+        } else if std.text.ends_with(e.name, VIEW_END) {
+            views.push(read_view([schema.clone(), without_end(e.name, VIEW_END)], path)?)
+        }
+    }
 }
 
 priv fn listed(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { QueryError } {
@@ -162,18 +169,20 @@ pub struct CatalogObject {
     pub is_view: bool,
 }
 
-/// The tables and views of the session, sorted by name, for metadata calls like ADBC `GetObjects`.
+/// The tables and views of the session, sorted by name, for metadata calls like ADBC `GetObjects`. A view that cannot be
+/// read, such as one whose table is gone, has no columns.
 pub fn Session.objects(s: Session) -> Vec<CatalogObject> {
     let out = Vec.with_capacity<CatalogObject>(s.entries.len())
     for e in s.entries.view_of() {
         out.push(CatalogObject { name: e.table.name.clone(), columns: e.table.columns.clone(), is_view: false })
     }
-    for name in s.views.names() {
-        let found = plasma.plan.Views.find_view(s.views, name.view_of()) catch { plasma.plan.NameError { .. } => .None }
-        if move found is .Some(v) {
-            let t = plasma.plan.View.table(v)
-            out.push(CatalogObject { name: t.name.clone(), columns: t.columns.clone(), is_view: true })
-        }
+    let names: Vec<Vec<str>> = [v.name.clone() for v in s.views if is_view(s, v.name)]
+    // The time does not change the columns.
+    let planned = views_of(s, names, 0)
+    for name in names {
+        let found = plasma.plan.Views.find_view(planned, name) catch { plasma.plan.NameError { .. } => .None }
+        let columns: Vec<plasma.plan.TableColumn> = match move found { .Some(v) => plasma.plan.View.table(v).columns, .None => [] }
+        out.push(CatalogObject { name: name.clone(), columns, is_view: true })
     }
     out.sort_by(|a: CatalogObject, b: CatalogObject| -> std.Ordering {
         std.text.cmp(plasma.plan.shown_path(a.name.view_of()), plasma.plan.shown_path(b.name.view_of()))
@@ -226,7 +235,9 @@ pub fn Session.file_sources(s: Session) -> Vec<FileSource> {
 
 /// Runs one statement. A query returns its rows; the other statements change the session or its files and return what they did.
 pub fn Session.run(mut s: Session, sql: str) -> Outcome needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
-    s.run_planned(s.plan_one(sql)?)?
+    // One reading of the clock per statement: now() and friends are constant within it.
+    let now = std.time.wall_ns()
+    s.run_planned(s.plan_one(sql, now)?, sql, now)?
 }
 
 /// What `Session.open` started or did.
@@ -245,7 +256,8 @@ pub fn Session.open(mut s: Session, sql: str, move given: GivenTables, progress:
     s.settings = plasma.exec.scheduler.Settings { workers: own.workers, morsel_rows: own.morsel_rows, memory_limit: own.memory_limit, progress }
     let opened: Result<Opened, QueryError> = try {
         s.add_given(move given, mut names)?
-        .Ok(s.open_planned(s.plan_one(sql)?, names)?)
+        let now = std.time.wall_ns()
+        .Ok(s.open_planned(s.plan_one(sql, now)?, names, sql, now)?)
     } catch { e => .Err(e) }
     s.settings = own
     if !names.is_empty() {
@@ -299,21 +311,23 @@ priv fn Session.add_given(mut s: Session, move given: GivenTables, mut added: Ve
 priv fn Session.check_given(s: Session, name: str, added: Vec<str>) fails { QueryError } {
     let source = source_of(["public", name.clone()])
     let taken = s.entries.view_of().any(|e: Entry| -> bool { e.table.source == source })
-    if taken || added.contains(source) || (known_table(s.catalog, [name.clone()])?).is_some() || (known_view(s.views, [name.clone()])?).is_some() {
+    if taken || added.contains(source) || (known_table(s.catalog, [name.clone()])?).is_some() || is_view(s, [name.clone()]) {
         fail QueryError { code: .Exists, message: "`$name` is a table or view already; pass the table under another name" }
     }
 }
 
-priv fn Session.plan_one(s: Session, sql: str) -> plasma.sql.StatementPlan needs { std.sys.Clock } fails { QueryError } {
-    // One reading of the clock per statement: now() and friends are constant within it.
-    let now_ns = std.time.wall_ns()
-    plasma.sql.plan_statement(sql, s.catalog, s.views, .Some(now_ns)) catch {
+priv fn Session.plan_one(s: Session, sql: str, now: i64) -> plasma.sql.StatementPlan fails { QueryError } {
+    try {
+        let statement = plasma.sql.parse_statement(sql)?
+        let views = views_of(s, statement.table_names(), now)
+        plasma.sql.lower_statement(move statement, s.catalog, views, .Some(now))?
+    } catch {
         plasma.sql.SyntaxError { message, .. } => fail QueryError { code: .Query, message: "syntax error: $message" },
         plasma.sql.BindError { message, .. } => fail QueryError { code: .Query, message },
     }
 }
 
-priv fn Session.open_planned(mut s: Session, move planned: plasma.sql.StatementPlan, given: Vec<str>) -> Opened needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+priv fn Session.open_planned(mut s: Session, move planned: plasma.sql.StatementPlan, given: Vec<str>, sql: str, now: i64) -> Opened needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
     check_targets(planned, given)?
     match move planned {
         .Query(plan) => {
@@ -328,7 +342,7 @@ priv fn Session.open_planned(mut s: Session, move planned: plasma.sql.StatementP
             let physical = prepare(move plan, tables, sources.view_of(), s.settings)?
             .Rows(plasma.exec.operators.start_query(move physical, move tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } })
         },
-        other => .Did(s.run_planned(move other)?),
+        other => .Did(s.run_planned(move other, sql, now)?),
     }
 }
 
@@ -340,6 +354,7 @@ priv fn check_targets(planned: plasma.sql.StatementPlan, given: Vec<str>) fails 
         .Insert { name, .. } => [name.clone()],
         .CopyFrom { name, .. } => [name.clone()],
         .DropTable { names, .. } => names.clone(),
+        .Rename { name, .. } => [name.clone()],
         .CreateView { view, .. } => {
             for g in given {
                 if reads(view.plan, [g.clone()]) {
@@ -359,7 +374,8 @@ priv fn check_targets(planned: plasma.sql.StatementPlan, given: Vec<str>) fails 
     }
 }
 
-priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPlan) -> Outcome needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+// `sql` is the text of the statement, which a view is saved as.
+priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPlan, sql: str, now: i64) -> Outcome needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
     match move planned {
         .Query(plan) => {
             let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
@@ -367,38 +383,9 @@ priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPl
             .Rows(batch)
         },
         .Explain { plan, analyze, json } => .Explained { text: explain_plan(move plan, analyze, json, s.tables, s.sources.view_of(), s.settings)? },
-        .CreateView { or_replace, view } => {
-            let name = view.name.clone()
-            let _ = s.stem_of(name.view_of())?
-            let shown = plasma.plan.shown_path(name.view_of())
-            if (known_table(s.catalog, name.view_of())?) is .Some(_) {
-                fail QueryError { code: .Exists, message: "$shown is a table already; choose another name for the view" }
-            }
-            if (known_view(s.views, name.view_of())?) is .Some(_) {
-                if !or_replace {
-                    fail QueryError { code: .Exists, message: "view $shown already exists; use CREATE OR REPLACE VIEW to change it" }
-                }
-                let _ = s.views.drop(name.view_of()) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
-            }
-            let plasma.plan.View { columns, plan, .. } = move view
-            s.views.add(plasma.plan.View { name: plasma.plan.full_name(name.view_of()), columns, plan }) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
-            .ViewCreated { name }
-        },
-        .DropView { names, if_exists } => {
-            let dropped: Vec<Vec<str>> = []
-            for name in move names {
-                let found = s.views.drop(name.view_of()) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
-                if found is .None && !if_exists {
-                    let shown = plasma.plan.shown_path(name.view_of())
-                    if (known_table(s.catalog, name.view_of())?) is .Some(_) {
-                        fail QueryError { code: .Query, message: "$shown is a table, not a view; use DROP TABLE" }
-                    }
-                    fail QueryError { code: .NotFound, message: "view $shown does not exist" }
-                }
-                if found is .Some(_) { dropped.push(move name) }
-            }
-            .ViewsDropped { names: move dropped }
-        },
+        .CreateView { or_replace, view } => create_view(mut s, view.name, or_replace, sql, now)?,
+        .DropView { names, if_exists, cascade } => drop_views(mut s, move names, if_exists, cascade)?,
+        .Rename { view, name, to } => rename_object(mut s, view, move name, to)?,
         .DropTable { names, if_exists, cascade } => s.drop_tables(move names, if_exists, cascade)?,
         .CreateSchema { name, if_not_exists } => s.create_schema(name, if_not_exists)?,
         .DropSchema { names, if_exists, cascade } => s.drop_schemas(names, if_exists, cascade)?,
@@ -410,10 +397,10 @@ priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPl
             let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
             let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
             let rows = s.write_table(name.view_of(), move schema, move columns, batches.view_of(), move old)?
-            .TableCreated { path: s.path_of(name.view_of())?, name, rows }
+            .TableCreated { path: path_of(s, name.view_of())?, name, rows }
         },
         .Insert { name, plan } => {
-            let table = target_table(s.catalog, s.views, name.view_of())?
+            let table = target_table(s, name)?
             let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
             let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
             let rows = batch_rows(batches.view_of())
@@ -434,7 +421,7 @@ priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPl
             .RowsCopied { path, rows }
         },
         .CopyFrom { name, columns, path, options } => {
-            let table = target_table(s.catalog, s.views, name.view_of())?
+            let table = target_table(s, name)?
             let io = copy_io(move options, path)?
             let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot look for $path: ${kind.message()}" } }
             if !there {
@@ -488,7 +475,7 @@ pub fn Session.ingest(mut s: Session, name: Vec<str>, columns: [str], move batch
     if mode is .Append && !known {
         fail QueryError { code: .NotFound, message: "not found: table $shown does not exist; ingest with mode create to make it" }
     }
-    let exists = known || (known_view(s.views, name.view_of())?).is_some() || file_exists(s.path_of(name.view_of())?)?
+    let exists = known || is_view(s, name) || file_exists(path_of(s, name.view_of())?)?
     let create = match mode {
         .Create | .Replace => true,
         .Append => false,
@@ -509,7 +496,7 @@ pub fn Session.ingest(mut s: Session, name: Vec<str>, columns: [str], move batch
     }
     // Append to an existing table, like the Insert branch of run: scan the batches under a fresh source and
     // let append_plan align them with the table's columns.
-    let table = target_table(s.catalog, s.views, name.view_of())?
+    let table = target_table(s, name)?
     if batches.is_empty() {
         return 0
     }
@@ -528,12 +515,12 @@ pub fn Session.ingest(mut s: Session, name: Vec<str>, columns: [str], move batch
 }
 
 // The file that the table `name` is stored in.
-priv fn Session.path_of(s: Session, name: [str]) -> str fails { QueryError } {
-    "${s.stem_of(name)?}.parquet"
+priv fn path_of(s: Session, name: [str]) -> str fails { QueryError } {
+    "${stem_of(s, name)?}.parquet"
 }
 
 // The path of the table or view `name` in the data directory, without the end of the file name.
-priv fn Session.stem_of(s: Session, name: [str]) -> str fails { QueryError } {
+priv fn stem_of(s: Session, name: [str]) -> str fails { QueryError } {
     let full = plasma.plan.full_name(name)
     if full.len() != 2 {
         fail QueryError { code: .Query, message: "${plasma.plan.shown_path(name)} has ${name.len()} parts; write the name as schema.name" }
@@ -603,30 +590,32 @@ priv fn Session.drop_schemas(mut s: Session, names: [Vec<str>], if_exists: bool,
         }
         for e in listed("${s.dir}/$schema")? {
             if e.name == SCHEMA_MARK { continue }
+            if e.kind is .File && (std.text.ends_with(e.name, VIEW_END) || std.text.ends_with(e.name, ".plasma-new")) { continue }
             if !(e.kind is .File) || !std.text.ends_with(e.name, ".parquet") {
-                fail QueryError { code: .Query, message: "the folder ${s.dir}/$schema has `${e.name}`, which is not a table; move or remove it first" }
+                fail QueryError { code: .Query, message: "the folder ${s.dir}/$schema has `${e.name}`, which is not a table or view; move or remove it first" }
             }
             tables.push([schema.clone(), without_end(e.name, ".parquet")])
         }
         schemas.push(schema)
     }
-    let views: Vec<Vec<str>> = [v.clone() for v in s.views.names() if schemas.contains(v[0])]
+    let views: Vec<Vec<str>> = [v.name.clone() for v in s.views if schemas.contains(v.name[0])]
     if !cascade && tables.len() + views.len() > 0 {
         let first = if tables.is_empty() { "view ${plasma.plan.shown_path(views[0].view_of())}" } else { "table ${plasma.plan.shown_path(tables[0].view_of())}" }
         fail QueryError { code: .Query, message: "the schema is not empty: it has $first${if tables.len() + views.len() > 1 { " and more" } else { "" }}; drop what is in it first, or add CASCADE to drop that too" }
     }
-    let sources: Vec<str> = [e.table.source.clone() for e in s.entries if schemas.contains(e.table.name[0])]
-    for v in s.views_reading(sources) { if !views.contains(v) { views.push(v.clone()) } }
+    let inside = tables.clone()
+    for v in views { inside.push(v.clone()) }
+    let outside = readers_of(s, inside)
     for schema in schemas {
         let path = "${s.dir}/$schema"
         std.sys.Fs.remove_tree(path) catch { std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot remove $path: ${kind.message()}" } }
         s.schemas.retain(|n: str| -> bool { n != schema })
     }
-    for v in views {
-        let _ = s.views.drop(v.view_of()) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
-    }
+    remove_views(mut s, outside)?
+    s.views.retain(|v: SavedView| -> bool { !schemas.contains(v.name[0]) })
     s.entries.retain(|e: Entry| -> bool { !schemas.contains(e.table.name[0]) })
     rebuild(mut s)?
+    for v in short_names(outside) { views.push(v.clone()) }
     .SchemasDropped { names: schemas, tables, views }
 }
 
@@ -637,12 +626,12 @@ priv fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { QueryError }
 // The registered table that a new table `name` takes the place of, if any. Fails if the name is taken and may not be replaced.
 priv fn Session.replaced_by(s: Session, name: [str], or_replace: bool, advice: str) -> Option<plasma.plan.Table> needs { std.sys.Fs } fails { QueryError } {
     let shown = plasma.plan.shown_path(name)
-    if (known_view(s.views, name)?) is .Some(_) {
+    if is_view(s, name) || file_exists(view_path(s, name)?)? {
         fail QueryError { code: .Exists, message: "view $shown already exists; choose another name for the table" }
     }
     let old = known_table(s.catalog, name)?
     if old.is_some() && !or_replace { fail QueryError { code: .Exists, message: "table $shown already exists; $advice" } }
-    let path = s.path_of(name)?
+    let path = path_of(s, name)?
     for e in s.entries {
         if !(e.kind is .File(used) && used == path) || (old is .Some(t) && t.source == e.table.source) { continue }
         fail QueryError { code: .Exists, message: "table ${plasma.plan.shown_path(e.table.name)} is stored in $path, the file that $shown needs; choose another name" }
@@ -657,7 +646,7 @@ priv fn Session.replaced_by(s: Session, name: [str], or_replace: bool, advice: s
 priv fn Session.check_views(s: Session, name: [str], old: Option<plasma.plan.Table>, columns: [plasma.plan.TableColumn]) fails { QueryError } {
     let .Some(table) = old else { return }
     if table.columns.view_of() == columns { return }
-    let readers = s.views_reading([table.source.clone()])
+    let readers = readers_of(s, [table.name.clone()])
     if readers.is_empty() { return }
     fail QueryError { code: .Query, message: "${shown_readers(readers)} ${plasma.plan.shown_path(name)}, and its columns would change; drop ${if readers.len() == 1 { "that view" } else { "those views" }} first" }
 }
@@ -665,7 +654,7 @@ priv fn Session.check_views(s: Session, name: [str], old: Option<plasma.plan.Tab
 // Writes the batches to the file of the table `name` and registers it in the place of `old`. The old file stays until the
 // new one is complete. Returns the number of rows.
 priv fn Session.write_table(mut s: Session, name: [str], move schema: plasma.columnar.Schema, move columns: Vec<plasma.plan.TableColumn>, batches: [plasma.columnar.RecordBatch], move old: Option<plasma.plan.Table>) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
-    let path = s.path_of(name)?
+    let path = path_of(s, name)?
     let tmp = "$path.plasma-new"
     let rows = plasma.exec.operators.write_parquet(tmp, move schema, plasma.formats.parquet.WriteOptions {}, batches, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
     std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot replace $path: ${kind.message()}" } }
@@ -695,9 +684,9 @@ priv fn Session.drop_tables(mut s: Session, move names: Vec<Vec<str>>, if_exists
             sources.push(table.source.clone())
             for e in s.entries {
                 // A file from elsewhere, or under another name, is not the session's to delete.
-                if e.table.source == table.source && e.kind is .File(path) && is_file_name(name[name.len() - 1]) && path == s.path_of(name.view_of())? { files.push(path.clone()) }
+                if e.table.source == table.source && e.kind is .File(path) && is_file_name(name[name.len() - 1]) && path == path_of(s, name.view_of())? { files.push(path.clone()) }
             }
-        } else if (known_view(s.views, name.view_of())?) is .Some(_) {
+        } else if is_view(s, name) {
             fail QueryError { code: .Query, message: "$shown is a view, not a table; use DROP VIEW" }
         } else if s.leftover_file(name.view_of())? is .Some(path) {
             if files.contains(path) { continue }
@@ -709,48 +698,30 @@ priv fn Session.drop_tables(mut s: Session, move names: Vec<Vec<str>>, if_exists
         }
         dropped.push(move name)
     }
-    let readers = s.views_reading(sources)
-    if !readers.is_empty() && !cascade {
-        fail QueryError { code: .Query, message: "${shown_readers(readers)} ${plasma.plan.shown_path(dropped[0].view_of())}${if dropped.len() > 1 { " or another table in the list" } else { "" }}; drop ${if readers.len() == 1 { "that view" } else { "those views" }} first, or add CASCADE to drop ${if readers.len() == 1 { "it" } else { "them" }} too" }
-    }
+    let readers = readers_of(s, [plasma.plan.full_name(n) for n in dropped])
+    if !readers.is_empty() && !cascade { fail still_read(readers, dropped) }
     for path in files {
         std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => if kind != .NotFound { fail QueryError { code: .Io, message: "cannot remove $path: ${kind.message()}" } } }
     }
-    for view in readers {
-        let _ = s.views.drop(view.view_of()) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
-    }
+    remove_views(mut s, readers)?
     s.entries.retain(|e: Entry| -> bool { !sources.contains(e.table.source) })
     rebuild(mut s)?
-    .TablesDropped { names: dropped, views: readers }
+    .TablesDropped { names: dropped, views: short_names(readers) }
 }
 
 // The file of a table that an earlier session left in the data directory and this one has not registered.
 priv fn Session.leftover_file(s: Session, name: [str]) -> Option<str> needs { std.sys.Fs } fails { QueryError } {
     let full = plasma.plan.full_name(name)
     if full.len() != 2 || !(full[0] == "public" || s.schemas.contains(full[0])) || !is_file_name(full[1]) { return .None }
-    let path = s.path_of(name)?
+    let path = path_of(s, name)?
     for e in s.entries { if e.kind is .File(used) && used == path { return .None } }
     if file_exists(path)? { .Some(path) } else { .None }
-}
-
-// The names of the views that read one of these sources, also through another view.
-priv fn Session.views_reading(s: Session, sources: [str]) -> Vec<Vec<str>> {
-    let out: Vec<Vec<str>> = []
-    for full in s.views.names() {
-        let found = plasma.plan.Views.find_view(s.views, full.view_of()) catch { plasma.plan.NameError { .. } => .None }
-        if move found is .Some(v) && reads(v.plan, sources) { out.push(plasma.plan.short_name(full)) }
-    }
-    out
 }
 
 priv fn reads(plan: plasma.plan.Plan, sources: [str]) -> bool {
     if plan.op() is .Scan { source, .. } { for s in sources { if s == source { return true } } }
     for input in plan.inputs() { if reads(input, sources) { return true } }
     false
-}
-
-priv fn shown_readers(views: [Vec<str>]) -> str {
-    "${if views.len() == 1 { "view" } else { "views" }} ${shown_names(views)} ${if views.len() == 1 { "reads" } else { "read" }}"
 }
 
 // The statistics of the tables a plan scans, sampled like a SQL query's, so that the plans and the join
@@ -789,16 +760,12 @@ priv fn known_table(catalog: plasma.plan.MemoryCatalog, name: [str]) -> Option<p
     plasma.plan.Catalog.find_table(catalog, name) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
 }
 
-priv fn known_view(views: plasma.plan.MemoryViews, name: [str]) -> Option<plasma.plan.View> fails { QueryError } {
-    plasma.plan.Views.find_view(views, name) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
-}
-
 // The table that an INSERT or COPY FROM writes to: it must be a table, not a view.
-priv fn target_table(catalog: plasma.plan.MemoryCatalog, views: plasma.plan.MemoryViews, name: [str]) -> plasma.plan.Table fails { QueryError } {
-    if (known_view(views, name)?) is .Some(_) {
+priv fn target_table(s: Session, name: [str]) -> plasma.plan.Table fails { QueryError } {
+    if is_view(s, name) {
         fail QueryError { code: .Query, message: "${plasma.plan.shown_path(name)} is a view, not a table; INSERT and COPY FROM write to tables, not views" }
     }
-    plasma.plan.require_table(catalog, name) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
+    plasma.plan.require_table(s.catalog, name) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
 }
 
 // Rebuilds the catalog and the table store from the entries, so a table can be appended to or re-registered

@@ -28,13 +28,25 @@ The directory is made if it does not exist. Each table is a Parquet file in it, 
 {'n': [2]}
 ```
 
-`with` closes the connection at the end of the block. Views are not stored, so they are gone when the connection
-closes.
+`with` closes the connection at the end of the block.
+
+## The data directory
+
+Everything you make is a file in the directory, so you can also copy, back up or read it with other tools:
+
+| File | What it is |
+|---|---|
+| `fruit.parquet` | the table `fruit` |
+| `cheap.view.sql` | the [view](../sql/views.md) `cheap`, as the statement that made it |
+| `sales/` with a file `.plasma-schema` | the [schema](../sql/create-schema.md) `sales` |
+| `sales/fruit.parquet` | the table `sales.fruit` |
+
+Plasma ignores all other files and folders.
 
 ## What you can run
 
-`con.sql` runs one [statement](../sql/statements.md): a query, or `CREATE TABLE AS`, `DROP TABLE`, `INSERT`,
-`CREATE VIEW`, `DROP VIEW`, `COPY` or `EXPLAIN`. To run a file with several statements, use
+`con.sql` runs one [statement](../sql/statements.md): a query, `INSERT`, `COPY`, `EXPLAIN`, or one that
+creates, renames or drops a table, view or schema. To run a file with several statements, use
 [`pm.run_script`](statements.md#what-to-use-instead).
 
 A query returns the same [`Result`](sql-from-python.md) as `pm.sql`. Any other statement returns one row that says
@@ -75,7 +87,7 @@ a `pm.sql` query that reads it.
 ## Several connections and threads
 
 - Several threads can use one connection. Their statements run one after the other. Each statement uses all cores.
-- A connection sees the tables that were there when you opened it, and the ones it made itself. It does not see tables
+- A connection sees the tables and views that were there when you opened it, and the ones it made itself. It does not see tables
   that another connection adds later.
 - Do not change one directory from two connections or two processes at the same time. Plasma has no transactions.
 

@@ -1,4 +1,5 @@
 import threading
+import time
 
 import pandas as pd
 import pyarrow as pa
@@ -33,14 +34,24 @@ def test_later_statements_see_earlier_ones(con, tmp_path):
     assert "rows" in rows(con.sql("EXPLAIN ANALYZE SELECT x FROM v"))["result"][0]
 
 
-def test_tables_stay_after_closing_and_views_do_not(tmp_path):
+def test_tables_views_and_schemas_stay_after_closing(tmp_path):
     with pm.connect(tmp_path) as con:
+        con.sql("CREATE SCHEMA sales")
         con.sql("CREATE TABLE t AS SELECT 1 AS x")
-        con.sql("CREATE VIEW v AS SELECT x FROM t")
+        con.sql("CREATE TABLE sales.t AS SELECT 2 AS x")
+        con.sql("CREATE VIEW sales.v AS SELECT x * 10 AS x FROM sales.t")
+        assert rows(con.sql("ALTER TABLE t RENAME TO u"))["result"] == ["renamed table t to u"]
     with pm.connect(tmp_path) as con:
-        assert rows(con.sql("SELECT x FROM t")) == {"x": [1]}
-        with pytest.raises(pm.SqlError, match="table v does not exist"):
-            con.sql("SELECT x FROM v")
+        assert rows(con.sql("SELECT u.x, v.x AS y FROM u, sales.v")) == {"x": [1], "y": [20]}
+        assert rows(con.sql("DROP SCHEMA sales CASCADE"))["result"] == ["dropped schemas sales, tables sales.t, views sales.v"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["u.parquet"]
+
+
+def test_a_view_has_the_time_of_the_statement_that_reads_it(con):
+    con.sql("CREATE VIEW clock AS SELECT now() AS t")
+    first = rows(con.sql("SELECT t FROM clock"))["t"]
+    time.sleep(0.01)
+    assert rows(con.sql("SELECT t FROM clock"))["t"] > first
 
 
 def test_a_given_table_with_a_dot_in_its_name_is_not_a_table_of_a_schema(tmp_path):
