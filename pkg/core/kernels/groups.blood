@@ -42,6 +42,14 @@ pub struct GroupTable {
     priv sketch: Vec<u8>,
     priv sketch_on: bool,
     priv rehashes: u64,
+    // Groups removed by `evict`: their ids stay allocated, so accumulators indexed by group id keep
+    // their layout and `len` still covers every id, but `live` is false for them and their slots are
+    // tombstones that the next inserts reuse. While `dead` is 0 no group was ever evicted and `live`
+    // stays empty, so a table that never evicts pays nothing for the tracking; the first `evict`
+    // fills `live` with true for every id, and adds push from then on.
+    priv live: Vec<bool>,
+    priv dead: u64,
+    priv tombstones: u64,
 }
 
 /// The smallest and largest value that a key column is expected to hold, from statistics. A value outside it is
@@ -72,6 +80,9 @@ priv const SKETCH_REGISTERS: u64 = 1024
 // slots of other keys without loading their keys.
 priv const ID_BITS: u64 = 33
 priv const ID_MASK: u64 = (1 << 33) - 1
+// The slot of an evicted group: no group id in the low bits, which no live entry has, so a probe
+// passes it on instead of stopping at it as it would at an empty slot.
+priv const TOMBSTONE: u64 = 1 << ID_BITS
 priv const VARIABLE: u64 = 0xffffffffffffffff
 priv const PACKED_WIDTH: u64 = 8
 priv const BLOCK: u64 = 256
@@ -130,6 +141,9 @@ pub fn GroupTable.new(move types: Vec<plasma.columnar.DataType>) -> GroupTable f
         sketch: Vec.filled<u8>(SKETCH_REGISTERS, 0),
         sketch_on: false,
         rehashes: 0,
+        live: Vec.new<bool>(),
+        dead: 0,
+        tombstones: 0,
     }
 }
 
@@ -183,6 +197,7 @@ pub fn GroupTable.slots(t: GroupTable) -> u64 {
 pub fn GroupTable.hit_groups(t: GroupTable, from: u64, to: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for g in from..std.num.min(to, t.hashes.len()) {
+        if t.dead > 0 && !t.live[g] { continue }
         if g >= t.slot_count || t.hit[g] { out.push(g) }
     }
     out
@@ -204,6 +219,7 @@ pub struct KeyReach {
 }
 
 pub fn GroupTable.reach(t: GroupTable) -> Option<KeyReach> {
+    if t.dead > 0 { return .None }
     if !(t.int_key || t.packed.len() == 1) || t.hashes.is_empty() || !ordered_type(t.types[0]) { return .None }
     let packed = t.packed.len() == 1
     let flip = if packed { 0 } else { sign_flip(t.types[0]) }
@@ -270,7 +286,7 @@ priv fn bits_for(span: u64) -> u64 {
 /// Makes room for `more` groups at once, which is faster than growing step by step while they are added.
 pub fn GroupTable.reserve(mut t: GroupTable, more: u64) {
     let size = t.slots.len()
-    while size < 2 * (t.hashes.len() + more) { size *= 2 }
+    while size < 2 * (t.live_len() + t.tombstones + more) { size *= 2 }
     if size > t.slots.len() { fill_slots(mut t, size) }
     t.hashes.reserve(more)
     t.starts.reserve(more)
@@ -279,6 +295,18 @@ pub fn GroupTable.reserve(mut t: GroupTable, more: u64) {
 
 pub fn GroupTable.len(t: GroupTable) -> u64 {
     t.hashes.len()
+}
+
+/// The groups the table holds. `len` counts every id ever allocated, evicted ones included, because
+/// accumulators indexed by group id keep their layout; this counts only the groups still in the table.
+pub fn GroupTable.live_len(t: GroupTable) -> u64 {
+    t.hashes.len() - t.dead
+}
+
+/// Whether `evict` can remove groups from the table: only a hashed table without slots, whose other
+/// ways of finding a group (rising keys, the direct array, the near cache) are gone.
+pub fn GroupTable.can_evict(t: GroupTable) -> bool {
+    t.way == HASHED && t.slot_count == 0
 }
 
 pub struct KeyRows {
@@ -302,7 +330,7 @@ pub fn KeyRows.byte_size(k: KeyRows) -> u64 {
 }
 
 pub fn GroupTable.byte_size(t: GroupTable) -> u64 {
-    t.rows.cap() + t.hit.cap() + 8 * (t.slots.cap() + t.hashes.cap() + t.starts.cap()) + 4 * (t.direct.cap() + t.near.cap()) + t.batch_bytes()
+    t.rows.cap() + t.hit.cap() + t.live.cap() + 8 * (t.slots.cap() + t.hashes.cap() + t.starts.cap()) + 4 * (t.direct.cap() + t.near.cap()) + t.batch_bytes()
 }
 
 pub fn GroupTable.batch_bytes(t: GroupTable) -> u64 {
@@ -312,12 +340,12 @@ pub fn GroupTable.batch_bytes(t: GroupTable) -> u64 {
 // The most bytes the table keeps allocating while it adds `rows` new groups, without the keys it encodes per batch.
 // A vector that grows copies into a new allocation before it frees the old one, so the new one counts whole.
 pub fn GroupTable.growth(t: GroupTable, rows: u64) -> u64 {
-    let groups = t.hashes.len() + rows
+    let groups = t.live_len() + t.tombstones + rows
     let slots = t.slots.len()
     while 2 * groups > slots { slots = 2 * slots }
     let key = if t.width > 0 { t.width } else if t.hashes.len() > 0 { t.rows.len() / t.hashes.len() + 1 } else { 16 }
     let rehash = if slots > t.slots.len() { 8 * slots } else { 0 }
-    rehash + vec_growth(t.hashes.len(), t.hashes.cap(), rows, 8) + vec_growth(t.starts.len(), t.starts.cap(), rows, 8) + vec_growth(t.rows.len(), t.rows.cap(), rows * key, 1)
+    rehash + vec_growth(t.hashes.len(), t.hashes.cap(), rows, 8) + vec_growth(t.starts.len(), t.starts.cap(), rows, 8) + vec_growth(t.rows.len(), t.rows.cap(), rows * key, 1) + if t.dead > 0 { vec_growth(t.live.len(), t.live.cap(), rows, 1) } else { 0 }
 }
 
 priv fn vec_growth(len: u64, cap: u64, add: u64, width: u64) -> u64 {
@@ -700,6 +728,42 @@ priv fn packed_hash(word: u64) -> u64 {
 }
 
 priv fn fixed_group_or_add(mut t: GroupTable, valid: bool, bits: u64, h: u64) -> u64 {
+    if t.tombstones == 0 { return fixed_group_or_add_clean(mut t, valid, bits, h) }
+    let flag: u8 = if valid { 1 } else { 0 }
+    let mask = t.slots.len() - 1
+    let slot = h & mask
+    let reuse = std.u64.MAX
+    loop {
+        let entry = t.slots[slot]
+        if entry & ID_MASK == 0 {
+            if entry == 0 { break }
+            if reuse == std.u64.MAX { reuse = slot }
+            slot = (slot + 1) & mask
+            continue
+        }
+        if same_tag(entry, h) {
+            let g = (entry & ID_MASK) - 1
+            let at = g * FIXED_WIDTH
+            if t.rows[at] == flag && std.bytes.load_u64_le(t.rows, at + 1) == bits {
+                return g
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    let g = t.hashes.len()
+    t.hashes.push(h)
+    t.rows.push(flag)
+    t.rows.push_u64_le(bits)
+    t.starts.push(t.rows.len())
+    if t.dead > 0 { t.live.push(true) }
+    let at = if reuse == std.u64.MAX { slot } else { reuse }
+    t.slots[at] = slot_entry(h, g)
+    if reuse != std.u64.MAX { t.tombstones -= 1 }
+    g
+}
+
+// The probe of `fixed_group_or_add` while no group was ever evicted, so no tombstone can sit in a chain.
+priv fn fixed_group_or_add_clean(mut t: GroupTable, valid: bool, bits: u64, h: u64) -> u64 {
     let flag: u8 = if valid { 1 } else { 0 }
     let mask = t.slots.len() - 1
     let slot = h & mask
@@ -722,11 +786,46 @@ priv fn fixed_group_or_add(mut t: GroupTable, valid: bool, bits: u64, h: u64) ->
     t.rows.push(flag)
     t.rows.push_u64_le(bits)
     t.starts.push(t.rows.len())
+    if t.dead > 0 { t.live.push(true) }
     t.slots[slot] = slot_entry(h, g)
     g
 }
 
 priv fn packed_group_or_add(mut t: GroupTable, word: u64, h: u64) -> u64 {
+    if t.tombstones == 0 { return packed_group_or_add_clean(mut t, word, h) }
+    let mask = t.slots.len() - 1
+    let slot = h & mask
+    let reuse = std.u64.MAX
+    loop {
+        let entry = t.slots[slot]
+        if entry & ID_MASK == 0 {
+            if entry == 0 { break }
+            if reuse == std.u64.MAX { reuse = slot }
+            slot = (slot + 1) & mask
+            continue
+        }
+        if same_tag(entry, h) {
+            let g = (entry & ID_MASK) - 1
+            if std.bytes.load_u64_le(t.rows, t.starts[g]) == word && t.starts[g + 1] - t.starts[g] == PACKED_WIDTH {
+                return g
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    let g = t.hashes.len()
+    if t.width > 0 && t.width != PACKED_WIDTH { t.width = 0 }
+    t.hashes.push(h)
+    t.rows.push_u64_le(word)
+    t.starts.push(t.rows.len())
+    if t.dead > 0 { t.live.push(true) }
+    let at = if reuse == std.u64.MAX { slot } else { reuse }
+    t.slots[at] = slot_entry(h, g)
+    if reuse != std.u64.MAX { t.tombstones -= 1 }
+    g
+}
+
+// The probe of `packed_group_or_add` while no group was ever evicted, so no tombstone can sit in a chain.
+priv fn packed_group_or_add_clean(mut t: GroupTable, word: u64, h: u64) -> u64 {
     let mask = t.slots.len() - 1
     let slot = h & mask
     loop {
@@ -747,6 +846,7 @@ priv fn packed_group_or_add(mut t: GroupTable, word: u64, h: u64) -> u64 {
     t.hashes.push(h)
     t.rows.push_u64_le(word)
     t.starts.push(t.rows.len())
+    if t.dead > 0 { t.live.push(true) }
     t.slots[slot] = slot_entry(h, g)
     g
 }
@@ -931,10 +1031,12 @@ priv fn code_values(keys: [view plasma.columnar.Array], sizes: [u64], codes: [u3
     out
 }
 
-// Grows the slots so that `rows` more groups keep them at most half full.
+// Grows the slots so that `rows` more groups keep them at most half full, counting the tombstones of
+// evicted groups as occupied; when tombstones outnumber the live groups it rehashes at the same size
+// to clear them instead of doubling.
 priv fn reserve_slots(mut t: GroupTable, rows: u64) {
-    while 2 * (t.hashes.len() + rows) > t.slots.len() {
-        grow(mut t)
+    while 2 * (t.live_len() + t.tombstones + rows) > t.slots.len() {
+        if t.tombstones > t.live_len() { fill_slots(mut t, t.slots.len()) } else { grow(mut t) }
     }
 }
 
@@ -1024,6 +1126,9 @@ priv fn check_group_keys(types: [plasma.columnar.DataType], keys: [view plasma.c
 }
 
 pub fn GroupTable.keys(t: GroupTable) -> Vec<plasma.columnar.Array> fails { GroupError } {
+    if t.dead > 0 {
+        fail GroupError { message: "a table with evicted groups gives its keys group by group, through key_rows" }
+    }
     let out = Vec.with_capacity<plasma.columnar.Array>(t.types.len())
     for c in 0..t.types.len() {
         out.push(decode(t, c, 0, t.len())?)
@@ -1033,6 +1138,9 @@ pub fn GroupTable.keys(t: GroupTable) -> Vec<plasma.columnar.Array> fails { Grou
 
 /// The keys of groups `from..to`.
 pub fn GroupTable.keys_in(t: GroupTable, from: u64, to: u64) -> Vec<plasma.columnar.Array> fails { GroupError } {
+    if t.dead > 0 {
+        fail GroupError { message: "a table with evicted groups gives its keys group by group, through key_rows" }
+    }
     if from > to || to > t.len() {
         fail GroupError { message: "groups $from to $to are not in a table of ${t.len()} groups" }
     }
@@ -1051,6 +1159,10 @@ pub fn GroupTable.merge(mut t: GroupTable, other: GroupTable, mut ids: Vec<u64>)
     ids.clear()
     ids.reserve(other.len())
     for g in 0..other.len() {
+        if other.dead > 0 && !other.live[g] {
+            ids.push(NOT_IN_PARTITION)
+            continue
+        }
         let key = other.rows[other.starts[g]..other.starts[g + 1]]
         ids.push(find_or_add(mut t, key, other.hashes[g]))
     }
@@ -1067,6 +1179,7 @@ pub fn GroupTable.partition_groups(t: GroupTable, partitions: u64) -> Vec<Vec<u6
         out.push(Vec.new<u64>())
     }
     for g in 0..t.hashes.len() {
+        if t.dead > 0 && !t.live[g] { continue }
         if g < t.slot_count && !t.hit[g] { continue }
         out[partition_of(t.hashes[g], partitions)].push(g)
     }
@@ -1084,6 +1197,52 @@ pub fn GroupTable.key_rows(t: GroupTable, groups: [u64]) -> KeyRows {
     out
 }
 
+/// The key hash of group `g`.
+pub fn GroupTable.group_hash(t: GroupTable, g: u64) -> u64 {
+    t.hashes[g]
+}
+
+/// Removes `groups` from the table in constant time each, without moving or rehashing any other group:
+/// every evicted group's slot becomes a tombstone that a later insert reuses, and its id stays allocated
+/// but dead, so accumulators indexed by group id keep their layout and `len` still covers every id. The
+/// evicted keys stay readable through `key_rows` until the table is discarded, and `live_len` no longer
+/// counts them. Only a table that `can_evict` admits; take the keys and the partial states out first.
+pub fn GroupTable.evict(mut t: GroupTable, groups: [u64]) fails { GroupError } {
+    if !t.can_evict() {
+        fail GroupError { message: "only a hashed group table without slots can evict groups" }
+    }
+    if groups.is_empty() { return }
+    if t.dead == 0 { t.live = Vec.filled<bool>(t.hashes.len(), true) }
+    let mask = t.slots.len() - 1
+    for g in groups {
+        if g >= t.hashes.len() || !t.live[g] {
+            fail GroupError { message: "group $g is not in the table" }
+        }
+        let h = t.hashes[g]
+        let slot = h & mask
+        loop {
+            let entry = t.slots[slot]
+            if entry == 0 {
+                fail GroupError { message: "group $g has no slot in the table" }
+            }
+            if entry & ID_MASK == 0 {
+                slot = (slot + 1) & mask
+                continue
+            }
+            if same_tag(entry, h) && (entry & ID_MASK) - 1 == g {
+                t.slots[slot] = TOMBSTONE
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+        t.live[g] = false
+        t.dead += 1
+        t.tombstones += 1
+    }
+    // The near cache trusts an id whose key still compares equal, which an evicted group's key does.
+    t.by_near = false
+}
+
 pub fn GroupTable.merge_groups(mut t: GroupTable, other: GroupTable, groups: [u64], mut ids: Vec<u64>) fails { GroupError } {
     if other.types != t.types || other.packed != t.packed {
         fail GroupError { message: "cannot merge group tables with different key types or ranges" }
@@ -1092,6 +1251,10 @@ pub fn GroupTable.merge_groups(mut t: GroupTable, other: GroupTable, groups: [u6
     ids.clear()
     ids.reserve(groups.len())
     for g in groups {
+        if g >= other.hashes.len() || (other.dead > 0 && !other.live[g]) {
+            ids.push(NOT_IN_PARTITION)
+            continue
+        }
         ids.push(find_or_add(mut t, other.rows[other.starts[g]..other.starts[g + 1]], other.hashes[g]))
     }
 }
@@ -1135,14 +1298,48 @@ priv fn key_eq(t: GroupTable, g: u64, key: [u8]) -> bool {
 
 priv fn find_or_add(mut t: GroupTable, key: [u8], h: u64) -> u64 {
     let g = group_or_add(mut t, key, h)
-    if 2 * t.hashes.len() > t.slots.len() {
-        grow(mut t)
+    if 2 * (t.live_len() + t.tombstones) > t.slots.len() {
+        if t.tombstones > t.live_len() { fill_slots(mut t, t.slots.len()) } else { grow(mut t) }
     }
     g
 }
 
 // `find_or_add` for a table that already has room for the key.
 priv fn group_or_add(mut t: GroupTable, key: [u8], h: u64) -> u64 {
+    if t.tombstones == 0 { return group_or_add_clean(mut t, key, h) }
+    let mask = t.slots.len() - 1
+    let slot = h & mask
+    let reuse = std.u64.MAX
+    loop {
+        let entry = t.slots[slot]
+        if entry & ID_MASK == 0 {
+            if entry == 0 { break }
+            if reuse == std.u64.MAX { reuse = slot }
+            slot = (slot + 1) & mask
+            continue
+        }
+        if same_tag(entry, h) {
+            let g = (entry & ID_MASK) - 1
+            if key_eq(t, g, key) {
+                return g
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    let g = t.hashes.len()
+    if t.width > 0 && key.len() != t.width { t.width = 0 }
+    t.hashes.push(h)
+    t.rows.push_bytes(key)
+    t.starts.push(t.rows.len())
+    if t.dead > 0 { t.live.push(true) }
+    let at = if reuse == std.u64.MAX { slot } else { reuse }
+    t.slots[at] = slot_entry(h, g)
+    if reuse != std.u64.MAX { t.tombstones -= 1 }
+    g
+}
+
+// The probe of `group_or_add` while no group was ever evicted, so no tombstone can sit in a chain.
+priv fn group_or_add_clean(mut t: GroupTable, key: [u8], h: u64) -> u64 {
     let mask = t.slots.len() - 1
     let slot = h & mask
     loop {
@@ -1163,6 +1360,7 @@ priv fn group_or_add(mut t: GroupTable, key: [u8], h: u64) -> u64 {
     t.hashes.push(h)
     t.rows.push_bytes(key)
     t.starts.push(t.rows.len())
+    if t.dead > 0 { t.live.push(true) }
     t.slots[slot] = slot_entry(h, g)
     g
 }
@@ -1174,6 +1372,10 @@ priv fn find_group(t: GroupTable, key: [u8], h: u64) -> Option<u64> {
         let entry = t.slots[slot]
         if entry == 0 {
             return .None
+        }
+        if entry & ID_MASK == 0 {
+            slot = (slot + 1) & mask
+            continue
         }
         if same_tag(entry, h) {
             let g = (entry & ID_MASK) - 1
@@ -1290,6 +1492,7 @@ priv fn fill_slots(mut t: GroupTable, size: u64) {
     let slots = Vec.filled<u64>(size, 0)
     if t.hashes.len() > 0 { t.rehashes += 1 }
     for g in 0..t.hashes.len() {
+        if t.dead > 0 && !t.live[g] { continue }
         let slot = t.hashes[g] & mask
         while slots[slot] != 0 {
             slot = (slot + 1) & mask
@@ -1297,6 +1500,7 @@ priv fn fill_slots(mut t: GroupTable, size: u64) {
         slots[slot] = slot_entry(t.hashes[g], g)
     }
     t.slots = slots
+    t.tombstones = 0
 }
 
 priv fn encode_keys(mut t: GroupTable, keys: [view plasma.columnar.Array], n: u64) {
