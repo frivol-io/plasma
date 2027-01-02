@@ -6,6 +6,12 @@ priv fn write_grouped(path: str) needs { std.sys.Fs } fails { plasma.columnar.In
 }
 
 priv fn write_rows(path: str, rows: u64, group_rows: u64) needs { std.sys.Fs } fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error, std.sys.IoError } {
+    write_rows_with(path, rows, group_rows, 1_048_576)?
+}
+
+// `dictionary_bytes` of 0 turns dictionary encoding off, so a test counts a chunk's bytes without a
+// dictionary in them.
+priv fn write_rows_with(path: str, rows: u64, group_rows: u64, dictionary_bytes: u64) needs { std.sys.Fs } fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.formats.parquet.Error, std.sys.IoError } {
     let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
     let groups = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
     for i in 0..rows.to_i64() {
@@ -15,7 +21,8 @@ priv fn write_rows(path: str, rows: u64, group_rows: u64) needs { std.sys.Fs } f
     let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "id", data_type: .Int64 }, plasma.columnar.Field { name: "grp", data_type: .Int64 }]
     let columns: Vec<plasma.columnar.Array> = [.I64(ids.finish(.Int64)?), .I64(groups.finish(.Int64)?)]
     let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
-    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), plasma.formats.parquet.WriteOptions { row_group_rows: group_rows })?
+    let options = plasma.formats.parquet.WriteOptions { row_group_rows: group_rows, dictionary_bytes }
+    let w = plasma.formats.parquet.Writer.new(batch.schema().to_owned(), options)?
     w.write(batch)?
     std.sys.Fs.write(path, w.finish()?)?
 }
@@ -216,12 +223,12 @@ test "a streamed scan reads only the chunks of its columns, and no row group tha
     }
 }
 
-test "a row group decodes to its rows times the width of each column it reads" {
+test "a row group decodes one batch of its rows times the width of each column it reads" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("plasma-stream")?
         defer tmp.close_quiet()
         let path = tmp.join("grouped.parquet")?
-        write_grouped(path)?
+        write_rows_with(path, 200, 10, 0)?
         let tables = Tables.new()
         tables.add_file("t", path)?
         let fields = [plasma.plan.Field { name: plasma.plan.ColumnName.new(n), data_type: .BigInt, nullable: true } for n in ["id", "grp"]]
@@ -229,8 +236,39 @@ test "a row group decodes to its rows times the width of each column it reads" {
         if tables.files[0] is .Some(f) {
             let both = group_source(f, fields, [0, 1], ScanFilter {}, settings)? ?? fail Error { message: "the scan does not stream" }
             let one = group_source(f, fields, [1], ScanFilter {}, settings)? ?? fail Error { message: "the scan does not stream" }
-            assert decoded_bytes(both, 0) == 2 * (10 / 8 + 10 * 8)
-            assert decoded_bytes(one, 3) == 10 / 8 + 10 * 8
+            assert decoded_bytes(both, 0) == 2 * (4 / 8 + 4 * 8)
+            assert decoded_bytes(one, 3) == 4 / 8 + 4 * 8
+        }
+    }
+}
+
+test "a scan under a memory limit shrinks its batches to fit each worker's share of the limit" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-stream")?
+        defer tmp.close_quiet()
+        let path = tmp.join("wide.parquet")?
+        write_rows_with(path, 80000, 20000, 0)?
+        let tables = Tables.new()
+        tables.add_file("t", path)?
+        let fields = [plasma.plan.Field { name: plasma.plan.ColumnName.new(n), data_type: .BigInt, nullable: true } for n in ["id", "grp"]]
+        if tables.files[0] is .Some(f) {
+            let free = group_source(f, fields, [0, 1], ScanFilter {}, plasma.exec.scheduler.Settings { workers: 2 })? ?? fail Error { message: "the scan does not stream" }
+            assert free.plan.options.batch_rows == plasma.exec.scheduler.DEFAULT_MORSEL_ROWS
+            assert !free.plan.plain_types
+            let huge = group_source(f, fields, [0, 1], ScanFilter {}, plasma.exec.scheduler.Settings { workers: 2, memory_limit: 1 << 40 })? ?? fail Error { message: "the scan does not stream" }
+            assert huge.plan.options.batch_rows == free.plan.options.batch_rows
+            assert !huge.plan.plain_types
+            let limited = group_source(f, fields, [0, 1], ScanFilter {}, plasma.exec.scheduler.Settings { workers: 2, memory_limit: 1 << 20 })? ?? fail Error { message: "the scan does not stream" }
+            assert limited.plan.options.batch_rows < free.plan.options.batch_rows
+            assert limited.plan.options.batch_rows >= LIMITED_BATCH_FLOOR
+            assert limited.plan.plain_types
+            // The driver gives the scan half of the limit and counts two copies of a unit per worker.
+            let share = (1 << 20) / 2 / 2 / 2
+            let largest: u64 = 0
+            for g in 0..limited.groups.len() {
+                largest = std.num.max(largest, decoded_bytes(limited, g))
+            }
+            assert largest <= share
         }
     }
 }
@@ -381,4 +419,38 @@ test "a scan reads the next row group into the buffers of the last one" {
             assert spare.is_empty() && grown < size
         }
     }
+}
+
+test "a scan with shrunk batches casts every column to the plain type of its field" {
+    let keys = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(4)
+    for k in [0i32, 1, 0, 1] { keys.push(k) }
+    let values = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(2)
+    values.push(b"tag 0")?
+    values.push(b"tag 1")?
+    let tag = plasma.columnar.DictionaryArray.new(.I32(keys.finish(.Int32)?), .Offsets32(values.finish(.Utf8)?))?
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(4)
+    for i in 0..4 { ids.push(i.to_i64()) }
+    let fields: Vec<plasma.columnar.Field> = [
+        plasma.columnar.Field { name: "tag", data_type: plasma.columnar.DataType.dictionary(.Int32, .Utf8), nullable: false },
+        plasma.columnar.Field { name: "id", data_type: .Int64, nullable: false },
+    ]
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, [.Dictionary(tag), .I64(ids.finish(.Int64)?)])?
+    let plan = ParquetPlan {
+        options: plasma.formats.parquet.ReadOptions {},
+        table: [
+            plasma.plan.Field { name: plasma.plan.ColumnName.new("tag"), data_type: .Text, nullable: false },
+            plasma.plan.Field { name: plasma.plan.ColumnName.new("id"), data_type: .BigInt, nullable: false },
+        ],
+        columns: [0, 1],
+        key_filters: [],
+        selectivity: plasma.formats.parquet.ScanSelectivity.new(2),
+        plain_types: true,
+    }
+    let out = plain_types_of(batch, plan)?
+    assert out.rows() == 4
+    let want = plasma.types.SqlType.Text.to_arrow()
+    assert out.column(0).data_type() == want
+    assert out.column(1).data_type() == .Int64
+    let .I64(got) = out.column(1) else { fail Error { message: "the id column changed type" } }
+    assert got.view().values[2] == 2
 }
