@@ -82,6 +82,7 @@ These rules make expressions cheaper before other rules look at them:
 | `simplify_booleans` | `x AND TRUE`, `x = TRUE`, `NOT (a < b)`, `IS NULL` on a column that is never null |
 | `simplify_cases` | leaves out `CASE` branches that no row takes, and those after one that every row takes |
 | `remove_redundant_casts` | leaves out casts to the type a value already has, including precision, scale and time zone, and casts to a wider integer type inside another cast |
+| `simplify_arithmetic` | `x + 0`, `x - 0` and `x * 1` become `x`, and `x * 0` becomes `0`, but only for exact numbers: in floats `-0.0 + 0.0` is `0.0` and `NaN * 0` is `NaN`. `x * 0` also needs an `x` that is never null and cannot raise, so that dropping it hides neither |
 | `factor_conditions` | takes parts that both sides of an `OR` share out of it: `(a AND b) OR (a AND c)` becomes `a AND (b OR c)` |
 | `simplify_conditions` | removes filters that are always true, and makes a filter or inner join that is never true an empty relation. Comparisons of one column with literals of its type, such as `a > 5 AND a < 3` or `a = 1 AND a = 2`, are never true when two of them allow no common value; text and booleans only count `=` |
 
@@ -97,7 +98,8 @@ They follow these principles:
   nodes. `factor_conditions` changes the order of the parts, so it only runs if none of them can raise.
 - **Rows and columns nobody reads are not computed.** An empty relation replaces a filter together with its
   input, so an error in the input does not appear. PostgreSQL does the same.
-- **Only what holds for every value.** `x = x` and `x * 0` stay because of nulls and `NaN`.
+- **Only what holds for every value.** `x = x` stays because of nulls, and `x * 0` stays unless `x` is an
+  exact number that is never null and cannot raise, because of nulls and `NaN`.
 
 Outer joins with a condition that is never true stay, because they still return rows. So does an
 `Aggregate` above an empty relation.
