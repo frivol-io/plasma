@@ -12,5 +12,6 @@ PRs and nightly on `main`, gated on a >5% total regression against the base bran
 runner in the same workflow (a committed baseline in `bench/results/tpch/` is only a fallback when
 that run is unavailable), with the per-query table as a PR comment; see
 bench/README.md, "TPC-H in CI". It also smoke-runs `bench/compare` on a
-tiny data set (`tests/bench/test_compare.py`), and the out-of-core and real-world suites
-(`tests/bench/test_outofcore.py` and `tests/bench/test_realworld.py`).
+tiny data set (`tests/bench/test_compare.py`), and the out-of-core, streaming and real-world suites
+(`tests/bench/test_outofcore.py`, `tests/bench/test_streaming.py` and
+`tests/bench/test_realworld.py`).

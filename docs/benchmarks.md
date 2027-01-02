@@ -62,6 +62,14 @@ against one computed by DuckDB, and saves a JSON record with all of it and its p
 `bench/results/outofcore`. The scale is configurable from a 1M-row default that a smoke run uses
 in seconds up to multi-GB with `--rows 100000000` under a 64 MiB limit.
 
+The streaming suite (`bench/streaming`) runs the TPC-H queries under a memory limit too small to
+hold the data, on Plasma (`--memory-limit`, spilling), DuckDB (`SET memory_limit`, spilling to
+disk) and Polars (`collect(engine="streaming")`, morsel-based) at the same time, and records the
+peak memory of each engine's process next to its times. It answers "who actually stays under the
+limit and how fast is each engine when the data does not fit in memory" on the same machine, data
+and queries. See [`bench/README.md`](https://github.com/frivol-io/plasma/blob/main/bench/README.md)
+for its options; its JSON record goes to `bench/results/streaming`.
+
 The real-world suite (`bench/realworld`, `just bench-realworld`) runs a bundle — a `tables.txt` of
 tables (Parquet or CSV files and globs, and Delta Lake or Iceberg table folders read through their
 logs), `queries/NN.sql` and optional `answers/NN.txt` — so any local copy of a public data set can
