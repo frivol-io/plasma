@@ -1,5 +1,9 @@
 namespace plasma.exec.operators
 
+// The table of this many values fits in the cache of a core.
+priv const PART_VALUES: u64 = 16384
+priv const MAX_PARTS: u64 = 1024
+
 // The partitions and values that one unit of the sorted rows has, and the first row of each.
 priv struct UnitValues {
     table: plasma.kernels.GroupTable,
@@ -7,11 +11,44 @@ priv struct UnitValues {
     rows: Vec<u32>,
 }
 
+// The partition columns and the one at `at`.
+priv fn key_columns(plan: WindowPlan, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = [c for c in 0..plan.partitions]
+    out.push(at)
+    out
+}
+
+@derive(Copy)
+priv struct FindRanges {
+    keys: view Vec<u64>,
+    columns: view plasma.columnar.RecordBatch,
+    starts: view Vec<u64>,
+}
+
+// The range of the integers of each key in one unit, or none for a key of another type or with nulls only.
+impl PartWork<Vec<Option<plasma.kernels.KeyRange>>> for FindRanges {
+    fn part(job: FindRanges, index: u64) -> Vec<Option<plasma.kernels.KeyRange>> fails { Error } {
+        let (from, to) = (job.starts[index], job.starts[index + 1])
+        let out: Vec<Option<plasma.kernels.KeyRange>> = []
+        for c in job.keys {
+            let part = plasma.kernels.slice(job.columns.column(c), from, to - from) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+            out.push(if integer_range(part) is .Some((low, high)) { .Some(plasma.kernels.KeyRange { low, high }) } else { .None })
+        }
+        out
+    }
+}
+
+priv fn wider(a: Option<plasma.kernels.KeyRange>, b: Option<plasma.kernels.KeyRange>) -> Option<plasma.kernels.KeyRange> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(plasma.kernels.KeyRange { low: std.num.min(x.low, y.low), high: std.num.max(x.high, y.high) })
+}
+
 @derive(Copy)
 priv struct FindValues {
-    plan: view WindowPlan,
+    keys: view Vec<u64>,
+    ranges: view Vec<Option<plasma.kernels.KeyRange>>,
     columns: view plasma.columnar.RecordBatch,
-    at: u64,
     starts: view Vec<u64>,
 }
 
@@ -20,10 +57,9 @@ impl PartWork<UnitValues> for FindValues {
         let (from, to) = (job.starts[index], job.starts[index + 1])
         try {
             let keys: Vec<plasma.columnar.Array> = []
-            for c in 0..job.plan.partitions { keys.push(plasma.kernels.slice(job.columns.column(c), from, to - from)?) }
-            keys.push(plasma.kernels.slice(job.columns.column(job.at), from, to - from)?)
+            for c in job.keys { keys.push(plasma.kernels.slice(job.columns.column(c), from, to - from)?) }
             let types = [k.data_type() for k in keys]
-            let table = plasma.kernels.GroupTable.new(types.clone())?
+            let table = plasma.kernels.GroupTable.with_ranges(types.clone(), job.ranges.view_of())?
             let views = Vec.new<view plasma.columnar.Array>()
             for i in 0..keys.len() {
                 let key: view plasma.columnar.Array = keys[i]
@@ -45,6 +81,7 @@ impl PartWork<UnitValues> for FindValues {
 @derive(Copy)
 priv struct MergeValues {
     found: view Vec<UnitValues>,
+    ranges: view Vec<Option<plasma.kernels.KeyRange>>,
     // For each unit and part, the values of the unit that the part merges.
     split: view Vec<Vec<Vec<u64>>>,
 }
@@ -54,7 +91,10 @@ impl PartWork<Vec<u32>> for MergeValues {
     fn part(job: MergeValues, index: u64) -> Vec<u32> fails { Error } {
         let out: Vec<u32> = []
         try {
-            let table = plasma.kernels.GroupTable.new(job.found[0].types.clone())?
+            let table = plasma.kernels.GroupTable.with_ranges(job.found[0].types.clone(), job.ranges.view_of())?
+            let most: u64 = 0
+            for u in 0..job.found.len() { most += job.split[u][index].len() }
+            table.reserve(most)
             let ids: Vec<u64> = []
             for u in 0..job.found.len() {
                 let own = job.split[u][index]
@@ -88,12 +128,19 @@ impl PartWork<plasma.columnar.RecordBatch> for KeepFirsts {
 // aggregate over the rows from the start of the partition then uses each value once.
 priv fn with_firsts(move columns: plasma.columnar.RecordBatch, at: u64, plan: WindowPlan, starts: view Vec<u64>, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     let units = starts.len() - 1
-    let found = in_parallel(FindValues { plan, columns, at, starts }, units, settings)?
-    let parts = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    let keys = key_columns(plan, at)
+    let ranges: Vec<Option<plasma.kernels.KeyRange>> = Vec.filled(keys.len(), .None)
+    for unit in in_parallel(FindRanges { keys, columns, starts }, units, settings)? {
+        for k in 0..keys.len() { ranges[k] = wider(ranges[k], unit[k]) }
+    }
+    let found = in_parallel(FindValues { keys, ranges, columns, starts }, units, settings)?
+    let values: u64 = 0
+    for unit in found { values += unit.rows.len() }
+    let parts = std.num.min(values / PART_VALUES + 1, MAX_PARTS)
     let split = Vec.with_capacity<Vec<Vec<u64>>>(units)
     for unit in found { split.push(unit.table.partition_groups(parts) catch { plasma.kernels.GroupError { message } => fail Error { message } }) }
     let first: Vec<bool> = Vec.filled(columns.rows(), false)
-    for rows in move in_parallel(MergeValues { found, split }, parts, settings)? { for r in rows { first[r.to_u64()] = true } }
+    for rows in move in_parallel(MergeValues { found, ranges, split }, parts, settings)? { for r in rows { first[r.to_u64()] = true } }
     let kept = concat_parallel(move in_parallel(KeepFirsts { values: columns.column(at), first, starts }, units, settings)?, settings)?
     let count = columns.rows()
     let fields = columns.schema().fields.clone()
