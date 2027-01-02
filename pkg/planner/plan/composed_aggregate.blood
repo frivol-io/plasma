@@ -1,0 +1,89 @@
+namespace plasma.plan
+
+// What an aggregate call has besides its inputs.
+priv enum AggregateContext {
+    Group { distinct: bool, filter: Option<BoundExpr> },
+    // The arguments after the inputs, laid out as `shape` says.
+    Over { shape: WindowShape, rest: Vec<BoundExpr> },
+}
+
+priv fn AggregateContext.call(c: AggregateContext, name: str, move inputs: Vec<BoundExpr>) -> BoundExpr fails { NameError, plasma.types.TypeError } {
+    match c {
+        .Group { distinct, filter } => bind_aggregate(name, move inputs, distinct, filter.clone())?,
+        .Over { shape, rest } => {
+            let own = shape.clone()
+            own.inputs = inputs.len()
+            inputs.append_move(rest.clone())
+            bind_window(name, move own, move inputs)?
+        },
+    }
+}
+
+/// The expression of other aggregates that computes this one, or nothing for an aggregate that runs by itself.
+priv fn composed_aggregate(name: str, inputs: [BoundExpr], c: AggregateContext) -> Option<BoundExpr> fails { NameError, plasma.types.TypeError } {
+    if inputs.len() == 1 {
+        return match name {
+            // Null for false, so that only the rows for which the condition is true count.
+            "count_if" => .Some(c.call("count", [bind_function("nullif", [implicit(inputs[0].clone(), .Boolean)?, BoundExpr.literal(Literal.boolean(false))])?])?),
+            "geometric_mean" => .Some(bind_function("exp", [c.call("avg", [bind_function("ln", [inputs[0].clone()])?])?])?),
+            _ => .None,
+        }
+    }
+    if inputs.len() != 2 || !(name == "weighted_avg" || name.starts_with("regr_")) { return .None }
+    if c is .Group { distinct: true, .. } {
+        fail plasma.types.TypeError { message: "$name does not support DISTINCT; remove the duplicates in a subquery in FROM first" }
+    }
+    let (first, second) = (implicit(inputs[0].clone(), .Double)?, implicit(inputs[1].clone(), .Double)?)
+    if name == "weighted_avg" {
+        let weights = c.call("sum", [only_with(second, first)?])?
+        let total = c.call("sum", [BoundExpr.binary(.Arithmetic(.Mul), move first, move second)?])?
+        return .Some(quotient(move total, move weights)?)
+    }
+    // Only rows that have both values count.
+    let y = only_with(first, second)?
+    let x = only_with(second, first)?
+    .Some(match name {
+        "regr_count" => c.call("count", [y])?,
+        "regr_avgx" => c.call("avg", [x])?,
+        "regr_avgy" => c.call("avg", [y])?,
+        "regr_sxx" => times_count(c, c.call("var_pop", [x])?, y)?,
+        "regr_syy" => times_count(c, c.call("var_pop", [y.clone()])?, y)?,
+        "regr_sxy" => times_count(c, c.call("covar_pop", [y.clone(), x])?, y)?,
+        "regr_slope" => slope(c, y, x)?,
+        "regr_intercept" => {
+            let rise = BoundExpr.binary(.Arithmetic(.Mul), slope(c, y, x)?, c.call("avg", [x.clone()])?)?
+            BoundExpr.binary(.Arithmetic(.Sub), c.call("avg", [y])?, move rise)?
+        },
+        // 1 when every y is the same, and null when every x is.
+        "regr_r2" => {
+            let r = c.call("corr", [y.clone(), x.clone()])?
+            let square = BoundExpr.binary(.Arithmetic(.Mul), r.clone(), move r)?
+            BoundExpr.case(.None, [
+                (is_zero(c.call("var_pop", [x])?)?, BoundExpr.literal(Literal.null(.Double))),
+                (is_zero(c.call("var_pop", [y])?)?, BoundExpr.coerce(BoundExpr.literal(Literal.number("1")?), .Double, .Explicit)?),
+            ], .Some(move square))?
+        },
+        _ => return .None,
+    })
+}
+
+priv fn only_with(value: BoundExpr, other: BoundExpr) -> BoundExpr fails { plasma.types.TypeError } {
+    BoundExpr.case(.None, [(BoundExpr.is_null(other.clone(), true)?, value.clone())], .None)?
+}
+
+priv fn slope(c: AggregateContext, y: BoundExpr, x: BoundExpr) -> BoundExpr fails { NameError, plasma.types.TypeError } {
+    quotient(c.call("covar_pop", [y.clone(), x.clone()])?, c.call("var_pop", [x.clone()])?)?
+}
+
+priv fn times_count(c: AggregateContext, move e: BoundExpr, value: BoundExpr) -> BoundExpr fails { NameError, plasma.types.TypeError } {
+    BoundExpr.binary(.Arithmetic(.Mul), move e, c.call("count", [value.clone()])?)?
+}
+
+// a / b, and null when b is 0.
+priv fn quotient(move a: BoundExpr, move b: BoundExpr) -> BoundExpr fails { NameError, plasma.types.TypeError } {
+    BoundExpr.binary(.Arithmetic(.Div), move a, bind_function("nullif", [move b, BoundExpr.literal(Literal.number("0")?)])?)?
+}
+
+priv fn is_zero(move e: BoundExpr) -> BoundExpr fails { plasma.types.TypeError } {
+    BoundExpr.binary(.Comparison(.Eq), move e, BoundExpr.literal(Literal.number("0")?))?
+}
