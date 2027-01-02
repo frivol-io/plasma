@@ -22,6 +22,7 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `factorial(n)` | `n!` as `bigint`, for `n` from 0 to 20; outside that, an error |
 | `width_bucket(v, lo, hi, count)` | the 1-based bucket `v` falls in between `lo` and `hi`; 0 outside on the low side, `count + 1` on the high side, as `integer`; with `lo > hi` the buckets run the other way; `width_bucket(4.5, 0, 10, 4)` is `2` |
 | `bit_count(n)` | the number of set bits in `n`, as `bigint`; negative numbers count their two's complement bits |
+| `signbit(x)` | whether `x` has a minus sign, as `boolean`; also true for the `double precision` value -0 |
 | `isfinite(x)`, `isinf(x)`, `isnan(x)` | whether `x` is a finite number, infinite or not a number, as `boolean` |
 
 `round` moves a half away from zero. Only `round(x)` of a `real` or `double precision` takes the nearest even
@@ -40,6 +41,11 @@ These compute with `double precision` and return it. Angles are in radians.
 | `ceiling(x)` | the same as `ceil(x)` | `ceiling(2.1)` | `3` |
 | `cbrt(x)` | the cube root | `cbrt(-27)` | `-3` |
 | `log10(x)` | the logarithm to base 10 | `log10(0.01)` | `-2` |
+| `log2(x)` | the logarithm to base 2 | `log2(8)` | `3` |
+| `log1p(x)` | `ln(1 + x)`, also accurate for a very small `x` | `log1p(0)` | `0` |
+| `even(x)` | `x` rounded away from zero to an even number | `even(2.1)` | `4` |
+| `erf(x)` | the error function | `CAST(erf(1) AS decimal(9, 6))` | `0.842701` |
+| `erfc(x)` | `1 - erf(x)`, also accurate for a large `x` | `CAST(erfc(1) AS decimal(9, 6))` | `0.157299` |
 | `pi()` | the number π | `pi()` | `3.141592653589793` |
 | `degrees(x)` | radians in degrees | `degrees(pi())` | `180` |
 | `radians(x)` | degrees in radians | `radians(180)` | `3.141592653589793` |
@@ -61,7 +67,7 @@ These compute with `double precision` and return it. Angles are in radians.
 These are errors, as in PostgreSQL:
 
 - `sqrt` of a negative number
-- `ln`, `log` and `log10` of zero or a negative number, and `log` to base 1
+- `ln`, `log`, `log10` and `log2` of zero or a negative number, `log1p` of -1 or less, and `log` to base 1
 - `power` of zero to a negative power, or of a negative number to a power that is not whole
 - a result of `exp` or `power` that is too large or too small for `double precision`
 - `sin`, `cos`, `tan` and `cot` of infinity
@@ -139,6 +145,7 @@ plasma._sql.SqlError: division by zero
 
 - The last digits of a cube root, logarithm or trigonometric function can differ, as they do between C libraries.
 - `log10` of a `decimal` is `double precision`. PostgreSQL returns `numeric`.
+- `log2`, `log1p`, `even` and `signbit` are additions. DuckDB gives minus infinity for `log2(0)`; here it is an error.
 - `sind`, `cosd` and the other functions with angles in degrees do not exist yet.
 - `ceil`, `floor`, `trunc` and `round` return `double precision` for every input. PostgreSQL keeps
   `numeric` and `real` as they are.
