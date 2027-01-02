@@ -55,6 +55,14 @@ These take a `date`, or a `timestamp` without time zone. Null gives null.
 |---|---|
 | `year(x)`, `quarter(x)`, `month(x)`, `week(x)`, `day(x)` | the same as `EXTRACT`, as an `integer` |
 | `hour(x)`, `minute(x)`, `second(x)` | the same as `EXTRACT`, as an `integer`, only of a `timestamp`; `second` leaves out the fraction |
+| `decade(x)`, `century(x)`, `millennium(x)`, `isoyear(x)`, `isodow(x)` | the same as `EXTRACT`, as an `integer` |
+| `dayofmonth(x)`, `weekofyear(x)` | the same as `day(x)` and `week(x)` |
+| `dayofweek(x)`, `weekday(x)` | the day of the week, 0 (Sunday) to 6, as an `integer` |
+| `dayofyear(x)` | the day of the year, 1 to 366, as an `integer` |
+| `yearweek(x)` | the ISO 8601 year and week as one `integer`, such as 202407 |
+| `millisecond(x)`, `microsecond(x)` | the seconds times 1,000 or 1,000,000, rounded down, as an `integer`, only of a `timestamp` |
+| `epoch(x)` | the seconds since 1970-01-01 00:00:00, as `double precision` |
+| `epoch_ms(x)`, `epoch_us(x)`, `epoch_ns(x)` | the milliseconds, microseconds or nanoseconds since 1970-01-01 00:00:00, rounded to a whole number, as a `bigint` |
 | `last_day(x)` | the last day of the month, as a `date` |
 | `days_in_month(x)` | the number of days in the month, as an `integer` |
 | `is_leap_year(x)` | whether the year has 366 days |
