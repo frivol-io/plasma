@@ -54,20 +54,22 @@ priv fn swap_candidate(plan: PhysicalPlan, build: u64, done: Progress) -> Option
 
 // Decides, from the rows the planned build side turned out to have and a sample of the probe side's source,
 // whether the join of pipeline `build` builds the other side instead. Records the choice in `done`; the
-// build pipeline then keeps its rows instead of hashing them, and its probe runs with the sides swapped.
-priv fn consider_runtime_swap(plan: PhysicalPlan, build: u64, build_rows: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, mut done: Progress) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+// build pipeline then keeps its rows instead of hashing them, and its probe runs with the sides swapped. A swap
+// keeps the probe side in memory, so its whole table has to fit in `room` bytes, whatever its filter keeps.
+priv fn consider_runtime_swap(plan: PhysicalPlan, build: u64, build_rows: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, room: u64, mut done: Progress) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     if build_rows < SWAP_MIN_BUILD_ROWS { return }
     let .Some((pi, at)) = swap_candidate(plan, build, done) else { return }
     let cap = std.num.min(SAMPLE_ROWS, std.num.max(build_rows / SWAP_SAMPLE_DIVISOR, 1024))
-    let .Some((rows, exact)) = probe_side_rows(plan, pi, at, tables, settings, cap)? else { return }
+    let .Some((rows, exact)) = probe_side_rows(plan, pi, at, tables, settings, cap, room)? else { return }
     let swap = if exact { rows < build_rows } else { rows.to_f64() * SWAP_ESTIMATE_MARGIN < build_rows.to_f64() }
     if swap { done.swapped[build] = true }
 }
 
 // What the probe side of the join at operator `at` of pipeline `pi` returns: the rows of a sample of its
 // source that its scan filter and the operators before its probe keep, scaled to the whole table, and
-// whether the sample was the whole table, in which case the count is exact.
-priv fn probe_side_rows(plan: PhysicalPlan, pi: u64, at: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, cap: u64) -> Option<(u64, bool)> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+// whether the sample was the whole table, in which case the count is exact. Nothing if that table takes more than
+// `room` bytes.
+priv fn probe_side_rows(plan: PhysicalPlan, pi: u64, at: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, cap: u64, room: u64) -> Option<(u64, bool)> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let p = plan.pipelines[pi]
     let .Scan { source, table, columns, filter } = p.source else { return .None }
     let known = tables.statistics_of(source) ?? return .None
@@ -81,8 +83,12 @@ priv fn probe_side_rows(plan: PhysicalPlan, pi: u64, at: u64, tables: Tables, se
     }
     let .Some((batches, whole)) = sample_batches_up_to(tables, source, table, ext.view_of(), cap)? else { return .None }
     let raw: u64 = 0
-    for b in batches { raw += b.rows() }
-    if raw == 0 { return .None }
+    let bytes: u64 = 0
+    for b in batches {
+        raw += b.rows()
+        bytes += b.byte_size()
+    }
+    if raw == 0 || known.rows.to_f64() * bytes.to_f64() / raw.to_f64() > room.to_f64() { return .None }
     let sampled: Vec<plasma.columnar.RecordBatch> = batches
     if filter is .Some(f) {
         let remapped = try { remap_columns(f.clone(), ext.view_of())? } catch { plasma.types.TypeError { .. } => return .None }
