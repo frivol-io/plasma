@@ -305,3 +305,142 @@ test "gathers give the same rows with and without nulls, and for all-null rows" 
     let short: Vec<u32> = [2, 1]
     assert taken_cells(take_nullable(holes, short.view_of(), bits_without(2, none).view())?) == "20 10"
 }
+
+priv fn take_nullable_batch(b: plasma.columnar.RecordBatch, rows: [u32], valid: plasma.columnar.BitmapView) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } requires valid.len == rows.len() {
+    let columns = Vec.with_capacity<plasma.columnar.Array>(b.column_count())
+    for i in 0..b.column_count() {
+        columns.push(take_nullable(b.column(i), rows, valid)?)
+    }
+    plasma.columnar.RecordBatch.with_rows(b.schema().to_owned(), move columns, rows.len())?
+}
+
+priv fn piece_batch(from: i64, count: u64) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(count)
+    let names = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(count)
+    for i in 0..count {
+        ids.push(from + i.to_i64())
+        if i % 3 == 2 { names.push_null() } else { names.push("n${from + i.to_i64()}")? }
+    }
+    let schema = plasma.columnar.Schema { fields: [
+        plasma.columnar.Field { name: "id", data_type: .Int64 },
+        plasma.columnar.Field { name: "name", data_type: .Utf8 },
+    ] }
+    let columns: Vec<plasma.columnar.Array> = [.I64(ids.finish(.Int64)?), .Offsets32(names.finish(.Utf8)?)]
+    plasma.columnar.RecordBatch.new(move schema, move columns)?
+}
+
+priv fn piece_cells(b: plasma.columnar.RecordBatch) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in 0..b.rows() {
+        let id: Option<i64> = .None
+        let name: Option<[u8]> = .None
+        if b.column(0) is .I64(x) { id = x.view().get(r) }
+        if b.column(1) is .Offsets32(x) { name = x.get(r) }
+        let id_text = if id is .Some(v) { "$v" } else { "null" }
+        let name_text = if name is .Some(v) { std.text.from_utf8_lossy(v) } else { "null" }
+        out.push("$id_text:$name_text")
+    }
+    out
+}
+
+test "take_pieces gathers rows from several pieces like one concatenated batch" {
+    let out = try {
+        let pieces: Vec<plasma.columnar.RecordBatch> = [piece_batch(0, 4)?, piece_batch(100, 3)?, piece_batch(200, 5)?]
+        let starts: Vec<u64> = [0, 4, 7]
+        let all = concat_batches(pieces.view_of())?
+        let rows: Vec<u32> = [11, 0, 6, 3, 7, 1, 10, 4, 2, 9, 5, 8]
+        let got = take_pieces(pieces.view_of(), starts.view_of(), rows.view_of(), .None)?
+        let want = take_batch(all, rows.view_of())?
+        assert piece_cells(got) == piece_cells(want)
+        let dead = bits_without(rows.len(), [1, 5, 9])
+        let mutated: Vec<u32> = rows.clone()
+        mutated[1] = 4000000000
+        mutated[5] = 4000000000
+        mutated[9] = 4000000000
+        let got_nulls = take_pieces(pieces.view_of(), starts.view_of(), mutated.view_of(), .Some(dead.view()))?
+        let want_nulls = take_nullable_batch(all, mutated.view_of(), dead.view())?
+        assert piece_cells(got_nulls) == piece_cells(want_nulls)
+        "ok"
+    } catch {
+        plasma.columnar.InvalidArray { message } => message,
+        plasma.columnar.InvalidBatch { message } => message,
+    }
+    assert out == "ok"
+}
+
+test "take_pieces over one piece is take_batch, and rejects a live row out of range" {
+    let out = try {
+        let pieces: Vec<plasma.columnar.RecordBatch> = [piece_batch(0, 4)?]
+        let starts: Vec<u64> = [0]
+        let rows: Vec<u32> = [3, 0, 2]
+        let got = take_pieces(pieces.view_of(), starts.view_of(), rows.view_of(), .None)?
+        let want = take_batch(pieces[0], rows.view_of())?
+        assert piece_cells(got) == piece_cells(want)
+        let many: Vec<plasma.columnar.RecordBatch> = [piece_batch(0, 4)?, piece_batch(100, 3)?]
+        let many_starts: Vec<u64> = [0, 4]
+        let bad: Vec<u32> = [0, 7]
+        let refused = try {
+            let _ = take_pieces(many.view_of(), many_starts.view_of(), bad.view_of(), .None)?
+            "no error"
+        } catch {
+            plasma.columnar.InvalidArray { message } => message,
+            plasma.columnar.InvalidBatch { message } => message,
+        }
+        assert refused != "no error"
+        let dead = bits_without(2, [1])
+        let dead_rows: Vec<u32> = [0, 4000000000]
+        let _ = take_pieces(many.view_of(), many_starts.view_of(), dead_rows.view_of(), .Some(dead.view()))?
+        "ok"
+    } catch {
+        plasma.columnar.InvalidArray { message } => message,
+        plasma.columnar.InvalidBatch { message } => message,
+    }
+    assert out == "ok"
+}
+
+priv fn bench_gather_rows(n: u64, keys: u64) -> Vec<u32> {
+    // The pattern a hash probe produces over a build side of n rows with `keys` distinct keys: probe rows
+    // in order, each with its matches in increasing build rows one key-period apart, so consecutive rows
+    // jump between distant pieces.
+    let rows = Vec.with_capacity<u32>(n)
+    let per = n / keys
+    let probes = keys
+    for p in 0..probes {
+        for j in 0..per {
+            rows.push((p + j * keys).to_u32())
+        }
+    }
+    rows
+}
+
+priv fn bench_gather_pieces(count: u64, per: u64) -> (Vec<plasma.columnar.RecordBatch>, Vec<u64>) fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let batches = Vec.new<plasma.columnar.RecordBatch>()
+    let starts = Vec.new<u64>()
+    let at: u64 = 0
+    while at < count {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(per)
+        for i in at..at + per { b.push(i.to_i64()) }
+        let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "k", data_type: .Int64 }]
+        let columns: Vec<plasma.columnar.Array> = [.I64(b.finish(.Int64)?)]
+        starts.push(at)
+        batches.push(plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?)
+        at += per
+    }
+    (batches, starts)
+}
+
+pub fn bench_take_pieces_i64(mut b: std.perf.Bencher) -> u64 {
+    let (batches, starts) = bench_gather_pieces(1048576, 1024) catch {
+        plasma.columnar.InvalidArray { .. } | plasma.columnar.InvalidBatch { .. } => return 0
+    }
+    let rows = bench_gather_rows(1048576, 65536)
+    let acc: u64 = 0
+    while b.step() {
+        let out = take_pieces(batches.view_of(), starts.view_of(), rows.view_of(), .None) catch {
+            plasma.columnar.InvalidArray { .. } | plasma.columnar.InvalidBatch { .. } => return 0
+        }
+        acc = acc.wrapping_add(out.column(0).len())
+    }
+    acc
+}
+

@@ -1,5 +1,8 @@
 namespace plasma.kernels
 
+// Rows per entry of the piece locator table take_pieces builds.
+priv const LOCATION_WINDOW: u64 = 4096
+
 pub struct SelectionVector {
     priv rows: Vec<u32>,
 }
@@ -159,6 +162,316 @@ pub fn take_batch(b: plasma.columnar.RecordBatch, rows: [u32]) -> plasma.columna
         columns.push(take(b.column(i), rows)?)
     }
     plasma.columnar.RecordBatch.with_rows(b.schema().to_owned(), move columns, rows.len())?
+}
+
+/// `take_batch` over the pieces of a build side, which stay separate batches instead of one concatenated
+/// batch. `rows` holds global row numbers and `starts` the first global row of each piece of `batches`, so
+/// a row is read from the last piece that starts at or before it. Rows the `out` bitmap marks dead become
+/// nulls and are never read, as in `take_nullable`.
+pub fn take_pieces(batches: [plasma.columnar.RecordBatch], starts: [u64], rows: [u32], out: Option<plasma.columnar.BitmapView>) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } requires batches.len() == starts.len() && batches.len() > 0 {
+    if out is .Some(v) && v.len != rows.len() {
+        fail plasma.columnar.InvalidArray { message: "the validity bitmap has ${v.len} rows for ${rows.len()} taken rows" }
+    }
+    if batches.len() == 1 {
+        let b = batches[0]
+        if b.column_count() == 0 { check_rows(rows, out, b.rows())? }
+        let columns = Vec.with_capacity<plasma.columnar.Array>(b.column_count())
+        for i in 0..b.column_count() {
+            let a = b.column(i)
+            columns.push(if out is .Some(v) { take_nullable(a, rows, v)? } else { take(a, rows)? })
+        }
+        with_pieces_schema(b, move columns, rows.len(), out)?
+    } else {
+        let n = rows.len()
+        let counts = Vec.with_capacity<u64>(batches.len())
+        for i in 0..batches.len() { counts.push(batches[i].rows()) }
+        let total = starts[starts.len() - 1] + counts[counts.len() - 1]
+        // One entry per LOCATION_WINDOW rows: the piece that holds the first row of the window. Locating a
+        // row then walks forward from its window's piece at most as many steps as the window spans pieces,
+        // instead of searching all pieces.
+        let windows = std.num.max(1, (total + LOCATION_WINDOW - 1) / LOCATION_WINDOW)
+        let table = Vec.with_capacity<u32>(windows)
+        let p = 0u64
+        let w = 0u64
+        while w < windows {
+            let first = w * LOCATION_WINDOW
+            while p + 1 < starts.len() && starts[p + 1] <= first { p = p + 1 }
+            table.push(p.to_u32())
+            w = w + 1
+        }
+        // Each row is located once, as (piece << 32 | row in piece); consecutive rows often land in the
+        // piece the row before them landed in, so that piece is tried first.
+        let packed = Vec.with_capacity<u64>(n)
+        let hint = 0u64
+        for i in 0..n {
+            if !live(out, i) {
+                packed.push(0)
+                continue
+            }
+            let r = rows[i].to_u64()
+            if r < starts[hint] || r - starts[hint] >= counts[hint] {
+                hint = table[std.num.min(r / LOCATION_WINDOW, table.len() - 1)].to_u64()
+                while hint + 1 < starts.len() && starts[hint + 1] <= r { hint = hint + 1 }
+            }
+            if r < starts[hint] || r - starts[hint] >= counts[hint] {
+                fail plasma.columnar.InvalidArray { message: "row ${rows[i]} is out of range for the ${batches.len()} pieces of a build side" }
+            }
+            packed.push((hint << 32) | (r - starts[hint]))
+        }
+        let width = batches[0].column_count()
+        let columns = Vec.with_capacity<plasma.columnar.Array>(width)
+        for c in 0..width {
+            let t = batches[0].column(c).data_type()
+            for i in 0..batches.len() {
+                if batches[i].column(c).data_type() != t {
+                    fail plasma.columnar.InvalidArray { message: "cannot gather ${type_label(batches[i].column(c).data_type())} from a piece onto ${type_label(t)}; cast them to one type first" }
+                }
+            }
+            columns.push(take_sources(batches, c, packed.view_of(), out, t)?)
+        }
+        with_pieces_schema(batches[0], move columns, n, out)?
+    }
+}
+
+// The schema of a gathered batch: the first piece's fields, every one nullable when a validity bitmap
+// marked rows dead, since those rows come out as nulls.
+priv fn with_pieces_schema(b: plasma.columnar.RecordBatch, move columns: Vec<plasma.columnar.Array>, rows: u64, out: Option<plasma.columnar.BitmapView>) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidBatch } {
+    let fields = b.schema().fields.clone()
+    if out is .Some(_) {
+        for c in 0..fields.len() { fields[c].nullable = true }
+    }
+    plasma.columnar.RecordBatch.with_rows(plasma.columnar.Schema { fields }, move columns, rows)?
+}
+
+// One column gathered from the pieces of a build side: row `i` of the result reads column `c` of piece
+// `packed[i] >> 32` at row `packed[i] & 0xffffffff`. Rows the `out` bitmap marks dead become nulls and are
+// never read. Only borrowed views of the pieces are held, never copies of their data. `take_pieces` checks
+// that the pieces share one type, so the arms below never meet a piece of another type.
+priv fn take_sources(batches: [plasma.columnar.RecordBatch], c: u64, packed: [u64], out: Option<plasma.columnar.BitmapView>, t: plasma.columnar.DataType) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let n = packed.len()
+    match batches[0].column(c) {
+        .Boolean(_) => {
+            let views = Vec.with_capacity<plasma.columnar.BooleanView>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .Boolean { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            let b = plasma.columnar.BooleanBuilder.with_capacity(n)
+            for i in 0..n {
+                let pl = packed[i]
+                if live(out, i) { b.push_option(views[pl >> 32].get(pl & 0xffffffff)) } else { b.push_null() }
+            }
+            .Boolean(b.finish())
+        },
+        .I8(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<i8>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .I8 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .I8(take_source_numbers<i8>(views.view_of(), packed, out, t)?)
+        },
+        .I16(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<i16>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .I16 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .I16(take_source_numbers<i16>(views.view_of(), packed, out, t)?)
+        },
+        .I32(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<i32>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .I32 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .I32(take_source_numbers<i32>(views.view_of(), packed, out, t)?)
+        },
+        .I64(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<i64>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .I64 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .I64(take_source_numbers<i64>(views.view_of(), packed, out, t)?)
+        },
+        .U8(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<u8>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .U8 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .U8(take_source_numbers<u8>(views.view_of(), packed, out, t)?)
+        },
+        .U16(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<u16>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .U16 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .U16(take_source_numbers<u16>(views.view_of(), packed, out, t)?)
+        },
+        .U32(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<u32>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .U32 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .U32(take_source_numbers<u32>(views.view_of(), packed, out, t)?)
+        },
+        .U64(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<u64>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .U64 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .U64(take_source_numbers<u64>(views.view_of(), packed, out, t)?)
+        },
+        .F32(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<f32>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .F32 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .F32(take_source_numbers<f32>(views.view_of(), packed, out, t)?)
+        },
+        .F64(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<f64>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .F64 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .F64(take_source_numbers<f64>(views.view_of(), packed, out, t)?)
+        },
+        .I128(_) => {
+            let views = Vec.with_capacity<plasma.columnar.PrimitiveView<plasma.columnar.Int128>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .I128 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            .I128(take_source_numbers<plasma.columnar.Int128>(views.view_of(), packed, out, t)?)
+        },
+        .Offsets32(_) => {
+            let views = Vec.with_capacity<plasma.columnar.BinView<i32>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .Offsets32 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(n)
+            for i in 0..n {
+                let pl = packed[i]
+                if live(out, i) {
+                    let v = views[pl >> 32]
+                    let r = pl & 0xffffffff
+                    if (if v.validity is .Some(bits) { bits.get(r) } else { true }) {
+                        b.push(v.data[v.offsets[r].to_index()..v.offsets[r + 1].to_index()])?
+                    } else {
+                        b.push_null()
+                    }
+                } else {
+                    b.push_null()
+                }
+            }
+            .Offsets32(b.finish(t.clone())?)
+        },
+        .Offsets64(_) => {
+            let views = Vec.with_capacity<plasma.columnar.BinView<i64>>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .Offsets64 { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            let b = plasma.columnar.VarBinaryBuilder.with_capacity<i64>(n)
+            for i in 0..n {
+                let pl = packed[i]
+                if live(out, i) {
+                    let v = views[pl >> 32]
+                    let r = pl & 0xffffffff
+                    if (if v.validity is .Some(bits) { bits.get(r) } else { true }) {
+                        b.push(v.data[v.offsets[r].to_index()..v.offsets[r + 1].to_index()])?
+                    } else {
+                        b.push_null()
+                    }
+                } else {
+                    b.push_null()
+                }
+            }
+            .Offsets64(b.finish(t.clone())?)
+        },
+        .Views(_) => {
+            let views = Vec.with_capacity<plasma.columnar.ViewView>(batches.len())
+            for i in 0..batches.len() {
+                if batches[i].column(c).view() is .Views { view } { views.push(view) } else { fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" } }
+            }
+            let b = plasma.columnar.ViewBuilder.with_capacity(n)
+            for i in 0..n {
+                let pl = packed[i]
+                if live(out, i) {
+                    let v = views[pl >> 32]
+                    let r = pl & 0xffffffff
+                    if (if v.validity is .Some(bits) { bits.get(r) } else { true }) {
+                        let entry = v.views[16 * r..16 * r + 16]
+                        let len = std.bytes.load_u32_le(entry, 0).to_u64()
+                        if len <= plasma.columnar.MAX_INLINE {
+                            b.push(entry[4..4 + len])
+                        } else {
+                            let buffer = std.bytes.load_u32_le(entry, 8).to_u64()
+                            let offset = std.bytes.load_u32_le(entry, 12).to_u64()
+                            b.push(v.buffers[buffer].slice(offset, len))
+                        }
+                    } else {
+                        b.push_null()
+                    }
+                } else {
+                    b.push_null()
+                }
+            }
+            .Views(b.finish(t.clone())?)
+        },
+        .Dictionary(_) => {
+            if t is .Dictionary { key, .. } {
+                let value = plasma.columnar.DataType.dictionary_value(t) ?? fail plasma.columnar.InvalidArray { message: "cannot gather ${type_label(t)} values from pieces yet" }
+                // Each piece is decoded into a one-column batch of its own, the plain values are gathered
+                // from those, and the result is encoded back into one dictionary.
+                let plains = Vec.with_capacity<plasma.columnar.RecordBatch>(batches.len())
+                for i in 0..batches.len() {
+                    if batches[i].column(c) is .Dictionary(d) {
+                        let plain = decode_dictionary(d)?
+                        let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "v", data_type: plain.data_type(), nullable: true }]
+                        let columns: Vec<plasma.columnar.Array> = [plain]
+                        plains.push(plasma.columnar.RecordBatch.with_rows(plasma.columnar.Schema { fields }, move columns, batches[i].rows())?)
+                    } else {
+                        fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" }
+                    }
+                }
+                let taken = take_sources(plains.view_of(), 0, packed, out, value)?
+                .Dictionary(encode_dictionary(taken, key.view().to_owned())?)
+            } else {
+                fail plasma.columnar.InvalidArray { message: "the pieces of a column differ in type" }
+            }
+        },
+        _ => fail plasma.columnar.InvalidArray { message: "cannot gather ${type_label(t)} values from the pieces of a build side yet" },
+    }
+}
+
+priv fn take_source_numbers<T: plasma.columnar.Native + Copy>(views: [plasma.columnar.PrimitiveView<T>], packed: [u64], out: Option<plasma.columnar.BitmapView>, t: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<T> fails { plasma.columnar.InvalidArray } {
+    let n = packed.len()
+    let plain = out is .None
+    for i in 0..views.len() { plain = plain && views[i].validity() is .None }
+    let values = Vec.with_capacity<T>(n)
+    if plain {
+        let slices = Vec.with_capacity<[T]>(views.len())
+        for i in 0..views.len() { slices.push(views[i].values()) }
+        for i in 0..n {
+            let pl = packed[i]
+            values.push(plasma.columnar.Native.duplicate<T>(slices[pl >> 32][pl & 0xffffffff]))
+        }
+        return build(move values, .None, t.clone())?
+    }
+    let valid = plasma.columnar.BitmapBuilder.with_capacity(n)
+    let saw_null = false
+    for i in 0..n {
+        let pl = packed[i]
+        if live(out, i) {
+            let v = views[pl >> 32]
+            let r = pl & 0xffffffff
+            values.push(plasma.columnar.Native.duplicate<T>(v.values()[r]))
+            let ok = v.is_valid(r)
+            valid.push(ok)
+            if !ok { saw_null = true }
+        } else {
+            values.push(plasma.columnar.Native.zero<T>())
+            valid.push(false)
+        }
+    }
+    let validity: Option<plasma.columnar.Bitmap> = .None
+    if saw_null || out is .Some(_) { validity = .Some(valid.finish()) }
+    build(move values, move validity, t.clone())?
 }
 
 pub fn filter_batch(b: plasma.columnar.RecordBatch, mask: plasma.columnar.BooleanView) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } requires mask.len() == b.rows() {
