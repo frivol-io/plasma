@@ -579,3 +579,45 @@ test "information_schema has the tables of this moment in every kind of statemen
         assert run(mut s, "COPY information_schema.tables FROM 'x.csv'").contains("information_schema can only be read")
     }
 }
+
+test "CREATE TABLE AS and COPY TO stream a result larger than the memory limit" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = Session.new(tmp.join("data")?, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 1024, memory_limit: 8 * 1024 * 1024 })?
+        let big = "SELECT i, 'a longer text that is not inlined ' || i AS t FROM generate_series(1, 300000) AS g(i)"
+        // Holding the whole result would exceed the limit; streaming it into the file does not.
+        assert run(mut s, big).starts_with("error: the query needs more memory than its limit of ")
+        assert run(mut s, "CREATE TABLE big AS $big").starts_with("created table big at ")
+        assert run(mut s, "SELECT count(*) AS n, sum(i) AS total FROM big") == "rows n,total|300000,45000150000"
+        let out = tmp.join("out.parquet")?
+        assert run(mut s, "COPY big TO '$out'") == "copied 300000 rows to $out"
+        let s2 = Session.new(tmp.join("data2")?, plasma.exec.scheduler.Settings {})?.add_file("copy", out)?
+        assert run(mut s2, "SELECT count(*) AS n, sum(i) AS total FROM copy") == "rows n,total|300000,45000150000"
+    }
+}
+
+test "a CREATE TABLE AS that fails halfway leaves no file behind and keeps the session working" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let data = tmp.join("data")?
+        // The projection fails on row 500, after the sink has written rows.
+        let fails_mid_write = "SELECT i, 10 / (i - 500) AS x FROM generate_series(1, 1000) AS g(i)"
+        assert run(mut s, "CREATE TABLE bad AS $fails_mid_write").contains("division by zero")
+        assert !std.sys.Fs.exists("$data/bad.parquet")?
+        assert !std.sys.Fs.exists("$data/bad.parquet.plasma-new")?
+        // The aggregate fails while the query starts, before any row is written.
+        assert run(mut s, "CREATE TABLE bad2 AS SELECT sum(10 / (i - 500)) AS x FROM generate_series(1, 1000) AS g(i)").contains("division by zero")
+        assert !std.sys.Fs.exists("$data/bad2.parquet")?
+        // The tables the query borrowed are back, and a replaced table keeps its old rows.
+        assert run(mut s, "SELECT count(*) AS n FROM items") == "rows n|4"
+        assert run(mut s, "CREATE TABLE keep AS SELECT id FROM items").starts_with("created table keep at ")
+        assert run(mut s, "CREATE OR REPLACE TABLE keep AS $fails_mid_write").contains("division by zero")
+        assert run(mut s, "SELECT count(*) AS n FROM keep") == "rows n|4"
+        assert !std.sys.Fs.exists("$data/keep.parquet.plasma-new")?
+        assert run(mut s, "CREATE TABLE good AS SELECT id FROM items WHERE id > 2").starts_with("created table good at ")
+        assert run(mut s, "SELECT count(*) AS n FROM good") == "rows n|2"
+    }
+}
