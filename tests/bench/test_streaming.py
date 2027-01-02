@@ -51,6 +51,10 @@ def test_streaming_suite_runs_all_engines_under_a_small_limit_and_records_json()
     assert set(record["peak_rss_bytes"]) == {"plasma", "duckdb", "polars"}
     assert all(v > 0 for v in record["peak_rss_bytes"].values())
     assert set(record["engines"]) == {"duckdb", "polars"}
+    assert "memory_limit=16" in record["engines"]["duckdb"]["settings"]
+    assert "ooc_memory_budget=16" in record["engines"]["polars"]["settings"]
+    assert set(record["spilled_queries"]) == {"plasma", "duckdb", "polars"}
+    assert all(isinstance(v, list) for v in record["spilled_queries"].values())
     by_query = {q["query"]: q for q in record["queries"]}
     assert set(by_query) == {1, 6}
     for query in by_query.values():
@@ -58,3 +62,5 @@ def test_streaming_suite_runs_all_engines_under_a_small_limit_and_records_json()
             entry = query["engines"][engine_name]
             assert entry["result"] == "ok", f"query {query['query']} on {engine_name}: {entry['note']}"
             assert entry["median_ns"] is not None and entry["median_ns"] > 0
+            assert isinstance(entry["spilled"], bool)
+            assert "spilled_bytes" in entry
