@@ -306,6 +306,8 @@ Some functions also have the name that they have in DuckDB. Both names do the sa
 | `ucase`, `lcase` | `upper`, `lower` |
 | `prefix`, `suffix` | `starts_with`, `ends_with` |
 | `mismatches` | `hamming` |
+| `editdist3` | `levenshtein` |
+| `regexp_matches` | `regexp_like` |
 | `datepart`, `datetrunc`, `datediff` | `date_part`, `date_trunc`, `date_diff` |
 | `greatest_common_divisor`, `least_common_multiple` | `gcd`, `lcm` |
 | `typeof` | `pg_typeof` |
