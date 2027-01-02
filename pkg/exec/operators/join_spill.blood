@@ -352,7 +352,7 @@ priv fn run_partitions(mut job: PhaseJob, mut states: Vec<PhaseState>, settings:
     }
     if std.mem.take(mut ready) is .Some(group) { drop_group(mut job, move group) }
     if std.mem.take(mut job.spilled) is .Some(src) { for r in src.runs { let _ = r.remove() } }
-    job.joins[pp.build] = .None
+    drop_built(mut job.joins, pp.build, job.memory)
     remove_partitions(move pp)
     if !failure.is_empty() {
         fail Error { message: failure }
@@ -459,21 +459,34 @@ priv fn split_work(mut job: PhaseJob, mut pp: PartitionedProbe, move w: Partitio
     }
 }
 
-// Pops works off `pp.stack` into one group whose build rows together take at most `room` bytes on disk, in the
-// order they were popped, which is the order the partitions ran in before. Works that hold nothing to probe or
-// send unmatched are dropped, and one whose build rows take more than `half` bytes is split again first, unless
-// `allow_split` is false: a group taken ahead of time must not split partitions that would run whole later. The
-// first work is taken even over `room`, unless `must_fit`, which leaves it on the stack for a later group.
+// The bytes a build of these runs takes in memory: their rows as they are read back, plus a
+// conservative size for the index built over them, which the group that holds them must also fit.
+priv fn held_bytes(runs: [plasma.memory.SpillRun], types: [plasma.columnar.DataType], nulls: [bool]) -> u64 {
+    let (disk, rows) = (0u64, 0u64)
+    for r in runs {
+        disk += r.bytes()
+        rows += r.rows()
+    }
+    disk + plasma.kernels.crude_index_bytes(types, nulls, rows)
+}
+
+// Pops works off `pp.stack` into one group whose build rows, with the index built over them, take at
+// most `room` bytes in memory, in the order they were popped, which is the order the partitions ran in
+// before. Works that hold nothing to probe or send unmatched are dropped, and one whose build takes
+// more than `half` bytes is split again first, unless `allow_split` is false: a group taken ahead of
+// time must not split partitions that would run whole later. The first work is taken even over `room`,
+// unless `must_fit`, which leaves it on the stack for a later group.
 priv fn take_group(mut job: PhaseJob, mut pp: PartitionedProbe, room: u64, half: u64, one_only: bool, must_fit: bool, allow_split: bool, matched_only: bool, unmatched_out: bool) -> Vec<PartitionWork> needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let works = Vec.new<PartitionWork>()
     let bytes: u64 = 0
+    let nulls = nulls_flags(pp.keys.view_of())
     while !pp.stack.is_empty() {
         let w = pp.stack.pop() catch { std.NotFound { .. } => break }
         if skipped_work(w, matched_only, unmatched_out) {
             remove_work(w)
             continue
         }
-        if allow_split && run_bytes(w.build) > half && w.level + 1 < JOIN_SPILL_LEVELS {
+        if allow_split && held_bytes(w.build, pp.types.view_of(), nulls.view_of()) > half && w.level + 1 < JOIN_SPILL_LEVELS {
             let split = try { split_work(mut job, mut pp, w)?; "" } catch { Error { message } => message }
             if !split.is_empty() {
                 for x in move works { remove_work(x) }
@@ -481,7 +494,7 @@ priv fn take_group(mut job: PhaseJob, mut pp: PartitionedProbe, room: u64, half:
             }
             continue
         }
-        let w_bytes = run_bytes(w.build)
+        let w_bytes = held_bytes(w.build, pp.types.view_of(), nulls.view_of())
         if !works.is_empty() && (one_only || bytes + w_bytes > room) {
             pp.stack.push(move w)
             break
@@ -608,11 +621,37 @@ priv fn run_partition_group(mut job: PhaseJob, mut states: Vec<PhaseState>, sett
     let PartitionGroup { works, batches, held } = move group
     let kind = if job.operators[job.first_operator] is .HashProbe(probe) { probe.kind } else { plasma.plan.JoinKind.Inner }
     let full = marks_build(kind)
-    let built = try { build_join_with_types(move batches, pp.keys, clone_types(pp.types.view_of()), pp.schema, settings)? } catch { Error { message } => {
+    let outcome = try { build_join_with_types(move batches, pp.keys, clone_types(pp.types.view_of()), pp.schema, settings, job.memory)? } catch { Error { message } => {
         job.memory.free(held)
         for w in move works { remove_work(w) }
         fail Error { message }
     } }
+    let built = match move outcome {
+        .Built(b) => b,
+        .TooBig(batches) => {
+            // The index of this group did not fit in the memory that was left: free what the sinks
+            // hold and try once more before giving up.
+            let freed = try { spill_all(mut states, mut files, mut runs, job)?; "" } catch { Error { message } => message }
+            if !freed.is_empty() {
+                job.memory.free(held)
+                for w in move works { remove_work(w) }
+                fail Error { message: freed }
+            }
+            let retry = try { build_join_with_types(move batches, pp.keys, clone_types(pp.types.view_of()), pp.schema, settings, job.memory)? } catch { Error { message } => {
+                job.memory.free(held)
+                for w in move works { remove_work(w) }
+                fail Error { message }
+            } }
+            match move retry {
+                .Built(b) => b,
+                .TooBig(_) => {
+                    job.memory.free(held)
+                    for w in move works { remove_work(w) }
+                    fail Error { message: "a partition of a spilled join does not fit in the memory that is left; raise the memory limit" }
+                },
+            }
+        },
+    }
     built.swapped = pp.flipped
     job.joins[pp.build] = .Some(move built)
     let probe_runs = Vec.new<plasma.memory.SpillRun>()
@@ -626,7 +665,7 @@ priv fn run_partition_group(mut job: PhaseJob, mut states: Vec<PhaseState>, sett
         if full { send_unmatched(mut job, mut states, settings, mut files, mut runs, pp.build)? }
         ""
     } catch { Error { message } => message }
-    job.joins[pp.build] = .None
+    drop_built(mut job.joins, pp.build, job.memory)
     job.memory.free(held)
     for w in move works { remove_work(w) }
     if !ran.is_empty() {
@@ -668,23 +707,31 @@ priv fn hold_spilling(mut job: PhaseJob, mut states: Vec<PhaseState>, mut files:
     hold(job.memory, bytes, job.advice)?
 }
 
-// A hash table that, with its rows, would take more than half of the memory limit is filed by partition too, so
-// that the pipelines that run while it is held still have room.
-priv fn most_of_budget(states: [PhaseState], memory: plasma.memory.Manager, plan: PartitionPlan) -> bool {
-    let (held, rows) = (0u64, 0u64)
-    for s in states {
-        held += s.sink_held
-        for piece in s.pieces { rows += piece.batch.rows() }
+// Files the build side of a join whose index did not fit in the memory that was left by partition, and
+// gives back the memory its batches held. The pipelines that probe the join re-file their inputs when
+// they read the spilled build.
+priv fn spill_build(move batches: Vec<plasma.columnar.RecordBatch>, keys: [JoinKey], types: Vec<plasma.columnar.DataType>, move schema: plasma.plan.Schema, memory: plasma.memory.Manager) -> SpilledBuild needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let held: u64 = 0
+    for b in batches { held += b.byte_size() }
+    let plan = partition_plan(keys, types.view_of(), false)
+    let files = Vec.new_linear<plasma.memory.SpillFile>()
+    let failed = try {
+        for b in move batches {
+            file_by_partition(mut files, b, plan.keys, plan.types, plan.parts, plan.level, memory)?
+        }
+        ""
+    } catch { Error { message } => message }
+    if !failed.is_empty() {
+        remove_spills(move files)
+        memory.free(held)
+        fail Error { message: failed }
     }
-    held + table_bytes(rows, plan.types) > memory.budget() / 2
+    let runs = Vec.new<plasma.memory.SpillRun>()
+    let kept = try { keep_partitions(move files, mut runs)?; "" } catch { Error { message } => message }
+    if !kept.is_empty() {
+        memory.free(held)
+        fail Error { message: kept }
+    }
+    memory.free(held)
+    SpilledBuild { runs, keys: clone_keys(plan.keys.view_of()), types: clone_types(plan.types.view_of()), schema, parts: plan.parts }
 }
-
-// What a hash table over `rows` rows takes besides the rows themselves: each key encoded twice, and about 144 bytes
-// of hashes, row numbers, offsets and buckets per row, as measured with one 64-bit key.
-priv fn table_bytes(rows: u64, types: [plasma.columnar.DataType]) -> u64 {
-    let key: u64 = 0
-    for t in types { key += t.byte_width() ?? 16 }
-    rows * (TABLE_BYTES_PER_ROW + 2 * key)
-}
-
-priv const TABLE_BYTES_PER_ROW: u64 = 144

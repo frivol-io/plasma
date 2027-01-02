@@ -12,6 +12,9 @@ priv struct BuiltJoin {
     // One bit per build row and one word per 64 rows, set once a probe row matched the build row. Atomic
     // because the probe workers share the join; the unmatched emission reads whole words.
     matched: Vec<std.sync.Atomic<u64>>,
+    // The bytes of the index and the matched-row bitmap accounted against the memory manager, given
+    // back with `drop_built` when the join is dropped.
+    held: u64 = 0,
     // Set when the sides were swapped at runtime: the hash table holds the left input, not the right one.
     swapped: bool = false,
     // The filter of each key that the scan of the probe side may test its rows with, worked out when a scan asks.
@@ -129,12 +132,19 @@ impl plasma.exec.scheduler.MorselWork<ShardState> for ShardJob {
     }
 }
 
-priv fn build_join(move batches: Vec<plasma.columnar.RecordBatch>, keys: [JoinKey], schema: plasma.plan.Schema, settings: plasma.exec.scheduler.Settings) -> BuiltJoin needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+// What a join build gave: the join, or its build side handed back when its index did not fit in the
+// memory that was left, so that the caller can file it by partition instead of holding it.
+priv enum BuildOutcome {
+    Built(BuiltJoin),
+    TooBig(Vec<plasma.columnar.RecordBatch>),
+}
+
+priv fn build_join(move batches: Vec<plasma.columnar.RecordBatch>, keys: [JoinKey], schema: plasma.plan.Schema, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager) -> BuildOutcome needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     let types = Vec.with_capacity<plasma.columnar.DataType>(keys.len())
     for k in keys {
         types.push(k.expr.data_type().to_arrow())
     }
-    build_join_with_types(move batches, keys, move types, schema, settings)?
+    build_join_with_types(move batches, keys, move types, schema, settings, memory)?
 }
 
 // Like `build_join`, but the index compares its keys as `types`, which the keys are cast to. The sides of a
@@ -143,8 +153,10 @@ priv fn build_join(move batches: Vec<plasma.columnar.RecordBatch>, keys: [JoinKe
 //
 // Each worker collects the keys of some batches and their range; the ranges decide whether the keys index a
 // table directly, make one word or are hashed; each builder then deals its keys to the shards, and each shard is
-// built on its own worker.
-priv fn build_join_with_types(move batches: Vec<plasma.columnar.RecordBatch>, keys: [JoinKey], move types: Vec<plasma.columnar.DataType>, schema: plasma.plan.Schema, settings: plasma.exec.scheduler.Settings) -> BuiltJoin needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+// built on its own worker. The bytes of the index and of the matched-row bitmap are reserved against `memory`
+// before they are allocated, and given back when the join is dropped with `drop_built`; a build whose index
+// does not fit in the memory that is left hands its rows back as .TooBig.
+priv fn build_join_with_types(move batches: Vec<plasma.columnar.RecordBatch>, keys: [JoinKey], move types: Vec<plasma.columnar.DataType>, schema: plasma.plan.Schema, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager) -> BuildOutcome needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     let starts = Vec.with_capacity<u64>(batches.len())
     let total: u64 = 0
     for b in batches {
@@ -154,39 +166,109 @@ priv fn build_join_with_types(move batches: Vec<plasma.columnar.RecordBatch>, ke
     if total >= plasma.kernels.NO_ROW.to_u64() {
         fail Error { message: "the hash table of a join would hold $total rows, more than the 4294967294 it can; filter the side it is built from first" }
     }
-    let unit_settings = plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }
-    let builders = Vec.new<plasma.kernels.JoinBuilder>()
-    let count = batches.len()
-    if count == 0 {
-        builders.push(plasma.kernels.JoinBuilder.new(clone_types(types), nulls_flags(keys), 0) catch { plasma.kernels.JoinError { message } => fail Error { message } })
-    } else {
-        let job = KeyJob { batches, starts, keys: clone_keys(keys), types: clone_types(types), rows: total }
-        let states = plasma.exec.scheduler.run(job, unit_settings, count) catch {
+    // Without a limit there is nothing to reserve against, and the bounds pass would buy nothing.
+    let accounted = memory.budget() != std.u64.MAX
+    // The memory the index may take: what is left now, the same room the estimate and the placing read.
+    let room = if accounted { memory.available() } else { std.u64.MAX }
+    let reserved: u64 = 0
+    if accounted {
+        let nulls = nulls_flags(keys)
+        let bounds = key_bounds_of(batches.view_of(), keys, types.view_of(), nulls.view_of())?
+        let estimate = plasma.kernels.estimate_index_bytes(types.view_of(), nulls.view_of(), total, bounds, room) + (total + 63) / 64 * 8
+        memory.reserve(estimate) catch { plasma.memory.OutOfMemory { .. } => return .TooBig(move batches) }
+        reserved = estimate
+    }
+    let made = try {
+        let unit_settings = plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }
+        let builders = Vec.new<plasma.kernels.JoinBuilder>()
+        let count = batches.len()
+        if count == 0 {
+            builders.push(plasma.kernels.JoinBuilder.new(clone_types(types), nulls_flags(keys), 0) catch { plasma.kernels.JoinError { message } => fail Error { message } })
+        } else {
+            let job = KeyJob { batches, starts, keys: clone_keys(keys), types: clone_types(types), rows: total }
+            let states = plasma.exec.scheduler.run(job, unit_settings, count) catch {
+                plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+            }
+            for s in 0..states.len() {
+                if states[s].error is .Some(message) {
+                    fail Error { message: message.clone() }
+                }
+                if std.mem.take(mut states[s].builder) is .Some(b) {
+                    builders.push(b)
+                }
+            }
+            batches = std.mem.take(mut job.batches)
+        }
+        let layout = plasma.kernels.JoinLayout.of(builders.view_of(), room) catch { plasma.kernels.JoinError { message } => fail Error { message } }
+        let deal_states = plasma.exec.scheduler.run(DealJob { builders: builders.view_of(), layout }, unit_settings, builders.len()) catch {
             plasma.exec.scheduler.SettingsError { message } => fail Error { message },
         }
-        for s in 0..states.len() {
-            if states[s].error is .Some(message) {
-                fail Error { message: message.clone() }
-            }
-            if std.mem.take(mut states[s].builder) is .Some(b) {
-                builders.push(b)
+        let deals = order_pieces(builders.len(), mut deal_states)?
+        let shard_count = layout.shard_count()
+        let shard_states = plasma.exec.scheduler.run(ShardJob { builders: builders.view_of(), deals: deals.view_of(), layout }, unit_settings, shard_count) catch {
+            plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+        }
+        let shards = order_shards(shard_count, mut shard_states)?
+        let index = plasma.kernels.JoinIndex.new(builders.view_of(), move layout, move shards) catch { plasma.kernels.JoinError { message } => fail Error { message } }
+        let (pieces, piece_starts, rows) = payload_pieces(move batches, schema)?
+        (index, pieces, piece_starts, rows)
+    } catch { Error { message } => {
+        if accounted { memory.free(reserved) }
+        fail Error { message }
+    } }
+    let (index, pieces, piece_starts, rows) = made
+    let held: u64 = 0
+    if accounted {
+        // The reservation was an estimate; give back what the index did not take, or reserve the
+        // difference when the keys hashed less evenly than the estimate assumed.
+        held = index.byte_size() + (rows + 63) / 64 * 8
+        if held <= reserved {
+            memory.free(reserved - held)
+        } else {
+            memory.reserve(held - reserved) catch { plasma.memory.OutOfMemory { .. } => {
+                memory.free(reserved)
+                return .TooBig(move pieces)
+            } }
+        }
+    }
+    .Built(BuiltJoin { batches: pieces, starts: piece_starts, rows, index: .Some(index), key_types: types, matched: matched_words(rows), held })
+}
+
+// The bounds of the keys of all the batches, as the join builder would collect them: the rows with no
+// null key, and the least and greatest ordered word of each key over them. .None when a key is not a
+// primitive integer array, which the index would not place as a word either.
+priv fn key_bounds_of(batches: [plasma.columnar.RecordBatch], keys: [JoinKey], types: [plasma.columnar.DataType], nulls: [bool]) -> Option<plasma.kernels.KeyBounds> fails { Error } {
+    let rows: u64 = 0
+    let low: Vec<u64> = []
+    let high: Vec<u64> = []
+    let started = false
+    for b in batches {
+        let owned = Vec.new<plasma.columnar.Array>()
+        let views = Vec.new<view plasma.columnar.Array>()
+        key_views(keys, types, b.view(), mut owned, mut views)?
+        let .Some(next) = plasma.kernels.key_bounds(views.view_of(), nulls) else { return .None }
+        let plasma.kernels.KeyBounds { rows: n, low: lo, high: hi } = move next
+        if !started {
+            low = lo
+            high = hi
+            started = true
+        } else {
+            for k in 0..low.len() {
+                low[k] = std.num.min(low[k], lo[k])
+                high[k] = std.num.max(high[k], hi[k])
             }
         }
-        batches = std.mem.take(mut job.batches)
+        rows += n
     }
-    let layout = plasma.kernels.JoinLayout.of(builders.view_of()) catch { plasma.kernels.JoinError { message } => fail Error { message } }
-    let deal_states = plasma.exec.scheduler.run(DealJob { builders: builders.view_of(), layout }, unit_settings, builders.len()) catch {
-        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    .Some(plasma.kernels.KeyBounds { rows, low, high })
+}
+
+// Drops the join at `at`, giving the bytes its index and matched-row bitmap hold back to the manager
+// they were accounted against, and leaves no join there.
+priv fn drop_built(mut joins: Vec<Option<BuiltJoin>>, at: u64, memory: plasma.memory.Manager) {
+    if std.mem.take(mut joins[at]) is .Some(built) {
+        memory.free(built.held)
     }
-    let deals = order_pieces(builders.len(), mut deal_states)?
-    let shard_count = layout.shard_count()
-    let shard_states = plasma.exec.scheduler.run(ShardJob { builders: builders.view_of(), deals: deals.view_of(), layout }, unit_settings, shard_count) catch {
-        plasma.exec.scheduler.SettingsError { message } => fail Error { message },
-    }
-    let shards = order_shards(shard_count, mut shard_states)?
-    let index = plasma.kernels.JoinIndex.new(builders.view_of(), move layout, move shards) catch { plasma.kernels.JoinError { message } => fail Error { message } }
-    let (pieces, piece_starts, rows) = payload_pieces(move batches, schema)?
-    BuiltJoin { batches: pieces, starts: piece_starts, rows, index: .Some(index), key_types: types, matched: matched_words(rows) }
 }
 
 // The matched-row bitmap of a build side of `rows` rows: one word per 64 rows, every bit clear.

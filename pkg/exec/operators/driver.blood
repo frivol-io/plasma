@@ -827,7 +827,7 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
     if !runs.is_empty() {
         for r in runs { done.run_paths.push(r.path()) }
         if p.sink is .HashTable { keys } {
-            done.joins[i] = .None
+            drop_built(mut done.joins, i, manager)
             done.spilled[i] = .Some(SpilledBuild { runs: move runs, keys: clone_keys(keys), types: key_types(keys), schema: p.output(), parts: JOIN_SPILL_PARTITIONS })
             return .None
         }
@@ -930,12 +930,26 @@ priv fn run_probes(operators: [Operator], move input: Input, settings: plasma.ex
 }
 
 // Keeps what pipeline `p` made where the later pipelines and the caller look for it.
-priv fn finish_pipeline(p: Pipeline, i: u64, move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager, advice: str, mut done: Progress) needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+priv fn finish_pipeline(p: Pipeline, i: u64, move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager, advice: str, mut done: Progress) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     if p.sink is .HashTable { keys } {
         if done.swapped[i] {
             done.outputs[i] = move batches
         } else {
-            done.joins[i] = .Some(build_join(move batches, keys, p.output(), settings)?)
+            drop_built(mut done.joins, i, memory)
+            let outcome = build_join(move batches, keys, p.output(), settings, memory)?
+            match move outcome {
+                .Built(built) => done.joins[i] = .Some(move built),
+                .TooBig(batches) => {
+                    // The index did not fit in the memory that was left: file the build side by
+                    // partition, and let the pipelines that probe it re-file their inputs.
+                    let payload: u64 = 0
+                    for b in batches { payload += b.byte_size() }
+                    let spilled = spill_build(move batches, keys, key_types(keys), p.output(), memory)?
+                    for r in spilled.runs { done.run_paths.push(r.path()) }
+                    done.spilled[i] = .Some(move spilled)
+                    done.held[i] = done.held[i] - std.num.min(done.held[i], payload)
+                },
+            }
         }
         return
     }
@@ -1146,7 +1160,7 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
         }
         return merge_workers(move workers, plan, settings, mut files, memory, mut runs)?
     }
-    if job.sink is .Partition(plan) && (plan.always || !runs.is_empty() || most_of_budget(states, memory, plan)) {
+    if job.sink is .Partition(plan) && (plan.always || !runs.is_empty()) {
         for s in states { if s.error is .Some(message) { fail Error { message: message.clone() } } }
         spill_partitioned(mut states, mut runs, plan, memory)?
         return []
