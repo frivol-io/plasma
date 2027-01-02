@@ -30,9 +30,8 @@ with dbapi.connect(driver="build/libplasma_adbc.dylib") as conn:
         table = cur.fetch_record_batch().read_all()   # pyarrow.Table
 ```
 
-`uri` is the data directory of the connection; it defaults to the current directory. Every
-`.parquet` file directly in it is a table of the connection, named after the file, so both queries
-and the metadata calls below see it:
+`uri` is the [data directory](connections.md#the-data-directory) of the connection; it defaults to the current
+directory. Both queries and the metadata calls below see the tables and views in it. Every `.parquet` file is a table:
 
 ```python
 import pyarrow.parquet as pq
