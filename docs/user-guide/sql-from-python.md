@@ -54,6 +54,10 @@ So a keyword argument wins over a variable with the same name:
 | A Delta Lake table | the path of its folder as a keyword argument |
 | An older version of a Delta table | `pm.DeltaTable(path, version=3)` or `at=` with a time |
 
+A `LazyFrame` is planned into the query like a view: its plan takes the place of the table, so the
+frame and the query optimize and run together and the frame is never collected first. A `LazyFrame`
+passed to a connection's `sql` is collected, as a connection runs whole statements.
+
 ```python
 pm.sql("SELECT count(*) FROM trips", trips="data/trips.parquet")
 
