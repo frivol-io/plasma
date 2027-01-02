@@ -1,0 +1,319 @@
+namespace plasma.optimizer
+
+// A self-join that only asks which keys have two different values does not need the pairs.
+// `π_K(S ⋈ S)` on keys `K` with `l.v != r.v` holds the keys of `S` with more than one value of `v`,
+// so when nothing above reads how often a key occurs, the join is the groups of `S` by `K` with
+// `min(v) != max(v)`. A null key matches nothing, and min and max leave nulls out, so the groups
+// whose key is null or whose values are all equal or all null drop out.
+priv fn self_join_inequality() -> Rule {
+    Rule.whole("self_join_inequality", { move p => try rewrite_self_joins(move p) })
+}
+
+priv fn rewrite_self_joins(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let out = without_paired_rows(p.clone())?
+    if out == p { .Unchanged(move p) } else { .Changed(move out) }
+}
+
+// What the condition of a candidate join says: the positions in each side that its equalities pair,
+// and the position its inequality compares.
+priv struct Inequality {
+    keys: Vec<u64>,
+    unequal: u64,
+    width: u64,
+}
+
+// A projection whose input is replaced. `below` is read as a set of rows, like the join was.
+priv struct Candidate {
+    op: plasma.plan.Operation,
+    below: plasma.plan.Plan,
+}
+
+// A node taken apart, and the sites below it.
+priv struct Site {
+    op: plasma.plan.Operation,
+    inputs: Vec<u64>,
+}
+
+// Goes down once to find the self-joins whose pairs nobody counts, then builds the plan again from
+// the bottom up. A rewritten node is built at once and its new input is gone down into, because a
+// group-by below it reads whole rows where the join read a set.
+priv fn without_paired_rows(move p: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let sites: Vec<Site> = []
+    let pending: Vec<(plasma.plan.Plan, bool, Option<u64>)> = [(move p, true, .None)]
+    while !pending.is_empty() {
+        let (node, needs, parent) = pending.pop() catch { NotFound => break }
+        let id = sites.len()
+        if parent is .Some(above) { sites[above].inputs.push(id) }
+        if !needs && analyze(node) is .Some(found) {
+            let Candidate { op, below } = build_candidate(move node, move found)?
+            let below_needs = needs_below(op, needs, [below.schema().len()])
+            sites.push(Site { op, inputs: [] })
+            pending.push((move below, below_needs[0], .Some(id)))
+            continue
+        }
+        let widths = [i.schema().len() for i in node.inputs()]
+        let (op, inputs) = node.into_parts()
+        let below_needs = needs_below(op, needs, widths)
+        sites.push(Site { op, inputs: [] })
+        while !inputs.is_empty() {
+            let input = inputs.pop() catch { NotFound => break }
+            let n = below_needs.pop() catch { NotFound => break }
+            pending.push((move input, n, .Some(id)))
+        }
+    }
+    let built: Vec<plasma.plan.Plan> = []
+    while !sites.is_empty() {
+        let Site { op, inputs } = sites.pop() catch { NotFound => break }
+        let below: Vec<plasma.plan.Plan> = []
+        for _ in inputs { below.push(built.pop() catch { NotFound => break }) }
+        built.push(plasma.plan.Plan.from_parts(move op, move below)?)
+    }
+    taken(mut built, 0)?
+}
+
+// Whether the node above reads the rows of this one as they come, multiplicities and order included,
+// or only which rows there are. A node that combines rows by grouping alone shields what is below it:
+// its output holds one row per group whatever the input held.
+priv fn needs_below(op: view plasma.plan.Operation, needs: bool, widths: [u64]) -> Vec<bool> {
+    let both = Vec.filled<bool>(widths.len(), true)
+    match op {
+        .Scan { .. } | .Values { .. } | .LastRound { .. } => [],
+        .Filter { condition } => [needs || !per_row(condition)],
+        .Project { exprs } => [needs || !per_row_items(exprs)],
+        .Aggregate { groups, aggregates } => [!(aggregates.is_empty() && per_row_items(groups))],
+        .Window { .. } | .Sort { .. } | .Limit { .. } | .Recursive { .. } | .Apply { .. } => both,
+        .Union => Vec.filled<bool>(widths.len(), needs),
+        .Intersect { distinct } | .Except { distinct } => Vec.filled<bool>(widths.len(), needs || !distinct),
+        .Join { kind, condition } => {
+            let random = condition is .Some(c) && !per_row(c)
+            match kind {
+                .Semi | .Anti => [needs || random, random],
+                .RightSemi | .RightAnti => [random, needs || random],
+                _ => {
+                    let equi = condition is .Some(c) && conjuncts(c.clone()).any({ part => is_join_key(part, widths[0]) })
+                    Vec.filled<bool>(widths.len(), needs || kind != .Inner || !equi || random)
+                },
+            }
+        },
+    }
+}
+
+// Whether an expression gives the same value for a row wherever it is evaluated: no aggregates or
+// window calls, which read other rows.
+priv fn per_row(e: plasma.plan.BoundExpr) -> bool {
+    !plasma.plan.contains(e, { n => n.op() is .Aggregate { .. } | .Window { .. } })
+}
+
+priv fn per_row_items(items: [plasma.plan.NamedExpr]) -> bool {
+    let all = true
+    for item in items {
+        if !per_row(item.expr) { all = false }
+    }
+    all
+}
+
+// The self-join a projection sits on, if it is one whose pairs only say which keys have two values.
+priv fn analyze(node: view plasma.plan.Plan) -> Option<Inequality> {
+    let .Project { exprs } = node.op() else { return .None }
+    if !per_row_items(exprs) { return .None }
+    let inputs = node.inputs()
+    if inputs.len() != 1 { return .None }
+    let .Join { kind: .Inner, condition: .Some(condition) } = inputs[0].op() else { return .None }
+    let sides = inputs[0].inputs()
+    if sides.len() != 2 { return .None }
+    let left = sides[0]
+    let right = sides[1]
+    let width = left.schema().len()
+    if right.schema().len() != width { return .None }
+    let keys: Vec<u64> = []
+    let unequal: Option<u64> = .None
+    for part in conjuncts(condition.clone()) {
+        if paired_position(part, .Eq, width) is .Some(i) {
+            if !keys.contains(i) { keys.push(i) }
+            continue
+        }
+        if unequal is .None && paired_position(part, .NotEq, width) is .Some(v) {
+            unequal = .Some(v)
+            continue
+        }
+        return .None
+    }
+    if keys.is_empty() { return .None }
+    let .Some(v) = unequal else { return .None }
+    if keys.contains(v) { return .None }
+    keys.sort()
+    for i in keys {
+        if !groups_exactly(left.schema().fields[i].data_type) { return .None }
+    }
+    if !has_extremes(left.schema().fields[v].data_type) { return .None }
+    if !same_subtree(left, right) { return .None }
+    for item in exprs {
+        if !reads_only(item.expr, width, keys) { return .None }
+    }
+    .Some(Inequality { keys, unequal: v, width })
+}
+
+// The position in the left side that a comparison pairs with the same position in the right side.
+priv fn paired_position(e: plasma.plan.BoundExpr, op: plasma.plan.Comparison, width: u64) -> Option<u64> {
+    if !(e.op() is .Binary(.Comparison(own)) && own == op) { return .None }
+    let args = e.args()
+    if args.len() != 2 { return .None }
+    let (.Column(a), .Column(b)) = (args[0].op(), args[1].op()) else { return .None }
+    if a.outer || b.outer || a.data_type != b.data_type { return .None }
+    if a.index < width && b.index >= width && b.index - width == a.index { return .Some(a.index) }
+    if b.index < width && a.index >= width && a.index - width == b.index { return .Some(b.index) }
+    .None
+}
+
+// Grouping must put values together exactly when an equality calls them equal, so that one group
+// stands for the rows an equality on the key would pair. Floats and intervals are left out until
+// that is checked for them.
+priv fn groups_exactly(t: view plasma.types.SqlType) -> bool {
+    !(t is .Real | .Double | .Interval { .. } | .Unknown)
+}
+
+// min and max must pick out exact extremes, so that `min != max` says exactly that two rows differ.
+// The binder refuses min and max on boolean, and floats and intervals are left out with the keys.
+priv fn has_extremes(t: view plasma.types.SqlType) -> bool {
+    !(t is .Boolean | .Real | .Double | .Interval { .. } | .Unknown)
+}
+
+// Whether an expression reads only the paired key columns, never an outer column.
+priv fn reads_only(e: plasma.plan.BoundExpr, width: u64, keys: [u64]) -> bool {
+    let only = true
+    plasma.plan.walk(e) { n =>
+        if n.op() is .Column(c) {
+            let i = if c.outer { width } else if c.index < width { c.index } else { c.index - width }
+            if c.outer || i >= width || position_of(keys, i) is .None { only = false }
+        }
+        if only { .Continue } else { .Stop }
+    }
+    only
+}
+
+// Two subtrees hold the same rows when they are built the same way. Column references compare by
+// position, and the names fields and items carry compare without their qualifier, so the aliases
+// `FROM t x JOIN t y` gives the two sides do not part them.
+priv fn same_subtree(a: view plasma.plan.Plan, b: view plasma.plan.Plan) -> bool {
+    let stack: Vec<(view plasma.plan.Plan, view plasma.plan.Plan)> = [(a, b)]
+    while !stack.is_empty() {
+        let (x, y) = stack.pop() catch { NotFound => break }
+        if !same_operation(x.op(), y.op()) { return false }
+        let xi = x.inputs()
+        let yi = y.inputs()
+        if xi.len() != yi.len() { return false }
+        for i in 0..xi.len() { stack.push((xi[i], yi[i])) }
+    }
+    true
+}
+
+priv fn same_operation(a: view plasma.plan.Operation, b: view plasma.plan.Operation) -> bool {
+    match (a, b) {
+        (.Scan { source: s1, table: t1, columns: c1, filter: f1 }, .Scan { source: s2, table: t2, columns: c2, filter: f2 }) =>
+            s1 == s2 && same_fields(t1, t2) && c1 == c2 && same_option(f1, f2),
+        (.Values { fields: f1, rows: r1 }, .Values { fields: f2, rows: r2 }) => same_fields(f1, f2) && r1 == r2,
+        (.Filter { condition: c1 }, .Filter { condition: c2 }) => c1 == c2,
+        (.Project { exprs: e1 }, .Project { exprs: e2 }) => same_items(e1, e2),
+        (.Aggregate { groups: g1, aggregates: a1 }, .Aggregate { groups: g2, aggregates: a2 }) => same_items(g1, g2) && same_items(a1, a2),
+        (.Join { kind: k1, condition: c1 }, .Join { kind: k2, condition: c2 }) => k1 == k2 && same_option(c1, c2),
+        (.Apply { kind: k1, params: p1, condition: c1 }, .Apply { kind: k2, params: p2, condition: c2 }) =>
+            k1 == k2 && p1.len() == p2.len() && same_params(p1, p2) && same_option(c1, c2),
+        (.Window { calls: c1 }, .Window { calls: c2 }) => same_items(c1, c2),
+        (.Sort { keys: k1 }, .Sort { keys: k2 }) => k1 == k2,
+        (.Limit { count: c1, offset: o1 }, .Limit { count: c2, offset: o2 }) => c1 == c2 && o1 == o2,
+        (.Union, .Union) => true,
+        (.Intersect { distinct: d1 }, .Intersect { distinct: d2 }) => d1 == d2,
+        (.Except { distinct: d1 }, .Except { distinct: d2 }) => d1 == d2,
+        (.Recursive { id: i1, name: n1, distinct: d1, search: s1 }, .Recursive { id: i2, name: n2, distinct: d2, search: s2 }) =>
+            i1 == i2 && n1 == n2 && d1 == d2 && s1 == s2,
+        (.LastRound { id: i1, name: n1, fields: f1 }, .LastRound { id: i2, name: n2, fields: f2 }) =>
+            i1 == i2 && n1 == n2 && same_fields(f1, f2),
+        _ => false,
+    }
+}
+
+priv fn same_option(a: view Option<plasma.plan.BoundExpr>, b: view Option<plasma.plan.BoundExpr>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn same_fields(a: [plasma.plan.Field], b: [plasma.plan.Field]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name.name != b[i].name.name || a[i].data_type != b[i].data_type || a[i].nullable != b[i].nullable { return false }
+    }
+    true
+}
+
+priv fn same_items(a: [plasma.plan.NamedExpr], b: [plasma.plan.NamedExpr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].expr != b[i].expr || a[i].name.name != b[i].name.name { return false }
+    }
+    true
+}
+
+priv fn same_params(a: [plasma.plan.ApplyParam], b: [plasma.plan.ApplyParam]) -> bool {
+    for i in 0..a.len() {
+        if a[i].id != b[i].id || a[i].value != b[i].value { return false }
+    }
+    true
+}
+
+// Replaces the join under the projection with one pass over the shared rows: group them by the keys,
+// take the extremes of the compared column, and keep the groups whose extremes differ and whose keys
+// are not null. The projection is pointed at the key columns of the groups.
+priv fn build_candidate(move node: plasma.plan.Plan, move found: Inequality) -> Candidate fails { plasma.types.TypeError } {
+    let (op, inputs) = node.into_parts()
+    let .Project { exprs } = op else { fail plasma.types.TypeError { message: "a candidate is a projection" } }
+    let join = taken(mut inputs, 0)?
+    let (jop, jinputs) = join.into_parts()
+    let .Join { .. } = jop else { fail plasma.types.TypeError { message: "a candidate sits on a join" } }
+    let left = taken(mut jinputs, 0)?
+    let width = found.width
+    let keys = found.keys
+    let m = keys.len()
+    let groups: Vec<plasma.plan.NamedExpr> = []
+    for i in 0..keys.len() {
+        let at = keys[i]
+        groups.push(plasma.plan.NamedExpr { expr: left.schema().column(at)?, name: left.schema().fields[at].name.clone() })
+    }
+    let compared = left.schema().column(found.unequal)?
+    let returns = compared.data_type().to_owned()
+    let minf = plasma.plan.BoundFunction { name: "min", returns: returns.clone(), nulls: .AnyArgument }
+    let maxf = plasma.plan.BoundFunction { name: "max", returns: returns.clone(), nulls: .AnyArgument }
+    let extremes: Vec<plasma.plan.NamedExpr> = [
+        plasma.plan.NamedExpr { expr: plasma.plan.BoundExpr.aggregate(minf, [compared.clone()], false, .None)?, name: plasma.plan.ColumnName.new("__self_join_min") },
+        plasma.plan.NamedExpr { expr: plasma.plan.BoundExpr.aggregate(maxf, [compared.clone()], false, .None)?, name: plasma.plan.ColumnName.new("__self_join_max") },
+    ]
+    let grouped = plasma.plan.Plan.from_parts(.Aggregate { groups, aggregates: extremes }, [move left])?
+    let schema = grouped.schema()
+    let keep = plasma.plan.BoundExpr.binary(.Comparison(.NotEq), schema.column(m)?, schema.column(m + 1)?)?
+    for j in 0..m {
+        if schema.fields[j].nullable {
+            keep = plasma.plan.BoundExpr.binary(.And, move keep, plasma.plan.BoundExpr.is_null(schema.column(j)?, true)?)?
+        }
+    }
+    let below = plasma.plan.Plan.filter(move grouped, move keep)?
+    let repointed: Vec<plasma.plan.NamedExpr> = []
+    for item in move exprs {
+        let plasma.plan.NamedExpr { expr, name } = move item
+        let moved = substituted(move expr) { at =>
+            let i = if at < width { at } else { at - width }
+            let in_groups = position_of(keys, i) ?? fail plasma.types.TypeError { message: "a projection reads a column that is not a key" }
+            below.schema().column(in_groups)?
+        }?
+        repointed.push(plasma.plan.NamedExpr { expr: move moved, name })
+    }
+    Candidate { op: .Project { exprs: repointed }, below }
+}
+
+priv fn position_of(items: [u64], wanted: u64) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i] == wanted { return .Some(i) }
+    }
+    .None
+}

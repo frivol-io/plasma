@@ -1,0 +1,153 @@
+namespace plasma.optimizer
+
+// A scan of `t` whose columns carry the alias as their qualifier, as the binder leaves them for
+// `FROM t AS x`: k is the key, v the compared column, w a second key.
+priv fn aliased(alias: str, null_key: bool) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let fields: Vec<plasma.plan.Field> = []
+    for (name, t, nullable) in [("k", plasma.types.SqlType.Integer, null_key), ("v", plasma.types.SqlType.Integer, true), ("w", plasma.types.SqlType.Text, true)] {
+        fields.push(plasma.plan.Field { name: plasma.plan.ColumnName { qualifier: [alias.clone()], name: name.clone() }, data_type: t.clone(), nullable })
+    }
+    plasma.plan.Plan.scan("t", move fields, [0, 1, 2])?
+}
+
+// `left` joined with `right` on the comparisons `parts` gives as (op, left position, right position),
+// with the columns at the positions `aliased` gives them: k at 0, v at 1, w at 2 of each side.
+priv fn paired(move left: plasma.plan.Plan, move right: plasma.plan.Plan, move parts: Vec<(plasma.plan.Comparison, u64, u64)>) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let width = left.schema().len()
+    let both = plasma.plan.Plan.join(left.clone(), right.clone(), .Inner, .None)?
+    let condition: Option<plasma.plan.BoundExpr> = .None
+    for (op, a, b) in parts {
+        let part = plasma.plan.BoundExpr.binary(.Comparison(op), both.schema().column(a)?, both.schema().column(width + b)?)?
+        condition = match std.mem.take(mut condition) {
+            .Some(before) => .Some(plasma.plan.BoundExpr.binary(.And, move before, move part)?),
+            .None => .Some(move part),
+        }
+    }
+    plasma.plan.Plan.join(move left, move right, .Inner, move condition)?
+}
+
+priv fn self_joined(null_key: bool) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    paired(aliased("x", null_key)?, aliased("y", null_key)?, [(.Eq, 0, 0), (.NotEq, 1, 1)])?
+}
+
+// The plan after only this rule, so what it shows is what the rule itself did.
+priv fn rewritten(p: plasma.plan.Plan) -> plasma.plan.Plan fails { Error } {
+    optimize(p.clone(), [self_join_inequality()], false)?.plan
+}
+
+priv fn outlined(p: plasma.plan.Plan) -> str fails { Error } {
+    rewritten(p)?.outline(20)
+}
+
+test "a self-join with an inequality rewrites to groups when only the keys are read as a set" {
+    let join = self_joined(false)?
+    let projected = plasma.plan.Plan.project(join.clone(), [join.schema().column(0)?])?
+    let distinct = plasma.plan.Plan.distinct(move projected)?
+    assert outlined(distinct)? == "Aggregate by x.k\n  Project x.k\n    Filter __self_join_min <> __self_join_max\n      Aggregate min(x.v) AS __self_join_min, max(x.v) AS __self_join_max by x.k\n        Scan t (k, v, w)"
+}
+
+test "the rewrite keeps the keys of both sides and every equality" {
+    let join = paired(aliased("x", false)?, aliased("y", false)?, [(.Eq, 0, 0), (.Eq, 2, 2), (.NotEq, 1, 1)])?
+    let projected = plasma.plan.Plan.project(join.clone(), [join.schema().column(0)?])?
+    let out = outlined(plasma.plan.Plan.distinct(move projected)?)?
+    assert out.contains("by x.k, x.w")
+    assert !out.contains("Join")
+}
+
+test "a null key matches nothing, so the groups with one are kept out" {
+    let join = self_joined(true)?
+    let projected = plasma.plan.Plan.project(join.clone(), [join.schema().column(0)?])?
+    let out = outlined(plasma.plan.Plan.distinct(move projected)?)?
+    assert out.contains("x.k IS NOT NULL")
+    let steady = self_joined(false)?
+    let projected = plasma.plan.Plan.project(steady.clone(), [steady.schema().column(0)?])?
+    assert !outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("IS NOT NULL")
+}
+
+test "the side of a semi join is read as a set, so the rewrite applies there" {
+    let join = self_joined(false)?
+    let projected = plasma.plan.Plan.project(join.clone(), [join.schema().column(0)?])?
+    let left = aliased("u", false)?
+    let semi = plasma.plan.Plan.join(move left, move projected, .Semi, .None)?
+    let out = outlined(semi)?
+    assert !out.contains("Join inner")
+    assert out.contains("Aggregate min(x.v)")
+}
+
+test "the rewrite needs the pairs to be read only as a set of keys" {
+    let join = self_joined(false)?
+    let projected = plasma.plan.Plan.project(join.clone(), [join.schema().column(0)?])?
+    // At the root the rows themselves are read, multiplicities included.
+    assert outlined(projected)?.contains("Join inner")
+    // An aggregate that counts the pairs reads how often a key occurs.
+    let count = plasma.plan.BoundExpr.aggregate(plasma.plan.BoundFunction { name: "count", returns: .BigInt, nulls: .Never }, [], false, .None)?
+    let counted = plasma.plan.Plan.aggregate(projected.clone(), [], [move count])?
+    assert outlined(counted)?.contains("Join inner")
+    // A projection that reads the compared column is not over the keys alone.
+    let reads_value = plasma.plan.Plan.project(join.clone(), [join.schema().column(1)?])?
+    assert outlined(plasma.plan.Plan.distinct(move reads_value)?)?.contains("Join inner")
+}
+
+test "other conditions and other subtrees stay joins" {
+    // An inequality that is not != says nothing about min and max.
+    let less = paired(aliased("x", false)?, aliased("y", false)?, [(.Eq, 0, 0), (.Lt, 1, 1)])?
+    let projected = plasma.plan.Plan.project(less.clone(), [less.schema().column(0)?])?
+    assert outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("Join inner")
+    // Two inequalities cannot both be read off min and max.
+    let twice = paired(aliased("x", false)?, aliased("y", false)?, [(.Eq, 0, 0), (.NotEq, 1, 1), (.NotEq, 2, 2)])?
+    let projected = plasma.plan.Plan.project(twice.clone(), [twice.schema().column(0)?])?
+    assert outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("Join inner")
+    // No equality key leaves nothing to group by.
+    let keyless = paired(aliased("x", false)?, aliased("y", false)?, [(.NotEq, 1, 1)])?
+    let projected = plasma.plan.Plan.project(keyless.clone(), [keyless.schema().column(0)?])?
+    assert outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("Join inner")
+    // Two different tables are not a self-join.
+    let other = plasma.plan.Plan.scan("s", [plasma.plan.Field { name: plasma.plan.ColumnName { qualifier: ["y"], name: "k" }, data_type: .Integer, nullable: false }, plasma.plan.Field { name: plasma.plan.ColumnName { qualifier: ["y"], name: "v" }, data_type: .Integer, nullable: true }, plasma.plan.Field { name: plasma.plan.ColumnName { qualifier: ["y"], name: "w" }, data_type: .Text, nullable: true }], [0, 1, 2])?
+    let crossed = paired(aliased("x", false)?, move other, [(.Eq, 0, 0), (.NotEq, 1, 1)])?
+    let projected = plasma.plan.Plan.project(crossed.clone(), [crossed.schema().column(0)?])?
+    assert outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("Join inner")
+    // Sides that differ, here by a filter on one of them, are not the same rows.
+    let filtered = plasma.plan.Plan.filter(aliased("y", false)?, comparing(.Gt, aliased("y", false)?.schema().column(0)?, number("1")?))?
+    let apart = paired(aliased("x", false)?, move filtered, [(.Eq, 0, 0), (.NotEq, 1, 1)])?
+    let projected = plasma.plan.Plan.project(apart.clone(), [apart.schema().column(0)?])?
+    assert outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("Join inner")
+}
+
+test "keys and compared columns whose grouping or extremes are not exact stay joins" {
+    let floats = plasma.plan.Plan.scan("t", [plasma.plan.Field { name: plasma.plan.ColumnName { qualifier: ["x"], name: "k" }, data_type: .Double, nullable: false }, plasma.plan.Field { name: plasma.plan.ColumnName { qualifier: ["x"], name: "v" }, data_type: .Integer, nullable: true }], [0, 1])?
+    let other = plasma.plan.Plan.scan("t", [plasma.plan.Field { name: plasma.plan.ColumnName { qualifier: ["y"], name: "k" }, data_type: .Double, nullable: false }, plasma.plan.Field { name: plasma.plan.ColumnName { qualifier: ["y"], name: "v" }, data_type: .Integer, nullable: true }], [0, 1])?
+    let join = paired(move floats, move other, [(.Eq, 0, 0), (.NotEq, 1, 1)])?
+    let projected = plasma.plan.Plan.project(join.clone(), [join.schema().column(0)?])?
+    assert outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("Join inner")
+}
+
+test "the sides of a comparison may be swapped, but not its columns" {
+    // `y.v != x.v` says the same as `x.v != y.v`.
+    let both = plasma.plan.Plan.join(aliased("x", false)?, aliased("y", false)?, .Inner, .None)?
+    let width = both.inputs()[0].schema().len()
+    let key = plasma.plan.BoundExpr.binary(.Comparison(.Eq), both.schema().column(0)?, both.schema().column(width)?)?
+    let swapped = plasma.plan.BoundExpr.binary(.Comparison(.NotEq), both.schema().column(width + 1)?, both.schema().column(1)?)?
+    let condition = plasma.plan.BoundExpr.binary(.And, move key, move swapped)?
+    let join = plasma.plan.Plan.join(aliased("x", false)?, aliased("y", false)?, .Inner, .Some(move condition))?
+    let projected = plasma.plan.Plan.project(join.clone(), [join.schema().column(0)?])?
+    assert !outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("Join inner")
+    // `x.v != y.k` compares different columns, which min and max of one column cannot say.
+    let crossed = paired(aliased("x", false)?, aliased("y", false)?, [(.Eq, 0, 0), (.NotEq, 1, 0)])?
+    let projected = plasma.plan.Plan.project(crossed.clone(), [crossed.schema().column(0)?])?
+    assert outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("Join inner")
+    // `IS NOT DISTINCT FROM` lets null keys match, which the groups cannot say.
+    let nulls = paired(aliased("x", true)?, aliased("y", true)?, [(.IsNotDistinctFrom, 0, 0), (.NotEq, 1, 1)])?
+    let projected = plasma.plan.Plan.project(nulls.clone(), [nulls.schema().column(0)?])?
+    assert outlined(plasma.plan.Plan.distinct(move projected)?)?.contains("Join inner")
+}
+
+test "the rule leaves the names and types of the result alone" {
+    let join = self_joined(false)?
+    let projected = plasma.plan.Plan.project(join.clone(), [join.schema().column(0)?, join.schema().column(3)?])?
+    let distinct = plasma.plan.Plan.distinct(move projected)?
+    let out = optimize(distinct.clone(), default_rules(), false)?
+    assert out.unfinished.is_none()
+    assert out.plan.schema().fields[0].name.to_sql() == "x.k"
+    assert out.plan.schema().fields[1].name.to_sql() == "y.k"
+    assert !out.plan.outline(20).contains("Join inner")
+}
