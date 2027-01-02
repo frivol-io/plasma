@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Run TPC-H under a memory limit too small to hold the data, on Plasma and the reference engines.
 
-Plasma runs its own TPC-H binary with `--memory-limit`, which spills what does not fit. DuckDB runs
-with `SET memory_limit` and Polars with `collect(engine="streaming")`, each in a subprocess of
-bench/streaming/engine_runner.py. Every engine runs in its own process, so the peak memory of each
-(`os.wait4`'s `ru_maxrss`) is recorded next to its times. The record is saved as JSON under
-bench/results/streaming with the machine, OS, Plasma commit, engine versions, scale, runs and
-memory limit, as the bench rules require.
+Plasma runs its own TPC-H binary with `--memory-limit`, which spills what does not fit and reports
+the spilled bytes per query. DuckDB runs with `SET memory_limit` and spills to a temporary
+directory; the reference streaming engine takes no memory parameter, so the runner sets its soft
+out-of-core grant (POLARS_OOC_MEMORY_BUDGET_MB) to the same number of mebibytes. Every engine runs
+in its own process, so the peak memory of each (`os.wait4`'s `ru_maxrss`) is recorded next to its
+times, and each query records whether the engine spilled to disk, so a completed query
+distinguishes streaming from spilling. The record is saved as JSON under bench/results/streaming
+with the machine, OS, Plasma commit, engine versions, scale, runs and memory limit, as the bench
+rules require.
 """
 
 import argparse
@@ -19,6 +22,7 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RESULTS = ROOT / "bench" / "results" / "streaming"
@@ -66,7 +70,8 @@ def parse_plasma_table(text: str) -> dict[int, dict]:
             continue
         number = int(match.group(1))
         result = match.group(2)
-        entry = {"result": result, "note": "", "rows": 0, "median_ns": None, "fastest_ns": None, "slowest_ns": None}
+        entry = {"result": result, "note": "", "rows": 0, "median_ns": None, "fastest_ns": None,
+                 "slowest_ns": None, "spilled": False, "spilled_bytes": 0}
         if result == "ok":
             entry["median_ns"] = int(float(match.group(3).strip()) * 1e6)
             entry["fastest_ns"] = int(float(match.group(4).strip()) * 1e6)
@@ -74,11 +79,18 @@ def parse_plasma_table(text: str) -> dict[int, dict]:
             entry["rows"] = int(match.group(6).strip())
         outcomes[number] = entry
     for line in text.split("\n"):
-        note = re.match(r"^- Query (\d+) (?:failed|gave a wrong answer): (.*)$", line.strip())
+        line = line.strip()
+        note = re.match(r"^- Query (\d+) (?:failed|gave a wrong answer): (.*)$", line)
         if note:
             number = int(note.group(1))
             if number in outcomes:
                 outcomes[number]["note"] = note.group(2)
+        spill = re.match(r"^- Query (\d+) spilled (\d+) bytes", line)
+        if spill:
+            number = int(spill.group(1))
+            if number in outcomes:
+                outcomes[number]["spilled_bytes"] = int(spill.group(2))
+                outcomes[number]["spilled"] = True
     return outcomes
 
 
@@ -126,30 +138,37 @@ def run_engine(name: str, arguments: argparse.Namespace, folder: pathlib.Path) -
     ]
     if arguments.queries:
         command += ["--queries", arguments.queries]
-    process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
-    outcomes = {}
-    meta = {"version": "", "settings": ""}
-    for line in process.stdout:
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        event = json.loads(line)
-        if event.get("event") == "header":
-            meta["version"] = event["version"]
-            meta["settings"] = event["settings"]
-        elif event.get("event") == "query":
-            times = event["nanoseconds"]
-            outcomes[event["query"]] = {
-                "result": event["result"],
-                "note": event["note"],
-                "rows": event["rows"],
-                "nanoseconds": times,
-                "median_ns": int(round(statistics.median(times))) if times else None,
-                "fastest_ns": min(times) if times else None,
-                "slowest_ns": max(times) if times else None,
-            }
-    _, status, usage = os.wait4(process.pid, 0)
-    code = os.waitstatus_to_exitcode(status)
+    # The reference engine logs to stderr when verbose; keep it out of the way unless the run fails.
+    with tempfile.TemporaryFile(mode="w+") as errors:
+        process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, stderr=errors)
+        outcomes = {}
+        meta = {"version": "", "settings": ""}
+        for line in process.stdout:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            event = json.loads(line)
+            if event.get("event") == "header":
+                meta["version"] = event["version"]
+                meta["settings"] = event["settings"]
+            elif event.get("event") == "query":
+                times = event["nanoseconds"]
+                outcomes[event["query"]] = {
+                    "result": event["result"],
+                    "note": event["note"],
+                    "rows": event["rows"],
+                    "nanoseconds": times,
+                    "median_ns": int(round(statistics.median(times))) if times else None,
+                    "fastest_ns": min(times) if times else None,
+                    "slowest_ns": max(times) if times else None,
+                    "spilled": event.get("spilled", False),
+                    "spilled_bytes": event.get("spilled_bytes"),
+                }
+        _, status, usage = os.wait4(process.pid, 0)
+        code = os.waitstatus_to_exitcode(status)
+        if code != 0:
+            errors.seek(0)
+            sys.stderr.write(errors.read())
     unit = 1 if sys.platform == "darwin" else 1024
     peak = usage.ru_maxrss * unit
     meta["exit_code"] = code
@@ -240,6 +259,14 @@ def main() -> int:
 
     print()
     for engine_name in engine_list:
+        spilled = sorted(n for n, out in all_outcomes[engine_name].items() if out.get("spilled"))
+        bytes_written = sum(out.get("spilled_bytes") or 0 for out in all_outcomes[engine_name].values())
+        shown = ", ".join(str(n) for n in spilled) if spilled else "none"
+        extra = f", {mebibytes(bytes_written)} MiB written" if bytes_written else ""
+        print(f"- {engine_name} spilled to disk on queries: {shown}{extra}")
+
+    print()
+    for engine_name in engine_list:
         outcomes = all_outcomes[engine_name]
         ok = sum(1 for o in outcomes.values() if o["result"] == "ok")
         print(f"{engine_name}: {ok} of {len(numbers)} queries gave the right answer.")
@@ -266,11 +293,15 @@ def main() -> int:
         "workers": arguments.workers,
         "memory_limit": arguments.memory_limit,
         "peak_rss_bytes": peak_rss,
+        "spilled_queries": {
+            name: sorted(n for n, out in all_outcomes[name].items() if out.get("spilled"))
+            for name in engine_list
+        },
         "queries": [
             {
                 "query": number,
                 "engines": {
-                    engine_name: all_outcomes[engine_name].get(number, {"result": "failed", "note": "did not run", "rows": 0})
+                    engine_name: all_outcomes[engine_name].get(number, {"result": "failed", "note": "did not run", "rows": 0, "spilled": False, "spilled_bytes": None})
                     for engine_name in engine_list
                 },
             }
