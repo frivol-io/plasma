@@ -383,6 +383,7 @@ An error message uses the name in the right column.
 | `nullif(a, b)` | null when `a = b`, otherwise `a` | `a` is null, or `a = b` |
 | `pg_typeof(x)` | the name of `x`'s type, such as `integer` or `text`; the argument is not evaluated | never |
 | `substring(text, start [, length])` | the characters from position `start`, counting from 1; also written `substring(text FROM start FOR length)` | any input is null |
+| `strptime(text, format)`, `try_strptime(text, format)` | the [timestamp](date-functions.md#strptime-and-try_strptime) that the codes in the format describe; `try_strptime` is null if the text does not fit | any input is null |
 | `to_date(text, format)`, `to_timestamp(text, format)` | the [date or timestamp](date-functions.md#to_date-and-to_timestamp) that the format pattern describes | any input is null |
 | `trim(text)` | the text without spaces at both ends | the input is null |
 
