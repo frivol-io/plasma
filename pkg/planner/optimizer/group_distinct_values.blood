@@ -1,0 +1,71 @@
+namespace plasma.optimizer
+
+priv fn group_distinct_values() -> Rule {
+    Rule.node("group_distinct_values", { move p => try group_values(move p) })
+}
+
+// `SELECT k, sum(DISTINCT x) FROM t GROUP BY k` becomes `SELECT k, sum(x) FROM (SELECT k, x FROM t GROUP BY k, x)
+// GROUP BY k`. Grouping uses all cores and can spill, and the set of values that a DISTINCT aggregate keeps does not.
+// All aggregates have to use the same value, and those without DISTINCT must not care how often it occurs.
+priv fn group_values(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let .Aggregate { groups, aggregates } = p.op() else { return .Unchanged(move p) }
+    let value: Option<plasma.plan.BoundExpr> = .None
+    let repeats = false
+    for a in aggregates {
+        let .Aggregate { function, distinct, has_filter } = a.expr.op() else { return .Unchanged(move p) }
+        if has_filter || !(ignores_repeats(function.name) || distinct && takes_values(function.name)) { return .Unchanged(move p) }
+        if distinct && !ignores_repeats(function.name) { repeats = true }
+        let own = without_widening(a.expr.args()[0])
+        if value is .Some(v) {
+            if v != own { return .Unchanged(move p) }
+        } else {
+            value = .Some(own)
+        }
+    }
+    let .Some(v) = move value else { return .Unchanged(move p) }
+    if !repeats || v.op() is .Literal(_) { return .Unchanged(move p) }
+
+    let inner = [plasma.plan.NamedExpr { expr: g.expr.clone(), name: g.name.clone() } for g in groups]
+    inner.push(plasma.plan.NamedExpr { expr: move v, name: plasma.plan.ColumnName.new("value") })
+    let names = [g.name.clone() for g in groups]
+    let calls = [plasma.plan.NamedExpr { expr: a.expr.clone(), name: a.name.clone() } for a in aggregates]
+    let below = plasma.plan.Plan.from_parts(.Aggregate { groups: move inner, aggregates: [] }, [into_input(move p)?])?
+    let outer = Vec.with_capacity<plasma.plan.NamedExpr>(names.len())
+    for i in 0..names.len() { outer.push(plasma.plan.NamedExpr { expr: below.schema().column(i)?, name: names[i].clone() }) }
+    let once = Vec.with_capacity<plasma.plan.NamedExpr>(calls.len())
+    for call in move calls {
+        let plasma.plan.NamedExpr { expr, name } = move call
+        let .Aggregate { function, .. } = expr.op() else { continue }
+        let args = expr.args().to_vec()
+        args[0] = over_column(args[0], below.schema().column(names.len())?)?
+        once.push(plasma.plan.NamedExpr { expr: plasma.plan.BoundExpr.aggregate(function.clone(), move args, false, .None)?, name })
+    }
+    .Changed(plasma.plan.Plan.from_parts(.Aggregate { groups: move outer, aggregates: move once }, [move below])?)
+}
+
+priv fn ignores_repeats(name: str) -> bool {
+    name is "min" | "max" | "any_value" | "bool_and" | "every" | "bool_or" | "bit_and" | "bit_or"
+}
+
+// string_agg is not here because it would lose its order, and corr because it has two values.
+priv fn takes_values(name: str) -> bool {
+    name is "count" | "sum" | "avg" | "median" | "mode" | "quantile_cont" | "quantile_disc" | "percentile_cont" | "percentile_disc" | "var" | "variance" | "var_samp" | "var_pop" | "stddev" | "stddev_samp" | "stddev_pop" | "bit_xor" | "product"
+}
+
+// The integer below a cast that gives every integer another result. Integers are faster to group.
+priv fn without_widening(e: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr {
+    if is_widening(e) { e.args()[0].clone() } else { e.clone() }
+}
+
+priv fn is_widening(e: plasma.plan.BoundExpr) -> bool {
+    let .Cast { target, .. } = e.op() else { return false }
+    let from = e.args()[0].data_type()
+    from.is_integer() && (target.is_integer() || target is .Decimal { .. } || target == .Double && from != .BigInt)
+}
+
+// `e` with the column in place of the value that was grouped.
+priv fn over_column(e: plasma.plan.BoundExpr, move column: plasma.plan.BoundExpr) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    let .Cast { target, or_null } = e.op() else { return column }
+    if !is_widening(e) { return column }
+    plasma.plan.BoundExpr.cast(move column, target, or_null)?
+}
