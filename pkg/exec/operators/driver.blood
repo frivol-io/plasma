@@ -70,6 +70,8 @@ priv enum SinkPlan {
     Aggregate(AggPlan),
     Sort(SortPlan),
     Partition(PartitionPlan),
+    // A window that hash-partitions its rows on the partition keys instead of sorting them globally.
+    WindowParts(WindowPartsPlan),
     // What a union input or a limit collects, written to disk once it doesn't fit, as nullable as the union's
     // input, or nullable everywhere without one.
     Spool(Option<plasma.plan.Schema>),
@@ -513,6 +515,12 @@ priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move unit: Unit, index:
             state.pieces.push(Piece { index, batch: move kept })
             if state.unit_rows >= job.needed { return .Stop }
         },
+        .WindowParts(_) => {
+            let bytes = batch.byte_size()
+            let fits = try { let _ = job.memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+            if fits { state.sink_held += bytes } else { state.sink_paused = true }
+            state.pieces.push(Piece { index, batch: move batch })
+        },
         .Collect => {
             let left = job.needed - state.unit_rows
             let kept = if batch.rows() > left { slice_batch(batch, 0, left)? } else { move batch }
@@ -680,17 +688,21 @@ priv fn remove_runs(mut done: Progress) needs { std.sys.Fs } {
     done.result_runs.clear()
 }
 
-priv fn sink_plan(p: Pipeline) -> SinkPlan fails { Error } {
+priv fn sink_plan(p: Pipeline, budget: u64) -> SinkPlan fails { Error } {
     match p.sink {
         .Result | .Union { .. } => .Collect,
         .Aggregate { groups, aggregates, ranges } => .Aggregate(agg_plan(groups, aggregates, ranges)?),
         .Sort { keys, first } => .Sort(sort_plan(keys, first)),
         .Window { partition, order, calls } => {
+            let wplan = window_plan(partition, order, calls)?
+            if window_uses_parts(partition.view_of(), wplan) {
+                return .WindowParts(window_parts_plan(partition.view_of(), budget))
+            }
             let keys = [plasma.plan.SortKey { expr: e.clone(), descending: false, nulls_first: false } for e in partition]
             for k in order { keys.push(k.clone()) }
             if keys.is_empty() { return .Collect }
             let sort = sort_plan(keys, .None)
-            sort.late = whole_partitions(window_plan(partition, order, calls)?)
+            sort.late = whole_partitions(wplan)
             .Sort(move sort)
         },
         .HashTable { .. } | .KeepRows | .Round { .. } | .Share => .Collect,
@@ -742,9 +754,9 @@ priv fn eager_scan(plan: PhysicalPlan, i: u64, tables: Tables, settings: plasma.
 // Gives the pipeline to go on with, if a recursion needs another round.
 priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, memory: QueryMemory, counters: PipelineCounters, mut done: Progress) -> Option<u64> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let p = plan.pipelines[i]
-    let sink = sink_plan(p)?
-    let advice = memory_advice(plan, done.inside[i])
     let manager = memory_of(memory, done.inside[i] is .Some(_))
+    let sink = sink_plan(p, manager.budget())?
+    let advice = memory_advice(plan, done.inside[i])
     let before = manager.used()
     let skipped = probes_nothing(p, done.joins)
     if skipped { done.from_file[i] = p.source is .Scan { source, .. } && find_table(tables, source) is .Some(t) && tables.files[t] is .Some(_) }
@@ -758,6 +770,7 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
     }
     let needed: u64 = p.needed
     let sort_copy: Option<SortPlan> = if sink is .Sort(sort) { .Some(clone_sort_plan(sort)) } else { .None }
+    let parts_copy: Option<WindowPartsPlan> = if sink is .WindowParts(wp) { .Some(clone_window_parts_plan(wp)) } else { .None }
     let runs = Vec.new<plasma.memory.SpillRun>()
     if p.sink is .Round { into } && plan.pipelines[into].source is .Recursion(spec) {
         if i == spec.first { done.recursions[into] = .Some(start_recursion(spec, plan.pipelines[into].input.fields)?) }
@@ -818,7 +831,7 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         if p.sink is .Aggregate { .. } {
             let reader = aggregate_reader(plan, i) ?? fail Error { message: "no pipeline reads the groups that pipeline ${i + 1} spilled" }
             for r in move runs { done.spools[reader].push(r) }
-            finish_pipeline(p, i, move batches, settings, mut done)?
+            finish_pipeline(p, i, move batches, settings, manager, advice, mut done)?
             return .None
         }
         if std.mem.take(mut done.merges[i]) is .Some(old) { remove_merge(old) }
@@ -839,6 +852,14 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
             } else {
                 done.merges[i] = .Some(move merge)
             }
+        } else if parts_copy is .Some(wp) && p.sink is .Window { partition, order, calls } {
+            let reader = window_reader(plan, i) ?? fail Error { message: "no pipeline reads the rows that pipeline ${i + 1} windowed" }
+            let wplan = window_plan(partition, order, calls)?
+            let out = window_partitioned_spilled(move runs, wp, wplan, settings, manager, advice)?
+            for r in move out {
+                done.run_paths.push(r.path())
+                done.spools[reader].push(move r)
+            }
         }
     }
     if p.sink is .HashTable { .. } && !memory.limited && done.inside[i] is .None {
@@ -847,7 +868,7 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         consider_runtime_swap(plan, i, rows, tables, settings, manager.budget() - std.num.min(manager.used(), manager.budget()), mut done)?
     }
     if p.sink is .Round { into } { return finish_round(plan, i, into, move batches, memory, mut done)? }
-    finish_pipeline(p, i, move batches, settings, mut done)?
+    finish_pipeline(p, i, move batches, settings, manager, advice, mut done)?
     .None
 }
 
@@ -864,6 +885,14 @@ priv fn probes_nothing(p: Pipeline, joins: [Option<BuiltJoin>]) -> bool {
 priv fn aggregate_reader(plan: PhysicalPlan, i: u64) -> Option<u64> {
     for j in 0..plan.pipelines.len() {
         if plan.pipelines[j].source is .Aggregated { of } && of == i { return .Some(j) }
+    }
+    .None
+}
+
+// The pipeline that reads the rows pipeline `i` windowed.
+priv fn window_reader(plan: PhysicalPlan, i: u64) -> Option<u64> {
+    for j in 0..plan.pipelines.len() {
+        if plan.pipelines[j].source is .Windowed { of } && of == i { return .Some(j) }
     }
     .None
 }
@@ -890,7 +919,7 @@ priv fn run_probes(operators: [Operator], move input: Input, settings: plasma.ex
 }
 
 // Keeps what pipeline `p` made where the later pipelines and the caller look for it.
-priv fn finish_pipeline(p: Pipeline, i: u64, move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, mut done: Progress) needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+priv fn finish_pipeline(p: Pipeline, i: u64, move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager, advice: str, mut done: Progress) needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     if p.sink is .HashTable { keys } {
         if done.swapped[i] {
             done.outputs[i] = move batches
@@ -903,7 +932,14 @@ priv fn finish_pipeline(p: Pipeline, i: u64, move batches: Vec<plasma.columnar.R
         done.joins[i] = .Some(keep_rows(move batches, p.output())?)
         return
     }
-    if p.sink is .Window { partition, order, calls } { batches = window_rows(move batches, window_plan(partition, order, calls)?, settings)? }
+    if p.sink is .Window { partition, order, calls } {
+        let wplan = window_plan(partition, order, calls)?
+        batches = if window_uses_parts(partition.view_of(), wplan) {
+            window_partitioned(move batches, wplan, settings, memory, advice)?
+        } else {
+            window_rows(move batches, wplan, settings)?
+        }
+    }
     if p.sink is .Result {
         done.result = move batches
     } else {
@@ -1104,6 +1140,11 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
         spill_partitioned(mut states, mut runs, plan, memory)?
         return []
     }
+    if job.sink is .WindowParts(wp) && (!runs.is_empty() || window_parts_over_budget(states.view_of(), memory)) {
+        for s in states { if s.error is .Some(message) { fail Error { message: message.clone() } } }
+        spill_window_parts(mut states, mut runs, wp, memory)?
+        return []
+    }
     if job.sink is .Spool(schema) && !runs.is_empty() {
         for s in states { if s.error is .Some(message) { fail Error { message: message.clone() } } }
         spill_spooled(mut states, mut runs, schema, memory)?
@@ -1298,6 +1339,9 @@ priv fn spill_all(mut states: Vec<PhaseState>, mut files: Vec<plasma.memory.Spil
     }
     if job.sink is .Partition(plan) {
         spill_partitioned(mut states, mut runs, plan, job.memory)?
+    }
+    if job.sink is .WindowParts(wp) {
+        spill_window_parts(mut states, mut runs, wp, job.memory)?
     }
     if job.sink is .Spool(schema) {
         spill_spooled(mut states, mut runs, schema, job.memory)?
