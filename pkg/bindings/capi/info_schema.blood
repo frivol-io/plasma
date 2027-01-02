@@ -1,0 +1,177 @@
+namespace plasma.capi
+
+// The tables of `information_schema`. The catalog always has them, so that a view can read them. Their rows are made for
+// each statement that reads them.
+
+priv const INFO_SCHEMA: str = "information_schema"
+
+priv fn info_tables() -> Vec<plasma.plan.Table> {
+    [
+        info_table("schemata", ["catalog_name", "schema_name"], []),
+        info_table("tables", ["table_catalog", "table_schema", "table_name", "table_type"], []),
+        info_table("views", ["table_catalog", "table_schema", "table_name", "view_definition"], []),
+        info_table(
+            "columns",
+            ["table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "is_nullable", "data_type", "numeric_precision", "numeric_precision_radix", "numeric_scale", "datetime_precision"],
+            ["ordinal_position", "numeric_precision", "numeric_precision_radix", "numeric_scale", "datetime_precision"],
+        ),
+    ]
+}
+
+priv fn info_table(name: str, columns: [str], numbers: [str]) -> plasma.plan.Table {
+    let full: Vec<str> = [INFO_SCHEMA.clone(), name.clone()]
+    let typed: Vec<plasma.plan.TableColumn> = [plasma.plan.TableColumn { name: c.clone(), data_type: if numbers.to_vec().contains(c) { .Integer } else { .Text }, nullable: true } for c in columns]
+    plasma.plan.Table { source: source_of(full), name: full, columns: typed }
+}
+
+// The rows of one table of `information_schema`, under the name that a scan uses.
+priv struct InfoRows {
+    source: str,
+    batch: plasma.columnar.RecordBatch,
+}
+
+// The tables of `information_schema` that the plan reads. Those of `given` are not listed in them.
+priv fn info_rows(s: Session, plan: plasma.plan.Plan, given: Vec<str>) -> Vec<InfoRows> fails { QueryError } {
+    let out: Vec<InfoRows> = []
+    for t in info_tables() {
+        if !reads(plan, [t.source.clone()]) { continue }
+        let rows: Vec<Vec<Cell>> = match t.name[1] {
+            "schemata" => schemata_rows(s),
+            "tables" => tables_rows(s, given),
+            "views" => views_rows(s),
+            _ => columns_rows(s, given),
+        }
+        out.push(InfoRows { source: t.source.clone(), batch: info_batch(t, rows)? })
+    }
+    out
+}
+
+// The same for a statement whose tables are those of the session.
+priv fn set_info_rows(mut s: Session, planned: plasma.sql.StatementPlan, given: Vec<str>) fails { QueryError } {
+    let rows = match planned {
+        .Query(plan) => info_rows(s, plan, given)?,
+        .Explain { plan, .. } => info_rows(s, plan, given)?,
+        .CreateTableAs { plan, .. } => info_rows(s, plan, given)?,
+        .Insert { plan, .. } => info_rows(s, plan, given)?,
+        .CopyTo { plan, .. } => info_rows(s, plan, given)?,
+        _ => return,
+    }
+    for r in rows { s.tables.set(r.source, [r.batch.clone()]) }
+}
+
+priv enum Cell { Text(str), Number(i32), Null }
+
+priv fn schemata_rows(s: Session) -> Vec<Vec<Cell>> {
+    let names: Vec<str> = ["public"]
+    for n in s.schemas { names.push(n.clone()) }
+    names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    [[.Text(catalog_name()), .Text(n.clone())] for n in names]
+}
+
+// The cells that every other table starts with.
+priv fn object_cells(name: [str]) -> Vec<Cell> { [.Text(catalog_name()), .Text(name[0].clone()), .Text(name[1].clone())] }
+
+priv fn tables_rows(s: Session, given: Vec<str>) -> Vec<Vec<Cell>> {
+    let out: Vec<Vec<Cell>> = []
+    for name in listed_tables(s, given) {
+        let row = object_cells(name)
+        row.push(.Text("BASE TABLE"))
+        out.push(row)
+    }
+    for v in s.views {
+        if !is_view(s, v.name) { continue }
+        let row = object_cells(v.name)
+        row.push(.Text("VIEW"))
+        out.push(row)
+    }
+    out
+}
+
+priv fn listed_tables(s: Session, given: Vec<str>) -> Vec<Vec<str>> { [e.table.name.clone() for e in s.entries if !given.contains(e.table.source)] }
+
+priv fn views_rows(s: Session) -> Vec<Vec<Cell>> {
+    let out: Vec<Vec<Cell>> = []
+    for v in s.views {
+        if !is_view(s, v.name) { continue }
+        let row = object_cells(v.name)
+        row.push(match try plasma.sql.parse_statement(v.sql) {
+            .Ok(.CreateView(stmt)) => .Text(stmt.query.to_sql()),
+            _ => .Null,
+        })
+        out.push(row)
+    }
+    out
+}
+
+priv fn columns_rows(s: Session, given: Vec<str>) -> Vec<Vec<Cell>> {
+    let tables = listed_tables(s, given)
+    let out: Vec<Vec<Cell>> = []
+    for o in s.objects() {
+        if !o.is_view && !tables.contains(o.name) { continue }
+        let position: i32 = 0
+        for c in o.columns {
+            position += 1
+            let row = object_cells(o.name)
+            row.push(.Text(c.name.clone()))
+            row.push(.Number(position))
+            row.push(.Text(if c.nullable { "YES" } else { "NO" }))
+            row.push(.Text(c.data_type.name()))
+            for n in size_cells(c.data_type) { row.push(n.clone()) }
+            out.push(row)
+        }
+    }
+    out
+}
+
+// numeric_precision, numeric_precision_radix, numeric_scale and datetime_precision, as PostgreSQL fills them.
+priv fn size_cells(t: plasma.types.SqlType) -> Vec<Cell> {
+    match t {
+        .TinyInt | .UTinyInt => whole_number(8),
+        .SmallInt | .USmallInt => whole_number(16),
+        .Integer | .UInteger => whole_number(32),
+        .BigInt | .UBigInt => whole_number(64),
+        .Real => [.Number(24), .Number(2), .Null, .Null],
+        .Double => [.Number(53), .Number(2), .Null, .Null],
+        .Decimal { spec } => [.Number(spec.precision().to_i32()), .Number(10), .Number(spec.scale().to_i32()), .Null],
+        .Date => [.Null, .Null, .Null, .Number(0)],
+        .Time { unit } => [.Null, .Null, .Null, .Number(digits_of(unit))],
+        .Timestamp { unit, .. } => [.Null, .Null, .Null, .Number(digits_of(unit))],
+        .Interval { unit } => [.Null, .Null, .Null, .Number(digits_of(unit))],
+        .Unknown | .Boolean | .Text | .Bytea => [.Null, .Null, .Null, .Null],
+    }
+}
+
+priv fn whole_number(bits: i32) -> Vec<Cell> { [.Number(bits), .Number(2), .Number(0), .Null] }
+
+priv fn digits_of(unit: plasma.columnar.TimeUnit) -> i32 {
+    match unit { .Second => 0, .Millisecond => 3, .Microsecond => 6, .Nanosecond => 9 }
+}
+
+priv fn info_batch(t: plasma.plan.Table, rows: Vec<Vec<Cell>>) -> plasma.columnar.RecordBatch fails { QueryError } {
+    let fields: Vec<plasma.columnar.Field> = []
+    let columns: Vec<plasma.columnar.Array> = []
+    try {
+        for i in 0..t.columns.len() {
+            let c = t.columns[i]
+            if c.data_type is .Integer {
+                fields.push(field(c.name.clone(), .Int32, true))
+                let b = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(rows.len())
+                for row in rows { if row[i] is .Number(n) { plasma.columnar.PrimitiveBuilder.push(mut b, n) } else { plasma.columnar.PrimitiveBuilder.push_null(mut b) } }
+                columns.push(finish_i32(move b)?)
+            } else {
+                fields.push(field(c.name.clone(), .Utf8, true))
+                let b = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(rows.len())
+                for row in rows { if row[i] is .Text(text) { push_text(mut b, text)? } else { plasma.columnar.VarBinaryBuilder.push_null(mut b) } }
+                columns.push(finish_utf8(move b)?)
+            }
+        }
+        plasma.columnar.RecordBatch.with_rows(plasma.columnar.Schema { fields }, move columns, rows.len())?
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail QueryError { code: .Execution, message },
+        plasma.columnar.InvalidBatch { message } => fail QueryError { code: .Execution, message },
+    }
+}
+
+priv fn read_only_schema() -> QueryError {
+    QueryError { code: .Query, message: "$INFO_SCHEMA can only be read; Plasma fills it with the tables and views that are there" }
+}

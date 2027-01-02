@@ -32,6 +32,7 @@ self-contained: import what the block uses, and create any files it needs in a t
 | Delta Lake reads: `scan_delta`/`read_delta`/`pm.DeltaTable` with `version=`/`at=`, deletion vectors, column mapping, file skipping | available |
 | SQL `INTERVAL` literals and date/timestamp arithmetic | available |
 | `pm.connect(dir).sql(...)`: `CREATE TABLE AS`, `CREATE VIEW`, `CREATE SCHEMA`, `DROP` of each, `ALTER ... RENAME TO`, `INSERT`, `COPY`, `EXPLAIN` | available; `pm.sql` refuses them (see below) |
+| `information_schema.schemata`, `tables`, `views`, `columns` on a connection | available |
 | Delta Lake writes and `DELETE`/`UPDATE`/`MERGE` | Blood API only (`plasma.formats.delta` `TableWriter`/`DmlWriter`); not exposed from Python yet |
 | `EXPLAIN` inside `pm.sql` | refused (a plan has no rows); use `LazyFrame.explain()` |
 | Object storage (S3, GCS, Azure) | planned (M5), not for production |
