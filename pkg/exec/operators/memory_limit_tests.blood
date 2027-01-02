@@ -406,13 +406,70 @@ test "the result of a query that runs whole streams from disk when it does not f
     }
 }
 
-test "a hash table counts about 144 bytes and its keys twice for each row" {
-    assert table_bytes(1000, [.Int64]) == 160000
-    assert table_bytes(10, [.Int32, .Utf8]) == 10 * (144 + 2 * (4 + 16))
-    assert table_bytes(0, [.Int64]) == 0
+test "the index of a build is estimated from the placing its keys take" {
+    let room = 1u64 << 40
+    // Dense keys index a direct table of one 4-byte head per place; repeated keys are assumed, which
+    // adds a 4-byte row list and 4-byte key starts.
+    let direct = plasma.kernels.estimate_index_bytes([.Int64], [false], 1000, .Some(plasma.kernels.KeyBounds { rows: 1000, low: [0u64], high: [999u64] }), room)
+    assert direct == 1000 * 4 + 1000 * 4 + 1000 * 4
+    let repeated = plasma.kernels.estimate_index_bytes([.Int64], [false], 1000, .Some(plasma.kernels.KeyBounds { rows: 1000, low: [0u64], high: [99u64] }), room)
+    assert repeated == 100 * 4 + 1000 * 4 + 100 * 4
+    // Sparse keys are hashed: pow2 slots of 12 bytes over one shard, plus the row list of repeated keys.
+    let hashed = plasma.kernels.estimate_index_bytes([.Int64], [false], 1000, .Some(plasma.kernels.KeyBounds { rows: 1000, low: [0u64], high: [1000000000000u64] }), room)
+    assert hashed == 2048 * 12 + 1000 * 8
+    // A direct table that does not fit in the room that is left falls back to hashing.
+    let narrow = plasma.kernels.KeyBounds { rows: 100, low: [0u64], high: [99u64] }
+    assert plasma.kernels.estimate_index_bytes([.Int64], [false], 100, .Some(narrow.clone()), 2000) == 100 * 4 + 100 * 4 + 100 * 4
+    assert plasma.kernels.estimate_index_bytes([.Int64], [false], 100, .Some(narrow), 1000) == 256 * 12 + 100 * 8 + 16
+    // Without bounds a flat conservative size is taken, and an empty build takes nothing.
+    assert plasma.kernels.estimate_index_bytes([.Int64], [false], 1000, .None, room) == plasma.kernels.crude_index_bytes([.Int64], [false], 1000)
+    assert plasma.kernels.crude_index_bytes([.Int64], [false], 0) == 0
+    assert plasma.kernels.estimate_index_bytes([.Int64], [false], 1000, .Some(plasma.kernels.KeyBounds { rows: 0, low: [0u64], high: [0u64] }), room) == 0
 }
 
-test "a hash table whose rows fit in half the memory limit but whose table would not is built by partition" {
+test "a join build reserves its index against the memory limit and hands back what does not fit" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // 20000 rows with dense unique keys: a direct index of one 4-byte head per key.
+        let ks = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(20000)
+        let vs = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(20000)
+        for i in 0..20000 {
+            ks.push(i.to_i64())
+            vs.push((i % 13).to_i64())
+        }
+        let fields: Vec<plasma.columnar.Field> = [
+            plasma.columnar.Field { name: "k", data_type: .Int64 },
+            plasma.columnar.Field { name: "v", data_type: .Int64 },
+        ]
+        let columns: Vec<plasma.columnar.Array> = [.I64(ks.finish(.Int64)?), .I64(vs.finish(.Int64)?)]
+        let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+        let schema = plasma.plan.Schema { fields: [
+            plasma.plan.Field { name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: false },
+            plasma.plan.Field { name: plasma.plan.ColumnName.new("v"), data_type: .BigInt, nullable: false },
+        ] }
+        let keys: Vec<JoinKey> = [JoinKey { expr: column_key(0), nulls_equal: false }]
+        let settings = plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 256 }
+        // With room to spare the index is reserved, and giving the join back frees it.
+        let memory = plasma.memory.Manager.new(4 * 1024 * 1024)
+        let .Built(built) = build_join([batch.clone()], keys.view_of(), schema, settings, memory)? else { return assert false }
+        assert built.held > 0
+        assert memory.used() == built.held
+        memory.free(built.held)
+        assert memory.used() == 0
+        // Under 64 KiB the index does not fit: the build hands its rows back and reserves nothing.
+        let tight = plasma.memory.Manager.new(64 * 1024)
+        let outcome = build_join([batch], keys.view_of(), schema, settings, tight)?
+        match move outcome {
+            .Built(_) => assert false,
+            .TooBig(batches) => {
+                assert batches.len() == 1
+                assert batches[0].rows() == 20000
+            },
+        }
+        assert tight.used() == 0
+    }
+}
+
+test "a join build whose index fits the memory that is left is held, and one that does not is filed by partition" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("plasma-memory")?
         defer tmp.close_quiet()
@@ -420,9 +477,14 @@ test "a hash table whose rows fit in half the memory limit but whose table would
         write_keys(keys, 20000)?
         let q = "SELECT count(*), sum(b.v) FROM u a JOIN u b ON a.k = b.k"
         let (free, _) = joined_query(keys, q, 0, 2)
-        let (tight, spilled) = joined_query(keys, q, 1024 * 1024, 2)
-        std.test.assert_eq("under 1 MiB", tight, free)
-        assert spilled > 0
+        // 20000 rows of two 8-byte columns and a direct index of one head per key fit in 1 MiB.
+        let (held, spilled_held) = joined_query(keys, q, 1024 * 1024, 2)
+        std.test.assert_eq("under 1 MiB", held, free)
+        assert spilled_held == 0
+        // Under 64 KiB the rows alone do not fit: the build is filed by partition, same answer.
+        let (tight, spilled_tight) = joined_query(keys, q, 64 * 1024, 2)
+        std.test.assert_eq("under 64 KiB", tight, free)
+        assert spilled_tight > 0
     }
 }
 
