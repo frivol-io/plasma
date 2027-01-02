@@ -1,0 +1,161 @@
+namespace plasma.exec.operators
+
+// Below this many rows on the planned build side a hash table is cheap to build, so sampling the other side
+// to maybe swap is not worth its cost.
+priv const SWAP_MIN_BUILD_ROWS: u64 = 4096
+
+// The sample of the probe side is a quarter of the build side's rows at most, so that sampling costs a
+// fraction of what building costs, and SAMPLE_ROWS at most.
+priv const SWAP_SAMPLE_DIVISOR: u64 = 4
+
+// A swap decided from an estimated probe side needs that margin: estimates of filters are often that far
+// off, and a swap the wrong way builds the larger side.
+priv const SWAP_ESTIMATE_MARGIN: f64 = 4.0
+
+// The probe of the join that pipeline `p` runs with sides swapped at runtime, as (operator, build pipeline),
+// if the build pipeline deferred its hash table for one.
+priv fn swapped_probe_at(p: Pipeline, done: Progress) -> Option<(u64, u64)> {
+    for j in 0..p.operators.len() {
+        if p.operators[j] is .HashProbe(probe) && done.swapped[probe.build] {
+            return .Some((j, probe.build))
+        }
+    }
+    .None
+}
+
+// The pipeline and operator of the probe that looks into the hash table of pipeline `build`, when that join
+// can swap its sides at runtime: an inner join, alone in its pipeline, with only filters and projections
+// between its source and the probe, and a scan as its source. Outer joins keep their order: their unmatched
+// rows come from the side that streams, and semi and anti joins return the rows of one side, so only an
+// inner join looks the same from either side once the output columns are put back in order.
+priv fn swap_candidate(plan: PhysicalPlan, build: u64, done: Progress) -> Option<(u64, u64)> {
+    for pi in 0..plan.pipelines.len() {
+        if done.inside[pi] is .Some(_) { continue }
+        let p = plan.pipelines[pi]
+        let probes: u64 = 0
+        let at: Option<u64> = .None
+        let clean = true
+        for j in 0..p.operators.len() {
+            match p.operators[j] {
+                .HashProbe(probe) => {
+                    probes += 1
+                    if probe.build == build && probe.kind == .Inner { at = .Some(j) }
+                },
+                .Filter { .. } | .Project { .. } => {},
+                _ => if at is .None { clean = false },
+            }
+        }
+        if probes != 1 || !clean { continue }
+        let .Some(j) = at else { continue }
+        if p.source is .Scan { .. } { return .Some((pi, j)) }
+    }
+    .None
+}
+
+// Decides, from the rows the planned build side turned out to have and a sample of the probe side's source,
+// whether the join of pipeline `build` builds the other side instead. Records the choice in `done`; the
+// build pipeline then keeps its rows instead of hashing them, and its probe runs with the sides swapped.
+priv fn consider_runtime_swap(plan: PhysicalPlan, build: u64, build_rows: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, mut done: Progress) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    if build_rows < SWAP_MIN_BUILD_ROWS { return }
+    let .Some((pi, at)) = swap_candidate(plan, build, done) else { return }
+    let cap = std.num.min(SAMPLE_ROWS, std.num.max(build_rows / SWAP_SAMPLE_DIVISOR, 1024))
+    let .Some((rows, exact)) = probe_side_rows(plan, pi, at, tables, settings, cap)? else { return }
+    let swap = if exact { rows < build_rows } else { rows.to_f64() * SWAP_ESTIMATE_MARGIN < build_rows.to_f64() }
+    if swap { done.swapped[build] = true }
+}
+
+// What the probe side of the join at operator `at` of pipeline `pi` returns: the rows of a sample of its
+// source that its scan filter and the operators before its probe keep, scaled to the whole table, and
+// whether the sample was the whole table, in which case the count is exact.
+priv fn probe_side_rows(plan: PhysicalPlan, pi: u64, at: u64, tables: Tables, settings: plasma.exec.scheduler.Settings, cap: u64) -> Option<(u64, bool)> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let p = plan.pipelines[pi]
+    let .Scan { source, table, columns, filter } = p.source else { return .None }
+    let known = tables.statistics_of(source) ?? return .None
+    // The scan's filter reads the table's columns, so the sample takes those besides the scan's own.
+    let ext: Vec<u64> = [c for c in columns]
+    if filter is .Some(f) {
+        plasma.plan.walk(f) { n =>
+            if n.op() is .Column(c) && !ext.contains(c.index) { ext.push(c.index) }
+            .Continue
+        }
+    }
+    let .Some((batches, whole)) = sample_batches_up_to(tables, source, table, ext.view_of(), cap)? else { return .None }
+    let raw: u64 = 0
+    for b in batches { raw += b.rows() }
+    if raw == 0 { return .None }
+    let sampled: Vec<plasma.columnar.RecordBatch> = batches
+    if filter is .Some(f) {
+        let remapped = try { remap_columns(f.clone(), ext.view_of())? } catch { plasma.types.TypeError { .. } => return .None }
+        sampled = filter_sample(std.mem.take(mut sampled), remapped)?
+    }
+    let no_joins: Vec<Option<BuiltJoin>> = Vec.filled(plan.pipelines.len(), .None)
+    let no_counts = plasma.formats.parquet.ReadCounts {}
+    let no_runs = Vec.new<plasma.memory.SpillRun>()
+    let kept = run_pipeline(clone_operators(p.operators[0..at]), Input.Batches(move sampled), settings, .Collect, std.u64.MAX, mut no_joins, mut no_counts, plasma.memory.Manager.new(std.u64.MAX), "", .None, mut no_runs)?
+    let rows: u64 = 0
+    for b in kept { rows += b.rows() }
+    if whole { return .Some((rows, true)) }
+    .Some(((known.rows.to_f64() * rows.to_f64() / raw.to_f64()).to_u64(), false))
+}
+
+// The scan's filter over sample batches whose columns are `ext`: its column positions in the table become
+// positions in `ext`.
+priv fn remap_columns(move e: plasma.plan.BoundExpr, ext: [u64]) -> plasma.plan.BoundExpr fails { plasma.types.TypeError } {
+    plasma.plan.rewrite(move e) { move n =>
+        if n.op() is .Column(c) {
+            plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: ext.find_index({ x => x == c.index }) ?? c.index, name: c.name.clone(), data_type: c.data_type.clone(), nullable: c.nullable })
+        } else {
+            move n
+        }
+    }?
+}
+
+priv fn filter_sample(move batches: Vec<plasma.columnar.RecordBatch>, condition: plasma.plan.BoundExpr) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    for b in move batches {
+        let mask = evaluate(condition, b)?
+        let m = boolean_of(mask)?
+        out.push(plasma.kernels.filter_batch(b, m.view()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        })
+    }
+    out
+}
+
+// The columns of a pipeline's rows after its operators before `up_to`.
+priv fn schema_after(p: Pipeline, up_to: u64) -> plasma.plan.Schema {
+    let i = up_to
+    while i > 0 {
+        i -= 1
+        match p.operators[i] {
+            .Filter { .. } | .Limit { .. } => {},
+            .Project { exprs } => return plasma.plan.Schema {
+                fields: [plasma.plan.Field { name: e.name.clone(), data_type: e.expr.data_type().to_owned(), nullable: e.expr.nullable() } for e in exprs],
+            },
+            .Copies { output, .. } => return output.clone(),
+            .HashProbe(probe) => return probe.output.clone(),
+            .NestedLoop(spec) => return spec.output.clone(),
+        }
+    }
+    p.input.clone()
+}
+
+// Runs a probe whose build pipeline deferred its hash table to swap sides: collects the probe side, builds
+// the hash table from it, and probes with the rows the build pipeline kept. The probe's keys become the
+// build side's, and the hash table keeps the planned build side's key types, so equal keys still compare
+// the same; `BuiltJoin.swapped` puts the output columns back in the plan's order.
+priv fn run_swapped_probe(plan: PhysicalPlan, p: Pipeline, i: u64, at: u64, build: u64, move input: Input, settings: plasma.exec.scheduler.Settings, move sink: SinkPlan, needed: u64, memory: plasma.memory.Manager, advice: str, counters: PipelineCounters, mut done: Progress, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let .HashProbe(probe) = p.operators[at] else { fail Error { message: "a swapped join lost its probe. This is a bug in Plasma; please report it with the query" } }
+    let collected = run_pipeline(clone_operators(p.operators[0..at]), move input, settings, .Collect, std.u64.MAX, mut done.joins, mut done.counts[i], memory, advice, .Some(Meter { pipeline: counters, node: 0, refiled: false }), mut runs)?
+    let .HashTable { keys: build_keys } = plan.pipelines[build].sink else { fail Error { message: "a swapped join's build pipeline has no hash table sink. This is a bug in Plasma; please report it with the query" } }
+    let built = build_join_with_types(move collected, probe.keys.view_of(), key_types(build_keys.view_of()), schema_after(p, at), settings)?
+    built.swapped = true
+    done.joins[build] = .Some(move built)
+    let swapped = probe.clone()
+    swapped.keys = clone_keys(build_keys.view_of())
+    let ops = clone_operators(p.operators.view_of())
+    ops[at] = .HashProbe(move swapped)
+    let batches = std.mem.take(mut done.outputs[build])
+    run_pipeline(ops[at..ops.len()], Input.Batches(move batches), settings, move sink, needed, mut done.joins, mut done.counts[i], memory, advice, .Some(Meter { pipeline: counters, node: at, refiled: false }), mut runs)?
+}

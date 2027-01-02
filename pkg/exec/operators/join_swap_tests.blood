@@ -1,0 +1,189 @@
+namespace plasma.exec.operators
+
+@derive(Copy)
+priv struct KindRows {
+    kind: plasma.plan.JoinKind,
+    rows: u64,
+}
+
+// Tables for the runtime build-side choice, all with dense unique keys k = 0..rows and values v = base + k.
+priv fn swap_batches(rows: u64, vbase: i64, per_batch: u64) -> Vec<plasma.columnar.RecordBatch> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } requires per_batch > 0 {
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    let at: u64 = 0
+    while at < rows {
+        let end = std.num.min(at + per_batch, rows)
+        let k = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - at)
+        let v = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(end - at)
+        for i in at..end {
+            k.push(i.to_i64())
+            v.push(vbase + i.to_i64())
+        }
+        let fields: Vec<plasma.columnar.Field> = [
+            plasma.columnar.Field { name: "k", data_type: .Int64 },
+            plasma.columnar.Field { name: "v", data_type: .Int64 },
+        ]
+        let columns: Vec<plasma.columnar.Array> = [.I64(k.finish(.Int64)?), .I64(v.finish(.Int64)?)]
+        out.push(plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?)
+        at = end
+    }
+    out
+}
+
+priv fn swap_tables() -> Tables fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let t = Tables.new()
+    t.add("tiny", swap_batches(8, 100, 3)?)
+    t.add("small", swap_batches(1000, 200, 256)?)
+    t.add("mid", swap_batches(4000, 300, 1024)?)
+    t.add("large", swap_batches(10_000, 400, 1024)?)
+    t.add("large_b", swap_batches(10_000, 500, 1024)?)
+    t.add("skewed", swap_batches(100_000, 600, 4096)?)
+    t
+}
+
+priv fn swap_scan(name: str) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let k = plasma.plan.Field { name: plasma.plan.ColumnName.qualified([name.clone()], "k"), data_type: .BigInt, nullable: true }
+    let v = plasma.plan.Field { name: plasma.plan.ColumnName.qualified([name.clone()], "v"), data_type: .BigInt, nullable: true }
+    plasma.plan.Plan.scan(name, [move k, move v], [0u64, 1u64])?
+}
+
+// A join of two swap scans on their keys, whatever is below each side. The condition reads the columns of
+// an inner join's schema, which names both sides' columns for every kind.
+priv fn swap_plan(move left: plasma.plan.Plan, move right: plasma.plan.Plan, kind: plasma.plan.JoinKind) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let wide = plasma.plan.Plan.join(left.clone(), right.clone(), .Inner, .None)?
+    let c = wide.schema()
+    plasma.plan.Plan.join(move left, move right, kind, .Some(compare(.Eq, c.column(0)?, c.column(2)?)?))?
+}
+
+// The rows an inner join of two swap tables returns: one per key both sides have.
+priv fn swap_expected(left_rows: u64, left_base: i64, right_rows: u64, right_base: i64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let n = std.num.min(left_rows, right_rows)
+    for i in 0..n {
+        out.push(row([.Some(i.to_i64()), .Some(left_base + i.to_i64()), .Some(i.to_i64()), .Some(right_base + i.to_i64())]))
+    }
+    out
+}
+
+priv fn run_swap(move p: plasma.plan.Plan, tables: Tables, workers: u64) -> (Vec<Row>, u64) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let physical = plan_pipelines(move p)?
+    let done = execute_with_counts(physical, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 512 })?
+    let Executed { batches, swapped, .. } = move done
+    (batch_rows(batches.view_of()), swapped)
+}
+
+priv fn check_swap(p: plasma.plan.Plan, tables: Tables, want: [Row], want_swapped: u64) needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let want_text = std.text.join(texts(want), "\n")
+    for workers in [1u64, 4] {
+        let (got, swapped) = run_swap(p.clone(), tables, workers)?
+        let got_text = std.text.join(texts(got), "\n")
+        std.test.assert_eq("workers $workers, swapped $swapped", got_text, want_text)
+        std.test.assert_eq("workers $workers", swapped, want_swapped)
+    }
+}
+
+test "an inner join builds the probe side when it is exact and smaller" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tables = swap_tables() catch {
+            plasma.columnar.InvalidArray { .. } => return assert false,
+            plasma.columnar.InvalidBatch { .. } => return assert false,
+        }
+        // The plan builds the right side; at 8 rows against 10_000 the left side is exactly countable in the sample.
+        check_swap(swap_plan(swap_scan("tiny")?, swap_scan("large")?, .Inner)?, tables, swap_expected(8, 100, 10_000, 400), 1)?
+        check_swap(swap_plan(swap_scan("small")?, swap_scan("large")?, .Inner)?, tables, swap_expected(1000, 200, 10_000, 400), 1)?
+    }
+}
+
+test "an inner join keeps the planned build side when the sample does not prove the other smaller" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tables = swap_tables() catch {
+            plasma.columnar.InvalidArray { .. } => return assert false,
+            plasma.columnar.InvalidBatch { .. } => return assert false,
+        }
+        // 4_000 estimated against 10_000 is within the margin an estimate needs, and two equal sides never swap.
+        check_swap(swap_plan(swap_scan("mid")?, swap_scan("large")?, .Inner)?, tables, swap_expected(4000, 300, 10_000, 400), 0)?
+        check_swap(swap_plan(swap_scan("large")?, swap_scan("large_b")?, .Inner)?, tables, swap_expected(10_000, 400, 10_000, 500), 0)?
+    }
+}
+
+test "an inner join swaps when a filter makes the probe side smaller than its table" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tables = swap_tables() catch {
+            plasma.columnar.InvalidArray { .. } => return assert false,
+            plasma.columnar.InvalidBatch { .. } => return assert false,
+        }
+        let scan = swap_scan("skewed")?
+        let k = scan.schema().column(0)?
+        let keep = compare(.Eq, plasma.plan.BoundExpr.binary(.Arithmetic(.Rem), k, number(1000)?)?, number(0)?)?
+        let filtered = plasma.plan.Plan.filter(scan, keep)?
+        // The filter keeps every 1000th of 100_000 rows; 10 of them match the 10_000 rows of large.
+        let want: Vec<Row> = []
+        for i in 0..10_000u64 {
+            if i % 1000 == 0 { want.push(row([.Some(i.to_i64()), .Some(600 + i.to_i64()), .Some(i.to_i64()), .Some(400 + i.to_i64())])) }
+        }
+        check_swap(swap_plan(filtered, swap_scan("large")?, .Inner)?, tables, want.view_of(), 1)?
+    }
+}
+
+test "a swapped join keeps its leftover condition and the columns below it" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tables = swap_tables() catch {
+            plasma.columnar.InvalidArray { .. } => return assert false,
+            plasma.columnar.InvalidBatch { .. } => return assert false,
+        }
+        // The probe side projects v + 1, and the condition keeps the pairs whose two values add up past 500.
+        let scan = swap_scan("tiny")?
+        let c = scan.schema()
+        let exprs: Vec<plasma.plan.NamedExpr> = [
+            plasma.plan.NamedExpr { expr: c.column(0)?, name: c.fields[0].name.clone() },
+            plasma.plan.NamedExpr { expr: plus(c.column(1)?, number(1)?)?, name: c.fields[1].name.clone() },
+        ]
+        let projected = plasma.plan.Plan.from_parts(.Project { exprs }, [scan])?
+        let wide = plasma.plan.Plan.join(projected.clone(), swap_scan("large")?, .Inner, .None)?
+        let j = wide.schema()
+        let on = both_hold(compare(.Eq, j.column(0)?, j.column(2)?)?, compare(.Gt, plus(j.column(1)?, j.column(3)?)?, number(502)?)?)?
+        let p = plasma.plan.Plan.join(projected, swap_scan("large")?, .Inner, .Some(on))?
+        // (101 + i) + (400 + i) > 502 keeps i >= 1, so the first row of tiny drops out.
+        let want: Vec<Row> = []
+        for i in 1..8u64 {
+            want.push(row([.Some(i.to_i64()), .Some(101 + i.to_i64()), .Some(i.to_i64()), .Some(400 + i.to_i64())]))
+        }
+        check_swap(p, tables, want.view_of(), 1)?
+    }
+}
+
+test "an empty probe side never swaps" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tables = swap_tables() catch {
+            plasma.columnar.InvalidArray { .. } => return assert false,
+            plasma.columnar.InvalidBatch { .. } => return assert false,
+        }
+        tables.add("empty", Vec.new<plasma.columnar.RecordBatch>())
+        check_swap(swap_plan(swap_scan("empty")?, swap_scan("large")?, .Inner)?, tables, [], 0)?
+    }
+}
+
+test "joins that are not inner never swap their sides" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tables = swap_tables() catch {
+            plasma.columnar.InvalidArray { .. } => return assert false,
+            plasma.columnar.InvalidBatch { .. } => return assert false,
+        }
+        let counts = [
+            KindRows { kind: .Left, rows: 8u64 },
+            KindRows { kind: .Right, rows: 10_000u64 },
+            KindRows { kind: .Full, rows: 10_000u64 },
+            KindRows { kind: .Semi, rows: 8u64 },
+            KindRows { kind: .Anti, rows: 0u64 },
+            KindRows { kind: .RightSemi, rows: 8u64 },
+            KindRows { kind: .RightAnti, rows: 9992u64 },
+        ]
+        for c in counts {
+            let p = swap_plan(swap_scan("tiny")?, swap_scan("large")?, c.kind)?
+            for workers in [1u64, 4] {
+                let (got, swapped) = run_swap(p.clone(), tables, workers)?
+                std.test.assert_eq("${c.kind} on $workers workers", swapped, 0u64)
+                std.test.assert_eq("${c.kind} on $workers workers", got.len(), c.rows)
+            }
+        }
+    }
+}
