@@ -342,3 +342,268 @@ test "parallel counting passes match on descending and nulls-first orders" {
         }
     }
 }
+
+priv fn sort_i32(values: [Option<i32>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .I32(b.finish(.Int32)?)
+}
+
+priv fn sort_f64o(values: [Option<f64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .F64(b.finish(.Float64)?)
+}
+
+priv fn sort_bool(values: [Option<bool>]) -> plasma.columnar.Array {
+    let b = plasma.columnar.BooleanBuilder.with_capacity(values.len())
+    for v in values {
+        if v is .Some(x) { b.push(x) } else { b.push_null() }
+    }
+    .Boolean(b.finish())
+}
+
+priv fn key_bytes_is(bin: plasma.columnar.VarBinaryArray<i32>, r: u64, want: [u8]) -> bool {
+    if bin.get(r) is .Some(got) { std.bytes.cmp(got, want) == .Equal } else { false }
+}
+
+test "the encoding bytes are pinned for numbers, nulls, booleans and decimals" {
+    let r = try {
+        let a = sort_i32([.Some(1), .Some(-1), .None])?
+        let .Offsets32(up) = sort_keys([a.clone()], [SortKey.asc()])? else { return assert false }
+        assert key_bytes_is(up, 0, [1u8, 0x80, 0, 0, 0, 0, 0, 0, 1])
+        assert key_bytes_is(up, 1, [1u8, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+        assert key_bytes_is(up, 2, [2u8, 0, 0, 0, 0, 0, 0, 0, 0])
+        let .Offsets32(down) = sort_keys([a], [SortKey.desc()])? else { return assert false }
+        assert key_bytes_is(down, 0, [1u8, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe])
+        assert key_bytes_is(down, 2, [0u8, 0, 0, 0, 0, 0, 0, 0, 0])
+        let flags = sort_bool([.Some(true), .Some(false), .None])
+        let .Offsets32(bs) = sort_keys([flags], [SortKey.asc()])? else { return assert false }
+        assert key_bytes_is(bs, 0, [1u8, 1])
+        assert key_bytes_is(bs, 1, [1u8, 0])
+        assert key_bytes_is(bs, 2, [2u8, 0])
+        let d = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(1)
+        d.push(plasma.columnar.Int128.from_i64(1))
+        let .Offsets32(ds) = sort_keys([.I128(d.finish(.Decimal128 { precision: 15, scale: 2 })?)], [SortKey.asc()])? else { return assert false }
+        assert key_bytes_is(ds, 0, [1u8, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        true
+    } catch {
+        SortError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+test "run bytes written from the radix words match the eager encoding byte for byte" {
+    let r = try {
+        let rng = std.rand.seeded(7)
+        let iv: Vec<Option<i32>> = []
+        let fv: Vec<Option<f64>> = []
+        let bv: Vec<Option<bool>> = []
+        for i in 0..200u64 {
+            iv.push(if rng.below(5) == 0 { .None } else { .Some(rng.range_i64(-2147483648, 2147483647).to_i32()) })
+            fv.push(if rng.below(7) == 0 { .None } else { .Some(rng.range_i64(-1000, 1000).to_f64() / 3.0) })
+            bv.push(if rng.below(3) == 0 { .None } else { .Some(rng.below(2) == 0) })
+        }
+        let keys: Vec<plasma.columnar.Array> = [sort_i32(iv.view_of())?, sort_f64o(fv.view_of())?, sort_bool(bv.view_of())]
+        let n = keys[0].len()
+        let orderSets: Vec<Vec<SortKey>> = [
+            [SortKey.asc(), SortKey.asc(), SortKey.asc()],
+            [SortKey.desc(), SortKey.asc(), SortKey.desc()],
+            [SortKey { nulls_first: true }, SortKey { descending: true, nulls_first: false }, SortKey.asc()],
+            [SortKey { descending: true, nulls_first: false }, SortKey.desc(), SortKey { nulls_first: true }],
+        ]
+        for orders in orderSets.view_of() {
+            let .Some(rkeys) = build_rkeys(keys.view_of(), orders.view_of()) else { return assert false }
+            let lazyOffsets = Vec.new<u64>()
+            let lazyBytes = Vec.new<u8>()
+            run_bytes(rkeys.view_of(), n, mut lazyOffsets, mut lazyBytes)
+            let eagerOffsets = Vec.new<u64>()
+            let eagerBytes = Vec.new<u8>()
+            encode_sort_keys(keys.view_of(), orders.view_of(), n, mut eagerOffsets, mut eagerBytes)
+            assert lazyOffsets == eagerOffsets
+            assert lazyBytes == eagerBytes
+            // The lazy radix order matches the eager comparison path on the same keys, and the top rows
+            // of the eager path match a full sort cut to the limit.
+            assert radix_order(rkeys.view_of(), n) == comparison_order(eagerBytes, eagerOffsets, n)
+            let full = comparison_order(eagerBytes, eagerOffsets, n)
+            for limit in [0u64, 1, 7, 199, 200, 500] {
+                let kept = if limit < n { limit } else { n }
+                assert comparison_top(eagerBytes, eagerOffsets, n, limit) == full[0..kept]
+            }
+        }
+        true
+    } catch {
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+// A reference order for optional i64 keys: a stable insertion sort by value, key by key.
+priv fn ref_cmp(a: Option<i64>, b: Option<i64>, key: SortKey) -> i64 {
+    let .Some(x) = a else {
+        return if b is .None { 0 } else if key.nulls_first { -1 } else { 1 }
+    }
+    let .Some(y) = b else { return if key.nulls_first { 1 } else { -1 } }
+    let o: i64 = if x < y { -1 } else if x == y { 0 } else { 1 }
+    if key.descending { -o } else { o }
+}
+
+priv fn ref_order(keys: [Vec<Option<i64>>], orders: [SortKey]) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for r in 0..keys[0].len() {
+        let at = rows.len()
+        rows.push(r)
+        while at > 0 {
+            let above = rows[at - 1]
+            let o: i64 = 0
+            for c in 0..keys.len() {
+                o = ref_cmp(keys[c][above], keys[c][r], orders[c])
+                if o != 0 { break }
+            }
+            if o <= 0 { break }
+            rows[at] = above
+            at -= 1
+        }
+        rows[at] = r
+    }
+    rows
+}
+
+test "lazy sort, top and merged runs match a reference insertion sort" {
+    let r = try {
+        let rng = std.rand.seeded(99)
+        let n = 300u64
+        let av: Vec<Option<i64>> = []
+        let bv: Vec<Option<i64>> = []
+        for i in 0..n {
+            av.push(if rng.below(5) == 0 { .None } else { .Some(rng.range_i64(-2147483648, 2147483647)) })
+            bv.push(if rng.below(4) == 0 { .None } else { .Some(rng.range_i64(-100, 100)) })
+        }
+        // The same values as I32 columns, so the narrow signed words and their skipped passes are exercised.
+        let keys: Vec<plasma.columnar.Array> = [
+            sort_i32([if v is .Some(x) { .Some(x.to_i32()) } else { .None } for v in av.view_of()])?,
+            sort_i32([if v is .Some(x) { .Some(x.to_i32()) } else { .None } for v in bv.view_of()])?,
+        ]
+        let refKeys: Vec<Vec<Option<i64>>> = [av, bv]
+        let orders4 = [SortKey.asc(), SortKey.desc(), SortKey { nulls_first: true }, SortKey { descending: true, nulls_first: false }]
+        let cuts: Vec<u64> = [0, 100, 100, 300]
+        for o1 in orders4 {
+            for o2 in orders4 {
+                let orders: Vec<SortKey> = [o1, o2]
+                let want = ref_order(refKeys.view_of(), orders.view_of())
+                assert sort_indices(keys.view_of(), orders.view_of())? == want
+                for limit in [0u64, 1, 17, 299, 300, 1000] {
+                    let kept = if limit < n { limit } else { n }
+                    assert top_n(keys.view_of(), orders.view_of(), limit)? == want[0..kept]
+                }
+                let runs: Vec<SortedRun> = []
+                let topRuns: Vec<SortedRun> = []
+                for c in 0..3 {
+                    let part = [slice(k, cuts[c], cuts[c + 1] - cuts[c])? for k in keys.view_of()]
+                    runs.push(sort_run(part.view_of(), orders.view_of())?)
+                    topRuns.push(top_n_run(part.view_of(), orders.view_of(), 50)?)
+                }
+                assert [cuts[m.run] + m.row for m in merge_runs(runs.view_of(), std.u64.MAX)?] == want
+                let mergedTop = [cuts[m.run] + m.row for m in merge_runs(topRuns.view_of(), 50)?]
+                assert mergedTop == want[0..50]
+                // The sparse bytes of a top-N run split and merge by range like a full run's.
+                let wholeTop = [cuts[m.run] + m.row for m in merge_runs(topRuns.view_of(), std.u64.MAX)?]
+                let splitCuts = split_runs(topRuns.view_of(), 3)?
+                let joined: Vec<u64> = []
+                for p in 0..3 {
+                    for m in merge_run_range(topRuns.view_of(), splitCuts.view_of(), p)? {
+                        joined.push(cuts[m.run] + m.row)
+                    }
+                }
+                assert joined == wholeTop
+                assert joined[0..50] == mergedTop
+            }
+        }
+        true
+    } catch {
+        SortError { .. } => false,
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
+
+pub fn bench_sort_i32_nulls(mut b: std.perf.Bencher) -> u64 {
+    let x = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(4096)
+    let y = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(4096)
+    for i in 0..4096u64 {
+        if i % 10 == 0 { x.push_null() } else { x.push(((i * 7919) % 8192).to_i32() - 4096) }
+        if i % 13 == 0 { y.push_null() } else { y.push(((i * 104729) % 4096).to_i32() - 2048) }
+    }
+    let keys = [
+        plasma.columnar.Array.I32(x.finish(.Int32) catch { plasma.columnar.InvalidArray { .. } => return 0 }),
+        plasma.columnar.Array.I32(y.finish(.Int32) catch { plasma.columnar.InvalidArray { .. } => return 0 }),
+    ]
+    let acc: u64 = 0
+    while b.step() {
+        let out = sort_indices(keys, [SortKey.asc(), SortKey.desc()]) catch { SortError { .. } => return 0 }
+        acc = acc.wrapping_add(out[17])
+    }
+    acc
+}
+
+pub fn bench_top_10_i32_f64(mut b: std.perf.Bencher) -> u64 {
+    let x = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(4096)
+    let y = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(4096)
+    for i in 0..4096u64 {
+        if i % 10 == 0 { x.push_null() } else { x.push(((i * 7919) % 8192).to_i32() - 4096) }
+        if i % 17 == 0 { y.push_null() } else { y.push(((i * 104729) % 4096).to_f64() / 4096.0) }
+    }
+    let keys = [
+        plasma.columnar.Array.I32(x.finish(.Int32) catch { plasma.columnar.InvalidArray { .. } => return 0 }),
+        plasma.columnar.Array.F64(y.finish(.Float64) catch { plasma.columnar.InvalidArray { .. } => return 0 }),
+    ]
+    let acc: u64 = 0
+    while b.step() {
+        let out = top_n(keys, [SortKey.asc(), SortKey.asc()], 10) catch { SortError { .. } => return 0 }
+        acc = acc.wrapping_add(out[3])
+    }
+    acc
+}
+
+pub fn bench_top_10_run_i32_f64(mut b: std.perf.Bencher) -> u64 {
+    let x = plasma.columnar.PrimitiveBuilder.with_capacity<i32>(4096)
+    let y = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(4096)
+    for i in 0..4096u64 {
+        if i % 10 == 0 { x.push_null() } else { x.push(((i * 7919) % 8192).to_i32() - 4096) }
+        if i % 17 == 0 { y.push_null() } else { y.push(((i * 104729) % 4096).to_f64() / 4096.0) }
+    }
+    let keys = [
+        plasma.columnar.Array.I32(x.finish(.Int32) catch { plasma.columnar.InvalidArray { .. } => return 0 }),
+        plasma.columnar.Array.F64(y.finish(.Float64) catch { plasma.columnar.InvalidArray { .. } => return 0 }),
+    ]
+    let acc: u64 = 0
+    while b.step() {
+        let run = top_n_run(keys, [SortKey.asc(), SortKey.asc()], 10) catch { SortError { .. } => return 0 }
+        acc = acc.wrapping_add(SortedRun.rows(run)[3])
+    }
+    acc
+}
+
+test "narrow signed keys skip their sign-extension passes and equal markers skip the marker pass" {
+    let r = try {
+        let a = sort_i32([.Some(1), .Some(-1), .None, .Some(0)])?
+        let .Some(rkeys) = build_rkeys([a], [SortKey.asc()]) else { return assert false }
+        let want: Vec<bool> = [true, true, true, true, false, false, false, true]
+        assert rkeys[0].varies == want
+        assert rkeys[0].markers_vary
+        let b = sort_i64([.Some(1), .Some(2)])?
+        let .Some(rkeys2) = build_rkeys([b], [SortKey.asc()]) else { return assert false }
+        assert !rkeys2[0].markers_vary
+        let none: Vec<bool> = [true, false, false, false, false, false, false, false]
+        assert rkeys2[0].varies == none
+        true
+    } catch {
+        plasma.columnar.InvalidArray { .. } => false,
+    }
+    assert r
+}
