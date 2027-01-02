@@ -350,6 +350,25 @@ All aggregates of the node have to use the same `x`, without `FILTER`. Next to t
 about repeated values may use `x` without `DISTINCT`, such as `min`. `string_agg` stays, because it puts its values in
 order.
 
+## Self-joins with an inequality
+
+`self_join_inequality` is a `Rule.whole`. It rewrites `SELECT DISTINCT k FROM t x JOIN t y ON x.k = y.k AND x.v != y.v`
+into the groups of `t` by `k` that have `min(v) != max(v)`, projected back to `k`. The join pairs every row of a key
+with every other row of that key, which is quadratic in the rows of a key; the grouping reads each row once. On a key
+with many rows this is the difference between materializing millions of pairs and one pass.
+
+The rewrite is only sound when nothing above the join counts the pairs: a `DISTINCT` or a grouping without aggregates
+above it reads the keys as a set, and so does the right input of a semi or anti join, but a plain select list or a
+`count(*)` does not. The rule walks down from the root carrying that, and a node that groups alone shields what is
+below it, because its output holds one row per group whatever its input held.
+
+The condition must be equalities that pair a column of one side with the same column of the other, plus exactly one
+`!=` on a shared column that is not a key, and the two inputs must be the same subtree (column references compare by
+position and names without their qualifier, so the aliases of `FROM t x JOIN t y` do not part them). A null key matches
+nothing, so the groups whose key is null are kept out, and min and max leave nulls out, so a group whose values are all
+equal or all null drops out. Keys whose grouping may not agree with equality, and compared columns without exact
+extremes — floats, intervals, and booleans for `min` and `max` — are left alone, as is anything else in the condition.
+
 ## Ordering joins
 
 `order_joins` chooses the order of inner joins and which side of a join gets the hash table. It is not a `Rule`,
