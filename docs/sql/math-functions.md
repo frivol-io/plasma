@@ -10,8 +10,8 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `ceil(x)`, `floor(x)`, `trunc(x)` | `x` rounded up, down or towards zero, as `double precision` |
 | `trunc(x, digits)` | `x` cut off at `digits` decimal places, towards zero, as `double precision` |
 | `gcd(a, b)`, `lcm(a, b)` | the greatest common divisor, or the least common multiple, of two integers, as `bigint` |
-| `round(x)` | `x` rounded to the nearest integer, as `double precision` |
-| `round(x, digits)` | `x` rounded to `digits` decimal places, as `double precision` |
+| `round(x)` | `x` rounded to the nearest whole number, as a `decimal` if `x` is one, or else as `double precision` |
+| `round(x, digits)` | `x` rounded to `digits` decimal places, as a `decimal` if `x` is one or is an integer, or else as `double precision` |
 | `round_even(x, digits)` | the same, but a half goes to the nearest even digit: `round_even(0.125, 2)` is `0.12` |
 | `sqrt(x)`, `exp(x)`, `ln(x)` | the square root, exponential or natural logarithm of `x`, as `double precision` |
 | `log(x)` | the base-10 logarithm of `x`, as `double precision` |
@@ -28,6 +28,11 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `nextafter(x, y)` | the `double precision` number right after `x` in the direction of `y`; `nextafter(1, 2)` is `1.0000000000000002` |
 | `signbit(x)` | whether `x` has a minus sign, as `boolean`; also true for the `double precision` value -0 |
 | `isfinite(x)`, `isinf(x)`, `isnan(x)` | whether `x` is a finite number, infinite or not a number, as `boolean` |
+
+A `decimal` is rounded exactly, and the type of the result depends on the query. `round(x, 1)` of a `decimal(5,2)` is a
+`decimal(5,1)`: the same precision, with the digits you ask for, but never more than `x` has. A negative number of
+digits gives no decimal places. If `digits` is not a number but, for example, a column, the result has the decimal
+places of `x`. A result that needs more than 38 digits is an error.
 
 `round` moves a half away from zero. Only `round(x)` of a `real` or `double precision` takes the nearest even
 number: `round(2.5)` is `3`, but `round(CAST(2.5 AS double precision))` is `2`.
@@ -122,10 +127,14 @@ Every example runs against the engine:
 ...     SELECT
 ...         abs(-3) AS a, sign(-3) AS b, ceil(2.1) AS c,
 ...         floor(2.9) AS d, trunc(2.9) AS e, round(2.5) AS f,
-...         round(2.567, 2) AS g, sqrt(9) AS h, cbrt(-27) AS i
+...         sqrt(9) AS g, cbrt(-27) AS h
 ... """).to_arrow().to_pydict()
 {'a': [3], 'b': [-1], 'c': [3.0], 'd': [2.0], 'e': [2.0],
- 'f': [3.0], 'g': [2.57], 'h': [3.0], 'i': [-3.0]}
+ 'f': [Decimal('3')], 'g': [3.0], 'h': [-3.0]}
+>>> pm.sql("""
+...     SELECT round(12345678901234567.125, 2) AS a
+... """).to_arrow().to_pydict()
+{'a': [Decimal('12345678901234567.13')]}
 >>> pm.sql("""
 ...     SELECT
 ...         pow(2, 10) AS a, log(100) AS b, log(2, 8) AS c,
@@ -148,8 +157,8 @@ Every example runs against the engine:
 ... """).to_arrow().to_pydict()
 {'a': [-4.0],
  'b': [1.0],
- 'c': [0.13],
- 'd': [0.12],
+ 'c': [Decimal('0.13')],
+ 'd': [Decimal('0.12')],
  'e': [1.0000000000000002]}
 >>> pm.sql("""
 ...     SELECT
