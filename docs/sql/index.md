@@ -18,6 +18,7 @@ create-schema
 create-table-as
 alter-table
 drop-table
+information-schema
 insert
 copy
 joins

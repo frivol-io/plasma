@@ -82,6 +82,50 @@ def test_a_given_table_with_a_dot_in_its_name_is_not_a_table_of_a_schema(tmp_pat
         assert con.sql("SELECT x FROM sales.report").to_arrow().to_pylist() == [{"x": 1}]
 
 
+def test_information_schema_names_types_as_cast_does(tmp_path):
+    types = {
+        "boolean": (None, None, None, None),
+        "tinyint": (8, 2, 0, None),
+        "smallint": (16, 2, 0, None),
+        "integer": (32, 2, 0, None),
+        "bigint": (64, 2, 0, None),
+        "utinyint": (8, 2, 0, None),
+        "usmallint": (16, 2, 0, None),
+        "uinteger": (32, 2, 0, None),
+        "ubigint": (64, 2, 0, None),
+        "real": (24, 2, None, None),
+        "double precision": (53, 2, None, None),
+        "decimal(38, 9)": (38, 10, 9, None),
+        "text": (None, None, None, None),
+        "bytea": (None, None, None, None),
+        "date": (None, None, None, 0),
+        "time(6)": (None, None, None, 6),
+        "timestamp(3)": (None, None, None, 3),
+        "timestamp(9)": (None, None, None, 9),
+        "timestamp(6) with time zone": (None, None, None, 6),
+        "interval day to second(6)": (None, None, None, 6),
+    }
+    with pm.connect(tmp_path) as con:
+        con.sql("CREATE VIEW v AS SELECT " + ", ".join(f"CAST(NULL AS {t}) AS c{i}" for i, t in enumerate(types)))
+        rows = con.sql(
+            "SELECT data_type, numeric_precision, numeric_precision_radix, numeric_scale, datetime_precision "
+            "FROM information_schema.columns ORDER BY ordinal_position"
+        ).to_arrow()
+    assert [tuple(r.values()) for r in rows.to_pylist()] == [(t, *sizes) for t, sizes in types.items()]
+
+
+def test_information_schema_lists_neither_given_tables_nor_columns_of_a_broken_view(tmp_path):
+    with pm.connect(tmp_path) as con:
+        con.sql("CREATE TABLE t AS SELECT 1 AS x")
+        con.sql("CREATE VIEW v AS SELECT x FROM t")
+        given = con.sql("SELECT table_name FROM information_schema.tables, extra", extra=pa.table({"y": [1]}))
+        assert sorted(given.to_arrow()["table_name"].to_pylist()) == ["t", "v"]
+    (tmp_path / "t.parquet").unlink()
+    with pm.connect(tmp_path) as con:
+        assert con.sql("SELECT table_name FROM information_schema.tables").to_arrow().to_pylist() == [{"table_name": "v"}]
+        assert con.sql("SELECT column_name FROM information_schema.columns").to_arrow().to_pylist() == []
+
+
 def test_a_closed_connection_says_so_and_keeps_its_results(tmp_path):
     con = pm.connect(tmp_path)
     result = con.sql("SELECT 1 AS x")
