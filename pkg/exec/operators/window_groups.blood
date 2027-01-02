@@ -34,10 +34,13 @@ priv struct GroupUnits {
     firsts: view Option<FirstValues>,
 }
 
-// The columns of all units that the plan evaluates, and after them those from `with_firsts`.
+// The columns of all units that the plan evaluates, and after them those from `with_firsts`. With `pairs`, the
+// distinct values come from one scatter pass instead of a nulled column.
 priv struct FirstValues {
     columns: plasma.columnar.RecordBatch,
     starts: Vec<u64>,
+    // For each column of `plan.distinct`, the first row of each (partition, value) pair per unit.
+    pairs: Option<Vec<DistinctPairs>>,
 }
 
 impl PartWork<UnitGroups> for GroupUnits {
@@ -60,18 +63,30 @@ impl PartWork<UnitGroups> for GroupUnits {
         } else {
             ids = Vec.filled(batch.rows(), 0)
         }
+        let from = if job.firsts is .Some(f) { f.starts[index] } else { 0 }
         let totals = Vec.with_capacity<plasma.kernels.Accumulator>(job.plan.calls.len())
         for call in job.plan.calls {
             let acc = partition_totals(call, types, job.firsts.is_some())?
             try {
                 if call.kind == .CountRows {
                     acc.update_rows(ids, count)
+                } else if call.firsts is .Some(fi) && job.firsts is .Some(f) && f.pairs is .Some(pairs) {
+                    // One update per distinct pair of this unit, from the single scatter pass.
+                    let di = fi - job.plan.exprs.len()
+                    let rows = pairs[di].unit_rows[index]
+                    let local: Vec<u32> = [(r - from.to_u32()) for r in rows]
+                    let groups: Vec<u64> = [ids[r.to_u64()] for r in local]
+                    let vals = plasma.kernels.take(columns[call.inputs[0]], local.view_of())?
+                    acc.update_view(groups.view_of(), count, vals)?
                 } else if call.inputs.len() > 1 {
                     acc.update_pair(ids, count, columns[call.inputs[0]].clone(), columns[call.inputs[1]].clone())?
                 } else {
                     acc.update(ids, count, columns[if job.firsts.is_some() { call.firsts ?? call.inputs[0] } else { call.inputs[0] }])?
                 }
-            } catch { plasma.kernels.AggregateError { message } => fail Error { message } }
+            } catch {
+                plasma.kernels.AggregateError { message } => fail Error { message },
+                plasma.columnar.InvalidArray { message } => fail Error { message },
+            }
             totals.push(move acc)
         }
         UnitGroups { table: move table, totals, ids, count, types }
@@ -91,12 +106,18 @@ priv fn unit_columns(f: FirstValues, unit: u64) -> Vec<plasma.columnar.Array> fa
 // are left out before. STRING_AGG needs the set, because it sorts the values.
 priv fn first_values(units: view Vec<plasma.columnar.RecordBatch>, plan: WindowPlan, settings: plasma.exec.scheduler.Settings) -> Option<FirstValues> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     if plan.distinct.is_empty() { return .None }
-    for call in plan.calls { if call.firsts.is_some() && call.kind == .Aggregate(.StringAgg) { return .None } }
     let starts: Vec<u64> = [0]
     for unit in units { starts.push(starts[starts.len() - 1] + unit.rows()) }
     let columns = concat_parallel(move in_parallel(EvaluateWindow { exprs: plan.exprs, units }, units.len(), settings)?, settings)?
-    for at in plan.distinct { columns = with_firsts(move columns, at, plan, starts, settings)? }
-    .Some(FirstValues { columns, starts })
+    // STRING_AGG(DISTINCT) needs the set of values, so it keeps the nulled-column path.
+    let string_agg = { let a = false; for call in plan.calls { if call.firsts.is_some() && call.kind == .Aggregate(.StringAgg) { a = true } }; a }
+    if string_agg {
+        for at in plan.distinct { columns = with_firsts(move columns, at, plan, starts, settings)? }
+        return .Some(FirstValues { columns, starts, pairs: .None })
+    }
+    let pairs: Vec<DistinctPairs> = []
+    for at in plan.distinct { pairs.push(pair_shards(columns, at, plan, starts, settings)?) }
+    .Some(FirstValues { columns, starts, pairs: .Some(move pairs) })
 }
 
 priv fn partition_table(plan: WindowPlan, types: [plasma.columnar.DataType]) -> Option<plasma.kernels.GroupTable> fails { Error } {
