@@ -16,6 +16,7 @@ common-table-expressions
 views
 create-schema
 create-table-as
+alter-table
 drop-table
 insert
 copy

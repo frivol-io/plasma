@@ -7,8 +7,8 @@ span it is about. `lower` does the same for a parsed statement. The code is in
 
 ## Statements and views
 
-`parse_statement` accepts the DDL and DML statements besides a query: `CREATE VIEW`, `DROP VIEW`,
-`CREATE TABLE AS`, `DROP TABLE`, `INSERT INTO` and `COPY`. `plan_statement(source, catalog, views)` lowers any of them
+`parse_statement` accepts the DDL and DML statements besides a query: `CREATE` and `DROP` of
+tables, views and schemas, `ALTER ... RENAME`, `INSERT INTO` and `COPY`. `plan_statement(source, catalog, views)` lowers any of them
 to a `StatementPlan` (`pkg/frontend/sql/statement.blood`): a query's plan, the view to store, the names to
 drop, the plan of a `CREATE TABLE AS`, the plan whose rows an `INSERT` appends, or the plan and file of a
 `COPY`. `EXPLAIN` is refused there, because it shows plans instead of running them.
@@ -21,11 +21,13 @@ and lets the session read the file and append it like an `INSERT`. The session (
 runs all of them: appending to a table extends its batches in memory or rewrites its file, and `COPY` reads or
 writes a local CSV or Parquet file.
 
-`with_targets` in `with.blood` treats a table name that ends with the name of a stored view as a reference to
-that view, unless a `WITH` entry of the same name shadows it. Like a `WITH` entry, each reference gets a copy
-of the view's plan, which `CREATE VIEW` renamed to the view's columns when it stored it. A view stores its plan,
-not its SQL text, so a view cannot be recursive, and a view that reads another view keeps its own copy of the
-other one's plan.
+`with_targets` in `with.blood` asks the caller's `Views` whether a table name is a view, unless a `WITH` entry of the same
+name shadows it. Like a `WITH` entry, each reference gets a copy of the view's plan, with the view's columns.
+
+A session keeps a view as the text of its `CREATE VIEW` statement (`pkg/bindings/capi/views.blood`).
+`Statement.table_names` gives the names that a statement reads. The session plans the views among them, each after the
+views that it reads, and then the statement. So a view follows its tables. The same names say which views read a table
+that is dropped or renamed.
 
 ## From clauses to nodes
 

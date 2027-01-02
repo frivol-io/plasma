@@ -2,12 +2,14 @@
 
 ```text
 CREATE [OR REPLACE] VIEW name [(column, ...)] AS query
-DROP VIEW [IF EXISTS] name [, ...]
+DROP VIEW [IF EXISTS] name [, ...] [CASCADE | RESTRICT]
 ```
 
-A view stores a query under a name, so that later statements can use it like a table. Every reference
-inlines the query's plan, so a view is a name for a query, not a copy of its rows: when the table
-changes, the view sees the new rows.
+A view stores a query under a name, so that later statements can use it like a table. It has no rows of its own: when
+its tables change, the view has the new rows.
+
+A view is saved in the [data directory](../user-guide/connections.md#the-data-directory), so it is there again the
+next time you open it.
 
 :::{note}
 Run it on a [connection](../user-guide/connections.md). `pm.sql` refuses it, because it keeps no tables:
@@ -25,8 +27,7 @@ plasma._sql.SqlError: syntax error: CREATE VIEW stores a query
 
 ## CREATE VIEW
 
-`CREATE VIEW name AS query` checks the query against the tables and views of the session and stores its
-plan under `name`. The view's columns are the query's columns; an optional list renames the first ones,
+`CREATE VIEW name AS query` checks the query against the tables and views of the session and saves it. The view's columns are the query's columns; an optional list renames the first ones,
 as in a [common table expression](common-table-expressions.md):
 
 ```sql
@@ -46,24 +47,38 @@ A view can read other views and tables, including views defined earlier. A view 
 CREATE VIEW v AS SELECT * FROM v;  -- error: table v does not exist
 ```
 
-A `WITH` name shadows a view of the same name in that query only. `CREATE OR REPLACE VIEW` changes an
-existing view; it cannot replace a table. Creating a view whose name is already a view or a table is an
+A `WITH` name shadows a view of the same name in that query only. Functions such as `now()` give the time of the
+statement that reads the view.
+
+`CREATE OR REPLACE VIEW` changes an existing view. It is an error if another view reads it and would stop working, for
+example because a column is gone. It cannot replace a table. Creating a view whose name is already a view or a table is an
 error.
 
 ## DROP VIEW
 
-`DROP VIEW name, ...` removes views. `IF EXISTS` makes a missing name no error. Dropping a name that is
-a table is an error, and `CASCADE` is not supported yet, because a view that reads a dropped view keeps
-its plan and fails when it runs.
+`DROP VIEW name, ...` removes views. If one of the names is not a view, it is an error and nothing is dropped.
+`IF EXISTS` skips the names that do not exist:
 
 ```sql
 DROP VIEW IF EXISTS expensive, totals;
 ```
 
+If another view reads the view, it is an error too. `CASCADE` drops those views as well. `RESTRICT` is the default:
+
+```sql
+DROP VIEW expensive CASCADE;
+```
+
+To give a view another name, use [`ALTER VIEW`](alter-table.md).
+
+## A view that cannot be read
+
+A view can lose a table that it reads, for example if you delete a file by hand. Plasma keeps the view and says what is
+missing when you read it. It works again when the table is back.
+
 ## Differences from PostgreSQL
 
-- Views are checked when they are created, and a view that later loses a table it reads fails when it
-  runs; PostgreSQL also re-checks at query time.
+- Plasma saves the text of the query, not its columns. `SELECT *` has the columns that the table has when you read the
+  view. In PostgreSQL it has the columns from when you made the view.
 - `CREATE MATERIALIZED VIEW` does not exist; every view is lazy.
-- `DROP VIEW ... CASCADE` is not supported yet. [`DROP TABLE ... CASCADE`](drop-table.md) drops the views that
-  read the table.
+- `CREATE OR REPLACE VIEW` can change or remove columns. PostgreSQL only lets you add columns at the end.
