@@ -190,12 +190,53 @@ priv fn concat_parallel(move batches: Vec<plasma.columnar.RecordBatch>, settings
     new_batch(move fields, move columns, rows)?
 }
 
+// Whether every sort key is a fixed-width number the radix passes order.
+priv fn radix_sortable(plan: SortPlan) -> bool {
+    for k in plan.keys.view_of() {
+        match plasma.plan.BoundExpr.data_type(k) {
+            .Boolean | .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger | .UBigInt | .Real | .Double | .Date | .Time { .. } | .Timestamp { .. } => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+// One global sort over the concatenated input: the keys are evaluated once and the rows ordered in one pass
+// (radix for fixed-width keys, one comparison run otherwise), then gathered. No per-morsel runs and no merge.
+priv fn global_sort(move pieces: Vec<SortedPiece>, plan: SortPlan, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let batches = Vec.with_capacity<plasma.columnar.RecordBatch>(pieces.len())
+    for piece in move pieces {
+        let SortedPiece { batch, .. } = move piece
+        batches.push(move batch)
+    }
+    let all = concat_parallel(move batches, settings)?
+    let n = all.rows()
+    let keys = Vec.with_capacity<plasma.columnar.Array>(plan.keys.len())
+    for k in plan.keys {
+        keys.push(evaluate(k, all)?)
+    }
+    let rows: Vec<u64> = if plasma.kernels.radix_rows(keys.view_of(), plan.orders.view_of(), n) is .Some(r) {
+        r
+    } else {
+        let run = plasma.kernels.sort_run(keys.view_of(), plan.orders.view_of()) catch { plasma.kernels.SortError { message } => fail Error { message } }
+        let rows = Vec.with_capacity<u64>(n)
+        for r in plasma.kernels.SortedRun.rows(run) { rows.push(r) }
+        rows
+    }
+    let order = Vec.with_capacity<plasma.kernels.RunRow>(n)
+    for r in rows.view_of() { order.push(plasma.kernels.RunRow { run: 0, row: r }) }
+    gather_order(all, order, [0u64], settings)?
+}
+
 priv fn merge_sorted_parallel(move pieces: Vec<SortedPiece>, plan: SortPlan, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     if pieces.len() == 0 {
         return Vec.new<plasma.columnar.RecordBatch>()
     }
     let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch {
         plasma.exec.scheduler.SettingsError { message } => fail Error { message },
+    }
+    if plan.first is .None && radix_sortable(plan) {
+        return global_sort(move pieces, plan, settings)?
     }
     if plan.first is .None && workers > 1 && pieces.len() > 1 {
         return merge_ranges(move pieces, workers, settings)?
@@ -205,6 +246,13 @@ priv fn merge_sorted_parallel(move pieces: Vec<SortedPiece>, plan: SortPlan, set
         return Vec.new<plasma.columnar.RecordBatch>()
     }
     let all = concat_parallel(move batches, settings)?
+    gather_order(all, order, starts, settings)?
+}
+
+priv fn gather_order(all: plasma.columnar.RecordBatch, order: Vec<plasma.kernels.RunRow>, starts: Vec<u64>, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if order.len() == 0 {
+        return Vec.new<plasma.columnar.RecordBatch>()
+    }
     let chunk = settings.morsel_rows
     let count = (order.len() - 1) / chunk + 1
     let job = GatherJob { all, order, starts, chunk }
