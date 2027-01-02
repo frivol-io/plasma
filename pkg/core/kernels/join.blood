@@ -956,6 +956,76 @@ priv fn sift(hits: [u64], lost: bool, mut rows: [u32], mut others: [u32]) -> u64
     j
 }
 
+// The matched rows of a build side, one bit per row and one word per 64 rows: bit `row % 64` of word
+// `row / 64` stands for build row `row`, set once a probe row matched it. The words are atomic because
+// every probe worker shares them, and a word at a time lets the unmatched emission skip 64 rows per load
+// instead of reading one flag per row.
+
+/// Sets the bit of build row `row` in the matched-row bitmap `words`.
+pub fn mark_build_row(words: [std.sync.Atomic<u64>], row: u64) {
+    let bit: u64 = 1u64 << (row & 63)
+    let _ = words[row >> 6].fetch_or(bit, .Relaxed)
+}
+
+/// Whether the matched-row bitmap `words` marks build row `row`.
+pub fn build_row_marked(words: [std.sync.Atomic<u64>], row: u64) -> bool {
+    let bit: u64 = 1u64 << (row & 63)
+    words[row >> 6].load(.Relaxed) & bit != 0
+}
+
+/// Marks the build rows that the lookups of `m` found, once for each key: a key whose first row is already
+/// marked is left alone, so a key that many probe rows match is marked only by the first of them. The first
+/// row's own bit serves as the key's matched flag, which two workers may both set; the bits are idempotent.
+pub fn JoinIndex.mark_found(ix: JoinIndex, m: JoinMatches, words: [std.sync.Atomic<u64>]) {
+    if words.len() == 0 { return }
+    for h in m.hits {
+        if h == LOST { continue }
+        let t = ix.shards[h >> 32]
+        let head = h & 0xffffffff
+        if t.starts.len() == 0 {
+            if !build_row_marked(words, head) { mark_build_row(words, head) }
+            continue
+        }
+        let first = t.list[t.starts[head].to_u64()].to_u64()
+        if build_row_marked(words, first) { continue }
+        for i in t.starts[head].to_u64()..t.starts[head + 1].to_u64() {
+            mark_build_row(words, t.list[i].to_u64())
+        }
+    }
+}
+
+/// Appends the build rows whose matched bit equals `matched`, in row order, reading one bitmap word per 64
+/// rows rather than one flag per row. Answers how many words were read. Rows past the last word are not
+/// read, so a bitmap that covers fewer rows than `rows` marks them all unmarked.
+pub fn scan_build_rows(words: [std.sync.Atomic<u64>], rows: u64, matched: bool, mut out: Vec<u32>) -> u64 {
+    let cover = std.num.min(rows, words.len() * 64)
+    let read: u64 = 0
+    let base: u64 = 0
+    while base < cover {
+        let word = words[base >> 6].load(.Relaxed)
+        read += 1
+        let bits = if matched { word } else { word ^ std.u64.MAX }
+        let rest = cover - base
+        let full: u64 = if rest < 64 { (1u64 << rest) - 1 } else { std.u64.MAX }
+        let masked = bits & full
+        if masked == full {
+            // Every row of the word answers: a plain run is quicker than walking the bits one by one.
+            for r in base..base + std.num.min(64, rest) {
+                out.push(r.to_u32())
+            }
+        } else {
+            let left = masked
+            while left != 0 {
+                let bit = left.trailing_zeros()
+                out.push((base + bit).to_u32())
+                left = left & (left - 1)
+            }
+        }
+        base += 64
+    }
+    read
+}
+
 // Which of `parts` partitions the key of each row falls in when a join spills: the same for equal keys on either
 // side, and independent of the shards of an index. Each `level` mixes the hash differently, so it splits the rows
 // of one partition of the level before.

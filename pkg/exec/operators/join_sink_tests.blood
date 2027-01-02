@@ -323,36 +323,42 @@ priv fn marks_batch(rows: u64) -> plasma.columnar.RecordBatch fails { plasma.col
     plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, [.I64(k.finish(.Int64)?)])?
 }
 
-priv fn marks_built(rows: u64, preset: bool) -> BuiltJoin fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
-    BuiltJoin { batches: [marks_batch(rows)?], starts: [0u64], rows, index: .None, key_types: [.Int64], matched: if preset { Vec.filled(rows, false) } else { [] }, swapped: false, key_filters: [] }
+priv fn marks_built(rows: u64) -> BuiltJoin fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    BuiltJoin { batches: [marks_batch(rows)?], starts: [0u64], rows, index: .None, key_types: [.Int64], matched: matched_words(rows), swapped: false, key_filters: [] }
 }
 
-test "the matched-row marks of all workers combine on many cores as on one" {
+test "the matched-row bitmap combines the marks of every worker and scans whole words" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let rows = 1001u64
+        let built = marks_built(rows) catch {
+            plasma.columnar.InvalidArray { .. } | plasma.columnar.InvalidBatch { .. } => return assert false,
+        }
+        // Two probe workers mark disjoint rows in the shared bitmap, as probing does.
+        for r in 0..rows {
+            if r % 2 == 0 { plasma.kernels.mark_build_row(built.matched.view_of(), r) }
+            if r % 3 == 0 { plasma.kernels.mark_build_row(built.matched.view_of(), r) }
+        }
+        // Marks a caller still passes as per-worker vectors are or-ed into the bitmap by the merge.
         let m0 = Vec.filled<bool>(rows, false)
         let m1 = Vec.filled<bool>(rows, false)
         for r in 0..rows {
-            if r % 2 == 0 { m0[r] = true }
-            if r % 3 == 0 { m1[r] = true }
+            if r % 5 == 0 { m0[r] = true }
+            if r % 7 == 0 { m1[r] = true }
         }
         let empty: Vec<bool> = []
-        for preset in [false, true] {
-            let serial = marks_built(rows, preset) catch {
-                plasma.columnar.InvalidArray { .. } | plasma.columnar.InvalidBatch { .. } => return assert false,
-            }
-            merge_marks(mut serial, m0.view_of())
-            merge_marks(mut serial, empty.view_of())
-            merge_marks(mut serial, m1.view_of())
-            let apart = marks_built(rows, preset) catch {
-                plasma.columnar.InvalidArray { .. } | plasma.columnar.InvalidBatch { .. } => return assert false,
-            }
-            merge_worker_marks(mut apart, [m0.view_of(), m1.view_of(), empty.view_of()], plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 8 })
-            assert apart.matched.len() == serial.matched.len()
-            for r in 0..rows {
-                assert apart.matched[r] == serial.matched[r]
-            }
+        merge_worker_marks(mut built, [m0.view_of(), m1.view_of(), empty.view_of()], plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 8 })
+        let want = Vec.new<u32>()
+        for r in 0..rows {
+            if r % 2 == 0 || r % 3 == 0 || r % 5 == 0 || r % 7 == 0 { want.push(r.to_u32()) }
         }
+        let marked = Vec.new<u32>()
+        // One word per 64 rows was read, not one flag per row.
+        assert plasma.kernels.scan_build_rows(built.matched.view_of(), rows, true, mut marked) == (rows + 63) / 64
+        assert marked.len() == want.len()
+        for i in 0..want.len() { assert marked[i] == want[i] }
+        let unmarked = Vec.new<u32>()
+        assert plasma.kernels.scan_build_rows(built.matched.view_of(), rows, false, mut unmarked) == (rows + 63) / 64
+        assert unmarked.len() + marked.len() == rows
     }
 }
 
@@ -444,6 +450,106 @@ test "a probe gathers matches from every build batch and outer joins emit the un
                     got.sort()
                     std.test.assert_eq("$kind on $workers workers, morsel_rows $morsel_rows", std.text.join(got, "\n"), std.text.join(want, "\n"))
                 }
+            }
+        }
+    }
+}
+
+// A build side "lb" of 100,003 rows in seven batches, its key cycling over 1000 values so each key has about
+// a hundred rows, and a probe side "lp" of five rows: four keys that each match about a hundred build rows
+// and one that matches nothing. The outer joins over it emit most of the build side as unmatched rows.
+priv const LARGE_BUILD_ROWS: u64 = 100003
+priv const LARGE_BUILD_KEYS: u64 = 1000
+priv const LARGE_PROBE_KEYS: [i64; 5] = [0, 7, 500, 999, 1234]
+
+priv fn large_build_batches() -> Vec<plasma.columnar.RecordBatch> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    let at: u64 = 0
+    while at < LARGE_BUILD_ROWS {
+        let end = std.num.min(at + 16384, LARGE_BUILD_ROWS)
+        let k = Vec.with_capacity<i64>(end - at)
+        let v = Vec.with_capacity<Option<i64>>(end - at)
+        for r in at..end {
+            k.push((r % LARGE_BUILD_KEYS).to_i64())
+            v.push(.Some(r.to_i64()))
+        }
+        out.push(pieces_batch(k.view_of(), v.view_of())?)
+        at = end
+    }
+    out
+}
+
+priv fn large_join_tables() -> Tables fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let t = Tables.new()
+    t.add("lb", large_build_batches()?)
+    let k = Vec.with_capacity<i64>(LARGE_PROBE_KEYS.len())
+    let v = Vec.with_capacity<Option<i64>>(LARGE_PROBE_KEYS.len())
+    for i in 0..LARGE_PROBE_KEYS.len() {
+        k.push(LARGE_PROBE_KEYS[i])
+        v.push(.Some((i + 1).to_i64() * 100))
+    }
+    t.add("lp", [pieces_batch(k.view_of(), v.view_of())?])
+    t
+}
+
+priv fn large_join(kind: plasma.plan.JoinKind) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let lp = plasma.plan.Plan.scan("lp", pieces_fields(), [0, 1])?
+    let lb = plasma.plan.Plan.scan("lb", pieces_fields(), [0, 1])?
+    let placeholder = plasma.plan.Plan.join(lp.clone(), lb.clone(), .Inner, .None)?
+    let on = compare(.Eq, col(placeholder, 0)?, col(placeholder, 2)?)?
+    plasma.plan.Plan.join(lp, lb, kind, .Some(on))?
+}
+
+// The rows an outer join of "lp" and "lb" answers, as the text pieces_text makes of them.
+priv fn large_join_want(kind: plasma.plan.JoinKind) -> Vec<str> {
+    let hit = Vec.filled<bool>(LARGE_BUILD_KEYS, false)
+    for kp in LARGE_PROBE_KEYS {
+        if kp >= 0 && kp.to_u64() < LARGE_BUILD_KEYS { hit[kp.to_u64()] = true }
+    }
+    let out = Vec.new<str>()
+    if kind == .Full {
+        for i in 0..LARGE_PROBE_KEYS.len() {
+            let kp = LARGE_PROBE_KEYS[i]
+            let vp = (i + 1).to_i64() * 100
+            let found = false
+            if kp >= 0 && kp.to_u64() < LARGE_BUILD_KEYS {
+                for r in 0..LARGE_BUILD_ROWS {
+                    if (r % LARGE_BUILD_KEYS).to_i64() == kp {
+                        out.push("$kp,$vp,$kp,$r")
+                        found = true
+                    }
+                }
+            }
+            if !found { out.push("$kp,$vp,null,null") }
+        }
+        for r in 0..LARGE_BUILD_ROWS {
+            let k = r % LARGE_BUILD_KEYS
+            if !hit[k] { out.push("null,null,$k,$r") }
+        }
+    } else {
+        // RightSemi and RightAnti answer the build side's rows alone.
+        for r in 0..LARGE_BUILD_ROWS {
+            let k = r % LARGE_BUILD_KEYS
+            if hit[k] == (kind == .RightSemi) { out.push("$k,$r") }
+        }
+    }
+    out
+}
+
+test "an outer join over a large build side answers the same rows on one and many workers" {
+    let tables = large_join_tables() catch {
+        _ => return assert false
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for kind in [plasma.plan.JoinKind.Full, plasma.plan.JoinKind.RightSemi, plasma.plan.JoinKind.RightAnti] {
+            let want = large_join_want(kind)
+            want.sort()
+            for workers in [1u64, 4] {
+                let physical = plan_pipelines(large_join(kind)?)?
+                let batches = execute(physical, tables, plasma.exec.scheduler.Settings { workers, morsel_rows: 4096 })?
+                let got = pieces_text(batches.view_of())
+                got.sort()
+                std.test.assert_eq("$kind on $workers workers over $LARGE_BUILD_ROWS build rows", std.text.join(got, "\n"), std.text.join(want, "\n"))
             }
         }
     }
