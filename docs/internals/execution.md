@@ -571,6 +571,11 @@ only one partition:
 4. Build a tree of totals for each aggregate that needs one, or `RowRanks` for a quantile.
 5. Compute the results for `morsel_rows` rows at a time.
 
+If every call is an aggregate over its whole partition, as in `sum(x) OVER (PARTITION BY k)`, the rows don't need an
+order. `whole_partitions` finds such a node. Its `Sort` sink keeps the rows as they come and only sorts them if they
+are spilled. `grouped_results` then finds the partitions with a `GroupTable` for each batch, merges those, and gives
+each row the result of its partition.
+
 A moving aggregate is not computed again for every row, because that takes rows times frame length:
 
 - If the frame starts at the start of the partition, each total is the previous one plus the new rows.

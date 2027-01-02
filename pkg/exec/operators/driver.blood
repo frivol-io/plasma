@@ -436,7 +436,7 @@ priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move batch: plasma.colu
             let bytes = batch.byte_size()
             let fits = try { let _ = job.memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
             if fits { state.sink_held += bytes } else { state.sink_paused = true }
-            let run = sort_unit(plan, batch)?
+            let run = if plan.late { plasma.kernels.SortedRun.unsorted() } else { sort_unit(plan, batch)? }
             if job.top is .Some(top) && run.rows().len() >= top.first { lower_bound(job.bound, ranks, run.rows()[top.first - 1]) }
             state.sorted.push(SortedPiece { index, batch, run })
             if state.sorted.len() - state.unit_start >= MAX_UNIT_PIECES { keep_first_held(plan, mut state, job.memory)? }
@@ -625,10 +625,13 @@ priv fn sink_plan(p: Pipeline) -> SinkPlan fails { Error } {
         .Result | .Union { .. } => .Collect,
         .Aggregate { groups, aggregates, ranges } => .Aggregate(agg_plan(groups, aggregates, ranges)?),
         .Sort { keys, first } => .Sort(sort_plan(keys, first)),
-        .Window { partition, order, .. } => {
+        .Window { partition, order, calls } => {
             let keys = [plasma.plan.SortKey { expr: e.clone(), descending: false, nulls_first: false } for e in partition]
             for k in order { keys.push(k.clone()) }
-            if keys.is_empty() { .Collect } else { .Sort(sort_plan(keys, .None)) }
+            if keys.is_empty() { return .Collect }
+            let sort = sort_plan(keys, .None)
+            sort.late = whole_partitions(window_plan(partition, order, calls)?)
+            .Sort(move sort)
         },
         .HashTable { .. } | .KeepRows | .Round { .. } | .Share => .Collect,
     }
@@ -1057,7 +1060,7 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
         for pieces in move sorted_slots {
             ordered.append_move(move pieces)
         }
-        let merged = merge_sorted_parallel(move ordered, plan, settings)?
+        let merged = if plan.late { [p.batch for p in move ordered] } else { merge_sorted_parallel(move ordered, plan, settings)? }
         for st in states { memory.free(st.sink_held) }
         return merged
     }
@@ -1267,7 +1270,10 @@ priv fn spill_sorted(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.Sp
         one[0].state.unit_start = 0
         one[0].state.sink_paused = false
         if pieces.is_empty() { return }
-        let merged = try { merge_sorted(move pieces, plan, std.num.max(morsel_rows, 1))? } catch { Error { message } => {
+        let merged = try {
+            if plan.late { for p in mut pieces { p.run = sort_unit(plan, p.batch)? } }
+            merge_sorted(move pieces, plan, std.num.max(morsel_rows, 1))?
+        } catch { Error { message } => {
             one[0].error = .Some(message)
             Vec.new<plasma.columnar.RecordBatch>()
         } }
