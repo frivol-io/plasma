@@ -3,11 +3,6 @@ namespace plasma.exec.operators
 // The most rows a scan without columns takes from a footer. Nothing else in the file is read to confirm them.
 priv const MAX_BARE_ROWS: u64 = 1 << 36
 
-// Chunks of a row group closer together than this are read in one range. A local read costs a syscall,
-// so the gap stays well below the default `RANGE_GAP`, which suits a remote request: on the TPC-H files
-// the default merges chunks a whole megabyte apart and reads up to twice the bytes a projection needs.
-priv const SCAN_RANGE_GAP: u64 = 64 * 1024
-
 // The files of one table are laid out one after another in a single address space, with a gap wider
 // than `RANGE_GAP` between them, so that no byte range of one file is ever merged with one of another.
 priv const FILE_GAP: u64 = plasma.formats.parquet.RANGE_GAP + 1
@@ -209,11 +204,6 @@ priv struct ParquetPlan {
     key_filters: Vec<plasma.kernels.KeyFilter>,
     // The filter selectivity every reader of the scan shares, so the decode order improves across row groups.
     selectivity: plasma.formats.parquet.ScanSelectivity,
-    // Whether every batch carries the plain type of its field. Set when the batches were shrunk to fit a
-    // memory limit: the reader decides per batch whether a string column stays a dictionary, and with small
-    // batches that decision can differ between the batches of one row group, which downstream operators
-    // cannot concatenate.
-    plain_types: bool = false,
 }
 
 // A table whose row groups the workers decode while the pipeline runs, one row group per unit. The driver reads
@@ -249,7 +239,7 @@ priv fn read_group(src: GroupSource, g: u64) -> GroupBytes needs { std.sys.Fs } 
 // next row group without allocating.
 priv fn read_group_with(src: GroupSource, g: u64, options: plasma.formats.parquet.ReadOptions, mut spare: Vec<Vec<u8>>) -> GroupBytes needs { std.sys.Fs } fails { Error } {
     let group = src.groups[g]
-    let ranges = src.file.metadata.needed_ranges_within(known_bytes(src.file), group, options, SCAN_RANGE_GAP) catch {
+    let ranges = src.file.metadata.needed_ranges(known_bytes(src.file), group, options) catch {
         plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
     }
     let file = src.file.owners[group]
@@ -291,7 +281,7 @@ priv fn largest_read(src: GroupSource, from: u64, to: u64) -> u64 fails { Error 
     let known = known_bytes(src.file)
     let largest: u64 = 0
     for i in from..to {
-        let ranges = src.file.metadata.needed_ranges_within(known, src.groups[i], src.plan.options, SCAN_RANGE_GAP) catch {
+        let ranges = src.file.metadata.needed_ranges(known, src.groups[i], src.plan.options) catch {
             plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" },
         }
         let bytes: u64 = 0
@@ -312,42 +302,7 @@ priv fn group_source(t: view ParquetTable, table: [plasma.plan.Field], columns: 
         return .None
     }
     let plan = parquet_plan(t, table, columns, filter, settings)?
-    let groups = [g for g in 0..t.metadata.row_groups.len()]
-    let planned = plan.options.batch_rows
-    plan.options.batch_rows = fit_batch_rows(t, plan, groups.view_of(), settings)?
-    plan.plain_types = plan.options.batch_rows < planned
-    .Some(GroupSource { file: t, plan, groups })
-}
-
-// The least rows a scan under an explicit memory limit decodes in one batch. Below this the per-batch
-// work of the operators around the scan costs more than the memory a larger batch would save.
-priv const LIMITED_BATCH_FLOOR: u64 = 2048
-
-// The rows a scan under an explicit memory limit decodes in one batch: shrunk from the planned batches
-// until one unit's arrays and the dictionaries of its row group fit each worker's share of the limit.
-// The driver gives the scan half of the limit and counts two working copies of a unit per worker, so a
-// unit may take an eighth of the limit per worker. With a whole row group as the unit that share fits
-// only a few workers, which starves the scan; decoding smaller batches keeps every worker busy at the
-// same memory. Without an explicit limit, the planned batches stand.
-priv fn fit_batch_rows(t: view ParquetTable, plan: ParquetPlan, groups: [u64], settings: plasma.exec.scheduler.Settings) -> u64 needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
-    let limit = plasma.exec.scheduler.explicit_memory_limit(settings) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
-    if limit == 0 || plan.options.batch_rows <= LIMITED_BATCH_FLOOR {
-        return plan.options.batch_rows
-    }
-    let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
-    let share = limit / 2 / std.num.max(workers, 1) / 2
-    let batch_rows = plan.options.batch_rows
-    while batch_rows > LIMITED_BATCH_FLOOR {
-        let largest: u64 = 0
-        for g in groups {
-            largest = std.num.max(largest, decoded_bytes_of(t, plan, g, batch_rows))
-        }
-        if largest <= share {
-            break
-        }
-        batch_rows = std.num.max(LIMITED_BATCH_FLOOR, batch_rows / 2)
-    }
-    batch_rows
+    .Some(GroupSource { file: t, plan, groups: [g for g in 0..t.metadata.row_groups.len()] })
 }
 
 // Whether `group_source` streams the row groups of `t`.
@@ -360,42 +315,25 @@ priv fn streams_table(t: ParquetTable, columns: [u64], settings: plasma.exec.sch
     streams(t.metadata.row_groups.len(), workers, set > 0)
 }
 
-// The bytes a worker holds while it decodes row group `g` in batches of `batch_rows` rows: one batch of
-// its rows as arrays with their validity, and the dictionaries the group's chunks keep open across their
-// batches. The read buffers of the group are accounted separately, in `largest_read`, and the driver
-// counts the operators' copies of the arrays on top of this.
-priv fn decoded_bytes_of(t: view ParquetTable, plan: ParquetPlan, g: u64, batch_rows: u64) -> u64 {
-    let group = t.metadata.row_groups[g]
-    let rows = std.num.min(group.rows, batch_rows)
+// The bytes of the arrays decoded from row group `g`: the rows times each column's width, and for a column without
+// a fixed width its bytes in the file plus a view of each row.
+priv fn decoded_bytes(src: GroupSource, g: u64) -> u64 {
+    let group = src.file.metadata.row_groups[src.groups[g]]
+    let rows = group.rows
     let total: u64 = 0
-    if t.repeats {
-        for chunk in group.chunks {
-            total += stored_bytes(chunk) * rows / std.num.max(group.rows, 1) + 16 * rows
-            if chunk.dictionary_page_offset is .Some(_) { total += stored_bytes(chunk) }
-        }
+    if src.file.repeats {
+        for chunk in group.chunks { total += stored_bytes(chunk) + 16 * rows }
         return total
     }
-    for f in plan.table {
+    for f in src.plan.table {
         total += rows / 8
         if f.data_type.to_arrow().byte_width() is .Some(w) {
             total += rows * w
-        } else if t.columns.find_index({ c => c.name == f.name.name }) is .Some(at) {
-            total += 16 * rows + stored_bytes(group.chunks[at]) * rows / std.num.max(group.rows, 1)
-        }
-    }
-    // A chunk with a dictionary page keeps its dictionary open from its first batch to its last.
-    for f in plan.table {
-        if t.columns.find_index({ c => c.name == f.name.name }) is .Some(at) {
-            let chunk = group.chunks[at]
-            if chunk.dictionary_page_offset is .Some(_) { total += stored_bytes(chunk) }
+        } else if src.file.columns.find_index({ c => c.name == f.name.name }) is .Some(at) {
+            total += stored_bytes(group.chunks[at]) + 16 * rows
         }
     }
     total
-}
-
-// The bytes a worker holds while it decodes row group `g` of `src`, in the batches `src` plans.
-priv fn decoded_bytes(src: GroupSource, g: u64) -> u64 {
-    decoded_bytes_of(src.file, src.plan, src.groups[g], src.plan.options.batch_rows)
 }
 
 // How far the row groups from `from` go, up to `to`, before their arrays take more than `bytes`: at least one.
@@ -447,7 +385,7 @@ priv fn scan_parquet(t: ParquetTable, table: [plasma.plan.Field], columns: [u64]
         }
         return ParquetScan { batches: [bare_rows(t)?], table: [], columns: [], counts: plasma.formats.parquet.ReadCounts {} }
     }
-    let ParquetPlan { options, table: fields, columns: places, key_filters, selectivity: _, plain_types: _ } = parquet_plan(t, table, columns, filter, settings)?
+    let ParquetPlan { options, table: fields, columns: places, key_filters, selectivity: _ } = parquet_plan(t, table, columns, filter, settings)?
     let batches: Vec<plasma.columnar.RecordBatch> = []
     let counts = plasma.formats.parquet.ReadCounts {}
     for i in 0..t.files.len() {
@@ -471,7 +409,7 @@ priv fn scan_ranges(t: view ParquetTable, i: u64, options: plasma.formats.parque
     let known = plasma.formats.parquet.FileBytes.parts(t.parts[2 * i].view_of(), 0, t.parts[2 * i + 1].view_of(), t.files[i].tail_at, t.files[i].len)
     let out: Vec<Vec<(u64, u64)>> = []
     for g in 0..t.files[i].metadata.row_groups.len() {
-        let ranges = t.files[i].metadata.needed_ranges_within(known, g, options, SCAN_RANGE_GAP) catch {
+        let ranges = t.files[i].metadata.needed_ranges(known, g, options) catch {
             plasma.formats.parquet.Error { message, .. } => fail Error { message: "${t.files[i].path}: $message" },
         }
         out.push(ranges)
@@ -594,36 +532,7 @@ priv fn scan_wave(t: view ParquetTable, i: u64, fd: std.os.Fd, ranges: [Vec<(u64
 priv fn next_group_batch(src: GroupSource, mut r: plasma.formats.parquet.Reader) -> Option<plasma.columnar.RecordBatch> fails { Error } {
     let next = r.next_batch() catch { plasma.formats.parquet.Error { message, .. } => fail Error { message: "${src.file.path}: $message" } }
     let .Some(b) = next else { return .None }
-    let batch = scan_whole(move b, src.plan.table, src.plan.columns)?
-    if src.plan.plain_types {
-        return .Some(plain_types_of(move batch, src.plan)?)
-    }
-    .Some(batch)
-}
-
-// Every column of the batch carrying the plain type of its field, so that all batches of a scan share
-// one type per column however the reader decided each batch. Column `k` of the batch is the field
-// `plan.table[plan.columns[k]]`, as `scan_whole` places it.
-priv fn plain_types_of(move b: plasma.columnar.RecordBatch, plan: ParquetPlan) -> plasma.columnar.RecordBatch fails { Error } {
-    let rows = b.rows()
-    let arrays: Vec<Option<plasma.columnar.Array>> = []
-    Vec.drain_with(b.into_columns()) { move a => arrays.push(.Some(move a)) }
-    let fields: Vec<plasma.columnar.Field> = []
-    let columns: Vec<plasma.columnar.Array> = []
-    for k in 0..plan.columns.len() {
-        let f = plan.table[plan.columns[k]]
-        let want = f.data_type.to_arrow()
-        let column = std.mem.take(mut arrays[k]) ?? fail Error { message: "the batch has no column $k" }
-        if column.data_type() == want {
-            fields.push(plasma.columnar.Field { name: f.name.name.clone(), data_type: want, nullable: f.nullable })
-            columns.push(move column)
-        } else {
-            let cast = plasma.kernels.cast(column, want) catch { plasma.kernels.CastError { message } => fail Error { message: "column ${f.name.name}: $message" } }
-            fields.push(plasma.columnar.Field { name: f.name.name.clone(), data_type: want, nullable: f.nullable })
-            columns.push(move cast)
-        }
-    }
-    new_batch(move fields, move columns, rows)?
+    .Some(scan_whole(move b, src.plan.table, src.plan.columns)?)
 }
 
 priv fn bare_rows(t: ParquetTable) -> plasma.columnar.RecordBatch fails { Error } {
