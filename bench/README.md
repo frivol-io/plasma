@@ -394,6 +394,25 @@ whenever the benchmarks run:
 uv run --no-sync pytest tests/bench/test_compare.py -q
 ```
 
+## PR performance table
+
+A performance PR gets one table in its body: DuckDB, Polars, `main` and the change, per query and in total.
+The other engines are not re-run for every PR — their numbers are pinned in
+`bench/results/tpch/references-apple-m4-sf10.json`, recorded on the dev machine (Apple M4) with
+`bench/compare/run.py --scale 10`. Only the two Plasma runs are measured, on `main` and on the branch:
+
+```sh
+uv run --script bench/tpch/run.py --scale 10 | tee /tmp/main-sf10.md
+# ... build and run the branch ...
+uv run --script bench/tpch/run.py --scale 10 | tee /tmp/change-sf10.md
+bench/results/pr_table.py --references bench/results/tpch/references-apple-m4-sf10.json \
+    --main /tmp/main-sf10.md --change /tmp/change-sf10.md
+```
+
+`bench/results/pr_table.py` prints the Markdown table (columns: each reference engine, `main`, `change`,
+Δ vs main, and the change as a multiple of the best reference) for pasting into the PR body. Re-record the
+references file only when the dev machine, the engine versions or the data scale change.
+
 ## Results page
 
 `bench/results/render.py` turns the saved records into one Markdown page per run, with the machine, OS, Plasma
