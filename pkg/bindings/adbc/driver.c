@@ -1713,7 +1713,13 @@ static AdbcStatusCode PlasmaAdbcStatementSetOption(struct AdbcStatement *stateme
                                    ADBC_INGEST_OPTION_MODE_REPLACE, ADBC_INGEST_OPTION_MODE_CREATE_APPEND);
     }
   }
-  return plasma_adbc_store_option(&state->options, key, value, error);
+  AdbcStatusCode status = plasma_adbc_store_option(&state->options, key, value, error);
+  // A target table set after a query takes its place, so that a statement that ran SQL can ingest.
+  if (status == ADBC_STATUS_OK && strcmp(key, ADBC_INGEST_OPTION_TARGET_TABLE) == 0) {
+    free(state->query);
+    state->query = NULL;
+  }
+  return status;
 }
 
 static AdbcStatusCode PlasmaAdbcStatementGetOption(struct AdbcStatement *statement, const char *key, char *value, size_t *length, struct AdbcError *error) {
@@ -2045,8 +2051,8 @@ static AdbcStatusCode PlasmaAdbcStatementExecuteQuery(struct AdbcStatement *stat
   plasma_adbc_thread();
   struct PlasmaAdbcStatement *stmt = statement->private_data;
   if (!stmt) return plasma_adbc_set_error(error, ADBC_STATUS_INVALID_STATE, "statement is not initialized");
-  // A bulk ingest: a target table is set and no SQL query is. (A set query wins, so a statement can ingest
-  // and then run SQL on the same statement.)
+  // A bulk ingest: a target table is set and no SQL query is. (The last one set
+  // wins, so a statement can run SQL and ingest in any order.)
   if (!stmt->query && plasma_adbc_stmt_opt(stmt, ADBC_INGEST_OPTION_TARGET_TABLE)) {
     return plasma_adbc_statement_ingest(stmt, out, rows_affected, error);
   }
