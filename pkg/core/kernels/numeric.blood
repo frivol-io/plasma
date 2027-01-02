@@ -327,29 +327,49 @@ pub fn float_map2(a: plasma.columnar.Array, b: plasma.columnar.Array, f: (f64, f
     .F64(out.finish(.Float64) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } })
 }
 
-/// `round(x)` or `round(x, digits)`, as `double precision`. A half goes away from zero, but `round(x)` of a float
-/// takes the nearest even number, as in PostgreSQL.
+/// `round(x)` or `round(x, digits)` of a number that is not a decimal, as `double precision`. A half goes away from
+/// zero, but `round(x)` takes the nearest even number, as in PostgreSQL.
 pub fn round_to(a: plasma.columnar.Array, move digits: Option<plasma.columnar.PrimitiveArray<i64>>) -> plasma.columnar.Array fails { CastError } {
-    if a is .I128(x) {
-        let scale = decimal_type_of(x.data_type())?.scale()
-        let text: Vec<u8> = []
-        return rounded_rows(x.view(), digits, { v, keep => rounded_decimal(v, scale, keep, false, mut text) })?
-    }
     let wide = cast(a, .Float64)?
     let .F64(x) = wide else { return wide }
     rounded_rows(x.view(), digits, { v, keep => rounded_float(v, keep) })?
 }
 
-/// `round_even(x, digits)`, as `double precision`. A half goes to the nearest even digit.
+/// `round_even(x, digits)` of a number that is not a decimal, as `double precision`. A half goes to the nearest even
+/// digit.
 pub fn round_even_to(a: plasma.columnar.Array, move digits: plasma.columnar.PrimitiveArray<i64>) -> plasma.columnar.Array fails { CastError } {
-    if a is .I128(x) {
-        let scale = decimal_type_of(x.data_type())?.scale()
-        let text: Vec<u8> = []
-        return rounded_rows(x.view(), .Some(digits), { v, keep => rounded_decimal(v, scale, keep, true, mut text) })?
-    }
     let wide = cast(a, .Float64)?
     let .F64(x) = wide else { return wide }
     rounded_rows(x.view(), .Some(digits), { v, keep => rounded_float_even(v, keep) })?
+}
+
+/// A decimal rounded to `digits` digits after the point, or to none without `digits`, as the decimal type `to`. A half
+/// goes away from zero, or to the nearest even digit if `even`. Fails if a result does not fit `to`.
+pub fn round_decimal(a: plasma.columnar.Array, move digits: Option<plasma.columnar.PrimitiveArray<i64>>, to: plasma.types.DecimalType, even: bool) -> plasma.columnar.Array fails { CastError } {
+    let .I128(x) = a else { fail CastError { message: "${type_label(a.data_type())} is not a decimal type" } }
+    let scale = decimal_type_of(x.data_type())?.scale().to_i64()
+    let v = x.view()
+    let p = plan_for(to)
+    let out = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(v.len())
+    for i in 0..v.len() {
+        let asked: Option<i64> = if digits is .Some(n) { n.view().get(i) } else { .Some(0) }
+        let .Some(keep) = asked else { out.push_null(); continue }
+        if !v.is_valid(i) { out.push_null(); continue }
+        let value = v.values[i]
+        // A decimal has at most 38 digits, so with more than that gone not even half a unit is left.
+        let dropped = std.num.clamp(scale - std.num.max(keep, -39), 0, 39)
+        let size = if dropped == 39 { std.u64.Wide { hi: 0, lo: 0 } } else if dropped == 0 { magnitude(value) } else if even { without_digits_even(magnitude(value), dropped.to_u64()) } else { without_digits(magnitude(value), dropped.to_u64()) }
+        let have = scale - dropped
+        let want = to.scale().to_i64()
+        let fitted: Option<plasma.columnar.Int128> = if have > want { .None } else if size.hi == 0 && size.lo == 0 { .Some(plasma.columnar.Int128 { lo: 0, hi: 0 }) } else { with_scale(p, size, (want - have).to_u64(), value.hi < 0) }
+        let .Some(y) = fitted else {
+            let text: Vec<u8> = []
+            push_decimal(mut text, value, scale.to_u64())
+            fail CastError { message: "${std.text.from_utf8_lossy(text)} rounded to $keep digits does not fit decimal(${to.precision()}, ${to.scale()})" }
+        }
+        out.push(y)
+    }
+    .I128(out.finish(decimal_data_type(to)) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } })
 }
 
 priv fn rounded_rows<T: plasma.columnar.Native + Copy>(a: plasma.columnar.PrimitiveView<T>, digits: Option<plasma.columnar.PrimitiveArray<i64>>, f: |T, i64| -> f64) -> plasma.columnar.Array fails { CastError } {
@@ -359,18 +379,6 @@ priv fn rounded_rows<T: plasma.columnar.Native + Copy>(a: plasma.columnar.Primit
         if keep is .Some(d) && a.is_valid(i) { b.push(f(a.values[i], d)) } else { b.push_null() }
     }
     .F64(b.finish(.Float64) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } })
-}
-
-priv fn rounded_decimal(x: plasma.columnar.Int128, scale: u64, keep: i64, even: bool, mut text: Vec<u8>) -> f64 {
-    if keep >= scale.to_i64() { return decimal_to_f64(x, scale, mut text) }
-    // A decimal has at most 38 digits, so not even half a unit is left.
-    if keep < scale.to_i64() - 38 { return 0.0 }
-    let dropped = (scale.to_i64() - keep).to_u64()
-    let size = if even { without_digits_even(magnitude(x), dropped) } else { without_digits(magnitude(x), dropped) }
-    let all = DecimalPlan { left: 0, right: 0, bound: pow10_wide(38) }
-    let whole = signed(all, size, x.hi < 0) ?? plasma.columnar.Int128 { lo: 0, hi: 0 }
-    if keep >= 0 { return decimal_to_f64(whole, keep.to_u64(), mut text) }
-    decimal_to_f64(whole, 0, mut text) * std.f64.pow(10.0, (-keep).to_f64())
 }
 
 priv fn rounded_float(x: f64, keep: i64) -> f64 {
