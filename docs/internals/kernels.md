@@ -416,3 +416,12 @@ scale is the same in every row), floats mapped so that `NaN` is the largest valu
 `0.0`, and strings with an end marker so that a prefix sorts first. Descending keys invert their
 bytes. Sorting compares an 8-byte prefix of each encoding first and falls back to the full bytes on
 ties.
+
+Fixed-width keys are ordered twice over the same words: as radix words for the counting passes, and
+as the run's encoded bytes for merging. The words are built once per key; `sort_indices` orders rows
+from the words alone and never writes the bytes, while `sort_run` and `sort_keys` write the run's
+bytes from the words when the run is emitted, so a key column is read once instead of once per
+representation. A narrow signed key skips the radix passes over its sign-extension bytes, which its
+sign byte already orders by, and a key whose markers are equal in every row skips the marker pass.
+When every key has the same width in every row, the run offsets are `r * width` and need no widths
+pass.
