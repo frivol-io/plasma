@@ -346,7 +346,7 @@ Some functions also have the name that they have in DuckDB. Both names do the sa
 | `base64` | `to_base64` |
 | `countif` | `count_if` |
 | `roundbankers` | `round_even` |
-| `datepart`, `datetrunc`, `datediff` | `date_part`, `date_trunc`, `date_diff` |
+| `datepart`, `datetrunc`, `datediff`, `datesub` | `date_part`, `date_trunc`, `date_diff`, `date_sub` |
 | `greatest_common_divisor`, `least_common_multiple` | `gcd`, `lcm` |
 | `typeof` | `pg_typeof` |
 
