@@ -144,6 +144,10 @@ pub struct Accumulator {
     // Which value MEDIAN and QUANTILE_DISC give: 0 for the smallest, 1 for the largest.
     priv fraction: f64,
     priv distinct: Option<GroupTable>,
+    // For COUNT(DISTINCT), the aggregate to compute over the values instead of counting them.
+    priv each: Option<AggFunc>,
+    // Whether STRING_AGG(DISTINCT) puts the largest value first.
+    priv descending: bool,
     priv pair_ids: Vec<u64>,
     // For MODE and QuantileDiscAny, how many rows have each value in `distinct`.
     priv pair_rows: Vec<i64>,
@@ -228,6 +232,8 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
         words: Vec.new<Vec<u64>>(),
         fraction: 0.5,
         distinct,
+        each: .None,
+        descending: false,
         pair_ids: Vec.new<u64>(),
         pair_rows: Vec.new<i64>(),
         pieces: Pieces { groups: [], texts: [], text_ends: [], keys: [], key_ends: [] },
@@ -260,6 +266,20 @@ pub fn Accumulator.string_agg(move input: plasma.columnar.DataType, separator: s
     let acc = Accumulator.new(.StringAgg, move input)?
     acc.separator = separator.clone()
     acc
+}
+
+/// Like `acc`, which has no rows yet, but uses each value of a group once. STRING_AGG puts the values in order, the
+/// largest first if `descending`.
+pub fn Accumulator.distinct(acc: Accumulator, descending: bool) -> Accumulator fails { AggregateError } {
+    if is_pair(acc.func) || acc.func == .ArgMin { fail AggregateError { message: "${acc.func.name()} does not take DISTINCT; remove the duplicates first" } }
+    let out = Accumulator.new(.CountDistinct, acc.input.clone())?
+    if acc.func is .Count | .CountDistinct { return out }
+    out.each = .Some(acc.func)
+    out.output = acc.output.clone()
+    out.fraction = acc.fraction
+    out.separator = acc.separator.clone()
+    out.descending = descending
+    out
 }
 
 // Whether the per-group state of `acc` uses the i128 lanes: decimals always do, variances of integers do.
@@ -448,6 +468,7 @@ priv fn check_pair_input(func: AggFunc, t: plasma.columnar.DataType) fails { Agg
 pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.columnar.Array fails { AggregateError } {
     ensure_groups(mut acc, group_count)
     let n = group_count
+    if acc.each is .Some(func) { return over_distinct(acc, func, n)? }
     match acc.func {
         .CountStar | .Count | .CountDistinct => {
             let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
@@ -860,6 +881,22 @@ priv fn add_values(mut acc: Accumulator, groups: [u64], values: plasma.columnar.
         }
         acc.distinct = .Some(t)
     }
+}
+
+priv fn over_distinct(acc: Accumulator, func: AggFunc, groups: u64) -> plasma.columnar.Array fails { AggregateError } {
+    let .Some(table) = acc.distinct else { fail AggregateError { message: "${func.name()}(DISTINCT) has no table of values. This is a bug in Plasma; please report it with the query" } }
+    let pairs = table.keys() catch { GroupError { message } => fail AggregateError { message } }
+    let .U64(group_of) = pairs[0] else { fail AggregateError { message: "${func.name()}(DISTINCT) has no group numbers. This is a bug in Plasma; please report it with the query" } }
+    let out = Accumulator.new(func, acc.input.clone())?
+    out.fraction = acc.fraction
+    out.separator = acc.separator.clone()
+    if func == .StringAgg {
+        let keys = sort_keys([pairs[1].clone()], [SortKey { descending: acc.descending }]) catch { SortError { message } => fail AggregateError { message } }
+        out.update_pair(group_of.values(), groups, pairs[1].clone(), keys)?
+    } else {
+        out.update(group_of.values(), groups, pairs[1])?
+    }
+    out.finish(groups)?
 }
 
 // The value with the most rows of each group, the smallest one if several have as many.

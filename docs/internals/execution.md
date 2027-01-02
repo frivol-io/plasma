@@ -282,8 +282,8 @@ own `GroupTable` and accumulators instead of collecting batches. A second schedu
 hash partition `p` of every worker's state on worker `p` and emits the partition's groups, so the
 merge also uses all cores. Without `GROUP BY` there is one group and exactly one result row, also
 when there was no input. The `Aggregated` source of the next pipeline reads those batches, so
-`HAVING` is a filter there. `count`, `count(DISTINCT ...)`, `sum`, `avg`, `min` and `max` run;
-`FILTER` and other `DISTINCT` aggregates fail with a message for now.
+`HAVING` is a filter there. `FILTER` turns the argument into null for the rows it leaves out. An aggregate with
+`DISTINCT` keeps the values of `count(DISTINCT ...)`, and computes its result from them at the end.
 
 (spilling-a-grouped-aggregate)=
 #### Spilling a grouped aggregate
@@ -307,7 +307,7 @@ inputs) and appends them to one `SpillFile` per partition, and frees their reser
 round start with empty tables.
 
 Before the merge, a spilled aggregate writes the workers' tables to disk too, unless it has a
-`COUNT(DISTINCT)` or a `MEDIAN`, whose states are a set of values and a list of values per group, so
+`COUNT(DISTINCT)`, another aggregate with `DISTINCT`, or a `MEDIAN`, whose states are a set of values and a list of values per group, so
 those plans scatter their rows instead. `spill_tables` writes, for every worker and partition, one
 batch of the groups' encoded keys and their partial states from `Accumulator.state`: counts, sums, minimums
 and maximums, the 128-bit parts of a decimal sum, or the sum and sum of squares of a variance (128-bit

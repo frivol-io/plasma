@@ -10,6 +10,9 @@ priv struct AggSpec {
     fraction: f64,
     // The second argument of string_agg.
     separator: str,
+    // For `.CountDistinct`, the aggregate to compute over the values, and whether string_agg sorts them descending.
+    each: Option<plasma.kernels.AggFunc> = .None,
+    descending: bool = false,
     output: plasma.columnar.DataType,
     name: str,
 }
@@ -128,9 +131,12 @@ priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
     let name = a.name.name.clone()
     if e.op() is .Aggregate { function, distinct, has_filter } {
         let args = e.args().to_vec()
-        if has_filter {
+        let filter: Option<plasma.plan.BoundExpr> = if has_filter {
+            .Some(args.pop() catch { std.NotFound { .. } => fail Error { message: "${function.name}() has no condition after FILTER" } })
+        } else { .None }
+        let descending = if distinct && function.name == "string_agg" { distinct_order(mut args)? } else { false }
+        if move filter is .Some(condition) {
             // Aggregates skip nulls, so a row that the condition leaves out adds a null.
-            let condition = args.pop() catch { std.NotFound { .. } => fail Error { message: "${function.name}() has no condition after FILTER" } }
             let value = if args.is_empty() { plasma.plan.BoundExpr.literal(plasma.plan.Literal.boolean(true)) } else { args[0].clone() }
             let kept = plasma.plan.BoundExpr.case(.None, [(move condition, move value)], .None) catch { plasma.types.TypeError { message } => fail Error { message } }
             if args.is_empty() { args.push(move kept) } else { args[0] = move kept }
@@ -163,8 +169,8 @@ priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
             "arg_min" | "arg_max" => .ArgMin,
             _ => fail Error { message: "aggregate ${function.name}() can't run yet" },
         }
-        if distinct && func != .CountDistinct {
-            fail Error { message: "DISTINCT inside ${function.name}() can't run yet; only count(DISTINCT ...) can" }
+        if distinct && func is .Corr | .CovarPop | .CovarSamp {
+            fail Error { message: "DISTINCT inside ${function.name}() can't run yet; remove the duplicates in a subquery in FROM first" }
         }
         let arg2: Option<plasma.plan.BoundExpr> = if func is .Corr | .CovarPop | .CovarSamp {
             if args.len() != 2 { fail Error { message: "${function.name} takes two arguments, not ${args.len()}" } }
@@ -180,9 +186,21 @@ priv fn agg_spec(a: plasma.plan.NamedExpr) -> AggSpec fails { Error } {
         }
         let fraction = if function.name is "quantile_cont" | "percentile_cont" | "quantile_disc" | "percentile_disc" { constant_fraction(function.name, args[1])? } else { 0.5 }
         let separator = if func == .StringAgg { constant_separator(args[1])? } else { "" }
-        return AggSpec { func, input: args[0].data_type().to_arrow(), arg: .Some(args[0].clone()), arg2, fraction, separator, output, name }
+        // Repeated values do not change the result of the others.
+        let each: Option<plasma.kernels.AggFunc> = if distinct && !(func is .CountDistinct | .Min | .Max | .BitAnd | .BitOr | .ArgMin) { .Some(func) } else { .None }
+        if each.is_some() { func = .CountDistinct }
+        return AggSpec { func, input: args[0].data_type().to_arrow(), arg: .Some(args[0].clone()), arg2, fraction, separator, each, descending, output, name }
     }
     fail Error { message: "expected an aggregate call, got another expression" }
+}
+
+// Takes the order out of the arguments of `string_agg(DISTINCT x, separator ORDER BY x)`, and returns whether it is
+// descending.
+priv fn distinct_order(mut args: Vec<plasma.plan.BoundExpr>) -> bool fails { Error } {
+    if args.len() != 3 { return false }
+    let key = args.pop() catch { std.NotFound { .. } => return false }
+    if key.args().len() == 2 && key.args()[0] == args[0] && plasma.plan.sort_orders(key.args()) is .Some(orders) { return orders[0].descending }
+    fail Error { message: "string_agg(DISTINCT x, ...) can only be ordered by x itself; change ORDER BY, or remove the duplicates in a subquery in FROM first" }
 }
 
 // What `arg_min` and `arg_max` keep for each row: the value, null if the row does not count, and a key that is the
@@ -244,12 +262,14 @@ priv fn new_groups(plan: AggPlan) -> Groups fails { Error } {
     let accs = Vec.with_capacity<plasma.kernels.Accumulator>(plan.specs.len())
     for s in plan.specs {
         let acc = try {
-            match s.func {
+            let func = s.each ?? s.func
+            let plain = match func {
                 .Median => plasma.kernels.Accumulator.quantile(s.input.clone(), s.fraction)?,
                 .QuantileDisc => plasma.kernels.Accumulator.quantile_disc(s.input.clone(), s.fraction)?,
                 .StringAgg => plasma.kernels.Accumulator.string_agg(s.input.clone(), s.separator)?,
-                _ => plasma.kernels.Accumulator.new(s.func, s.input.clone())?,
+                _ => plasma.kernels.Accumulator.new(func, s.input.clone())?,
             }
+            if s.each.is_some() { plain.distinct(s.descending)? } else { plain }
         } catch {
             plasma.kernels.AggregateError { message } => fail Error { message },
         }
@@ -1578,7 +1598,7 @@ priv fn clone_plan(plan: AggPlan) -> AggPlan {
     }
     let specs = Vec.with_capacity<AggSpec>(plan.specs.len())
     for s in plan.specs {
-        specs.push(AggSpec { func: s.func, input: s.input.clone(), arg: s.arg.clone(), arg2: s.arg2.clone(), fraction: s.fraction, separator: s.separator.clone(), output: s.output.clone(), name: s.name.clone() })
+        specs.push(AggSpec { func: s.func, input: s.input.clone(), arg: s.arg.clone(), arg2: s.arg2.clone(), fraction: s.fraction, separator: s.separator.clone(), each: s.each, descending: s.descending, output: s.output.clone(), name: s.name.clone() })
     }
     AggPlan { groups, key_types, ranges: plan.ranges.clone(), specs }
 }
