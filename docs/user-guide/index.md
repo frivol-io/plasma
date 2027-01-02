@@ -9,6 +9,7 @@ Plasma is pre-alpha. These pages describe what works today; CI runs every Python
 
 quickstart
 sql-from-python
+connections
 dataframes
 reading-data
 writing-data

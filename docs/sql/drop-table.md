@@ -36,8 +36,7 @@ DROP TABLE report CASCADE;
 There is no undo, because Plasma has no transactions.
 
 :::{note}
-This does not work from `pm.sql`. Run the statement in a script, with
-[`pm.run_script`](../user-guide/statements.md#what-to-use-instead).
+Run it on a [connection](../user-guide/connections.md). `pm.sql` refuses it, because it keeps no tables:
 
 ```{doctest}
 >>> import plasma as pm

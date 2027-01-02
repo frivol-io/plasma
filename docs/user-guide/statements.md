@@ -1,5 +1,11 @@
 # Statements
 
+```{testsetup}
+import os, shutil, tempfile
+folder, start = tempfile.mkdtemp(), os.getcwd()
+os.chdir(folder)
+```
+
 `pm.sql` runs one [query](../sql/select.md) per call: a statement that returns rows, such as `SELECT`,
 `WITH ... SELECT` or `VALUES`.
 
@@ -21,16 +27,23 @@ plasma._sql.SqlError: syntax error: found a second statement; run
 
 ## What to use instead
 
-Other statements do not work in `pm.sql`. From the `plasma` command, they do: `plasma sql script.sql`
-runs a whole file statement by statement on one session (so `CREATE VIEW`, `CREATE TABLE AS`, `DROP TABLE`,
-`INSERT` and `COPY` work and later statements see them), printing the last statement's outcome:
+Other statements do not work in `pm.sql`. To run them, open a [connection](connections.md):
 
-```sh
-plasma sql setup.sql --dir .plasma --table events=events.parquet
+```{doctest}
+>>> with pm.connect("data") as con:
+...     done = con.sql("CREATE TABLE t AS SELECT 1 AS x")
+...     con.sql("SELECT x FROM t").to_arrow().to_pydict()
+{'x': [1]}
 ```
 
-From Python, `pm.run_script("script.sql", dir=".plasma")` does the same and returns the outcome as a
-`pyarrow.Table`. Within `pm.sql`, do this instead:
+To run a file with several statements, use `pm.run_script("setup.sql", dir="data")`. It returns what the last statement
+did as a `pyarrow.Table`. The `plasma` command does the same and prints it:
+
+```sh
+plasma sql setup.sql --dir data --table events=events.parquet
+```
+
+Without a connection, do this instead:
 
 | Instead of | Do this |
 |---|---|
@@ -38,7 +51,8 @@ From Python, `pm.run_script("script.sql", dir=".plasma")` does the same and retu
 | `CREATE TABLE AS`, `COPY ... TO` | [Write a file](writing-data.md) |
 | `COPY ... FROM` | [Read a file](reading-data.md) |
 | `EXPLAIN` | [`LazyFrame.explain()`](inspecting-queries.md#explaining-a-lazy-frame-from-python) |
-| `INSERT`, `UPDATE`, `DELETE` | Not possible from Python yet |
+| `INSERT` | Use a [connection](connections.md) |
+| `UPDATE`, `DELETE` | Not possible yet |
 | parameters such as `$1` | Write the value in the query |
 
 The error says so too:
@@ -56,8 +70,7 @@ plasma._sql.SqlError: parameter $1 has no value, because
     parameters are not supported yet; write the value in the query
 ```
 
-:::{note}
-The engine itself can run `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `DROP TABLE`, `INSERT INTO` and `COPY`,
-but only in a session, which keeps tables between statements. Python has no sessions yet. The
-[SQL reference](../sql/statements.md) describes these statements.
-:::
+```{testcleanup}
+os.chdir(start)
+shutil.rmtree(folder)
+```

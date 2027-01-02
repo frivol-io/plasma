@@ -8,6 +8,7 @@
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _distribution_version
 
+from plasma._connection import Connection, connect
 from plasma._delta import DeltaTable
 from plasma._plan import Plan
 from plasma._progress import progress
@@ -37,6 +38,7 @@ from plasma.frame import (
 )
 
 __all__ = [
+    "Connection",
     "DataFrame",
     "DeltaTable",
     "Expr",
@@ -48,6 +50,7 @@ __all__ = [
     "__version__",
     "avg",
     "col",
+    "connect",
     "count",
     "from_arrow",
     "from_pandas",

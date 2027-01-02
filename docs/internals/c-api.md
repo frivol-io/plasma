@@ -162,6 +162,7 @@ Sessions, which keep tables between queries. See
 | Function | Does |
 |---|---|
 | `plasma_session_open` | Opens a session on a folder |
+| `plasma_session_sql_open` | Runs a statement of any kind and returns a handle to its result, like `plasma_sql_open` |
 | `plasma_session_query` | Runs a query in the session |
 | `plasma_session_exec` | Runs a statement and returns the number of rows it changed |
 | `plasma_session_ingest` | Writes bound rows to a table |

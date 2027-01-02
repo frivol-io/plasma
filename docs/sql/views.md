@@ -10,8 +10,7 @@ inlines the query's plan, so a view is a name for a query, not a copy of its row
 changes, the view sees the new rows.
 
 :::{note}
-This does not work from Python yet. It needs an engine session, which `pm.sql` does not have. See
-[what to use instead](../user-guide/statements.md#what-to-use-instead).
+Run it on a [connection](../user-guide/connections.md). `pm.sql` refuses it, because it keeps no tables:
 
 ```{doctest}
 >>> import plasma as pm

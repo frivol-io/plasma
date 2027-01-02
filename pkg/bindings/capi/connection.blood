@@ -1,0 +1,79 @@
+namespace plasma.capi
+
+@derive(std.Json)
+priv struct SessionSqlRequest {
+    session: u64,
+    query: str,
+    files: Vec<FileSource> = [],
+    tables: Vec<str> = [],
+    results: Vec<ResultSource> = [],
+    progress: u64 = 0,
+}
+
+/// Runs one statement of any kind on a session and writes into `handle` a result like that of `plasma_sql_open`. A
+/// query's rows are made as they are taken: take them before a statement that changes the tables it reads, or call
+/// `plasma_result_rows`, which keeps them. Any other statement gives one row: `result` says what it did, and `rows` is
+/// the number of rows it wrote, or null if it writes none. `request` is JSON:
+/// `{"session": 7, "query": "...", "files": [...], "tables": [...], "results": [...], "progress": 0}`. The fields after
+/// `query` are those of `plasma_sql_open`; their tables exist for this statement only, and cannot have the name of a table
+/// or view of the session. Returns 0, or the length of the message written into `error`.
+@export("plasma_session_sql_open")
+pub fn session_sql_open(request: [u8], schemas: [u64], arrays: [u64], mut handle: u64, mut error: [u8]) -> u64 {
+    provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, LastError } {
+        let result = try {
+            handle = open_on_session(request, schemas, arrays)?
+            0u64
+        } catch {
+            QueryError { message, code } => write_error(message, code, mut error),
+            CDataError { message } => write_error(message, .Request, mut error),
+        }
+        result
+    }
+}
+
+priv fn open_on_session(request: [u8], schemas: [u64], arrays: [u64]) -> u64 needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError, CDataError } {
+    let r = std.json.decode_bytes<SessionSqlRequest>(request) catch {
+        std.json.Bad { .. } => fail QueryError { message: "the request is not JSON of the form {\"session\": 7, \"query\": \"...\", \"files\": [{\"name\": \"...\", \"path\": \"...\"}], \"tables\": [\"...\"]}" },
+    }
+    let (names, batches) = input_batches(r.tables, r.results, schemas, arrays)?
+    session_begin(r.session)?
+    let s = take_session(r.session) catch {
+        QueryError { message, code } => {
+            session_end(r.session)
+            fail QueryError { code, message }
+        },
+    }
+    let opened: Result<Opened, QueryError> = try {
+        .Ok(s.open(r.query, GivenTables { files: r.files, names, batches }, r.progress)?)
+    } catch { e => .Err(e) }
+    session_end(r.session)
+    put_session(r.session, move s)
+    match move opened? {
+        .Rows(running) => box_running(move running)?,
+        .Did(outcome) => {
+            let batch = outcome_batch(move outcome) catch {
+                plasma.columnar.InvalidBatch { message } => fail QueryError { code: .Execution, message },
+                plasma.columnar.InvalidArray { message } => fail QueryError { code: .Execution, message },
+            }
+            let schema = batch.schema().to_owned()
+            box_result(ResultStream { running: .None, schema, left: [batch], taken_rows: 0, read: false })?
+        },
+    }
+}
+
+priv fn outcome_batch(move o: Outcome) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidBatch, plasma.columnar.InvalidArray } {
+    let rows: Option<i64> = match o {
+        .Rows(b) => .Some(b.rows().to_i64()),
+        .TableCreated { rows, .. } | .RowsInserted { rows, .. } | .RowsLoaded { rows, .. } | .RowsCopied { rows, .. } => .Some(rows.to_i64()),
+        .Explained { .. } | .ViewCreated { .. } | .ViewsDropped { .. } | .TablesDropped { .. } => .None,
+    }
+    let texts = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(1)
+    texts.push(std.bytes.of_str(outcome_text(move o)))?
+    let counts = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(1)
+    match rows {
+        .Some(n) => counts.push(n),
+        .None => counts.push_null(),
+    }
+    let schema = plasma.columnar.Schema { fields: [field("result", .Utf8, false), field("rows", .Int64, true)] }
+    plasma.columnar.RecordBatch.with_rows(schema, [.Offsets32(texts.finish(.Utf8)?), .I64(counts.finish(.Int64)?)], 1)?
+}
