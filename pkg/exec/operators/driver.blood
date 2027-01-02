@@ -648,6 +648,10 @@ priv struct Progress {
     result_runs: Vec<plasma.memory.SpillRun>,
     // Full joins whose probe sent the unmatched rows of each partition on, so their `Unmatched` pipeline has none.
     unmatched_sent: Vec<bool>,
+    // How many probes each build still has to serve before its memory can be given back: one for every hash
+    // probe and nested loop that reads it, and one for every pipeline that reads its unmatched rows. A build
+    // that a recursion runs again, or that a pipeline inside a recursion probes, is never let to reach zero.
+    probes_left: Vec<u64>,
 }
 
 priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
@@ -664,6 +668,8 @@ priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
         merges.push(.None)
         spilled.push(.None)
     }
+    let inside = recursions_around(plan)
+    let probes_left = probe_counts(plan, inside.view_of())
     Progress {
         outputs,
         joins,
@@ -673,7 +679,8 @@ priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
         waiting: Vec.filled(count, true),
         ran: Vec.filled(count, false),
         recursions,
-        inside: recursions_around(plan),
+        inside,
+        probes_left,
         held: Vec.filled(count, 0),
         kept: Vec.filled(count, 0),
         limits,
@@ -686,6 +693,66 @@ priv fn new_progress(plan: PhysicalPlan, limits: RecursionLimits) -> Progress {
         result_runs: [],
         unmatched_sent: Vec.filled(count, false),
     }
+}
+
+// How many probes each build has to serve before its memory can be given back: one for every hash probe and
+// nested loop that reads it, and one for every pipeline that reads its unmatched rows. A build that a
+// recursion runs again, or that a pipeline inside a recursion probes, keeps its memory until the query ends,
+// so its count is set to a value that never reaches zero.
+priv fn probe_counts(plan: PhysicalPlan, inside: [Option<u64>]) -> Vec<u64> {
+    let count = plan.pipelines.len()
+    let probes = Vec.filled(count, 0u64)
+    let in_round = Vec.filled(count, false)
+    for i in 0..count {
+        let p = plan.pipelines[i]
+        let round = inside[i] is .Some(_)
+        for op in p.operators {
+            if op is .HashProbe(probe) {
+                probes[probe.build] = probes[probe.build] + 1
+                if round { in_round[probe.build] = true }
+            } else if op is .NestedLoop(spec) {
+                probes[spec.build] = probes[spec.build] + 1
+                if round { in_round[spec.build] = true }
+            }
+        }
+        if p.source is .Unmatched { build, .. } {
+            probes[build] = probes[build] + 1
+            if round { in_round[build] = true }
+        }
+    }
+    for b in 0..count {
+        if inside[b] is .Some(_) || in_round[b] { probes[b] = std.u64.MAX }
+    }
+    probes
+}
+
+// Gives back the memory of every build that pipeline `i` probed for the last time, so the pipelines that
+// follow can reuse it. Called once the pipeline's probes have run; a build whose count reaches zero here has
+// no probe left in the plan, and the last pipeline of a streaming result never reaches this point until its
+// rows are taken, so its builds stay until the query ends.
+priv fn release_probed(plan: PhysicalPlan, i: u64, memory: QueryMemory, mut done: Progress) {
+    let p = plan.pipelines[i]
+    for op in p.operators {
+        if op is .HashProbe(probe) {
+            release_if_last(probe.build, memory, mut done)
+        } else if op is .NestedLoop(spec) {
+            release_if_last(spec.build, memory, mut done)
+        }
+    }
+    if p.source is .Unmatched { build, .. } {
+        release_if_last(build, memory, mut done)
+    }
+}
+
+// Counts one probe of the build of pipeline `build` as done, and drops the build when it was the last, giving
+// the bytes its payload, index and matched-row bitmap hold back to the manager they were reserved against.
+priv fn release_if_last(build: u64, memory: QueryMemory, mut done: Progress) {
+    if done.probes_left[build] == 0 || done.probes_left[build] == std.u64.MAX { return }
+    done.probes_left[build] = done.probes_left[build] - 1
+    if done.probes_left[build] > 0 { return }
+    let manager = memory_of(memory, done.inside[build] is .Some(_))
+    let freed = release_built(mut done.joins, build, manager)
+    done.held[build] = done.held[build] - std.num.min(done.held[build], freed)
 }
 
 priv fn remove_runs(mut done: Progress) needs { std.sys.Fs } {
@@ -824,6 +891,9 @@ priv fn run_pipeline_at(plan: PhysicalPlan, i: u64, tables: Tables, settings: pl
         run_probes(p.operators, move input, settings, move sink, needed, mut done, i, manager, advice, counters, mut runs)?
     }
     done.held[i] = if manager.used() > before { manager.used() - before } else { 0 }
+    // The probes of this pipeline have run: a build whose last probe they were gives its memory back now,
+    // before this pipeline's own sink builds anything, so both it and the pipelines that follow can reuse it.
+    release_probed(plan, i, memory, mut done)
     if !runs.is_empty() {
         for r in runs { done.run_paths.push(r.path()) }
         if p.sink is .HashTable { keys } {
