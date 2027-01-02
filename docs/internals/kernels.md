@@ -368,6 +368,9 @@ then checks that the combined total fits in 64 bits.
 
 ### Running totals
 
+`Accumulator.distinct(acc, descending)` turns an empty accumulator into one that keeps each value of a group once, in
+a `GroupTable` of group and value. `finish` then feeds those values to an accumulator like `acc`.
+
 For [window functions](execution.md#window-functions) an `Accumulator` can turn its groups into running totals.
 `running(first)` adds to each group the total of the group before it, unless `first` is true for it.
 `append(other, group_count)` puts the groups of another accumulator behind the first `group_count` of this one.

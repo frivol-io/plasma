@@ -209,7 +209,19 @@ They skip nulls. Over no rows, `count` is 0 and the others are null:
 {'lo': [None]}
 ```
 
-`DISTINCT` uses each value once. It works in `count` only.
+`DISTINCT` uses each value once:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT sum(DISTINCT x) AS total,
+...         string_agg(DISTINCT t, ', ') AS names
+...     FROM (VALUES (2, 'b'), (2, 'a'), (5, 'b')) AS v(x, t)
+... """).to_arrow().to_pydict()
+{'total': [7], 'names': ['a, b']}
+```
+
+`string_agg(DISTINCT x, ...)` sorts the texts. It takes only `x` itself after `ORDER BY`, for example to sort them
+descending.
 
 `FILTER (WHERE condition)` after an aggregate uses only the rows for which the condition is true. Each aggregate can
 have its own:
@@ -314,4 +326,5 @@ arguments. `start` and `length` are `integer`.
 - `min` and `max` also take `bytea`, which PostgreSQL 16 refuses.
 - `length` does not take `bytea`, and `substring` with a regular-expression pattern is
   `regexp_substr` here; PostgreSQL reads a quoted second argument as a pattern too.
-- `DISTINCT` works in `count` only. PostgreSQL has it for every aggregate.
+- `DISTINCT` does not work in `corr` and `covar_pop`/`covar_samp`, nor in a call with `OVER`. PostgreSQL has it for
+  every aggregate, but not with `OVER` either.
