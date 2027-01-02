@@ -13,6 +13,14 @@ the same code on one core or many, and streams data larger than memory.
 
 Status: **pre-alpha**. Nothing here is stable. Blood itself is pre-alpha too.
 
+## Streaming first
+
+The engine is streaming first: the default functions are `stream_*` and yield morsels as they are
+produced, while `read_*` functions collect a whole result for callers that need it all. Spilling is a
+fallback for what cannot stream, never the default — if an operator spills too much, make it stream
+instead. Multi-node execution later builds on the same stream: exchange operators ship morsels
+between nodes.
+
 ## Commands
 
 Install the pinned Blood toolchain once (the pin is `toolchain:` in `workspace.blood`):

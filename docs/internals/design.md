@@ -90,6 +90,12 @@ the window (when each of its partitions fits), the inputs of a union and the res
 other sinks collect and the columns of eagerly decoded Parquet files are counted, and a query over its budget
 fails with an error instead.
 
+The rule is streaming first: an operator or API provides a `stream_*` form that yields morsels, and
+a `read_*` form that collects them for callers that need the whole result. Spilling stays a fallback
+for what cannot stream (a sort's runs, a hash table's partitions); when an operator spills too much
+for its input shape, the fix is to make it stream, not to spill more. Distributed execution later
+reuses the same stream: an Exchange ships morsels between processes as Arrow IPC.
+
 Blood traits are pure, so the morsel workers can't write files. A worker that runs out of budget finishes its
 morsel and stops the round; the driver thread spills, then resumes with the next morsel. See
 [execution](execution.md#spilling-a-grouped-aggregate) and [spilling a sort](execution.md#spilling-a-sort).
