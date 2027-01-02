@@ -291,19 +291,19 @@ async def test_the_official_mcp_client_can_query_the_server(http):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
-    async with streamable_http_client(http.url) as (read_stream, write_stream, _get_session_id):
+    async with streamable_http_client(http.url) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             init = await session.initialize()
-            assert init.serverInfo.name == "plasma"
+            assert init.server_info.name == "plasma"
             tools = await session.list_tools()
             assert {tool.name for tool in tools.tools} == {"sql", "list_tables"}
             result = await session.call_tool(
                 "sql", {"query": "SELECT city, sum(qty) AS total FROM orders GROUP BY city ORDER BY city"}
             )
-            assert not result.isError
-            assert result.structuredContent["rows"] == [["Lima", 5], ["Oslo", 5]]
+            assert not result.is_error
+            assert result.structured_content["rows"] == [["Lima", 5], ["Oslo", 5]]
             refused = await session.call_tool("sql", {"query": "DROP VIEW v"})
-            assert refused.isError
+            assert refused.is_error
 
 
 # `plasma mcp --http` as a process: the CLI end to end.

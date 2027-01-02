@@ -69,15 +69,13 @@ def create_server(session: Session) -> Server:
     >>> server.name
     'plasma'
     """
-    server = Server("plasma", version=plasma.__version__, instructions=INSTRUCTIONS)
 
-    @server.list_tools()
-    async def _list_tools() -> list[types.Tool]:
-        return [SQL_TOOL, LIST_TABLES_TOOL]
+    async def _list_tools(ctx, params) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=[SQL_TOOL, LIST_TABLES_TOOL])
 
-    @server.call_tool()
-    async def _call_tool(name: str, arguments: dict):
-        args = arguments or {}
+    async def _call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
+        name = params.name
+        args = params.arguments or {}
         if name == "sql":
             query = args.get("query")
             if not isinstance(query, str) or not query.strip():
@@ -112,7 +110,13 @@ def create_server(session: Session) -> Server:
             )
         return _error(f"unknown tool `{name}`; the tools are `sql` and `list_tables`")
 
-    return server
+    return Server(
+        "plasma",
+        version=plasma.__version__,
+        instructions=INSTRUCTIONS,
+        on_list_tools=_list_tools,
+        on_call_tool=_call_tool,
+    )
 
 
 def parse_args(argv=None) -> argparse.Namespace:
