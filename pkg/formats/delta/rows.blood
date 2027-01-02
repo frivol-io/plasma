@@ -1,18 +1,42 @@
 namespace plasma.formats.delta
 
-priv const MAX_DATA_FILE: u64 = 1 << 32
-
 /// The rows of `files[i]` that are not deleted, with the columns of the table schema. A column that the file does not have is null.
+/// The file is read incrementally: only its head and its tail stay in memory, and the byte ranges of one
+/// row group are read from the store when that row group is decoded, so a file larger than memory still reads.
 pub fn Snapshot.read_file(s: Snapshot, i: u64) -> Vec<plasma.columnar.RecordBatch> needs { objstore.ObjectStore } fails { Error } requires i < s.files.len() {
     let f = s.files[i]
     let deleted: Option<DeletedRows> = if f.source.deletion_vector is .Some(v) { .Some(read_vector(v, s.table, f.path)?) } else { .None }
     let key = in_folder(s.table, f.path)
-    let data = objstore.ObjectStore.get(key, MAX_DATA_FILE) catch { e => fail storage_error(e) }
-    file_rows(s, f, data, deleted)?
+    stream_file_rows(s, f, key, deleted)?
 }
 
+/// The rows of a data file whose bytes are already in memory, read as `Snapshot.read_file` reads them
+/// from the store. Kept for the tests that build a file in memory.
 priv fn file_rows(s: Snapshot, f: DataFile, data: [u8], deleted: Option<DeletedRows>) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
     let metadata = plasma.formats.parquet.read_metadata(data, plasma.formats.parquet.DEFAULT_MAX_MEMORY) catch { e => fail parquet_error(f.path, e) }
+    let plan = plan_file(s, f, metadata, deleted)?
+    if plan.names.is_empty() {
+        let out: Vec<plasma.columnar.RecordBatch> = []
+        let rows = metadata.rows - f.deleted_rows
+        if rows > 0 { out.push(table_batch(s, f, plan.sources, [], [], rows)?) }
+        return out
+    }
+    let r = plasma.formats.parquet.Reader.new(data, metadata, file_options(plan.names.clone(), .None)) catch { e => fail parquet_error(f.path, e) }
+    let decode = RowDecode { done: 0, block: 0, out: [] }
+    decode_batches(mut decode, s, f, plan, deleted, mut r)?
+    decode.out
+}
+
+// The columns of the table schema and where each comes from in the file, with the names of the stored
+// ones, which the reader reads.
+priv struct FilePlan {
+    sources: Vec<Source>,
+    ids: Vec<Vec<plasma.formats.parquet.FieldId>>,
+    names: Vec<str>,
+}
+
+// Where each column of the table schema comes from in the file, and the names of the stored ones.
+priv fn plan_file(s: Snapshot, f: DataFile, metadata: plasma.formats.parquet.FileMetadata, deleted: Option<DeletedRows>) -> FilePlan fails { Error } {
     if deleted is .Some(d) && d.last is .Some(last) && last >= metadata.rows {
         fail damaged("the deletion vector of `${f.path}` deletes row $last, but the file has ${metadata.rows} rows")
     }
@@ -33,12 +57,6 @@ priv fn file_rows(s: Snapshot, f: DataFile, data: [u8], deleted: Option<DeletedR
             sources.push(.Missing)
         }
     }
-    let out: Vec<plasma.columnar.RecordBatch> = []
-    if stored.is_empty() {
-        let rows = metadata.rows - f.deleted_rows
-        if rows > 0 { out.push(table_batch(s, f, sources, [], [], rows)?) }
-        return out
-    }
     let names: Vec<str> = []
     let ids: Vec<Vec<plasma.formats.parquet.FieldId>> = []
     for at in stored {
@@ -47,21 +65,93 @@ priv fn file_rows(s: Snapshot, f: DataFile, data: [u8], deleted: Option<DeletedR
         names.push(name.clone())
         ids.push(metadata.columns[at].children.clone())
     }
-    let options = plasma.formats.parquet.ReadOptions { columns: .Some(names), wide_timestamp_unit: .Some(.Microsecond) }
-    let r = plasma.formats.parquet.Reader.new(data, metadata, options) catch { e => fail parquet_error(f.path, e) }
-    let done: u64 = 0
-    let block: u64 = 0
+    FilePlan { sources, ids, names }
+}
+
+// The reader options that read the stored columns `names`, optionally only of the row groups `groups`.
+priv fn file_options(move names: Vec<str>, move groups: Option<Vec<u64>>) -> plasma.formats.parquet.ReadOptions {
+    plasma.formats.parquet.ReadOptions { columns: .Some(move names), row_groups: move groups, wide_timestamp_unit: .Some(.Microsecond) }
+}
+
+// The rows decoded so far: how many rows of the file are behind, the deletion vector block they are in,
+// and the batches they made.
+priv struct RowDecode {
+    done: u64,
+    block: u64,
+    out: Vec<plasma.columnar.RecordBatch>,
+}
+
+// Decodes the batches of `r` into the columns of the table, leaving out the deleted rows, and adds them
+// to `decode`. `decode.done` counts the rows of the whole file, so a deletion vector applies across the
+// row groups a streaming read decodes one at a time.
+priv fn decode_batches(mut decode: RowDecode, s: Snapshot, f: DataFile, plan: FilePlan, deleted: Option<DeletedRows>, mut r: plasma.formats.parquet.Reader) fails { Error } {
     while (r.next_batch() catch { e => fail parquet_error(f.path, e) }) is .Some(batch) {
         let rows = batch.rows()
-        let part = table_batch(s, f, sources, ids, batch.into_columns(), rows)?
+        let part = table_batch(s, f, plan.sources, plan.ids, batch.into_columns(), rows)?
         if deleted is .Some(d) {
-            let kept = kept_rows(d, done, rows, mut block)
+            let kept = kept_rows(d, decode.done, rows, mut decode.block)
             if kept.len() < rows { part = taken(part, kept, f.path)? }
         }
-        done += rows
-        if part.rows() > 0 { out.push(move part) }
+        decode.done += rows
+        if part.rows() > 0 { decode.out.push(move part) }
     }
-    out
+}
+
+// The bytes of a data file that stay in memory while its row groups are read one at a time: its head
+// and its tail, from the page indexes to the end, with the metadata its footer describes.
+priv struct FileTail {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    tail_at: u64,
+    len: u64,
+    metadata: plasma.formats.parquet.FileMetadata,
+}
+
+// Reads the head and the tail of the object `key` and the metadata its footer describes, without
+// reading the pages of its row groups.
+priv fn read_tail(key: str, place: str) -> FileTail needs { objstore.ObjectStore } fails { Error } {
+    let len = (objstore.ObjectStore.head(key) catch { e => fail storage_error(e) }).size
+    let show = std.num.min(len, 8)
+    let last = if show == 0 { Vec.new<u8>() } else { objstore.ObjectStore.get_range(key, len - show, show) catch { e => fail storage_error(e) } }
+    let footer_at = plasma.formats.parquet.footer_start(last.view_of(), len) catch { e => fail parquet_error(place, e) }
+    let head = objstore.ObjectStore.get_range(key, 0, 4) catch { e => fail storage_error(e) }
+    let footer = objstore.ObjectStore.get_range(key, footer_at, len - footer_at) catch { e => fail storage_error(e) }
+    let known = plasma.formats.parquet.FileBytes.parts(head.view_of(), 0, footer.view_of(), footer_at, len)
+    let metadata = plasma.formats.parquet.read_metadata_from(known, plasma.formats.parquet.DEFAULT_MAX_MEMORY) catch { e => fail parquet_error(place, e) }
+    let tail_at = metadata.tail_start(footer_at)
+    let tail = if tail_at < footer_at { objstore.ObjectStore.get_range(key, tail_at, len - tail_at) catch { e => fail storage_error(e) } } else { move footer }
+    FileTail { head, tail, tail_at, len, metadata }
+}
+
+// The rows of the data file `key` that are not deleted, read incrementally: the byte ranges of one row
+// group are read from the store when that row group is decoded, so only one row group of the file is in
+// memory at a time, besides its head and tail.
+priv fn stream_file_rows(s: Snapshot, f: DataFile, key: str, deleted: Option<DeletedRows>) -> Vec<plasma.columnar.RecordBatch> needs { objstore.ObjectStore } fails { Error } {
+    let t = read_tail(key, f.path)?
+    let plan = plan_file(s, f, t.metadata, deleted)?
+    if plan.names.is_empty() {
+        let out: Vec<plasma.columnar.RecordBatch> = []
+        let rows = t.metadata.rows - f.deleted_rows
+        if rows > 0 { out.push(table_batch(s, f, plan.sources, [], [], rows)?) }
+        return out
+    }
+    let known = plasma.formats.parquet.FileBytes.parts(t.head.view_of(), 0, t.tail.view_of(), t.tail_at, t.len)
+    let options = file_options(plan.names.clone(), .None)
+    let decode = RowDecode { done: 0, block: 0, out: [] }
+    for g in 0..t.metadata.row_groups.len() {
+        let ranges = t.metadata.needed_ranges(known, g, options) catch { e => fail parquet_error(f.path, e) }
+        let parts: Vec<Vec<u8>> = []
+        let ats: Vec<u64> = []
+        for (start, end) in ranges {
+            let part = objstore.ObjectStore.get_range(key, start, end - start) catch { e => fail storage_error(e) }
+            parts.push(move part)
+            ats.push(start)
+        }
+        let bytes = plasma.formats.parquet.FileBytes.ranges(parts.view_of(), ats.view_of(), t.tail.view_of(), t.tail_at, t.len)
+        let r = plasma.formats.parquet.Reader.over(bytes, t.metadata, file_options(plan.names.clone(), .Some([g]))) catch { e => fail parquet_error(f.path, e) }
+        decode_batches(mut decode, s, f, plan, deleted, mut r)?
+    }
+    decode.out
 }
 
 priv fn taken(b: plasma.columnar.RecordBatch, rows: [u32], place: str) -> plasma.columnar.RecordBatch fails { Error } {
