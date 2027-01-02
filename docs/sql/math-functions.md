@@ -73,6 +73,38 @@ These are errors, as in PostgreSQL:
 - `sin`, `cos`, `tan` and `cot` of infinity
 - `asin`, `acos` and `atanh` of a number outside -1 to 1, and `acosh` of a number below 1
 
+## Operators on bits
+
+These take two integers of any size and return the larger type. Negative numbers are in two's complement. Null
+gives null.
+
+| Operator | Result | Example | Gives |
+|---|---|---|---|
+| `a & b` | the bits that both have | `5 & 3` | `1` |
+| `a \| b` | the bits that either has | `5 \| 3` | `7` |
+| `a # b`, `xor(a, b)` | the bits that only one of them has | `5 # 3` | `6` |
+| `~a` | the other bits | `~5` | `-6` |
+| `a << n` | `a` with its bits moved `n` places to the left, in the type of `a` | `1 << 4` | `16` |
+| `a >> n` | `a` with its bits moved `n` places to the right; the sign stays | `-16 >> 2` | `-4` |
+
+- A shift to the left drops the bits that do not fit and gives no error. `n` counts modulo 32, or modulo 64 for a
+  `bigint`, so `1 << 32` is `1`.
+- They bind less tightly than `+` and `*`, and tighter than `=`. All of them have the same rank and go from left to
+  right: `1 | 2 & 4` is `(1 | 2) & 4`.
+
+To keep the rows with some flag set:
+
+```{doctest}
+>>> import plasma as pm
+>>> pm.sql("""
+...     SELECT name
+...     FROM (VALUES ('a', 1), ('b', 6), ('c', 4)) AS t(name, flags)
+...     WHERE flags & 4 <> 0
+...     ORDER BY name
+... """).to_arrow().to_pydict()
+{'name': ['b', 'c']}
+```
+
 ## Examples
 
 Every example runs against the engine:
