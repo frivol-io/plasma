@@ -22,6 +22,9 @@ pub enum AggFunc {
     BitXor,
     Product,
     Mode,
+    QuantileDisc,
+    // QUANTILE_DISC of values that don't fit in 64 bits, or of booleans.
+    QuantileDiscAny,
     StringAgg,
     // The value in the row with the smallest sort key. ARG_MAX gives it keys in descending order.
     ArgMin,
@@ -69,7 +72,16 @@ priv fn is_pair(f: AggFunc) -> bool {
 
 // Whether it keeps each value of a group once, in `distinct`.
 priv fn is_by_value(f: AggFunc) -> bool {
-    f is .CountDistinct | .Mode
+    f is .CountDistinct | .Mode | .QuantileDiscAny
+}
+
+// Whether it also counts the rows that have each value.
+priv fn counts_values(f: AggFunc) -> bool {
+    f is .Mode | .QuantileDiscAny
+}
+
+priv fn keeps_words(f: AggFunc) -> bool {
+    f is .Median | .QuantileDisc
 }
 
 // These keep the bits of signed integers in `uints` too.
@@ -127,13 +139,13 @@ pub struct Accumulator {
     // `decimals` and the sum in `dsums`.
     priv sumsqs: Vec<f64>,
     priv corr: Vec<CorrState>,
-    // For MEDIAN, every value as a number that sorts like it.
+    // For MEDIAN and QUANTILE_DISC, every value as a number that sorts like it.
     priv words: Vec<Vec<u64>>,
-    // Which value MEDIAN gives: 0 for the smallest, 1 for the largest.
+    // Which value MEDIAN and QUANTILE_DISC give: 0 for the smallest, 1 for the largest.
     priv fraction: f64,
     priv distinct: Option<GroupTable>,
     priv pair_ids: Vec<u64>,
-    // For MODE, how many rows have each value in `distinct`.
+    // For MODE and QuantileDiscAny, how many rows have each value in `distinct`.
     priv pair_rows: Vec<i64>,
     priv pieces: Pieces,
     priv separator: str,
@@ -163,6 +175,7 @@ pub fn AggFunc.name(f: AggFunc) -> str {
         .BitXor => "BIT_XOR",
         .Product => "PRODUCT",
         .Mode => "MODE",
+        .QuantileDisc | .QuantileDiscAny => "QUANTILE_DISC",
         .StringAgg => "STRING_AGG",
         .ArgMin => "ARG_MIN",
     }
@@ -173,7 +186,8 @@ pub fn Accumulator.new(func: AggFunc, move input: plasma.columnar.DataType) -> A
     let numeric = kind == .Signed || kind == .Unsigned || kind == .Float || kind == .Decimal
     let plain_number = numeric && !is_temporal(input)
     let ok = match func {
-        .CountStar | .Count | .CountDistinct | .Mode | .ArgMin => true,
+        .CountStar | .Count | .CountDistinct | .Mode | .QuantileDiscAny | .ArgMin => true,
+        .QuantileDisc => kind == .Signed || kind == .Unsigned || kind == .Float,
         .Sum | .Avg | .Median | .VarSamp | .VarPop | .StddevSamp | .StddevPop | .Corr | .CovarPop | .CovarSamp => plain_number,
         .Min | .Max => true,
         .BitAnd | .BitOr | .BitXor => plain_number && (kind == .Signed || kind == .Unsigned),
@@ -232,6 +246,15 @@ pub fn Accumulator.quantile(move input: plasma.columnar.DataType, fraction: f64)
     acc
 }
 
+/// The smallest value for which at least `fraction` of the rows have that value or a smaller one, for any type.
+pub fn Accumulator.quantile_disc(move input: plasma.columnar.DataType, fraction: f64) -> Accumulator fails { AggregateError } {
+    if !(fraction >= 0.0 && fraction <= 1.0) { fail AggregateError { message: "a quantile needs a fraction from 0 to 1, not $fraction" } }
+    let func: AggFunc = if kind_of(input) is .Some(.Signed | .Unsigned | .Float) { .QuantileDisc } else { .QuantileDiscAny }
+    let acc = Accumulator.new(func, move input)?
+    acc.fraction = fraction
+    acc
+}
+
 /// Puts the texts of a group together with `separator` between them, in the order of the keys in `update_sorted`.
 pub fn Accumulator.string_agg(move input: plasma.columnar.DataType, separator: str) -> Accumulator fails { AggregateError } {
     let acc = Accumulator.new(.StringAgg, move input)?
@@ -253,7 +276,7 @@ pub fn Accumulator.growth(acc: Accumulator, groups: u64) -> u64 {
     if uses_i128(acc) { n += vec_growth(len, acc.decimals.cap(), add, 16) + vec_growth(len, acc.dsums.cap(), add, 16) }
     if is_var(acc.func) && acc.kind == .Float { n += vec_growth(len, acc.sumsqs.cap(), add, 8) }
     if is_pair(acc.func) { n += vec_growth(len, acc.corr.cap(), add, 40) }
-    if acc.func == .Median { n += vec_growth(len, acc.words.cap(), add, 24) }
+    if keeps_words(acc.func) { n += vec_growth(len, acc.words.cap(), add, 24) }
     if acc.func == .ArgMin { n += vec_growth(len, acc.best.places.cap(), add, 16) }
     if groups >= 2 && 2 * groups <= LANE_SLOTS {
         if acc.lane_counts.cap() == 0 { n += 8 * LANE_SLOTS }
@@ -267,7 +290,7 @@ pub fn Accumulator.byte_size(acc: Accumulator) -> u64 {
     let values = 8 * (acc.counts.cap() + acc.ints.cap() + acc.uints.cap() + acc.floats.cap() + acc.sumsqs.cap() + acc.pair_ids.cap() + acc.pair_rows.cap())
     values += 40 * acc.corr.cap()
     values += 8 * (acc.pieces.groups.cap() + acc.pieces.text_ends.cap() + acc.pieces.key_ends.cap()) + acc.pieces.texts.cap() + acc.pieces.keys.cap()
-    if acc.func == .Median {
+    if keeps_words(acc.func) {
         let payload: u64 = 24 * acc.words.cap()
         for m in acc.words.view_of() { payload += 8 * m.cap() }
         values += payload
@@ -293,7 +316,7 @@ priv fn output_of(func: AggFunc, kind: Kind, input: plasma.columnar.DataType) ->
             .Float => .Float64,
             _ => .Int64,
         },
-        .Min | .Max | .BitAnd | .BitOr | .BitXor | .Mode | .StringAgg | .ArgMin => input.clone(),
+        .Min | .Max | .BitAnd | .BitOr | .BitXor | .Mode | .QuantileDisc | .QuantileDiscAny | .StringAgg | .ArgMin => input.clone(),
     }
 }
 
@@ -343,7 +366,7 @@ priv fn update_values(mut acc: Accumulator, groups: [u64], group_count: u64, val
         return update_single_i64(mut acc, x.values())?
     }
     let spread = spread_of(groups, group_count)
-    if acc.func == .Median || is_var(acc.func) {
+    if keeps_words(acc.func) || is_var(acc.func) {
         return update_stats(mut acc, groups, values, spread)?
     }
     match values {
@@ -442,6 +465,8 @@ pub fn Accumulator.finish(mut acc: Accumulator, group_count: u64) -> plasma.colu
             .I128(primitive_out(move b, acc.input.clone())?)
         },
         .Mode => most_common(acc, n)?,
+        .QuantileDisc => selected_words(mut acc, n)?,
+        .QuantileDiscAny => values_at(acc, n)?,
         .StringAgg => joined_pieces(acc, n)?,
         .ArgMin => {
             let (values, _) = best_of(acc, [g for g in 0..n].view_of())?
@@ -637,7 +662,7 @@ priv fn merge_entry(mut acc: Accumulator, other: Accumulator, i: u64, g: u64) fa
     } else if is_pair(func) {
         let (a, b) = (acc.corr[g], other.corr[i])
         acc.corr[g] = merged_pairs(a, acc.counts[g] - other.counts[i], b, other.counts[i])
-    } else if func == .Median {
+    } else if keeps_words(func) {
         for v in other.words[i].view_of() {
             acc.words[g].push(v)
         }
@@ -699,12 +724,12 @@ priv fn merge_distinct(mut acc: Accumulator, other: Accumulator, ids: [u64]) fai
                 if g != NOT_IN_PARTITION {
                     keep.push(r.to_u32())
                     groups.push(g)
-                    if acc.func == .Mode { rows.push(other.pair_rows[r]) }
+                    if counts_values(acc.func) { rows.push(other.pair_rows[r]) }
                 }
             }
         }
         let kept = take(values, keep.view_of()) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
-        add_values(mut acc, groups.view_of(), kept, if acc.func == .Mode { .Some(rows.view_of()) } else { .None })?
+        add_values(mut acc, groups.view_of(), kept, if counts_values(acc.func) { .Some(rows.view_of()) } else { .None })?
     }
 }
 
@@ -819,9 +844,9 @@ priv fn add_values(mut acc: Accumulator, groups: [u64], values: plasma.columnar.
         let before = t.len()
         let keys: Vec<plasma.columnar.Array> = [group_column, values.clone()]
         t.insert(plasma.columnar.Array.views_of(keys.view_of()), mut acc.pair_ids) catch { GroupError { message } => fail AggregateError { message } }
-        while acc.func == .Mode && acc.pair_rows.len() < t.len() { acc.pair_rows.push(0) }
+        while counts_values(acc.func) && acc.pair_rows.len() < t.len() { acc.pair_rows.push(0) }
         for r in 0..groups.len() {
-            if acc.func == .Mode && !values_is_null(values, r) {
+            if counts_values(acc.func) && !values_is_null(values, r) {
                 let count = if rows is .Some(n) { n[r] } else { 1 }
                 acc.pair_rows[acc.pair_ids[r]] = acc.pair_rows[acc.pair_ids[r]] + count
             }
@@ -854,6 +879,29 @@ priv fn most_common(acc: Accumulator, groups: u64) -> plasma.columnar.Array fail
     let values = take(pairs[1], candidates.view_of()) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
     let order = sort_indices([values], [SortKey { descending: true }]) catch { SortError { message } => fail AggregateError { message } }
     for at in order { chosen[of[candidates[at]]] = candidates[at] }
+    take_nullable(pairs[1], chosen.view_of(), valid.finish().view()) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
+}
+
+// Walks over the values of each group in order, until enough rows have passed.
+priv fn values_at(acc: Accumulator, groups: u64) -> plasma.columnar.Array fails { AggregateError } {
+    let .Some(table) = acc.distinct else { fail AggregateError { message: "QUANTILE_DISC has no table of values. This is a bug in Plasma; please report it with the query" } }
+    let pairs = table.keys() catch { GroupError { message } => fail AggregateError { message } }
+    let .U64(group_of) = pairs[0] else { fail AggregateError { message: "QUANTILE_DISC has no group numbers. This is a bug in Plasma; please report it with the query" } }
+    let of = group_of.values()
+    let rows: Vec<i64> = Vec.filled(groups, 0)
+    for p in 0..of.len() { if of[p] < groups { rows[of[p]] = rows[of[p]] + acc.pair_rows[p] } }
+    let wanted = [rows_up_to(acc.fraction, n.to_u64()).to_i64() for n in rows]
+    let chosen: Vec<u32> = Vec.filled(groups, 0)
+    let passed: Vec<i64> = Vec.filled(groups, 0)
+    let order = sort_indices([pairs[1].clone()], [SortKey { descending: false }]) catch { SortError { message } => fail AggregateError { message } }
+    for p in order {
+        let g = of[p]
+        if g >= groups { continue }
+        if passed[g] < wanted[g] { chosen[g] = p.to_u32() }
+        passed[g] = passed[g] + acc.pair_rows[p]
+    }
+    let valid = plasma.columnar.BitmapBuilder.with_capacity(groups)
+    for n in rows { valid.push(n > 0) }
     take_nullable(pairs[1], chosen.view_of(), valid.finish().view()) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
 }
 
@@ -1007,7 +1055,7 @@ priv fn ensure_groups(mut acc: Accumulator, n: u64) {
         if is_pair(acc.func) {
             acc.corr.push(CorrState { sum_x: 0.0, sum_y: 0.0, dist_xy: 0.0, dist_x2: 0.0, dist_y2: 0.0 })
         }
-        if acc.func == .Median {
+        if keeps_words(acc.func) {
             acc.words.push(Vec.new<u64>())
         }
     }
