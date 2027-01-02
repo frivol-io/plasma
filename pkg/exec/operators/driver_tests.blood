@@ -328,3 +328,122 @@ test "a projection whose expressions share a subexpression gives the right rows"
         assert run_plan(shared_plan() catch { plasma.types.TypeError { .. } => return assert false }, tables, 4, 97) == want
     }
 }
+
+// A pipeline that scans `source` (columns k and v) and runs `operators` into `sink`.
+priv fn release_pipeline(move source: str, move fields: Vec<plasma.plan.Field>, move operators: Vec<Operator>, move sink: Sink) -> Pipeline fails { plasma.types.TypeError } {
+    Pipeline {
+        source: .Scan { source, table: fields.view_of().to_vec(), columns: [0, 1], filter: .None },
+        input: plasma.plan.Schema { fields },
+        operators,
+        sink,
+        depends_on: [],
+        needed: std.u64.MAX,
+    }
+}
+
+priv fn wide_fields() -> Vec<plasma.plan.Field> {
+    [
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: false },
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("v"), data_type: .BigInt, nullable: true },
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("k2"), data_type: .BigInt, nullable: false },
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("v2"), data_type: .BigInt, nullable: true },
+    ]
+}
+
+// A plan whose build (pipeline 0) is read by a hash probe and a nested loop in pipeline 1, by the unmatched
+// rows of pipeline 2, and by another hash probe in pipeline 3: four probes in all.
+priv fn counting_plan() -> PhysicalPlan fails { plasma.types.TypeError } {
+    let fields = pieces_fields()
+    let key: Vec<JoinKey> = [JoinKey { expr: column_key(0), nulls_equal: false }]
+    let wide = plasma.plan.Schema { fields: wide_fields() }
+    let pipelines: Vec<Pipeline> = [
+        release_pipeline("b1", fields.clone(), [], .HashTable { keys: key.clone() })?,
+        release_pipeline("p1", fields.clone(), [
+            .HashProbe(Probe { build: 0, kind: .Inner, keys: key.clone(), leftover: .None, output: wide.clone() }),
+            .NestedLoop(NestedLoop { build: 0, kind: .Inner, row_condition: .None, condition: .None, output: wide.clone() }),
+        ], .Share)?,
+        Pipeline {
+            source: .Unmatched { build: 0, matched: false },
+            input: plasma.plan.Schema { fields: fields.clone() },
+            operators: [],
+            sink: .Share,
+            depends_on: [],
+            needed: std.u64.MAX,
+        },
+        release_pipeline("p2", fields, [.HashProbe(Probe { build: 0, kind: .Inner, keys: key, leftover: .None, output: wide })], .Result)?,
+    ]
+    PhysicalPlan { pipelines }
+}
+
+test "probe counts count every reader of a build and spare the builds a recursion re-runs" {
+    let plan = counting_plan() catch { plasma.types.TypeError { .. } => return assert false }
+    let open: Vec<Option<u64>> = Vec.filled(4, .None)
+    let counts = probe_counts(plan, open.view_of())
+    assert counts[0] == 4
+    assert counts[1] == 0 && counts[2] == 0 && counts[3] == 0
+    // A prober inside a recursion may run again, so the build keeps its memory until the query ends.
+    let prober_in_round: Vec<Option<u64>> = [.None, .Some(9u64), .None, .None]
+    assert probe_counts(plan, prober_in_round.view_of())[0] == std.u64.MAX
+    // So does a build that a recursion runs again itself.
+    let build_in_round: Vec<Option<u64>> = [.Some(9u64), .None, .None, .None]
+    assert probe_counts(plan, build_in_round.view_of())[0] == std.u64.MAX
+}
+
+// `rows` rows of k = 0..rows and v = k, in batches of 25000.
+priv const RELEASE_BUILD_ROWS: u64 = 100000
+
+priv fn release_build_batches() -> Vec<plasma.columnar.RecordBatch> fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    let at: u64 = 0
+    while at < RELEASE_BUILD_ROWS {
+        let end = std.num.min(at + 25000, RELEASE_BUILD_ROWS)
+        let k = Vec.with_capacity<i64>(end - at)
+        let v = Vec.with_capacity<Option<i64>>(end - at)
+        for r in at..end {
+            k.push(r.to_i64())
+            v.push(.Some(r.to_i64()))
+        }
+        out.push(pieces_batch(k.view_of(), v.view_of())?)
+        at = end
+    }
+    out
+}
+
+priv fn release_tables() -> Tables fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let t = Tables.new()
+    t.add("b1", release_build_batches()?)
+    t.add("p1", [pieces_batch([3, 700, 99999], [.Some(30), .Some(70), .Some(99)])?])
+    t.add("b2", release_build_batches()?)
+    t.add("p2", [pieces_batch([5, 800, 99998], [.Some(50), .Some(80), .Some(98)])?])
+    t
+}
+
+// Two hash builds in sequence: pipeline 0 builds over "b1", pipeline 1 probes it, pipeline 2 builds over
+// "b2" and pipeline 3 probes that into the result.
+priv fn release_probe_plan() -> PhysicalPlan fails { plasma.types.TypeError } {
+    let fields = pieces_fields()
+    let key: Vec<JoinKey> = [JoinKey { expr: column_key(0), nulls_equal: false }]
+    let wide = plasma.plan.Schema { fields: wide_fields() }
+    let pipelines: Vec<Pipeline> = [
+        release_pipeline("b1", fields.clone(), [], .HashTable { keys: key.clone() })?,
+        release_pipeline("p1", fields.clone(), [.HashProbe(Probe { build: 0, kind: .Inner, keys: key.clone(), leftover: .None, output: wide.clone() })], .Share)?,
+        release_pipeline("b2", fields.clone(), [], .HashTable { keys: key.clone() })?,
+        release_pipeline("p2", fields, [.HashProbe(Probe { build: 2, kind: .Inner, keys: key, leftover: .None, output: wide })], .Result)?,
+    ]
+    PhysicalPlan { pipelines }
+}
+
+test "a build is given back after its last probe so the next build fits without spilling" {
+    let tables = release_tables() catch { _ => return assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let plan = release_probe_plan() catch { plasma.types.TypeError { .. } => return assert false }
+        // One build takes about 2 MiB (1.6 MiB of rows and 0.4 MiB of index), so a 3 MiB limit fits one
+        // build but not both. The second build only fits because the first is given back once pipeline 1,
+        // its last probe, has run; holding both would spill the second build by partition.
+        let done = execute_with_counts(plan, tables, plasma.exec.scheduler.Settings { workers: 2, morsel_rows: 4096, memory_limit: 3 * 1024 * 1024 })?
+        assert done.spilled == 0
+        let rows: u64 = 0
+        for b in done.batches { rows += b.rows() }
+        assert rows == 3
+    }
+}
