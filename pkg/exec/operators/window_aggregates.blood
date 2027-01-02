@@ -12,14 +12,16 @@ priv const SHORT_FRAME: u64 = 64
 
 priv const MAX_COVER: u64 = 65536
 
-priv fn starts_at_first_row(call: WindowCall) -> bool {
-    call.frame.start == .UnboundedPreceding && call.frame.exclude == .Nothing
+// Whether the totals can be carried from row to row. Texts are joined anew for every frame, because each result is a
+// copy of them anyway.
+priv fn carries_totals(call: WindowCall) -> bool {
+    call.kind != .Aggregate(.StringAgg) && call.frame.start == .UnboundedPreceding && call.frame.exclude == .Nothing
 }
 
 // Whether adding up frames row by row would take much longer than their number of rows.
 priv fn needs_tree(w: WindowInput, call: WindowCall, starts: [u64]) -> bool fails { Error } {
-    if !(call.kind is .Aggregate(_)) { return false }
-    if starts_at_first_row(call) {
+    if !(call.kind is .Aggregate(_)) || call.kind == .Aggregate(.StringAgg) { return false }
+    if carries_totals(call) {
         // The totals are carried from row to row, so only a unit that starts far into a partition needs help.
         for at in starts[0..starts.len() - 1] {
             let s = spot_at(w, at)
@@ -42,23 +44,41 @@ priv fn needs_tree(w: WindowInput, call: WindowCall, starts: [u64]) -> bool fail
 
 @derive(Copy)
 priv struct TotalsJob {
-    values: view plasma.columnar.Array,
+    call: view WindowCall,
     func: plasma.kernels.AggFunc,
+    args: CallColumns,
+}
+
+// The values of an aggregate and, for one that takes two, the other ones.
+@derive(Copy)
+priv struct CallColumns {
+    values: view plasma.columnar.Array,
+    second: Option<view plasma.columnar.Array>,
+}
+
+priv fn call_columns(w: WindowInput, call: WindowCall) -> CallColumns {
+    CallColumns { values: w.columns.column(call.inputs[0]), second: if call.inputs.len() > 1 { .Some(w.columns.column(call.inputs[1])) } else { .None } }
 }
 
 // The levels of the tree over one block of rows, the lowest first. It ends in a single node.
 impl PartWork<Vec<plasma.kernels.Accumulator>> for TotalsJob {
     fn part(job: TotalsJob, index: u64) -> Vec<plasma.kernels.Accumulator> fails { Error } {
         let from = index * TREE_BLOCK
-        let rows = std.num.min(job.values.len() - from, TREE_BLOCK)
-        let values = plasma.kernels.slice(job.values, from, rows) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
-        let lowest = new_accumulator(job.func, values)?
+        let rows = std.num.min(job.args.values.len() - from, TREE_BLOCK)
+        let lowest = new_accumulator(job.call, job.func, job.args.values)?
         let count = (rows - 1) / TREE_FANOUT + 1
-        lowest.update([r / TREE_FANOUT for r in 0..rows], count, values) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
+        let nodes = [r / TREE_FANOUT for r in 0..rows]
+        try {
+            let values = plasma.kernels.slice(job.args.values, from, rows)?
+            if job.args.second is .Some(x) { lowest.update_pair(nodes, count, values, plasma.kernels.slice(x, from, rows)?)? } else { lowest.update(nodes, count, values)? }
+        } catch {
+            plasma.kernels.AggregateError { message } => fail Error { message },
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+        }
         let out: Vec<plasma.kernels.Accumulator> = [move lowest]
         let width = TREE_BLOCK / TREE_FANOUT
         while width > 1 {
-            let above = level_above(job.func, values, out[out.len() - 1], count)?
+            let above = level_above(job.call, job.func, job.args.values, out[out.len() - 1], count)?
             out.push(move above)
             count = (count - 1) / TREE_FANOUT + 1
             width /= TREE_FANOUT
@@ -67,28 +87,30 @@ impl PartWork<Vec<plasma.kernels.Accumulator>> for TotalsJob {
     }
 }
 
-priv fn level_above(func: plasma.kernels.AggFunc, values: plasma.columnar.Array, below: plasma.kernels.Accumulator, count: u64) -> plasma.kernels.Accumulator fails { Error } {
-    let out = new_accumulator(func, values)?
+priv fn level_above(call: WindowCall, func: plasma.kernels.AggFunc, values: plasma.columnar.Array, below: plasma.kernels.Accumulator, count: u64) -> plasma.kernels.Accumulator fails { Error } {
+    let out = new_accumulator(call, func, values)?
     out.merge(below, [n / TREE_FANOUT for n in 0..count], (count - 1) / TREE_FANOUT + 1) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
     out
 }
 
-priv fn new_accumulator(func: plasma.kernels.AggFunc, values: plasma.columnar.Array) -> plasma.kernels.Accumulator fails { Error } {
-    plasma.kernels.Accumulator.new(func, values.data_type()) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
+priv fn new_accumulator(call: WindowCall, func: plasma.kernels.AggFunc, values: plasma.columnar.Array) -> plasma.kernels.Accumulator fails { Error } {
+    try {
+        if func == .StringAgg { plasma.kernels.Accumulator.string_agg(values.data_type(), call.separator)? } else { plasma.kernels.Accumulator.new(func, values.data_type())? }
+    } catch { plasma.kernels.AggregateError { message } => fail Error { message } }
 }
 
 // Totals of 16 rows, of 256 rows and so on, over all partitions. A frame only uses those that lie inside it.
 priv fn totals_tree(w: WindowInput, call: WindowCall, settings: plasma.exec.scheduler.Settings) -> Vec<plasma.kernels.Accumulator> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
     let .Aggregate(func) = call.kind else { return [] }
-    let values: view plasma.columnar.Array = w.columns.column(call.inputs[0])
-    let blocks = (values.len() - 1) / TREE_BLOCK + 1
+    let args = call_columns(w, call)
+    let blocks = (args.values.len() - 1) / TREE_BLOCK + 1
     let out: Vec<plasma.kernels.Accumulator> = []
     let counts: Vec<u64> = []
-    for levels in move in_parallel(TotalsJob { values, func }, blocks, settings)? {
+    for levels in move in_parallel(TotalsJob { call, func, args }, blocks, settings)? {
         let k: u64 = 0
         for level in move levels {
             if k == out.len() {
-                out.push(new_accumulator(func, values)?)
+                out.push(new_accumulator(call, func, args.values)?)
                 counts.push(0)
             }
             out[k].append(move level, counts[k]) catch { plasma.kernels.AggregateError { message } => fail Error { message } }
@@ -98,7 +120,7 @@ priv fn totals_tree(w: WindowInput, call: WindowCall, settings: plasma.exec.sche
     }
     let count = blocks
     while count > TREE_FANOUT {
-        let above = level_above(func, values, out[out.len() - 1], count)?
+        let above = level_above(call, func, args.values, out[out.len() - 1], count)?
         out.push(move above)
         count = (count - 1) / TREE_FANOUT + 1
     }
@@ -150,10 +172,10 @@ priv fn cover_nodes(mut c: Cover, level: u64, from: u64, to: u64, group: u64) {
     }
 }
 
-priv fn add_cover(mut c: Cover, mut acc: plasma.kernels.Accumulator, tree: [plasma.kernels.Accumulator], values: plasma.columnar.Array, groups: u64) fails { Error } {
+priv fn add_cover(mut c: Cover, mut acc: plasma.kernels.Accumulator, tree: [plasma.kernels.Accumulator], args: CallColumns, groups: u64) fails { Error } {
     try {
-        let taken = plasma.kernels.take(values, c.rows)?
-        acc.update(c.row_groups, groups, taken)?
+        let taken = plasma.kernels.take(args.values, c.rows)?
+        if args.second is .Some(x) { acc.update_pair(c.row_groups, groups, taken, plasma.kernels.take(x, c.rows)?)? } else { acc.update(c.row_groups, groups, taken)? }
         c.rows.clear()
         c.row_groups.clear()
         for level in 0..tree.len() {
@@ -169,12 +191,12 @@ priv fn add_cover(mut c: Cover, mut acc: plasma.kernels.Accumulator, tree: [plas
 
 priv fn frame_aggregates(w: WindowInput, call: WindowCall, func: plasma.kernels.AggFunc, tree: [plasma.kernels.Accumulator], from: u64, to: u64) -> plasma.columnar.Array fails { Error } {
     let (starts, ends) = frames_of(w, call, from, to)?
-    let values: view plasma.columnar.Array = w.columns.column(call.inputs[0])
-    let acc = new_accumulator(func, values)?
+    let args = call_columns(w, call)
+    let acc = new_accumulator(call, func, args.values)?
     let cover = Cover { rows: [], row_groups: [], nodes: [[] for _ in tree], node_groups: [[] for _ in tree] }
     // Rows with the same frame share a result.
     let results = Vec.with_capacity<u32>(to - from)
-    let growing = starts_at_first_row(call)
+    let growing = carries_totals(call)
     let firsts: Vec<bool> = []
     let parts: [(u64, u64); 3] = [(0, 0); 3]
     let groups: u64 = 0
@@ -196,10 +218,10 @@ priv fn frame_aggregates(w: WindowInput, call: WindowCall, func: plasma.kernels.
             }
         }
         results.push((groups - 1).to_u32())
-        if cover.rows.len() >= MAX_COVER || cover.nodes.len() > 0 && cover.nodes[0].len() >= MAX_COVER { add_cover(mut cover, mut acc, tree, values, groups)? }
+        if cover.rows.len() >= MAX_COVER || cover.nodes.len() > 0 && cover.nodes[0].len() >= MAX_COVER { add_cover(mut cover, mut acc, tree, args, groups)? }
         next_spot(w, mut s)
     }
-    add_cover(mut cover, mut acc, tree, values, groups)?
+    add_cover(mut cover, mut acc, tree, args, groups)?
     let totals = try {
         if growing { acc.running(firsts)? }
         acc.finish(groups)?
