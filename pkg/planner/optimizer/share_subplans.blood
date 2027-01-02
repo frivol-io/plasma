@@ -1,0 +1,95 @@
+namespace plasma.optimizer
+
+// Wraps subtrees that come up more than once in `Share` nodes, so that the optimizer rules treat them as
+// barriers and the physical planner runs them once. This is how the reference engine common-subexpression-
+// eliminates identical scans: it finds equal subplans, puts a cache above the topmost ones, and lets every
+// reader read from that one cache instead of scanning again.
+//
+// A subtree is wrapped when it computes rows (it joins, groups, sorts or combines them) and comes up more
+// often than the node above it. A plain scan is read again. Nothing within a recursion is wrapped, because
+// its rounds read their inputs again, and neither is a subtree that holds one.
+//
+// Large or deep plans are left alone: beyond these bounds the cost of the search outweighs what sharing
+// could save.
+
+priv const MAX_SHARE_NODES: u64 = 2000
+priv const MAX_SHARE_DEPTH: u64 = 32
+
+pub fn insert_share_nodes(move plan: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    // Set operations need every input to have the same columns, and recursions read their inputs again;
+    // leave plans holding them alone for now.
+    if plasma.plan.contains(plan, { n => n.op() is .Union | .Intersect { .. } | .Except { .. } | .Recursive { .. } }) { return plan }
+    // Collect every node with its parent and whether it sits inside a recursion, in a depth-first walk.
+    let nodes: Vec<plasma.plan.Plan> = []
+    let parents: Vec<Option<u64>> = []
+    let alone: Vec<bool> = []
+    let stack: Vec<(plasma.plan.Plan, Option<u64>, bool, u64)> = [(plan.clone(), .None, false, 1)]
+    while !stack.is_empty() {
+        let (n, parent, inside, depth) = stack.pop() catch { NotFound => break }
+        if depth > MAX_SHARE_DEPTH { return plan }
+        if nodes.len() >= MAX_SHARE_NODES { return plan }
+        let at = nodes.len()
+        nodes.push(n.clone())
+        parents.push(parent)
+        alone.push(inside)
+        let below = inside || n.op() is .Recursive { .. }
+        let inputs = n.inputs()
+        for i in 0..inputs.len() {
+            stack.push((inputs[inputs.len() - 1 - i].clone(), .Some(at), below, depth + 1))
+        }
+    }
+    // Subtree sizes, collected from the bottom up.
+    let sizes: Vec<u64> = Vec.filled(nodes.len(), 1)
+    let i = nodes.len()
+    while i > 0 {
+        i -= 1
+        if parents[i] is .Some(p) { sizes[p] += sizes[i] }
+    }
+    // How often each subtree comes up. Nodes equal to an earlier one share its count.
+    let hits: Vec<u64> = Vec.filled(nodes.len(), 0)
+    for a in 0..nodes.len() {
+        if alone[a] || sizes[a] == 1 || hits[a] > 0 { continue }
+        let same: Vec<u64> = [a]
+        for b in a + 1..nodes.len() {
+            if !alone[b] && sizes[b] == sizes[a] && nodes[b] == nodes[a] { same.push(b) }
+        }
+        for s in same { hits[s] = same.len() }
+    }
+    // The topmost nodes whose subtree comes up more than once and is worth sharing. Only these get an
+    // outline computed, which keeps the walk fast on plans without repeated subqueries.
+    let ids: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let next_id: u64 = 0
+    for n in 0..nodes.len() {
+        if hits[n] < 2 { continue }
+        if parents[n] is .Some(p) && hits[p] >= hits[n] { continue }
+        if !worth_wrapping(nodes[n]) { continue }
+        let key = nodes[n].outline(999)
+        if ids.get_cloned(key) is .None { ids.insert(key, next_id); next_id += 1 }
+    }
+    if ids.is_empty() { return plan }
+    // Rebuild the plan with `rewrite`, wrapping each node whose outline has a share id. `rewrite` visits
+    // children before parents; a wrapped node's children are not themselves topmost duplicates, so they
+    // are left unchanged and the node still matches its original outline.
+    plasma.plan.rewrite(plan.clone(), { move n =>
+        let key = n.outline(999)
+        if ids.get_cloned(key) is .Some(id) {
+            plasma.plan.Plan.from_parts(.Share { id }, [n])?
+        } else {
+            n
+        }
+    })?
+}
+
+// Whether a subtree is worth running once for all its readers: it joins, groups, sorts or combines rows.
+priv fn worth_wrapping(p: plasma.plan.Plan) -> bool {
+    let (combines, rounds) = (false, false)
+    plasma.plan.walk(p) { n =>
+        match n.op() {
+            .Join { .. } | .Aggregate { .. } | .Sort { .. } | .Window { .. } | .Union | .Intersect { .. } | .Except { .. } => combines = true,
+            .Recursive { .. } | .LastRound { .. } | .Apply { .. } | .Share { .. } => rounds = true,
+            _ => {},
+        }
+        if rounds { .Stop } else { .Continue }
+    }
+    combines && !rounds
+}
