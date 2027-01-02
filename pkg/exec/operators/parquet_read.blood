@@ -18,8 +18,54 @@ priv struct TaskPiece {
     batches: Vec<plasma.columnar.RecordBatch>,
 }
 
+// The ranges of one row group that a read decodes: the buffers of its column chunks and their offsets in
+// the file. The caller keeps the buffers alive across the read.
+@derive(Copy)
+priv struct GroupRanges {
+    parts: [Vec<u8>],
+    offsets: [u64],
+}
+
+// The bytes a parallel read decodes: the whole file in one buffer, or the ranges read for each row group
+// with the tail of the file behind them. Either way the caller keeps the buffers alive across the read.
+priv struct ReadBytes {
+    // The whole file, when the read has it in memory.
+    whole: [u8],
+    // Whether `whole` holds the file; when not, `groups` holds the ranges read for each row group.
+    is_whole: bool,
+    // Per row group of the metadata, the ranges read for it; empty when the read has the whole file.
+    groups: Vec<GroupRanges>,
+    // The tail of the file, with the page indexes and the footer, behind the ranges.
+    tail: [u8],
+    tail_at: u64,
+    len: u64,
+}
+
+// The bytes of a read that has the whole file in memory.
+priv fn whole_file_bytes(file: [u8]) -> ReadBytes {
+    ReadBytes { whole: file, is_whole: true, groups: [], tail: NO_BYTES, tail_at: file.len(), len: file.len() }
+}
+
+// The bytes a reader needs to open a read: the whole file, or just its tail.
+priv fn open_bytes(b: view ReadBytes) -> plasma.formats.parquet.FileBytes {
+    if b.is_whole {
+        return plasma.formats.parquet.FileBytes.whole(b.whole)
+    }
+    plasma.formats.parquet.FileBytes.parts(b.tail, b.tail_at, NO_BYTES, b.len, b.len)
+}
+
+// The bytes of row group `g` that a reader of the read decodes: the ranges read for it, with the tail of
+// the file behind them.
+priv fn read_bytes_of(b: view ReadBytes, g: u64) -> plasma.formats.parquet.FileBytes {
+    if b.is_whole {
+        return plasma.formats.parquet.FileBytes.whole(b.whole)
+    }
+    let ranges = b.groups[g]
+    plasma.formats.parquet.FileBytes.ranges(ranges.parts, ranges.offsets, b.tail, b.tail_at, b.len)
+}
+
 priv struct TaskJob {
-    file: [u8],
+    bytes: ReadBytes,
     metadata: view plasma.formats.parquet.FileMetadata,
     options: view plasma.formats.parquet.ReadOptions,
     key_filters: [plasma.kernels.KeyFilter],
@@ -41,7 +87,7 @@ impl plasma.exec.scheduler.MorselWork<TaskState> for TaskJob {
         let task = job.tasks[m.index]
         let batches: Vec<plasma.columnar.RecordBatch> = []
         try {
-            let r = plasma.formats.parquet.Reader.with_key_filters(plasma.formats.parquet.FileBytes.whole(job.file), job.metadata, task_options(job.options, task), job.key_filters)?
+            let r = plasma.formats.parquet.Reader.with_key_filters(read_bytes_of(job.bytes, task.group), job.metadata, task_options(job.options, task), job.key_filters)?
             while r.next_batch()? is .Some(b) {
                 batches.push(b)
             }
@@ -63,33 +109,33 @@ impl plasma.exec.scheduler.MorselWork<TaskState> for TaskJob {
 /// Each worker's reader has its own `max_memory`.
 pub fn read_row_groups(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, settings: plasma.exec.scheduler.Settings) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.parquet.Error, plasma.exec.scheduler.SettingsError } {
     let none: Vec<plasma.kernels.KeyFilter> = []
-    read_keyed_row_groups(file, metadata, options, none.view_of(), settings)?
+    read_keyed_row_groups(whole_file_bytes(file), metadata, options, none.view_of(), settings)?
 }
 
 // Like `read_row_groups`, with the key filters that `Condition.Member` names, shared by the readers of all workers.
-priv fn read_keyed_row_groups(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, key_filters: [plasma.kernels.KeyFilter], settings: plasma.exec.scheduler.Settings) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.parquet.Error, plasma.exec.scheduler.SettingsError } {
+priv fn read_keyed_row_groups(move bytes: ReadBytes, metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, key_filters: [plasma.kernels.KeyFilter], settings: plasma.exec.scheduler.Settings) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.parquet.Error, plasma.exec.scheduler.SettingsError } {
     let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX)?
-    read_keyed_tasks(file, metadata, options, key_filters, settings, workers, RANGE_ROWS)?
+    read_keyed_tasks(move bytes, metadata, options, key_filters, settings, workers, RANGE_ROWS)?
 }
 
 priv const RANGE_ROWS: u64 = 1 << 20
 
 priv fn read_tasks(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, settings: plasma.exec.scheduler.Settings, workers: u64, range_rows: u64) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.parquet.Error, plasma.exec.scheduler.SettingsError } {
     let none: Vec<plasma.kernels.KeyFilter> = []
-    read_keyed_tasks(file, metadata, options, none.view_of(), settings, workers, range_rows)?
+    read_keyed_tasks(whole_file_bytes(file), metadata, options, none.view_of(), settings, workers, range_rows)?
 }
 
-priv fn read_keyed_tasks(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, key_filters: [plasma.kernels.KeyFilter], settings: plasma.exec.scheduler.Settings, workers: u64, range_rows: u64) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.parquet.Error, plasma.exec.scheduler.SettingsError } {
-    let whole = plasma.formats.parquet.Reader.with_key_filters(plasma.formats.parquet.FileBytes.whole(file), metadata, options, key_filters)?
+priv fn read_keyed_tasks(move bytes: ReadBytes, metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, key_filters: [plasma.kernels.KeyFilter], settings: plasma.exec.scheduler.Settings, workers: u64, range_rows: u64) -> ParquetRead needs { std.tasks.Tasks, std.sys.Env } fails { plasma.formats.parquet.Error, plasma.exec.scheduler.SettingsError } {
+    let whole = plasma.formats.parquet.Reader.with_key_filters(open_bytes(bytes), metadata, options, key_filters)?
     let schema = whole.schema().to_owned()
     let groups: Vec<u64> = if options.row_groups is .Some(chosen) { chosen.clone() } else { [g for g in 0..metadata.row_groups.len()] }
     let out = ParquetRead { batches: [], counts: plasma.formats.parquet.ReadCounts {} }
     if groups.is_empty() {
         return out
     }
-    let TaskPlan { tasks, shape, per_group } = plan_tasks(file, metadata, options, schema, groups, workers, range_rows)
+    let TaskPlan { tasks, shape, per_group } = plan_tasks(bytes, metadata, options, schema, groups, workers, range_rows)
     let count = tasks.len()
-    let job = TaskJob { file, metadata, options, key_filters, tasks }
+    let job = TaskJob { bytes, metadata, options, key_filters, tasks }
     let states = plasma.exec.scheduler.run(job, plasma.exec.scheduler.Settings { workers: settings.workers, morsel_rows: 1 }, count)?
     let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(count)
     for _ in 0..count {
@@ -133,7 +179,7 @@ priv struct TaskPlan {
     per_group: u64,
 }
 
-priv fn plan_tasks(file: [u8], metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, schema: plasma.columnar.Schema, groups: Vec<u64>, workers: u64, range_rows: u64) -> TaskPlan {
+priv fn plan_tasks(bytes: view ReadBytes, metadata: plasma.formats.parquet.FileMetadata, options: plasma.formats.parquet.ReadOptions, schema: plasma.columnar.Schema, groups: Vec<u64>, workers: u64, range_rows: u64) -> TaskPlan {
     let filters = options.filter_rows && options.condition is .Some(_)
     let few = workers > 1 && !filters && groups.len() < GROUPS_PER_WORKER * workers && flat_and_distinct(metadata, schema)
     let by_column = few && schema.fields.len() > 1
@@ -146,7 +192,7 @@ priv fn plan_tasks(file: [u8], metadata: plasma.formats.parquet.FileMetadata, op
         let count = if by_range { rows / range_rows + (if rows % range_rows > 0 { 1 } else { 0 }) } else { 1 }
         for i in 0..per_group {
             let columns: Option<Vec<str>> = if by_column { .Some([schema.fields[i].name.clone()]) } else { options.columns.clone() }
-            let ranges = if count > 1 { plasma.formats.parquet.split_rows(file, metadata, g, schema.fields[i].name, count, options.batch_rows) } else { [] }
+            let ranges = if count > 1 { task_ranges(bytes, metadata, g, schema.fields[i].name, count, range_rows, options.batch_rows) } else { [] }
             if ranges.len() < 2 {
                 tasks.push(ReadTask { group: g, columns, rows: .None, counts_group: i == 0 })
                 shape.push(1)
@@ -159,6 +205,18 @@ priv fn plan_tasks(file: [u8], metadata: plasma.formats.parquet.FileMetadata, op
         }
     }
     TaskPlan { tasks, shape, per_group }
+}
+
+// The row ranges that split the tasks of row group `g` on its column `column`: over the whole file when the
+// read has it in memory, and otherwise over the ranges read for the group, whose tail holds the page index.
+priv fn task_ranges(bytes: view ReadBytes, metadata: plasma.formats.parquet.FileMetadata, g: u64, column: str, count: u64, range_rows: u64, batch_rows: u64) -> Vec<plasma.formats.parquet.RowRange> {
+    if bytes.is_whole {
+        return plasma.formats.parquet.split_rows(bytes.whole, metadata, g, column, count, batch_rows)
+    }
+    let .Some(at) = metadata.columns.find_index({ c => c.name == column }) else { return [] }
+    let group = metadata.row_groups[g]
+    let chunk = group.chunks[metadata.columns[at].leaf]
+    chunk.row_ranges(read_bytes_of(bytes, g), group.rows, range_rows, batch_rows, plasma.formats.parquet.DEFAULT_MAX_MEMORY)
 }
 
 // A reader of rows of a row group cuts its batches where a reader of the whole row group does, so only the batch
