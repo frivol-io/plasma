@@ -1,30 +1,62 @@
 namespace plasma.optimizer
 
+// The most bytes the distinct sets of an in-pass DISTINCT aggregate may hold before the two-pass
+// rewrite groups the values first instead: a bounded fraction of a typical memory budget. The
+// sets spill by scattering rows to partitions when a memory limit forces it, but avoiding the
+// second grouping pass is worth more than the memory they take while they fit.
+priv const DISTINCT_SET_BUDGET: u64 = 256 * 1024 * 1024
+
 priv fn group_distinct_values() -> Rule {
-    Rule.node("group_distinct_values", { move p => try group_values(move p) })
+    Rule.stats("group_distinct_values", { move p, move statistics => try group_values(move p, move statistics) })
 }
 
 // `SELECT k, sum(DISTINCT x) FROM t GROUP BY k` becomes `SELECT k, sum(x) FROM (SELECT k, x FROM t GROUP BY k, x)
-// GROUP BY k`. Grouping uses all cores and can spill, and the set of values that a DISTINCT aggregate keeps does not.
+// GROUP BY k` when the distinct sets an in-pass DISTINCT aggregate keeps would exceed `DISTINCT_SET_BUDGET`.
+// Grouping uses all cores and can spill; the per-group distinct sets spill by scattering rows to partitions.
+// Without statistics the sets cannot be shown to fit, so the two-pass rewrite stays.
 // All aggregates have to use the same value, and those without DISTINCT must not care how often it occurs.
-priv fn group_values(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
-    let .Aggregate { groups, aggregates } = p.op() else { return .Unchanged(move p) }
+priv fn group_values(move p: plasma.plan.Plan, move statistics: Statistics) -> plasma.plan.Rewrite<plasma.plan.Plan> fails { plasma.types.TypeError } {
+    let has_stats = !statistics.is_empty()
+    let out = plasma.plan.rewrite(p.clone(), { move n => group_node(has_stats, statistics, move n)? })?
+    if out == p { .Unchanged(move p) } else { .Changed(move out) }
+}
+
+// Rewrites one aggregate node to two passes, or keeps it in one pass when its distinct sets are
+// estimated to fit in `DISTINCT_SET_BUDGET`.
+priv fn group_node(has_stats: bool, statistics: view Statistics, move p: plasma.plan.Plan) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let .Some(v) = distinct_value(p) else { return p }
+    if has_stats && estimated_distinct_bytes(p, v, statistics) <= DISTINCT_SET_BUDGET {
+        return p
+    }
+    rewrite_node(move p, move v)?
+}
+
+// The value whose per-group distinct sets the aggregate `p` keeps, when the two-pass rewrite
+// would apply to it. `.None` for an aggregate the rewrite leaves alone.
+priv fn distinct_value(p: plasma.plan.Plan) -> Option<plasma.plan.BoundExpr> {
+    let .Aggregate { groups, aggregates } = p.op() else { return .None }
     let value: Option<plasma.plan.BoundExpr> = .None
     let repeats = false
     for a in aggregates {
-        let .Aggregate { function, distinct, has_filter } = a.expr.op() else { return .Unchanged(move p) }
-        if has_filter || !(ignores_repeats(function.name) || distinct && takes_values(function.name)) { return .Unchanged(move p) }
+        let .Aggregate { function, distinct, has_filter } = a.expr.op() else { return .None }
+        if has_filter || !(ignores_repeats(function.name) || distinct && takes_values(function.name)) { return .None }
         if distinct && !ignores_repeats(function.name) { repeats = true }
         let own = without_widening(a.expr.args()[0])
         if value is .Some(v) {
-            if v != own { return .Unchanged(move p) }
+            if v != own { return .None }
         } else {
             value = .Some(own)
         }
     }
-    let .Some(v) = move value else { return .Unchanged(move p) }
-    if !repeats || v.op() is .Literal(_) { return .Unchanged(move p) }
+    let .Some(v) = move value else { return .None }
+    if !repeats || v.op() is .Literal(_) { return .None }
+    .Some(v)
+}
 
+// The two-pass rewrite of one aggregate node: a dedup aggregate by the groups and the value
+// below, and the original aggregates without DISTINCT over its output.
+priv fn rewrite_node(move p: plasma.plan.Plan, move v: plasma.plan.BoundExpr) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let .Aggregate { groups, aggregates } = p.op() else { return p }
     let inner = [plasma.plan.NamedExpr { expr: g.expr.clone(), name: g.name.clone() } for g in groups]
     inner.push(plasma.plan.NamedExpr { expr: move v, name: plasma.plan.ColumnName.new("value") })
     let names = [g.name.clone() for g in groups]
@@ -40,7 +72,27 @@ priv fn group_values(move p: plasma.plan.Plan) -> plasma.plan.Rewrite<plasma.pla
         args[0] = over_column(args[0], below.schema().column(names.len())?)?
         once.push(plasma.plan.NamedExpr { expr: plasma.plan.BoundExpr.aggregate(function.clone(), move args, false, .None)?, name })
     }
-    .Changed(plasma.plan.Plan.from_parts(.Aggregate { groups: move outer, aggregates: move once }, [move below])?)
+    plasma.plan.Plan.from_parts(.Aggregate { groups: move outer, aggregates: move once }, [move below])?
+}
+
+// The bytes the per-group distinct sets of the aggregate `p` would hold, estimated from the rows
+// of its input. Every input row can be a distinct (group, value) pair, so the rows of the input
+// times the bytes of a pair bound the sets. `.None` when the input rows are unknown.
+priv fn estimated_distinct_bytes(p: plasma.plan.Plan, v: plasma.plan.BoundExpr, statistics: view Statistics) -> u64 {
+    let inputs = p.inputs()
+    if inputs.is_empty() { return std.u64.MAX }
+    let estimates = estimate(inputs[0].clone(), statistics.to_owned())
+    if estimates.is_empty() { return std.u64.MAX }
+    let .Some(root) = estimates[0] else { return std.u64.MAX }
+    let total = root.rows * distinct_entry_bytes(v.data_type()).to_f64()
+    if !total.is_finite() || total >= std.u64.MAX.to_f64() { return std.u64.MAX }
+    total.to_u64()
+}
+
+// The bytes one entry of a distinct set takes: the group number and the value. Variable-width
+// values are estimated at 24 bytes.
+priv fn distinct_entry_bytes(t: view plasma.types.SqlType) -> u64 {
+    8 + (plasma.columnar.DataType.byte_width(t.to_owned().to_arrow()) ?? 24)
 }
 
 priv fn ignores_repeats(name: str) -> bool {
@@ -49,7 +101,7 @@ priv fn ignores_repeats(name: str) -> bool {
 
 // string_agg is not here because it would lose its order, and corr because it has two values.
 priv fn takes_values(name: str) -> bool {
-    name is "count" | "sum" | "avg" | "median" | "mad" | "mode" | "entropy" | "quantile_cont" | "quantile_disc" | "percentile_cont" | "percentile_disc" | "var" | "variance" | "var_samp" | "var_pop" | "stddev" | "stddev_samp" | "stddev_pop" | "skewness" | "kurtosis" | "kurtosis_pop" | "bit_xor" | "product"
+    name is "count" | "sum" | "avg" | "median" | "mode" | "quantile_cont" | "quantile_disc" | "percentile_cont" | "percentile_disc" | "var" | "variance" | "var_samp" | "var_pop" | "stddev" | "stddev_samp" | "stddev_pop" | "skewness" | "kurtosis" | "kurtosis_pop" | "bit_xor" | "product"
 }
 
 // The integer below a cast that gives every integer another result. Integers are faster to group.

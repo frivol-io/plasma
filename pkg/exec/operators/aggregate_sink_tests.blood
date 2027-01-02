@@ -761,3 +761,49 @@ test "eviction preserves the groups on one and on four workers" {
         std.test.assert_eq("four workers", hot_merged(move four, plan), want)
     }
 }
+
+// A plan with COUNT(DISTINCT), which keeps its per-group distinct sets in the single pass.
+priv fn distinct_plan() -> AggPlan fails { plasma.types.TypeError, Error } {
+    let t = driver_scan("t")?
+    let groups: Vec<plasma.plan.BoundExpr> = [bin(.Arithmetic(.Div), col(t, 0)?, big(2000)?)?]
+    let calls: Vec<plasma.plan.BoundExpr> = [
+        agg_call("count", [], false)?,
+        agg_call("count", [col(t, 1)?], true)?,
+    ]
+    let p = plasma.plan.Plan.aggregate(move t, move groups, move calls)?
+    let .Aggregate { groups, aggregates } = p.op() else { fail Error { message: "not an aggregate" } }
+    agg_plan(groups, aggregates, [])?
+}
+
+test "COUNT(DISTINCT) in one pass scatters its rows under memory pressure and gives the same groups" {
+    let batches = driver_table() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let plan = distinct_plan() catch {
+        Error { message } => return std.test.fail_msg("plan: $message"),
+        plasma.types.TypeError { message } => return std.test.fail_msg("plan type: $message"),
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // The baseline: one worker, no scattering.
+        let alone = new_worker_agg(plan)?
+        for b in batches { aggregate_into(mut alone, plan, b.view())? }
+        let want = hot_merged([move alone], plan)
+        // Under memory pressure the worker scatters its rows to partitions instead of holding
+        // the distinct sets; the merge must give the same groups. A plan with COUNT(DISTINCT)
+        // has no partial states, so the driver leaves hot_groups at 0 and the scatter path
+        // takes over when memory runs out.
+        let workers: Vec<WorkerAgg> = [new_worker_agg(plan)?, new_worker_agg(plan)?]
+        for w in 0..2 {
+            workers[w].partitions = 4
+            workers[w].limited = true
+        }
+        aggregate_into(mut workers[0], plan, batches[0].view())?
+        start_scatter(mut workers[0])
+        for i in 1..batches.len() {
+            aggregate_into(mut workers[i % 2], plan, batches[i].view())?
+        }
+        assert workers[0].scattered.len() == 4
+        std.test.assert_eq("merged", hot_merged(move workers, plan), want)
+    }
+}
