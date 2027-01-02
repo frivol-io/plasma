@@ -221,3 +221,130 @@ def test_a_saved_json_record_is_a_baseline_too(tmp_path: pathlib.Path) -> None:
     again = json.loads((tmp_path / "again.json").read_text())
     assert again["baseline"]["file"] == "plasma-sf1-2027-03-01-000000.json"
     assert again["baseline"]["totals"]["ratio"] == 1.0
+
+
+SMOKE_RUN = """- Date: 2027-01-02
+- Machine: Example CPU, 4 cores, 16 GiB memory
+- OS: Linux-6.8.0-x86_64-with-glibc2.39
+- Plasma: 0123456789abcdef0123456789abcdef01234567
+- Compiler: blood 0.0.30 (#76630ce8), --release --lto full
+- Data: TPC-H scale factor 1, parquet
+- Runs: median of 3 after one warm-up, workers: one per core
+- Tables: read from their files in every run
+- Memory limit: 64MiB
+
+The 8 tables stay in parquet files; each run reads them under a memory limit of 64MiB.
+
+| Query | Result | Median (ms) | Fastest (ms) | Slowest (ms) | Rows |
+|---|---|---|---|---|---|
+| 1 | ok | 600.0 | 590.0 | 610.0 | 4 |
+| 5 | ok | 900.0 | 890.0 | 910.0 | 5 |
+| 6 | ok | 200.0 | 190.0 | 210.0 | 1 |
+| 9 | ok | 800.0 | 790.0 | 810.0 | 175 |
+
+4 of 4 queries gave the right answer.
+
+- Query 5 spilled 10485760 bytes to spill files
+- Query 9 spilled 5242880 bytes to spill files
+"""
+
+# The base branch's smoke run on the same runner: same shape, same spills, a little faster.
+SMOKE_BASE = SMOKE_RUN.replace("0123456789abcdef0123456789abcdef01234567", "fedcba9876543210fedcba9876543210fedcba98") \
+    .replace("| 1 | ok | 600.0 | 590.0 | 610.0 | 4 |", "| 1 | ok | 590.0 | 580.0 | 600.0 | 4 |") \
+    .replace("| 5 | ok | 900.0 | 890.0 | 910.0 | 5 |", "| 5 | ok | 880.0 | 870.0 | 890.0 | 5 |") \
+    .replace("| 6 | ok | 200.0 | 190.0 | 210.0 | 1 |", "| 6 | ok | 210.0 | 200.0 | 220.0 | 1 |") \
+    .replace("| 9 | ok | 800.0 | 790.0 | 810.0 | 175 |", "| 9 | ok | 780.0 | 770.0 | 790.0 | 175 |")
+
+# The same base run, but on a base branch that did not spill at all.
+SMOKE_BASE_NO_SPILL = SMOKE_BASE.replace("- Query 5 spilled 10485760 bytes to spill files\n- Query 9 spilled 5242880 bytes to spill files\n", "")
+
+
+def run_smoke_ci(tmp_path: pathlib.Path, run_md: str, base_md: str | None, *extra: str) -> tuple[int, pathlib.Path, pathlib.Path]:
+    run = write(tmp_path, "smoke-run.md", run_md)
+    saved = tmp_path / "smoke-record.json"
+    comment = tmp_path / "smoke-comment.md"
+    args = ["--smoke", "--run", str(run), "--scale", "1", "--json", str(saved), "--comment", str(comment)]
+    if base_md is not None:
+        args += ["--baseline-run", str(write(tmp_path, "base-smoke-run.md", base_md))]
+    code = ci.main([*args, *extra])
+    return code, saved, comment
+
+
+def test_parse_smoke_run_reads_the_spilled_bytes_per_query(tmp_path: pathlib.Path) -> None:
+    parsed = ci.parse_smoke_run(write(tmp_path, "smoke.md", SMOKE_RUN))
+    assert parsed["header"]["Memory limit"] == "64MiB"
+    assert parsed["queries"][5]["spilled_bytes"] == 10485760
+    assert parsed["queries"][9]["spilled_bytes"] == 5242880
+    assert parsed["queries"][1]["spilled_bytes"] == 0
+    assert parsed["queries"][5]["median_ns"] == 900_000_000
+
+
+def test_smoke_gate_passes_on_a_clean_run(tmp_path: pathlib.Path) -> None:
+    code, saved, comment = run_smoke_ci(tmp_path, SMOKE_RUN, SMOKE_BASE, "--gate", "2")
+    assert code == 0
+    record = json.loads(saved.read_text())
+    assert record["suite"] == "tpch-smoke"
+    assert record["memory_limit"] == "64MiB"
+    assert record["baseline"]["file"] == "base-smoke-run.md"
+    assert record["baseline"]["same_runner"] is True
+    assert record["baseline"]["gate"].startswith("PASS")
+    assert record["totals"]["new_spills"] == []
+    assert record["totals"]["ok"] == 4 and record["totals"]["of"] == 4
+    by_query = {q["query"]: q for q in record["queries"]}
+    assert by_query[5]["spilled_bytes"] == 10485760
+    assert by_query[5]["base_spilled_bytes"] == 10485760
+    assert by_query[5]["new_spill"] is False
+    assert by_query[5]["ratio"] == round(900.0 / 880.0, 3)
+    text = comment.read_text()
+    assert "### TPC-H SF1 smoke under a 64MiB memory limit" in text
+    assert "| 5 | 880.0 | 900.0 | 1.02 | 10.0 | 10.0 | ok |" in text
+    assert "**Smoke gate**" in text and "PASS" in text
+
+
+def test_smoke_gate_fails_when_a_query_is_much_slower_under_the_limit(tmp_path: pathlib.Path) -> None:
+    """The 20dcb45 shape: Q5 22x slower at 64MiB, invisible to the unlimited run."""
+    slow = SMOKE_RUN.replace("| 5 | ok | 900.0 | 890.0 | 910.0 | 5 |", "| 5 | ok | 19360.0 | 19300.0 | 19400.0 | 5 |")
+    code, saved, comment = run_smoke_ci(tmp_path, slow, SMOKE_BASE, "--gate", "2")
+    assert code == 3
+    gate = json.loads(saved.read_text())["baseline"]["gate"]
+    assert gate.startswith("FAIL") and "Q5" in gate and "22x" in gate
+    assert "FAIL" in comment.read_text()
+
+
+def test_smoke_gate_fails_when_a_query_spills_where_the_base_did_not(tmp_path: pathlib.Path) -> None:
+    code, saved, comment = run_smoke_ci(tmp_path, SMOKE_RUN, SMOKE_BASE_NO_SPILL, "--gate", "2")
+    assert code == 3
+    gate = json.loads(saved.read_text())["baseline"]["gate"]
+    assert gate.startswith("FAIL") and "Q5 spilled 10485760 bytes where the base run did not spill" in gate
+    assert "Q9 spilled 5242880 bytes where the base run did not spill" in gate
+    assert ":warning: new spill" in comment.read_text()
+
+
+def test_smoke_gate_fails_on_a_wrong_answer_under_the_limit(tmp_path: pathlib.Path) -> None:
+    wrong = SMOKE_RUN.replace("| 9 | ok | 800.0 | 790.0 | 810.0 | 175 |", "| 9 | WRONG | | | | |") \
+        .replace("4 of 4 queries gave the right answer.", "3 of 4 queries gave the right answer.")
+    code, saved, _ = run_smoke_ci(tmp_path, wrong, SMOKE_BASE, "--gate", "2")
+    assert code == 3
+    assert "3 of 4 answers right under the limit" in json.loads(saved.read_text())["baseline"]["gate"]
+
+
+def test_smoke_without_a_base_run_records_without_a_gate(tmp_path: pathlib.Path) -> None:
+    code, saved, comment = run_smoke_ci(tmp_path, SMOKE_RUN, None)
+    assert code == 0
+    record = json.loads(saved.read_text())
+    assert record["baseline"]["file"] is None
+    assert record["baseline"]["gate"] is None
+    assert "no base-branch smoke run" in comment.read_text()
+
+
+def test_smoke_gate_fails_without_a_base_run_when_gating(tmp_path: pathlib.Path) -> None:
+    code, saved, _ = run_smoke_ci(tmp_path, SMOKE_RUN, None, "--gate", "2")
+    assert code == 3
+    assert "no base-branch smoke run to compare with" in json.loads(saved.read_text())["baseline"]["gate"]
+
+
+def test_spilled_bytes_parsing_is_shared_with_the_streaming_runner() -> None:
+    """ci.py reuses bench/streaming/run.py's parsing of the '- Query N spilled X bytes' notes."""
+    notes = ["- Query 5 spilled 10485760 bytes to spill files", "- Query 21 failed: out of memory", "not a note"]
+    assert ci.streaming.spilled_bytes(notes) == {5: 10485760}
+    assert ci.streaming.spilled_bytes([]) == {}

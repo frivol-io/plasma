@@ -60,6 +60,25 @@ def mebibytes(n: int) -> str:
 #   | 21 | failed | | | | |
 ROW = re.compile(r"^\| (\d+) \| (\w+) \|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|\s*$")
 
+# The notes bench/tpch/main.blood prints after the table, one per line:
+#   - Query 5 spilled 12582912 bytes to spill files
+#   - Query 21 gave a wrong answer: ...
+SPILL_NOTE = re.compile(r"^- Query (\d+) spilled (\d+) bytes")
+FAIL_NOTE = re.compile(r"^- Query (\d+) (?:failed|gave a wrong answer): (.*)$")
+
+
+def spilled_bytes(lines: list[str]) -> dict[int, int]:
+    """The '- Query N spilled X bytes' notes of a Plasma TPC-H run, as {query number: bytes written}.
+
+    Shared with bench/tpch/ci.py, which gates the limited-memory smoke run on them (#753).
+    """
+    spilled = {}
+    for line in lines:
+        match = SPILL_NOTE.match(line.strip())
+        if match:
+            spilled[int(match.group(1))] = int(match.group(2))
+    return spilled
+
 
 def parse_plasma_table(text: str) -> dict[int, dict]:
     """The per-query results of a Plasma TPC-H run, from the Markdown table it prints."""
@@ -78,19 +97,18 @@ def parse_plasma_table(text: str) -> dict[int, dict]:
             entry["slowest_ns"] = int(float(match.group(5).strip()) * 1e6)
             entry["rows"] = int(match.group(6).strip())
         outcomes[number] = entry
-    for line in text.split("\n"):
+    lines = text.split("\n")
+    for number, wrote in spilled_bytes(lines).items():
+        if number in outcomes:
+            outcomes[number]["spilled_bytes"] = wrote
+            outcomes[number]["spilled"] = True
+    for line in lines:
         line = line.strip()
-        note = re.match(r"^- Query (\d+) (?:failed|gave a wrong answer): (.*)$", line)
+        note = FAIL_NOTE.match(line)
         if note:
             number = int(note.group(1))
             if number in outcomes:
                 outcomes[number]["note"] = note.group(2)
-        spill = re.match(r"^- Query (\d+) spilled (\d+) bytes", line)
-        if spill:
-            number = int(spill.group(1))
-            if number in outcomes:
-                outcomes[number]["spilled_bytes"] = int(spill.group(2))
-                outcomes[number]["spilled"] = True
     return outcomes
 
 
