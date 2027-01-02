@@ -30,7 +30,7 @@ pub fn eval_value(c: view Compiled, batch: plasma.columnar.RecordBatch) -> Value
 /// The raw value of a compiled expression on a borrowed batch window, so a plain column can be consumed as a view.
 pub fn eval_value_view(c: view Compiled, batch: plasma.columnar.BatchView) -> Value fails { Error } {
     if batch.rows() == 0 { return .Rows(null_array(c.ty, 0)?) }
-    run_program(c.program, batch)?
+    run_program(c.program, batch, mut Scratch.new())?
 }
 
 pub fn run_compiled(c: view Compiled, batch: plasma.columnar.RecordBatch) -> plasma.columnar.Array fails { Error } {
@@ -40,7 +40,7 @@ pub fn run_compiled(c: view Compiled, batch: plasma.columnar.RecordBatch) -> pla
 /// Run a compiled expression over a borrowed batch window.
 pub fn run_compiled_view(c: view Compiled, batch: plasma.columnar.BatchView) -> plasma.columnar.Array fails { Error } {
     if batch.rows() == 0 { return null_array(c.ty, 0)? }
-    let a = match run_program(c.program, batch)? {
+    let a = match run_program(c.program, batch, mut Scratch.new())? {
         .Rows(a) => a,
         .Same(a) => spread(a, batch.rows())?,
         .Column(i) => copied(batch.column(i))?,
@@ -98,12 +98,31 @@ priv fn Selection.row(s: Selection, i: u64) -> u32 {
     }
 }
 
-priv fn run_program(p: view Program, batch: plasma.columnar.BatchView) -> Value fails { Error } {
-    let values = run_values(p, batch)?
+/// Buffers that expression evaluation reuses from batch to batch, so a hot expression does not pay for a
+/// fresh output buffer on every batch. A kernel that can write into a given buffer takes one from here,
+/// and a value that no step needs any more gives its buffer back.
+pub struct Scratch {
+    priv i128s: Vec<Vec<plasma.columnar.Int128>>,
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { i128s: Vec.new() }
+}
+
+pub fn Scratch.take_i128(mut s: Scratch) -> Vec<plasma.columnar.Int128> {
+    if s.i128s.len() > 0 { s.i128s.pop() catch { std.NotFound { .. } => Vec.new() } } else { Vec.new() }
+}
+
+pub fn Scratch.give_i128(mut s: Scratch, move v: Vec<plasma.columnar.Int128>) {
+    s.i128s.push(move v)
+}
+
+priv fn run_program(p: view Program, batch: plasma.columnar.BatchView, mut scratch: Scratch) -> Value fails { Error } {
+    let values = run_values(p, batch, mut scratch)?
     std.mem.replace(mut values[p.code.len() - 1], .Nothing)
 }
 
-priv fn run_values(p: view Program, batch: plasma.columnar.BatchView) -> Vec<Value> fails { Error } {
+priv fn run_values(p: view Program, batch: plasma.columnar.BatchView, mut scratch: Scratch) -> Vec<Value> fails { Error } {
     let values: Vec<Value> = Vec.filled(p.code.len(), .Nothing)
     let selections: Vec<Selection> = Vec.filled(p.selections, .Part([]))
     selections[ALL_ROWS] = .All
@@ -115,11 +134,17 @@ priv fn run_values(p: view Program, batch: plasma.columnar.BatchView) -> Vec<Val
                 let next = narrowed(values[step.inputs[0]], keep, selections[step.selection], batch)?
                 selections[to] = move next
             } else {
-                let value = computed(step, values, selections, batch)?
+                let value = computed(step, values, selections, batch, mut scratch)?
                 values[i] = move value
             }
         }
-        for v in step.done_values { values[v] = .Nothing }
+        for v in step.done_values {
+            let old = std.mem.replace(mut values[v], .Nothing)
+            match move old {
+                .Rows(.I128(a)) => scratch.give_i128(plasma.columnar.Buffer.into_vec(plasma.columnar.PrimitiveArray.into_buffer(move a))),
+                _ => (),
+            }
+        }
         for x in step.done_selections { selections[x] = .Part([]) }
     }
     values
@@ -139,20 +164,38 @@ pub fn compile_set(move es: Vec<plasma.plan.BoundExpr>) -> CompiledSet fails { E
     CompiledSet { program, slots, tys }
 }
 
-/// The raw value of every expression in the set on the batch, in the order they were given.
-pub fn eval_set(c: view CompiledSet, batch: plasma.columnar.BatchView) -> Vec<Value> fails { Error } {
+/// The raw value of every expression in the set on the batch, in the order they were given. Buffers that
+/// finished values held come back through `scratch`, so the next batch reuses them.
+pub fn eval_set(c: view CompiledSet, batch: plasma.columnar.BatchView, mut scratch: Scratch) -> Vec<Value> fails { Error } {
     if batch.rows() == 0 {
         let out: Vec<Value> = []
         for t in c.tys.view_of() { out.push(.Rows(null_array(t, 0)?)) }
         return out
     }
-    let values = run_values(c.program, batch)?
+    let values = run_values(c.program, batch, mut scratch)?
+    // A slot that one expression uses is moved out instead of copied; shared slots are copied.
+    let remaining: Vec<u64> = Vec.filled(c.program.code.len(), 0)
+    for s in c.slots.view_of() { remaining[s] = remaining[s] + 1 }
     let out: Vec<Value> = []
-    for s in c.slots.view_of() { out.push(values[s].clone()) }
+    for s in c.slots.view_of() {
+        if remaining[s] == 1 {
+            out.push(std.mem.replace(mut values[s], .Nothing))
+        } else {
+            out.push(values[s].clone())
+        }
+        remaining[s] = remaining[s] - 1
+    }
+    for i in 0..values.len() {
+        let old = std.mem.replace(mut values[i], .Nothing)
+        match move old {
+            .Rows(.I128(a)) => scratch.give_i128(plasma.columnar.Buffer.into_vec(plasma.columnar.PrimitiveArray.into_buffer(move a))),
+            _ => (),
+        }
+    }
     out
 }
 
-priv fn computed(step: Instruction, values: [Value], selections: [Selection], batch: plasma.columnar.BatchView) -> Value fails { Error } {
+priv fn computed(step: Instruction, values: [Value], selections: [Selection], batch: plasma.columnar.BatchView, mut scratch: Scratch) -> Value fails { Error } {
     let selection = selections[step.selection]
     match step.action {
         .Column(c) => {
@@ -190,7 +233,7 @@ priv fn computed(step: Instruction, values: [Value], selections: [Selection], ba
             for i in 0..raw.len() {
                 if spots[i] == std.u64.MAX { args.push(raw[i].to_owned()) } else { args.push(decoded[spots[i]].clone()) }
             }
-            let out = apply(step.action, args, [values[v] is .Same(_) for v in step.inputs])?
+            let out = apply(step.action, args, [values[v] is .Same(_) for v in step.inputs], mut scratch)?
             if same { .Same(move out) } else { .Rows(move out) }
         },
     }
@@ -326,7 +369,7 @@ priv fn picked(values: [Value], inputs: [u64], parts: [u64], selection: Selectio
     .Rows(picked)
 }
 
-priv fn apply(action: Action, args: [plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+priv fn apply(action: Action, args: [plasma.columnar.Array], same: [bool], mut scratch: Scratch) -> plasma.columnar.Array fails { Error } {
     match action {
         .Not => .Boolean(plasma.kernels.not(boolean_of(args[0])?.view())),
         .IsNull { negated } => null_test(args[0], negated),
@@ -367,7 +410,7 @@ priv fn apply(action: Action, args: [plasma.columnar.Array], same: [bool]) -> pl
         .Negate { data_type } => negated_numbers(args[0], data_type)?,
         .Compare(op) => compared_arrays(op, args[0], args[1], same[0], same[1])?,
         .Arithmetic { op, data_type } => arithmetic(op, args[0], args[1], same[0], same[1], data_type)?,
-        .DecimalArithmetic { op, left, right } => decimals(op, args[0], left, args[1], right, same[0], same[1])?,
+        .DecimalArithmetic { op, left, right } => decimals(op, args[0], left, args[1], right, same[0], same[1], mut scratch)?,
         _ => fail no_kernel(args[0], args[0]),
     }
 }
@@ -504,23 +547,23 @@ priv fn no_numbers<T: plasma.columnar.Native + Copy>(count: u64, t: plasma.colum
     b.finish(t.clone())?
 }
 
-priv fn decimals(op: plasma.kernels.ArithOp, a: plasma.columnar.Array, a_type: plasma.types.DecimalType, b: plasma.columnar.Array, b_type: plasma.types.DecimalType, a_same: bool, b_same: bool) -> plasma.columnar.Array fails { Error } {
+priv fn decimals(op: plasma.kernels.ArithOp, a: plasma.columnar.Array, a_type: plasma.types.DecimalType, b: plasma.columnar.Array, b_type: plasma.types.DecimalType, a_same: bool, b_same: bool, mut scratch: Scratch) -> plasma.columnar.Array fails { Error } {
     match (a, b) {
-        (.I128(p), .I128(q)) => .I128(decimal_numbers(op, p, a_type, q, b_type, a_same, b_same)?),
+        (.I128(p), .I128(q)) => .I128(decimal_numbers(op, p, a_type, q, b_type, a_same, b_same, mut scratch)?),
         _ => fail no_kernel(a, b),
     }
 }
 
-priv fn decimal_numbers(op: plasma.kernels.ArithOp, p: plasma.columnar.PrimitiveArray<plasma.columnar.Int128>, a_type: plasma.types.DecimalType, q: plasma.columnar.PrimitiveArray<plasma.columnar.Int128>, b_type: plasma.types.DecimalType, a_same: bool, b_same: bool) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { Error } {
+priv fn decimal_numbers(op: plasma.kernels.ArithOp, p: plasma.columnar.PrimitiveArray<plasma.columnar.Int128>, a_type: plasma.types.DecimalType, q: plasma.columnar.PrimitiveArray<plasma.columnar.Int128>, b_type: plasma.types.DecimalType, a_same: bool, b_same: bool, mut scratch: Scratch) -> plasma.columnar.PrimitiveArray<plasma.columnar.Int128> fails { Error } {
     let x = p.view()
     let y = q.view()
     let out = try {
         if a_same == b_same {
-            plasma.kernels.decimal_arith(op, x, a_type, y, b_type)?
+            plasma.kernels.decimal_arith_into(op, x, a_type, y, b_type, scratch.take_i128())?
         } else if b_same {
-            if y.get(0) is .Some(v) { plasma.kernels.decimal_arith_scalar(op, x, a_type, v, b_type)? } else { plasma.kernels.decimal_arith(op, no_numbers<plasma.columnar.Int128>(x.len(), p.data_type())?.view(), a_type, x, b_type)? }
+            if y.get(0) is .Some(v) { plasma.kernels.decimal_arith_scalar_into(op, x, a_type, v, b_type, scratch.take_i128())? } else { plasma.kernels.decimal_arith(op, no_numbers<plasma.columnar.Int128>(x.len(), p.data_type())?.view(), a_type, x, b_type)? }
         } else {
-            if x.get(0) is .Some(v) { plasma.kernels.scalar_decimal_arith(op, v, a_type, y, b_type)? } else { plasma.kernels.decimal_arith(op, no_numbers<plasma.columnar.Int128>(y.len(), p.data_type())?.view(), a_type, y, b_type)? }
+            if x.get(0) is .Some(v) { plasma.kernels.scalar_decimal_arith_into(op, v, a_type, y, b_type, scratch.take_i128())? } else { plasma.kernels.decimal_arith(op, no_numbers<plasma.columnar.Int128>(y.len(), p.data_type())?.view(), a_type, y, b_type)? }
         }
     } catch {
         plasma.kernels.ArithmeticError { message } => fail Error { message },
