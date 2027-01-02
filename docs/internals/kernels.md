@@ -372,6 +372,14 @@ For [window functions](execution.md#window-functions) an `Accumulator` can turn 
 `running(first)` adds to each group the total of the group before it, unless `first` is true for it.
 `append(other, group_count)` puts the groups of another accumulator behind the first `group_count` of this one.
 
+### Quantiles of a range
+
+`RowRanks` finds the k-th smallest value of any range of rows in a partition. `sorted_partitions` sorts the rows of each
+partition, which gives each row a place. The places are kept as a wavelet matrix: one array of bits for each binary digit,
+with the rows ordered anew for every digit. To find a value, `row_at` counts at each digit how many rows of the range have
+a 0 there. That tells whether the value it looks for has a 0 or a 1, and where the range goes on in the next array. A
+partition of a million rows takes 20 steps.
+
 ## Frames of a window
 
 `key_changes(keys, from, to)` returns the rows where a key differs from that of the row before, as `GROUP BY` compares
