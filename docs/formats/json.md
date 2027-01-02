@@ -57,8 +57,8 @@ for c in layout.chunks {
 like `Reader.new`, and cuts the buffer into `chunks` of at least `chunk_bytes` bytes that end after
 a line end: a cut that would fall inside a line moves forward to the end of that line, so no line is
 split between two chunks. `rows` counts the lines that end in the buffer. A raw line feed inside a
-JSON string is invalid, so every line feed in the buffer ends a line. A top-level JSON array is a
-single chunk, so it is read on one worker.
+JSON string is invalid, so every line feed in the buffer ends a line. In `Layout.of` a top-level JSON
+array is a single chunk, so a buffer holds it on one worker; `FileLayout.open` below splits it.
 
 Cutting looks only at line feeds, so the lines are checked when a chunk is read.
 `ChunkReader.new(source, data, layout, chunk, batch_rows)` reads one chunk of the whole buffer `data`,
@@ -66,20 +66,59 @@ which starts on line `chunk.line`, and errors name the line in the file. The chu
 order and at the same time, each on its own worker; read them back in chunk order to get the rows in
 file order.
 
-The executor reads a whole NDJSON buffer this way, with one chunk per morsel, so every worker parses:
+## Reading a file in chunks
+
+`FileLayout.open(source, path, options, chunk_bytes)` lays out the file at `path` without holding it in
+memory: it reads the file once, a block at a time, infers the schema from the head of the file that the
+scan finds, and cuts it into `chunks` of at least `chunk_bytes` bytes that end where a row ends — at a
+line end for NDJSON, after the comma that follows an element for a top-level JSON array, so an array
+splits across chunks. `rows` counts the lines that end in the file (NDJSON) or its elements (array).
+
+```text
+let layout = plasma.formats.json.FileLayout.open(
+    "events.ndjson",
+    "data/events.ndjson",
+    plasma.formats.json.ReadOptions {},
+    1 << 20,
+)?
+for c in layout.chunks {
+    // read the bytes c.start..c.end of the file into `bytes`
+    let r = plasma.formats.json.ChunkReader.over(
+        "events.ndjson",
+        bytes,
+        layout.schema,
+        layout.options,
+        c.line,
+        2048,
+    )
+    while r.next_batch()? is .Some(batch) {
+        ...
+    }
+}
+```
+
+`ChunkReader.over(source, data, schema, options, line, batch_rows)` reads one chunk on its own bytes:
+`data` holds exactly the chunk, which starts on line `line` of the file, so errors name the line in the
+file.
+
+The executor reads a JSON file this way, a round of chunks at a time, so a file larger than the memory
+limit scans under it:
 
 ```text
 let batches = plasma.exec.operators.read_ndjson(
     "events.ndjson",
-    data,
+    "data/events.ndjson",
     plasma.formats.json.ReadOptions {},
     settings,
 )?
 ```
 
-`read_ndjson` uses all workers of `settings` by default (`workers = 0`), and returns the batches in
-chunk order, exactly as one `Reader` over the whole buffer returns them: 1 worker and N workers give
-the same batches in the same order.
+`read_ndjson(source, path, options, settings)` lays the file out, then reads the bytes of a few chunks
+from disk per round, on all cores at once, and parses them on the workers of `settings` (`workers = 0`
+uses all). Under `settings.memory_limit` a chunk takes at most an eighth of the limit and a round at
+most half of what the limit has left; a row that alone exceeds the limit is an error that says how to
+raise it. It returns the batches in chunk order, exactly as one `Reader` over the whole file returns
+them: 1 worker and N workers give the same rows in the same order.
 
 ## Type inference
 
