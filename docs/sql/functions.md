@@ -24,7 +24,7 @@ doctest.
 |---|---|---|---|
 | `count(*)` | | `bigint` | never |
 | `count(x)` | any type | `bigint` | never |
-| `count_if(x)` | `boolean`; counts the rows where `x` is true | `bigint` | never |
+| `count_if(x)`, `countif(x)` | `boolean`; counts the rows where `x` is true | `bigint` | never |
 | `sum(x)` | signed integers | `bigint` | every input is null |
 | | unsigned integers | `ubigint` | |
 | | `real`, `double precision` | `double precision` | |
@@ -343,6 +343,9 @@ Some functions also have the name that they have in DuckDB. Both names do the sa
 | `mismatches` | `hamming` |
 | `editdist3` | `levenshtein` |
 | `regexp_matches` | `regexp_like` |
+| `base64` | `to_base64` |
+| `countif` | `count_if` |
+| `roundbankers` | `round_even` |
 | `datepart`, `datetrunc`, `datediff` | `date_part`, `date_trunc`, `date_diff` |
 | `greatest_common_divisor`, `least_common_multiple` | `gcd`, `lcm` |
 | `typeof` | `pg_typeof` |
@@ -367,7 +370,8 @@ An error message uses the name in the right column.
 | Function | Result | Null if |
 |---|---|---|
 | `coalesce(x, ...)` | the first value that is not null | every input is null |
-| `fill_null(a, b)` | the same as `coalesce(a, b)` | both are null |
+| `fill_null(a, b)`, `ifnull(a, b)` | the same as `coalesce(a, b)` | both are null |
+| `if(c, a, b)` | `a` where `c` is true, otherwise `b`, also where `c` is null | the value it picks is null |
 | `fill_nan(a, b)` | `b` where `a` is NaN, otherwise `a`; nulls stay null | `a` is null |
 | `clip(x, lo, hi)` | `x` clamped into `[lo, hi]` | `x` is null |
 | `is_between(x, lo, hi)` | the same as `x BETWEEN lo AND hi` | any of the three is null |
