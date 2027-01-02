@@ -112,8 +112,8 @@ table with the stream's schema and no rows.
 - `adbc_get_info()` / `get_info(codes)`: driver and vendor names and versions, `vendor_sql` true,
   `vendor_substrait` false, and the ADBC version of the driver (`1.1.0`); the `info_value` column is
   the dense union the ADBC spec defines, and only the requested codes come back
-- `adbc_get_objects(depth=...)`: the catalog hierarchy — one catalog `plasma`, the db schema
-  `public`, and its tables (with `table_type` `table` or `view`) and, at depth `all`/`columns`,
+- `adbc_get_objects(depth=...)`: the catalog hierarchy — one catalog `plasma`, the db
+  schemas that have a table or view, and their tables (with `table_type` `table` or `view`) and, at depth `all`/`columns`,
   their columns with ordinal position, SQL type name and nullability. `depth` `catalogs`,
   `db_schemas` and `tables` leave the deeper levels null, and the catalog/schema/table/column filters
   are ADBC search patterns (`%` matches any run, `_` one character)
