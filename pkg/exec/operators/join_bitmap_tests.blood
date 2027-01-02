@@ -1,0 +1,207 @@
+namespace plasma.exec.operators
+
+// Tests and the microbenchmark of the membership bitmap a join index keeps over a small-range integer
+// key, which semi and anti joins probe with one bit test per row instead of the hash index. This file
+// sticks to the API both sides of the change share, so the same benchmark runs against main.
+
+priv fn key_column(values: [Option<i64>]) -> plasma.columnar.Array fails { plasma.columnar.InvalidArray } {
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for v in values {
+        b.push_option(v)
+    }
+    .I64(b.finish(.Int64)?)
+}
+
+priv fn key_batch(move columns: Vec<plasma.columnar.Array>) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidBatch } {
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "k", data_type: .Int64 }]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+// The build side and the probe side of a semi or anti join over one integer key whose range is too
+// wide to index directly but narrow enough to keep a membership bitmap.
+priv fn bitmap_join_sides() -> (plasma.columnar.RecordBatch, plasma.columnar.RecordBatch) fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let build = Vec.new<Option<i64>>()
+    for i in 0..3000u64 {
+        build.push(if i % 11 == 0 { .None } else { .Some((i * 37 % 100000).to_i64()) })
+    }
+    let probe = Vec.new<Option<i64>>()
+    for i in 0..5000u64 {
+        probe.push(if i % 7 == 0 { .None } else { .Some((i * 91 % 130000).to_i64() - 20000) })
+    }
+    let build_cols: Vec<plasma.columnar.Array> = [key_column(build.view_of())?]
+    let probe_cols: Vec<plasma.columnar.Array> = [key_column(probe.view_of())?]
+    (key_batch(move build_cols)?, key_batch(move probe_cols)?)
+}
+
+priv fn batch_keys(b: plasma.columnar.RecordBatch) -> Vec<Option<i64>> {
+    let out = Vec.new<Option<i64>>()
+    let a = b.column(0)
+    for r in 0..b.rows() {
+        if a is .I64(x) {
+            out.push(if a.is_valid(r) { .Some(x.values()[r]) } else { .None })
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+priv fn same_keys(a: [Option<i64>], b: [Option<i64>]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "a semi and an anti join over a small-range key return exactly the member and non-member rows" {
+    let (build_batch, probe_batch_rows) = bitmap_join_sides()?
+    let build_keys = batch_keys(build_batch)
+    let probe_keys = batch_keys(probe_batch_rows)
+    let members = std.Set.new<i64>()
+    for k in build_keys {
+        if k is .Some(v) { members.insert(v) }
+    }
+    let build_cols: Vec<plasma.columnar.Array> = [key_column(build_keys.view_of())?]
+    let builder = plasma.kernels.JoinBuilder.new([.Int64], [false], build_batch.rows())?
+    builder.insert(plasma.columnar.Array.views_of(build_cols.view_of()), 0)?
+    let ix = plasma.kernels.JoinIndex.build([builder])?
+    let build_rows = build_batch.rows()
+    let built = BuiltJoin {
+        batches: [build_batch],
+        starts: [0u64],
+        rows: build_rows,
+        index: .Some(ix),
+        key_types: [.Int64],
+        matched: matched_words(build_rows),
+        swapped: false,
+        key_filters: [],
+    }
+    let output = plasma.plan.Schema {
+        fields: [plasma.plan.Field { name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: true }],
+    }
+    for kind in [plasma.plan.JoinKind.Semi, plasma.plan.JoinKind.Anti] {
+        let probe_op = Probe {
+            build: 0,
+            kind,
+            keys: [JoinKey { expr: column_key(0), nulls_equal: false }],
+            leftover: .None,
+            output: output.clone(),
+        }
+        let m = plasma.kernels.JoinMatches.new()
+        let marks = Vec.new<bool>()
+        let out = probe_batch(probe_op, built, probe_batch_rows, mut m, mut marks)?
+        let got = batch_keys(out)
+        let want = Vec.new<Option<i64>>()
+        for r in 0..probe_keys.len() {
+            let k = probe_keys[r]
+            let member = false
+            if k is .Some(v) { member = members.contains(v) }
+            if member == (kind == .Semi) { want.push(k) }
+        }
+        assert same_keys(got.view_of(), want.view_of())
+    }
+}
+
+// The same join built through the parallel build path, whose workers set the bitmap's bits with atomic
+// word ORs as they deal their keys.
+test "a semi join over a small-range key built on many workers returns exactly the member rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let batches = Vec.new<plasma.columnar.RecordBatch>()
+        let all_keys = Vec.new<Option<i64>>()
+        for part in 0..4u64 {
+            let values = Vec.new<Option<i64>>()
+            for i in 0..750u64 {
+                let v: Option<i64> = if (part * 750 + i) % 11 == 0 { .None } else { .Some(((part * 750 + i) * 37 % 100000).to_i64()) }
+                values.push(v)
+                all_keys.push(v)
+            }
+            let cols: Vec<plasma.columnar.Array> = [key_column(values.view_of())?]
+            batches.push(key_batch(move cols)?)
+        }
+        let probe = Vec.new<Option<i64>>()
+        for i in 0..5000u64 {
+            probe.push(if i % 7 == 0 { .None } else { .Some((i * 91 % 130000).to_i64() - 20000) })
+        }
+        let probe_cols: Vec<plasma.columnar.Array> = [key_column(probe.view_of())?]
+        let probe_batch_rows = key_batch(move probe_cols)?
+        let members = std.Set.new<i64>()
+        for k in all_keys {
+            if k is .Some(v) { members.insert(v) }
+        }
+        let output = plasma.plan.Schema {
+            fields: [plasma.plan.Field { name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: true }],
+        }
+        let keys: Vec<JoinKey> = [JoinKey { expr: column_key(0), nulls_equal: false }]
+        let settings = plasma.exec.scheduler.Settings { workers: 4, morsel_rows: 2 }
+        let built = build_join(move batches, keys.view_of(), output.clone(), settings)?
+        let probe_op = Probe {
+            build: 0,
+            kind: .Semi,
+            keys: [JoinKey { expr: column_key(0), nulls_equal: false }],
+            leftover: .None,
+            output,
+        }
+        let m = plasma.kernels.JoinMatches.new()
+        let marks = Vec.new<bool>()
+        let out = probe_batch(probe_op, built, probe_batch_rows, mut m, mut marks)?
+        let got = batch_keys(out)
+        let want = Vec.new<Option<i64>>()
+        for r in 0..probe.len() {
+            let k = probe[r]
+            let member = false
+            if k is .Some(v) { member = members.contains(v) }
+            if member { want.push(k) }
+        }
+        assert same_keys(got.view_of(), want.view_of())
+    }
+}
+
+/// A semi join over a small-range integer key with many probe rows: the build side's 100,000 keys span
+/// [0, 1,000,000), too wide for direct placement, so the probe goes through the hash index unless the
+/// index's membership bitmap over the key range answers it.
+pub fn bench_join_semi_small_range(mut b: std.perf.Bencher) -> u64 {
+    let build_values = Vec.new<Option<i64>>()
+    for i in 0..100_000u64 {
+        build_values.push(.Some((i * 37 % 1_000_000).to_i64()))
+    }
+    let probe_values = Vec.new<Option<i64>>()
+    for i in 0..1_000_000u64 {
+        probe_values.push(.Some((i * 91 % 1_100_000).to_i64() - 50_000))
+    }
+    let build_cols: Vec<plasma.columnar.Array> = [key_column(build_values.view_of()) catch { plasma.columnar.InvalidArray { .. } => return 0 }]
+    let probe_cols: Vec<plasma.columnar.Array> = [key_column(probe_values.view_of()) catch { plasma.columnar.InvalidArray { .. } => return 0 }]
+    let builder = plasma.kernels.JoinBuilder.new([.Int64], [false], 100_000) catch { plasma.kernels.JoinError { .. } => return 0 }
+    builder.insert(plasma.columnar.Array.views_of(build_cols.view_of()), 0) catch { plasma.kernels.JoinError { .. } => return 0 }
+    let ix = plasma.kernels.JoinIndex.build([builder]) catch { plasma.kernels.JoinError { .. } => return 0 }
+    let build_batch = key_batch(move build_cols) catch { plasma.columnar.InvalidBatch { .. } => return 0 }
+    let probe_batch_rows = key_batch(move probe_cols) catch { plasma.columnar.InvalidBatch { .. } => return 0 }
+    let built = BuiltJoin {
+        batches: [build_batch],
+        starts: [0u64],
+        rows: 100_000,
+        index: .Some(ix),
+        key_types: [.Int64],
+        matched: matched_words(100_000),
+        swapped: false,
+        key_filters: [],
+    }
+    let output = plasma.plan.Schema {
+        fields: [plasma.plan.Field { name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: true }],
+    }
+    let probe_op = Probe {
+        build: 0,
+        kind: .Semi,
+        keys: [JoinKey { expr: column_key(0), nulls_equal: false }],
+        leftover: .None,
+        output,
+    }
+    let m = plasma.kernels.JoinMatches.new()
+    let marks = Vec.new<bool>()
+    let acc: u64 = 0
+    while b.step() {
+        let out = probe_batch(probe_op, built, probe_batch_rows, mut m, mut marks) catch { Error { .. } => return 0 }
+        acc = acc.wrapping_add(out.rows())
+    }
+    acc
+}
