@@ -49,6 +49,9 @@ doctest.
 | `var_pop(x)` | any number | `double precision` | every input is null |
 | `stddev(x)`, `stddev_samp(x)` | any number | `double precision` | fewer than two inputs |
 | `stddev_pop(x)` | any number | `double precision` | every input is null |
+| `skewness(x)` | any number | `double precision`: how far the values lean to one side, 0 if they are even | fewer than three inputs, or all are the same |
+| `kurtosis(x)` | any number | `double precision`: how heavy the tails are compared with a normal distribution, which has 0; for a sample | fewer than four inputs, or all are the same |
+| `kurtosis_pop(x)` | any number | the same, for all values instead of a sample | fewer than two inputs, or all are the same |
 | `corr(x, y)` | two numbers | `double precision` | fewer than two paired rows, or zero variance in either input |
 | `covar_pop(x, y)` | two numbers | `double precision` | no paired rows |
 | `covar_samp(x, y)` | two numbers | `double precision` | fewer than two paired rows |
