@@ -28,8 +28,7 @@ format: [Parquet](../formats/parquet.md) for a table from [`CREATE TABLE AS`](cr
 `INSERT INTO` never overwrites or merges existing rows, and it targets a table, not a [view](views.md).
 
 :::{note}
-This does not work from Python yet. It needs an engine session, which `pm.sql` does not have. See
-[what to use instead](../user-guide/statements.md#what-to-use-instead).
+Run it on a [connection](../user-guide/connections.md). `pm.sql` refuses it, because it keeps no tables:
 
 ```{doctest}
 >>> import plasma as pm

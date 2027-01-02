@@ -152,6 +152,7 @@ becomes `params.blood`'s `Params` behind a handle:
 | `plasma_params_push(handle, schema, array, ...)` | Imports one more batch of the bound stream |
 | `plasma_params_close(handle)` | Frees the parameter set; closing twice does nothing |
 | `plasma_session_query(request, out_schema, out_array, ...)` | Runs a query on a session and exports its rows as one batch: `{"session": 7, "sql": "SELECT ... WHERE x = $1", "bind": 0, "stream": 0}`; a bound batch runs the query once per bound row, so `SELECT $1` with 3 bound rows answers 3 rows |
+| `plasma_session_sql_open(request, schemas, arrays, &handle, ...)` | Runs any statement and writes a result handle like `plasma_sql_open`: `{"session": 7, "query": "...", "files": [], "tables": [], "results": [], "progress": 0}`. The tables in the request exist for that statement only. A query's rows are made as they are taken, from the files of its tables, so call `plasma_result_rows` to keep them before a statement that changes those tables. `pm.Connection` uses this function |
 | `plasma_session_exec(request, &rows, ...)` | Runs any statement on a session (same request) and writes the rows it affected; a bound stream drives an `INSERT INTO ... VALUES (?, ...)` whole, appending all its rows at once |
 | `plasma_session_ingest(request, &rows, ...)` | Ingests the bound data into a table: `{"session": 7, "table": "orders", "db_schema": null, "mode": "create", "bind": 0, "stream": 0}`, where `mode` is `create` (write `<dir>/<table>.parquet` like `CREATE TABLE AS`), `append`, `replace` or `create_append`; a missing table fails with `not found:`, an existing one with `create` with `already exists` |
 | `plasma_params_schema(request, out_schema, ...)` | Exports the parameter schema of `{"sql": "SELECT $1, $2"}`: one nullable text field per parameter, named `param1`, ... |
@@ -229,8 +230,8 @@ so regressions fail and newly-passing tests get noticed (pytest coverage in
 To follow a query from another thread:
 
 1. Call `plasma_progress_open` for a handle.
-2. Add it to the request as `"progress": handle`. `plasma_sql`, `plasma_sql_open`, `plasma_frame` and
-   `plasma_frame_sink` take it.
+2. Add it to the request as `"progress": handle`. `plasma_sql`, `plasma_sql_open`, `plasma_session_sql_open`,
+   `plasma_frame` and `plasma_frame_sink` take it.
 3. While the query runs, call `plasma_progress_read` from the other thread, for example ten times per second.
 4. Call `plasma_progress_close`.
 

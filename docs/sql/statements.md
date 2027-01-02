@@ -54,7 +54,7 @@ plasma._sql.SqlError: syntax error: EXPLAIN shows the plans of a
 
 ## DDL and DML
 
-These statements return no rows. They need an engine session, so `pm.sql` refuses them:
+These statements return no rows. They need a [connection](../user-guide/connections.md), and `pm.sql` refuses them:
 
 - [`CREATE VIEW` and `DROP VIEW`](views.md)
 - [`CREATE TABLE AS`](create-table-as.md)
@@ -119,7 +119,7 @@ plasma._sql.SqlError: parameter $1 has no value, because
 ## Differences from PostgreSQL
 
 - One statement per call. `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `DROP TABLE`, `INSERT INTO` and
-  `COPY` need a session to run in (see [views](views.md), [create-table-as](create-table-as.md),
+  `COPY` need a [connection](../user-guide/connections.md) (see [views](views.md), [create-table-as](create-table-as.md),
   [DROP TABLE](drop-table.md), [INSERT](insert.md) and
   [COPY](copy.md)); `pm.sql` refuses them because it has none. No other DDL, DML or transaction statements;
   PostgreSQL accepts all of them. Tables are registered from the host language, not created in SQL.

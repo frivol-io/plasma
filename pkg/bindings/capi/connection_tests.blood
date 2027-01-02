@@ -1,0 +1,63 @@
+namespace plasma.capi
+
+// The rows that one statement on the session gives, or its error.
+priv fn answered(session: u64, sql: str, more: str = "") -> str needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let request = std.bytes.of_str("{\"session\": $session, \"query\": \"$sql\"$more}")
+    try {
+        let handle = open_on_session(request.view_of(), [], [])?
+        let text = drained(handle)?.0
+        close_result(handle)
+        text
+    } catch {
+        QueryError { message } => "error: $message",
+        CDataError { message } => "error: $message",
+    }
+}
+
+priv fn connected(tmp: std.r#test.TempDir) -> u64 needs { std.Unsafe, std.sys.Fs } fails { QueryError, std.sys.IoError } {
+    open_session(std.bytes.of_str("{\"dir\": \"${tmp.join("data")?}\"}").view_of())?
+}
+
+test "statements on a session see what the ones before them did" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-connection")?
+        defer tmp.close_quiet()
+        let c = connected(tmp)?
+        let made = answered(c, "CREATE TABLE t AS SELECT 1 AS x UNION ALL SELECT 2")
+        assert made.starts_with("result,rows|created table t at ") && made.ends_with("/t.parquet with 2 rows,2")
+        assert answered(c, "INSERT INTO t VALUES (3)") == "result,rows|inserted 1 rows into t,1"
+        assert answered(c, "CREATE VIEW v AS SELECT x FROM t WHERE x > 1").starts_with("result,rows|created view v,")
+        assert answered(c, "SELECT sum(x) AS s FROM v") == "s|5"
+        assert answered(c, "SELECT count(*) AS n FROM t WHERE x = (SELECT max(x) FROM t)") == "n|1"
+        assert answered(c, "SELECT (SELECT sum(x) FROM v) AS s WHERE EXISTS (SELECT 1 FROM t)") == "s|5"
+        close_session(c)
+        assert answered(c, "SELECT 1 AS x") == "error: $c is not an open session; it was closed, it did not come from plasma_session_open, or another thread is using it"
+        let again = connected(tmp)?
+        assert answered(again, "SELECT sum(x) AS s FROM t") == "s|6"
+        close_session(again)
+    }
+}
+
+test "a given table exists for one statement and is not changed or kept" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-connection")?
+        defer tmp.close_quiet()
+        let csv = tmp.join("given.csv")?
+        std.sys.Fs.write(csv, std.bytes.of_str("x\n4\n5\n"))?
+        let given = ", \"files\": [{\"name\": \"g\", \"path\": \"$csv\"}]"
+        let c = connected(tmp)?
+        assert answered(c, "SELECT sum(x) AS s FROM g", given) == "s|9"
+        assert answered(c, "CREATE TABLE t AS SELECT x FROM g", given).ends_with("with 2 rows,2")
+        assert answered(c, "SELECT sum(x) AS s FROM t") == "s|9"
+        assert answered(c, "SELECT * FROM g") == "error: table g does not exist; the tables are t"
+        for sql in ["DROP TABLE g", "INSERT INTO g VALUES (1)", "CREATE OR REPLACE TABLE g AS SELECT 1 AS x", "CREATE VIEW g AS SELECT 1 AS x", "COPY g FROM '$csv'"] {
+            assert answered(c, sql, given) == "error: `g` is only there for this statement, so the statement cannot create, change or drop it; pass the table under another name"
+        }
+        assert answered(c, "CREATE VIEW v AS SELECT x FROM g", given) == "error: view v reads `g`, which is only there for this statement; make a table of it with CREATE TABLE AS first"
+        assert answered(c, "SELECT nosuch FROM g", given).starts_with("error: ")
+        assert answered(c, "SELECT * FROM g") == "error: table g does not exist; the tables are t"
+        assert answered(c, "SELECT 1 AS x", ", \"files\": [{\"name\": \"t\", \"path\": \"$csv\"}]") == "error: `t` is a table or view already; pass the table under another name"
+        assert answered(c, "SELECT sum(x) AS s FROM t") == "s|9"
+        close_session(c)
+    }
+}

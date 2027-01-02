@@ -4,7 +4,7 @@ import pathlib
 import sys
 import threading
 
-ABI_VERSION = 13
+ABI_VERSION = 14
 LIBRARY = pathlib.Path(__file__).parent / "_lib" / (
     {"darwin": "libplasma.dylib", "win32": "plasma.dll"}.get(sys.platform, "libplasma.so")
 )
@@ -71,6 +71,12 @@ def library() -> ctypes.CDLL:
     lib.plasma_sql_script.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
     lib.plasma_sql_open.restype = ctypes.c_uint64
     lib.plasma_sql_open.argtypes = [ctypes.c_char_p, ctypes.c_size_t] + [ctypes.c_void_p, ctypes.c_size_t] * 2 + [ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_size_t]
+    lib.plasma_session_open.restype = ctypes.c_uint64
+    lib.plasma_session_open.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_size_t]
+    lib.plasma_session_sql_open.restype = ctypes.c_uint64
+    lib.plasma_session_sql_open.argtypes = lib.plasma_sql_open.argtypes
+    lib.plasma_session_close.restype = None
+    lib.plasma_session_close.argtypes = [ctypes.c_uint64]
     lib.plasma_result_schema.restype = ctypes.c_uint64
     lib.plasma_result_schema.argtypes = [ctypes.c_uint64] * 4 + [ctypes.c_void_p, ctypes.c_size_t]
     lib.plasma_result_rows.restype = ctypes.c_uint64

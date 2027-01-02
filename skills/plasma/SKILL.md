@@ -31,7 +31,7 @@ self-contained: import what the block uses, and create any files it needs in a t
 | `with pm.progress():` shows a progress bar for queries over half a second | available |
 | Delta Lake reads: `scan_delta`/`read_delta`/`pm.DeltaTable` with `version=`/`at=`, deletion vectors, column mapping, file skipping | available |
 | SQL `INTERVAL` literals and date/timestamp arithmetic | available |
-| `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `DROP TABLE` | parsed and planned, but they need an engine session; `pm.sql` refuses them (see below) |
+| `pm.connect(dir).sql(...)`: `CREATE TABLE AS`, `DROP TABLE`, `INSERT`, `CREATE VIEW`, `DROP VIEW`, `COPY`, `EXPLAIN` | available; `pm.sql` refuses them (see below) |
 | Delta Lake writes and `DELETE`/`UPDATE`/`MERGE` | Blood API only (`plasma.formats.delta` `TableWriter`/`DmlWriter`); not exposed from Python yet |
 | `EXPLAIN` inside `pm.sql` | refused (a plan has no rows); use `LazyFrame.explain()` |
 | Object storage (S3, GCS, Azure) | planned (M5), not for production |
@@ -246,11 +246,27 @@ with tempfile.TemporaryDirectory() as d:
 
 ## Statements `pm.sql` refuses
 
-`pm.sql` runs one statement per call and only statements that return rows. `CREATE VIEW`,
-`DROP VIEW`, `CREATE TABLE AS` and `DROP TABLE` are parsed and planned, but they change an engine session's catalog
-or data directory, and `pm.sql` has no session, so they are refused. `EXPLAIN` is refused for the
-same reason (a plan has no rows) — use `LazyFrame.explain()`. `INSERT`, `UPDATE`, `DELETE` and other
-DML are syntax errors that name what is supported. A second statement in one call is an error too.
+`pm.sql` runs one query per call and keeps nothing. Statements that make or change tables and views need a
+connection to a data directory. Each table is a Parquet file there; views are gone when it closes. Pass your
+own tables as keyword arguments: unlike `pm.sql`, a connection does not look at your variables.
+
+```python
+import tempfile
+
+import plasma as pm
+import pyarrow as pa
+
+orders = pa.table({"city": ["Oslo", "Lima"], "qty": [2, 5]})
+with tempfile.TemporaryDirectory() as tmp, pm.connect(tmp) as con:
+    made = con.sql("CREATE TABLE big AS SELECT * FROM o WHERE qty > 2", o=orders)
+    print(made.to_arrow().column("rows").to_pylist())
+    # [1]
+    print(con.sql("SELECT city FROM big").to_arrow().to_pydict())
+    # {'city': ['Lima']}
+```
+
+`UPDATE`, `DELETE` and other DML are syntax errors that name what is supported. A second statement in one
+call is an error too.
 
 ```python
 import plasma as pm

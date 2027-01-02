@@ -18,9 +18,9 @@ def make_block(code: str, number: int = 1, line: int = 1):
     return check_skill_examples.Block(SKILL, number, line, code)
 
 
-def test_skill_has_nine_python_blocks():
+def test_skill_has_ten_python_blocks():
     blocks = check_skill_examples.extract_python_blocks(SKILL)
-    assert len(blocks) == 9
+    assert len(blocks) == 10
     assert all(block.code.strip() for block in blocks)
     assert [block.line for block in blocks] == sorted(block.line for block in blocks)
 

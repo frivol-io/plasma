@@ -58,14 +58,18 @@ pub fn Session.new(move dir: str, settings: plasma.exec.scheduler.Settings) -> S
 
 /// Registers a Parquet or CSV file as a table, like `files` in a `plasma_sql` request.
 pub fn Session.add_file(move s: Session, name: str, move path: str) -> Session needs { std.sys.Fs } fails { QueryError } {
+    s.entries.push(file_entry(name, path)?)
+    rebuild(mut s)?
+    s
+}
+
+priv fn file_entry(name: str, path: str) -> Entry needs { std.sys.Fs } fails { QueryError } {
     let table = plasma.exec.operators.file_table(name.clone(), path) catch {
         plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message: "table `$name`: $message" },
         plasma.types.TypeError { message } => fail QueryError { code: .Query, message: "table `$name`: $message" },
         std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot read $path for table `$name`: ${kind.message()}" },
     }
-    s.entries.push(Entry { table, kind: .File(path) })
-    rebuild(mut s)?
-    s
+    Entry { table, kind: .File(path.clone()) }
 }
 
 /// Registers in-memory batches as a table, like `tables` in a `plasma_sql` request.
@@ -164,12 +168,136 @@ pub fn Session.file_sources(s: Session) -> Vec<FileSource> {
 
 /// Runs one statement. A query returns its rows; the other statements change the session or its files and return what they did.
 pub fn Session.run(mut s: Session, sql: str) -> Outcome needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    s.run_planned(s.plan_one(sql)?)?
+}
+
+/// What `Session.open` started or did.
+pub enum Opened {
+    /// A query, whose rows are made as they are taken.
+    Rows(plasma.exec.operators.Running),
+    Did(Outcome),
+}
+
+/// Runs one statement like `Session.run`, with the tables of `given` next to those of the session while it runs. The
+/// rows of a query are made as they are taken. It reads the files of its tables until then, so take its rows before a
+/// statement that changes those tables.
+pub fn Session.open(mut s: Session, sql: str, move given: GivenTables, progress: u64) -> Opened needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    let names: Vec<str> = []
+    let own = s.settings
+    s.settings = plasma.exec.scheduler.Settings { workers: own.workers, morsel_rows: own.morsel_rows, memory_limit: own.memory_limit, progress }
+    let opened: Result<Opened, QueryError> = try {
+        s.add_given(move given, mut names)?
+        .Ok(s.open_planned(s.plan_one(sql)?, names)?)
+    } catch { e => .Err(e) }
+    s.settings = own
+    if !names.is_empty() {
+        s.entries.retain(|e: Entry| -> bool { !names.contains(e.table.source) })
+        rebuild(mut s)?
+    }
+    opened?
+}
+
+/// Tables that exist for one statement: files, and the batches of tables in memory. `names[i]` is the table of
+/// `batches[i]`, and a table may have several batches.
+pub struct GivenTables {
+    pub files: Vec<FileSource>,
+    pub names: Vec<str>,
+    pub batches: Vec<plasma.columnar.RecordBatch>,
+}
+
+// Registers the tables and adds their names to `added`, also those from before a failure.
+priv fn Session.add_given(mut s: Session, move given: GivenTables, mut added: Vec<str>) needs { std.sys.Fs } fails { QueryError } {
+    let GivenTables { files, names, batches } = move given
+    if files.is_empty() && names.is_empty() { return }
+    let memory: Vec<str> = []
+    let grouped: Vec<Vec<plasma.columnar.RecordBatch>> = []
+    let i: u64 = 0
+    for b in move batches {
+        let at = memory.find_index { n => n == names[i] } ?? memory.len()
+        if at == memory.len() {
+            memory.push(names[i].clone())
+            grouped.push([])
+        }
+        grouped[at].push(b)
+        i += 1
+    }
+    for f in files {
+        s.check_given(f.name, added)?
+        let entry = file_entry(f.name, f.path)?
+        added.push(f.name.clone())
+        s.entries.push(move entry)
+    }
+    for g in 0..memory.len() {
+        s.check_given(memory[g], added)?
+        let table = memory_table(memory[g], grouped[g])?
+        added.push(memory[g].clone())
+        s.entries.push(Entry { table, kind: .Memory(std.mem.take(mut grouped[g])) })
+    }
+    rebuild(mut s)?
+}
+
+priv fn Session.check_given(s: Session, name: str, added: Vec<str>) fails { QueryError } {
+    let taken = s.entries.view_of().any(|e: Entry| -> bool { e.table.source == name })
+    if taken || added.contains(name) || (known_table(s.catalog, [name.clone()])?).is_some() || (known_view(s.views, [name.clone()])?).is_some() {
+        fail QueryError { code: .Exists, message: "`$name` is a table or view already; pass the table under another name" }
+    }
+}
+
+priv fn Session.plan_one(s: Session, sql: str) -> plasma.sql.StatementPlan needs { std.sys.Clock } fails { QueryError } {
     // One reading of the clock per statement: now() and friends are constant within it.
     let now_ns = std.time.wall_ns()
-    let planned = plasma.sql.plan_statement(sql, s.catalog, s.views, .Some(now_ns)) catch {
+    plasma.sql.plan_statement(sql, s.catalog, s.views, .Some(now_ns)) catch {
         plasma.sql.SyntaxError { message, .. } => fail QueryError { code: .Query, message: "syntax error: $message" },
         plasma.sql.BindError { message, .. } => fail QueryError { code: .Query, message },
     }
+}
+
+priv fn Session.open_planned(mut s: Session, move planned: plasma.sql.StatementPlan, given: Vec<str>) -> Opened needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+    check_targets(planned, given)?
+    match move planned {
+        .Query(plan) => {
+            // The query keeps its tables until its last row is taken, so it gets its own.
+            let sources: Vec<str> = []
+            let tables = plasma.exec.operators.Tables.new()
+            for e in s.entries {
+                if !reads(plan, [e.table.source.clone()]) { continue }
+                sources.push(e.table.source.clone())
+                add_rows_of(mut tables, e)?
+            }
+            let physical = prepare(move plan, tables, sources.view_of(), s.settings)?
+            .Rows(plasma.exec.operators.start_query(move physical, move tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } })
+        },
+        other => .Did(s.run_planned(move other)?),
+    }
+}
+
+// Fails if the statement changes a table of `given`, or makes a view that reads one.
+priv fn check_targets(planned: plasma.sql.StatementPlan, given: Vec<str>) fails { QueryError } {
+    if given.is_empty() { return }
+    let targets: Vec<Vec<str>> = match planned {
+        .CreateTableAs { name, .. } => [name.clone()],
+        .Insert { name, .. } => [name.clone()],
+        .CopyFrom { name, .. } => [name.clone()],
+        .DropTable { names, .. } => names.clone(),
+        .CreateView { view, .. } => {
+            for g in given {
+                if reads(view.plan, [g.clone()]) {
+                    fail QueryError { code: .Query, message: "view ${plasma.plan.shown_path(view.name.view_of())} reads `$g`, which is only there for this statement; make a table of it with CREATE TABLE AS first" }
+                }
+            }
+            [view.name.clone()]
+        },
+        _ => [],
+    }
+    for t in targets {
+        let name = t[t.len() - 1]
+        if given.contains(name) {
+            fail QueryError { code: .Query, message: "`$name` is only there for this statement, so the statement cannot create, change or drop it; pass the table under another name" }
+        }
+    }
+}
+
+priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPlan) -> Outcome needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
     match move planned {
         .Query(plan) => {
             let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
@@ -522,27 +650,29 @@ priv fn rebuild(mut s: Session) -> () needs { std.sys.Fs } fails { QueryError } 
     let sources: Vec<str> = []
     let gone: Vec<str> = []
     for e in s.entries {
-        let source = e.table.source
-        match e.kind {
-            .Memory(batches) => tables.add(source, [b.clone() for b in batches.view_of()]),
-            .File(path) => {
-                if !file_exists(path)? {
-                    gone.push(source.clone())
-                    continue
-                }
-                tables.add_file(source, path) catch {
-                    plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message: "table `$source`: $message" },
-                    std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot read $path for table `$source`: ${kind.message()}" },
-                }
-            },
+        if e.kind is .File(path) && !file_exists(path)? {
+            gone.push(e.table.source.clone())
+            continue
         }
+        add_rows_of(mut tables, e)?
         catalog.add(e.table.clone()) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
-        sources.push(source.clone())
+        sources.push(e.table.source.clone())
     }
     s.entries.retain(|e: Entry| -> bool { !gone.contains(e.table.source) })
     s.catalog = move catalog
     s.tables = move tables
     s.sources = move sources
+}
+
+priv fn add_rows_of(mut tables: plasma.exec.operators.Tables, e: Entry) needs { std.sys.Fs } fails { QueryError } {
+    let source = e.table.source
+    match e.kind {
+        .Memory(batches) => tables.add(source, [b.clone() for b in batches.view_of()]),
+        .File(path) => tables.add_file(source, path) catch {
+            plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message: "table `$source`: $message" },
+            std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot read $path for table `$source`: ${kind.message()}" },
+        },
+    }
 }
 
 // Appends `batches`, whose columns are the table's, to the table: in memory by extending its batches, from a

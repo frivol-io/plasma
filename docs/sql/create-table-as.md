@@ -42,8 +42,7 @@ The old table stays as it was until the new file is complete, so nothing is lost
 error, and you have to drop the view first. A view cannot be replaced by a table.
 
 :::{note}
-This does not work from Python yet. It needs an engine session, which `pm.sql` does not have. See
-[what to use instead](../user-guide/statements.md#what-to-use-instead).
+Run it on a [connection](../user-guide/connections.md). `pm.sql` refuses it, because it keeps no tables:
 
 ```{doctest}
 >>> import plasma as pm

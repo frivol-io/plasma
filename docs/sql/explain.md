@@ -46,7 +46,8 @@ the output is as follows, with every time shown as 1.00 ms:
 :language: text
 ```
 
-`pm.sql` refuses `EXPLAIN ANALYZE` like `EXPLAIN`, because it has no session to run the query in:
+`pm.sql` refuses `EXPLAIN ANALYZE` like `EXPLAIN`, because the result of `pm.sql` is a table. Both work on a
+[connection](../user-guide/connections.md):
 
 ```{doctest}
 >>> pm.sql("EXPLAIN ANALYZE SELECT 1")

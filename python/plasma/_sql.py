@@ -50,7 +50,7 @@ class Result:
     (1, ['one', 'letter'])
     """
 
-    def __init__(self, handle: int, tracker=None):
+    def __init__(self, handle: int, tracker=None, lock=None):
         """Take ownership of a result handle from ``plasma_sql_open``; :func:`sql` makes these.
 
         >>> import plasma as pm
@@ -59,6 +59,7 @@ class Result:
         """
         self._handle = handle
         self._tracker = tracker
+        self._lock = lock or contextlib.nullcontext()
         self._table = None
         self._read = False
 
@@ -73,7 +74,7 @@ class Result:
         if self._table is not None:
             return self._table.num_rows
         rows = ctypes.c_uint64()
-        with self._shown():
+        with self._lock, self._shown():
             _engine("plasma_result_rows", self._handle, ctypes.byref(rows))
         return rows.value
 
@@ -108,7 +109,8 @@ class Result:
         if self._table is None:
             with self._shown():
                 self._table = self.to_reader().read_all()
-            self._close()
+            with self._lock:
+                self._close()
         return self._table
 
     def to_reader(self):
@@ -162,13 +164,14 @@ class Result:
     def _export_schema(self):
         lib = _native.library()
         schema = (ctypes.c_uint64 * _SCHEMA_SLOTS)()
-        _engine(
-            "plasma_result_schema",
-            self._handle,
-            ctypes.addressof(schema),
-            _address(lib.plasma_arrow_release_schema),
-            _address(lib.plasma_arrow_release_array),
-        )
+        with self._lock:
+            _engine(
+                "plasma_result_schema",
+                self._handle,
+                ctypes.addressof(schema),
+                _address(lib.plasma_arrow_release_schema),
+                _address(lib.plasma_arrow_release_array),
+            )
         return schema
 
     def _batches(self, pa, schema):
@@ -176,17 +179,24 @@ class Result:
         more = ctypes.c_bool()
         while True:
             array = (ctypes.c_uint64 * _ARRAY_SLOTS)()
-            _engine(
-                "plasma_result_next",
-                self._handle,
-                ctypes.addressof(array),
-                _address(lib.plasma_arrow_release_schema),
-                _address(lib.plasma_arrow_release_array),
-                ctypes.byref(more),
-            )
+            with self._lock:
+                _engine(
+                    "plasma_result_next",
+                    self._handle,
+                    ctypes.addressof(array),
+                    _address(lib.plasma_arrow_release_schema),
+                    _address(lib.plasma_arrow_release_array),
+                    ctypes.byref(more),
+                )
             if not more.value:
                 return
             yield pa.RecordBatch._import_from_c(ctypes.addressof(array), schema)
+
+    def _finish(self):
+        """Run the rest of the query and keep its rows. If it fails, reading the result gives the error."""
+        if self._handle:
+            with contextlib.suppress(SqlError):
+                _engine("plasma_result_rows", self._handle, ctypes.byref(ctypes.c_uint64()))
 
     def _shown(self):
         return self._tracker.shown() if self._tracker else contextlib.nullcontext()
@@ -245,7 +255,8 @@ def run_script(script, /, *, dir: str = ".plasma", files=(), memory_limit: int =
     """Run a .sql file statement by statement on one session and return the last statement's outcome.
 
     Unlike :func:`sql`, a script may contain CREATE VIEW, CREATE TABLE AS, INSERT and COPY: they run in
-    order on one session rooted at ``dir``, so later statements see what earlier ones created. The last
+    order on one session rooted at ``dir``, so later statements see what earlier ones created. To run
+    statements one by one, use :func:`connect`. The last
     statement's outcome is returned as a ``pyarrow.Table``: a query's rows, or one text row saying what a
     DDL/DML statement did. Needs pyarrow.
 
@@ -287,7 +298,7 @@ def _is_table(value) -> bool:
     return not isinstance(value, type) and hasattr(value, "__arrow_c_stream__")
 
 
-def _run(query: str, tables: dict) -> Result:
+def _run(query: str, tables: dict, session: int = 0, lock=None) -> Result:
     files = []
     delta = []
     names = []
@@ -315,7 +326,7 @@ def _run(query: str, tables: dict) -> Result:
                     "DataFrame, a plasma Result, an object with __arrow_c_stream__, a file path, or a "
                     "plasma.DeltaTable"
                 )
-        return _call(query, files, delta, names, results, exported)
+        return _call(query, files, delta, names, results, exported, session, lock)
     finally:
         for schema, array, owned in exported:
             if owned:
@@ -323,16 +334,18 @@ def _run(query: str, tables: dict) -> Result:
                 _release(schema, _SCHEMA_RELEASE)
 
 
-def _call(query, files, delta, names, results, exported) -> Result:
+def _call(query, files, delta, names, results, exported, session, lock) -> Result:
     tracker = Tracker()
-    request = json.dumps({"query": query, "files": files, "delta": delta, "tables": names, "results": results, "progress": tracker.handle}).encode()
+    fields = {"query": query, "files": files, "tables": names, "results": results, "progress": tracker.handle}
+    fields |= {"session": session} if session else {"delta": delta}
+    request = json.dumps(fields).encode()
     count = len(exported)
     schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _, _ in exported])
     arrays = (ctypes.c_uint64 * count)(*[ctypes.addressof(a) for _, a, _ in exported])
     handle = ctypes.c_uint64()
     with tracker.shown():
-        _engine("plasma_sql_open", request, len(request), schemas, count, arrays, count, ctypes.byref(handle))
-    return Result(handle.value, tracker)
+        _engine("plasma_session_sql_open" if session else "plasma_sql_open", request, len(request), schemas, count, arrays, count, ctypes.byref(handle))
+    return Result(handle.value, tracker, lock)
 
 
 def _engine(name: str, *args) -> None:
