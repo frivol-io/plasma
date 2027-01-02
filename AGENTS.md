@@ -48,9 +48,9 @@ Every task also has a [`just`](https://github.com/casey/just) recipe: run `just`
 | Fast checks (`pre-commit` stage: hygiene, `blood check`, `blood lint`) | `prek run --all-files` |
 | Full tests (`pre-push` stage: Blood, C library, pytest, docs; CI runs it on every PR, it isn't installed as a hook) | `prek run --all-files --stage pre-push` |
 | Everything CI runs | `just ci` |
-| Inner loop (fast, checks what the tests reach) | `blood test` |
+| Inner loop (fast, checks what the tests reach) | `blood test pkg/<package>` |
 | Test one package | `blood test pkg/core/columnar` |
-| Finish gate before every commit | `blood check && blood lint && blood test` |
+| Finish gate before every commit | `blood check && blood lint`, plus the tests that reach your change |
 | Benchmarks | `blood bench` (compare: `blood bench --save base` then `--compare base`) |
 | Build the C library | `blood build plasma.capi --release --lto full --emit cdylib --emit-header build/plasma.h -o build/libplasma.dylib` (`.so` on Linux, `.dll` on Windows) |
 | Python tests | `uv run pytest` |
@@ -115,6 +115,9 @@ Bug fixes start with a failing test that reproduces the bug.
 - **Performance is a feature.** Hot loops work on slices of whole batches, avoid per-row allocation,
   and use `std.simd` where it measurably helps. Check `heap_allocs()` stays flat in hot paths.
   Back performance claims with `blood bench --compare` numbers in the PR.
+- **Run targeted tests locally, not the full suite.** `blood test pkg/<package>` and the pytest file you
+  touched are enough while working; CI runs the full suite on every PR. Run the full suite locally only
+  before merging a change that crosses package boundaries.
 - **Design first, metric second.** Judge a change by both what it does for the design and what it
   does for the metric. A change that removes a redundant representation or pass, or does strictly
   less work per row with the same semantics, is worth landing even when a benchmark cannot see it —
@@ -163,9 +166,11 @@ Every pull request runs one CI job per tier-1 platform (Linux x86_64, Linux arm6
 CI for now, see #199) that runs the `commit-msg` hooks on each commit, then `prek run --all-files` for the `pre-commit` and
 `pre-push` stages. Tier-2 platforms (macOS x64 cross-compiled, Windows x64) run in
 `.github/workflows/ci-tier2.yml` with `continue-on-error`, so they never block merging — see
-`docs/internals/platforms.md`. Benchmarks run only when a
-maintainer adds the `ci:bench` label. A benchmark regression above 5% blocks merging unless a
-maintainer adds `perf:accepted` with a reason.
+`docs/internals/platforms.md`. Benchmarks run only on a pull request that carries the `ci:bench`
+label — **every performance PR must add `ci:bench`** (the `performance` label only tags the epic and
+triggers nothing). Add it with `gh pr edit <n> --add-label ci:bench` right after opening the PR, so
+the TPC-H job runs and posts its numbers before merge. A benchmark regression above 5% blocks merging
+unless a maintainer adds `perf:accepted` with a reason.
 
 ## Blood toolchain
 
