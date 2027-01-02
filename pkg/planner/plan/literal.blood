@@ -189,6 +189,174 @@ priv fn too_long() -> plasma.types.TypeError {
     plasma.types.TypeError { message: "number needs more than $MAX_DIGITS digits, the most decimal can hold; write it as an approximate value, for example CAST('1e100' AS double precision)" }
 }
 
+/// `-l` when `l` is an exact literal whose type negation keeps, as the types SQL numbers get are;
+/// None otherwise, when the minus binds as an operator instead.
+pub fn Literal.negated(l: Literal) -> Option<Literal> {
+    let .Exact(v) = l.value else { return .None }
+    match l.data_type {
+        .SmallInt | .Integer | .BigInt | .Decimal { .. } => {},
+        _ => return .None,
+    }
+    let (lo, hi) = negate_bits(v.lo, v.hi.to_u64())
+    .Some(Literal { value: .Exact(plasma.columnar.Int128 { lo, hi: hi.to_i64() }), data_type: l.data_type.clone() })
+}
+
+/// Folds `a <op> b` into one literal when both are exact numbers and at least one spells a scale,
+/// keeping that scale: `1.10 + 2.20` is the literal `3.30` at scale 2, not a cast to the wider
+/// type the operator would give. Integer-only pairs, division and operands that are not exact
+/// literals return None, because the optimizer folds those with its kernels. Raises when the
+/// exact result needs more than `MAX_DIGITS` digits.
+pub fn Literal.fold_arithmetic(op: plasma.types.ArithmeticOp, a: Literal, b: Literal) -> Option<Literal> fails { plasma.types.TypeError } {
+    if !(op is .Add | .Sub | .Mul) { return .None }
+    let (Some(x), Some(y)) = (exact_parts(a), exact_parts(b)) else { return .None }
+    if x.scale == 0 && y.scale == 0 { return .None }
+    let (xtext, ytext) = (x.text.clone(), y.text.clone())
+    let (negative, digits, scale) = match op {
+        .Mul => {
+            let scale = x.scale + y.scale
+            if scale > MAX_DIGITS {
+                fail plasma.types.TypeError { message: "$xtext * $ytext needs $scale digits after the decimal point, but decimal holds at most $MAX_DIGITS; cast one side to a smaller scale" }
+            }
+            let (negative, digits) = mul_parts(x, y)
+            (negative, digits, scale)
+        },
+        _ => {
+            let scale = std.num.max(x.scale, y.scale)
+            let (negative, digits) = add_parts(aligned(x, scale), aligned(y, scale), op is .Sub)
+            (negative, digits, scale)
+        },
+    }
+    if digits.len() > MAX_DIGITS {
+        fail plasma.types.TypeError { message: "$xtext ${op.symbol()} $ytext needs more than $MAX_DIGITS digits, the most decimal can hold; cast one operand to a smaller scale or to double precision" }
+    }
+    .Some(Literal.exact(int128_of(digits, negative), smallest_decimal(digits.len(), scale)?)?)
+}
+
+// An exact literal as its sign, its magnitude digits (most significant first, none for zero) and
+// its scale, with the value as text for error messages.
+priv struct ExactParts {
+    negative: bool,
+    digits: Vec<u8>,
+    scale: u64,
+    text: str,
+}
+
+priv fn exact_parts(l: Literal) -> Option<ExactParts> {
+    let .Exact(v) = l.value else { return .None }
+    let scale: u64 = if l.data_type is .Decimal { spec } { spec.scale() } else if l.data_type.is_integer() { 0 } else { return .None }
+    .Some(ExactParts { negative: v.hi < 0, digits: digits_of(v), scale, text: decimal_text(v, scale) })
+}
+
+// The parts brought to `scale`, which appends the zeros the alignment needs. Zero keeps no
+// digits at any scale, so it gains none.
+priv fn aligned(parts: ExactParts, scale: u64) -> ExactParts {
+    let digits = parts.digits.clone()
+    if !digits.is_empty() {
+        for _ in parts.scale..scale { digits.push('0') }
+    }
+    ExactParts { negative: parts.negative, digits, scale, text: parts.text.clone() }
+}
+
+// The exact sum of two aligned operands; `flip` subtracts the second instead.
+priv fn add_parts(x: ExactParts, y: ExactParts, flip: bool) -> (bool, Vec<u8>) {
+    let y_negative = y.negative != flip
+    if x.negative == y_negative {
+        return (x.negative, add_magnitudes(x.digits, y.digits))
+    }
+    let order = compare_magnitudes(x.digits, y.digits)
+    if order == 0 { return (false, Vec.new()) }
+    if order < 0 { return (y_negative, sub_magnitudes(y.digits, x.digits)) }
+    (x.negative, sub_magnitudes(x.digits, y.digits))
+}
+
+priv fn mul_parts(x: ExactParts, y: ExactParts) -> (bool, Vec<u8>) {
+    (x.negative != y.negative, mul_magnitudes(x.digits, y.digits))
+}
+
+// How two magnitudes compare: -1, 0 or 1.
+priv fn compare_magnitudes(a: [u8], b: [u8]) -> i64 {
+    if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 } }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    0
+}
+
+// The digits least significant first, which is the order the arithmetic carries in.
+priv fn reversed(digits: [u8]) -> Vec<u8> {
+    let out = digits.to_vec()
+    out.reverse()
+    out
+}
+
+priv fn digit_at(digits: [u8], i: u64) -> u64 {
+    if i < digits.len() { (digits[i] - '0').to_u64() } else { 0 }
+}
+
+priv fn add_magnitudes(a: [u8], b: [u8]) -> Vec<u8> {
+    let (x, y) = (reversed(a), reversed(b))
+    let out: Vec<u8> = []
+    let carry: u64 = 0
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let d = digit_at(x, i) + digit_at(y, i) + carry
+        out.push('0' + (d % 10).to_u8())
+        carry = d / 10
+    }
+    if carry > 0 { out.push('0' + carry.to_u8()) }
+    out.reverse()
+    out
+}
+
+// `a` minus `b`, which must not be larger than `a`.
+priv fn sub_magnitudes(a: [u8], b: [u8]) -> Vec<u8> {
+    let (x, y) = (reversed(a), reversed(b))
+    let out: Vec<u8> = []
+    let borrow: u64 = 0
+    for i in 0..x.len() {
+        let (xi, yi) = ((x[i] - '0').to_u64(), digit_at(y, i))
+        if xi >= yi + borrow {
+            out.push('0' + (xi - yi - borrow).to_u8())
+            borrow = 0
+        } else {
+            out.push('0' + (xi + 10 - yi - borrow).to_u8())
+            borrow = 1
+        }
+    }
+    out.reverse()
+    strip_zeros(out)
+}
+
+priv fn mul_magnitudes(a: [u8], b: [u8]) -> Vec<u8> {
+    if a.is_empty() || b.is_empty() { return Vec.new() }
+    let (x, y) = (reversed(a), reversed(b))
+    let wide = Vec.filled<u64>(x.len() + y.len(), 0)
+    for i in 0..x.len() {
+        for j in 0..y.len() {
+            wide[i + j] += (x[i] - '0').to_u64() * (y[j] - '0').to_u64()
+        }
+    }
+    let out: Vec<u8> = []
+    let carry: u64 = 0
+    for i in 0..wide.len() {
+        let d = wide[i] + carry
+        out.push('0' + (d % 10).to_u8())
+        carry = d / 10
+    }
+    while carry > 0 {
+        out.push('0' + (carry % 10).to_u8())
+        carry = carry / 10
+    }
+    out.reverse()
+    strip_zeros(out)
+}
+
+// Leading zeros come off the front, leaving none for zero.
+priv fn strip_zeros(digits: Vec<u8>) -> Vec<u8> {
+    let first: u64 = 0
+    while first < digits.len() && digits[first] == '0' { first += 1 }
+    digits[first..digits.len()].to_vec()
+}
+
 impl Eq for Literal {
     fn eq(a: Literal, b: Literal) -> bool {
         a.data_type == b.data_type && match (a.value, b.value) {
