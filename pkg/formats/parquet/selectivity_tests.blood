@@ -1,0 +1,122 @@
+namespace plasma.formats.parquet
+
+/// Reads all batches of one row group with the shared `selectivity`, returning the counts.
+priv fn read_group_with_selectivity(file: [u8], metadata: FileMetadata, options: ReadOptions, selectivity: view ScanSelectivity, group: u64) -> ReadCounts fails { Error } {
+    let one = ReadOptions {
+        columns: options.columns.clone(),
+        row_groups: .Some([group]),
+        batch_rows: options.batch_rows,
+        verify_checksums: options.verify_checksums,
+        max_memory: options.max_memory,
+        wide_timestamp_unit: options.wide_timestamp_unit,
+        condition: options.condition.clone(),
+        filter_rows: options.filter_rows,
+        group_rows: options.group_rows,
+        string_views: options.string_views,
+    }
+    let r = Reader.with_scan_state(FileBytes.whole(file), metadata, one, [], selectivity)?
+    while r.next_batch()? is .Some(_) {}
+    r.counts()
+}
+
+test "filter selectivity persists across readers of a scan" {
+    let s = ScanSelectivity.new(4)
+    assert ScanSelectivity.len(s) == 4
+    ScanSelectivity.save(s, 0, 1_000, 100)
+    ScanSelectivity.save(s, 1, 1_000, 900)
+    assert ScanSelectivity.load(s, 0) == (1_000u64, 100u64)
+    assert ScanSelectivity.load(s, 1) == (1_000u64, 900u64)
+    ScanSelectivity.save(s, 0, 1_000, 50)
+    assert ScanSelectivity.load(s, 0) == (2_000u64, 150u64)
+    assert ScanSelectivity.load(s, 3) == (0u64, 0u64)
+}
+
+test "a reader with persisted selectivity decodes the selective filter first" {
+    provide { std.sys.Host } {
+        // Every row group has the same shape: `a` rejects most rows, `b` keeps all of them.
+        // No statistics rule a row group out, so every group is read.
+        let a_values: Vec<i64> = []
+        let b_values: Vec<i64> = []
+        for i in 0..32i64 {
+            a_values.push(i % 8)
+            b_values.push(1)
+        }
+        let a = numbers(.Int64, a_values.view_of(), false)?
+        let b = numbers(.Int64, b_values.view_of(), false)?
+        let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: [field("a", .Int64, false), field("b", .Int64, false)] }, [.I64(a), .I64(b)])?
+        let file = written(batch, WriteOptions { row_group_rows: 8, statistics: false })?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        assert metadata.row_groups.len() == 4
+        let condition: Condition = .All { parts: [is("a", .Less, whole_number(2)), is("b", .Greater, whole_number(0))] }
+        let options = ReadOptions { columns: .Some(["a", "b"]), condition: .Some(condition), filter_rows: true, batch_rows: 8 }
+        // A blind reader has no history: `filter_order` keeps the declaration order.
+        let blind: Vec<FilterColumn> = [
+            FilterColumn { selected: .Some(0), chunk: 0, leaf: Leaf { physical: .Int64, width: 0, logical: .None, optional: false }, name: "a", checks: [], seen: 0, kept: 0 },
+            FilterColumn { selected: .Some(1), chunk: 1, leaf: Leaf { physical: .Int64, width: 0, logical: .None, optional: false }, name: "b", checks: [], seen: 0, kept: 0 },
+        ]
+        assert filter_order(blind) == [0u64, 1]
+        // With persisted selectivity, `b` (which kept every row it saw) goes after `a`.
+        let learned: Vec<FilterColumn> = [
+            FilterColumn { selected: .Some(0), chunk: 0, leaf: Leaf { physical: .Int64, width: 0, logical: .None, optional: false }, name: "a", checks: [], seen: 100, kept: 25 },
+            FilterColumn { selected: .Some(1), chunk: 1, leaf: Leaf { physical: .Int64, width: 0, logical: .None, optional: false }, name: "b", checks: [], seen: 25, kept: 25 },
+        ]
+        assert filter_order(learned) == [0u64, 1]
+        // The other way around: if `a` kept everything and `b` rejected, `b` goes first.
+        let swapped: Vec<FilterColumn> = [
+            FilterColumn { selected: .Some(0), chunk: 0, leaf: Leaf { physical: .Int64, width: 0, logical: .None, optional: false }, name: "a", checks: [], seen: 100, kept: 100 },
+            FilterColumn { selected: .Some(1), chunk: 1, leaf: Leaf { physical: .Int64, width: 0, logical: .None, optional: false }, name: "b", checks: [], seen: 100, kept: 10 },
+        ]
+        assert filter_order(swapped) == [1u64, 0]
+        // Over the scan, the shared counters accumulate what each filter saw and kept.
+        let shared = ScanSelectivity.new(2)
+        let first = read_group_with_selectivity(file, metadata, options, shared, 0)?
+        let second = read_group_with_selectivity(file, metadata, options, shared, 1)?
+        let (seen_a, kept_a) = ScanSelectivity.load(shared, 0)
+        let (seen_b, kept_b) = ScanSelectivity.load(shared, 1)
+        // `a` is seen over all 16 rows of the two groups; `b` only over the rows `a` kept.
+        assert seen_a == 16
+        assert seen_b < seen_a
+        assert kept_a < seen_a
+        assert kept_b == seen_b
+        let _ = first
+        let _ = second
+    }
+}
+
+test "the dictionary bar scales with the value length" {
+    // Long values: 8 rows per value pays off.
+    assert dictionary_pays_off(800, 100, 100 * 20)
+    assert !dictionary_pays_off(799, 100, 100 * 20)
+    // Short values (12 bytes or less): 32 rows per value are needed.
+    assert dictionary_pays_off(3_200, 100, 100 * 12)
+    assert !dictionary_pays_off(3_199, 100, 100 * 12)
+    assert !dictionary_pays_off(800, 100, 100 * 5)
+    // An empty dictionary never pays off.
+    assert !dictionary_pays_off(1_000, 0, 0)
+}
+
+test "a filtered dictionary batch copies out only the values it references" {
+    provide { std.sys.Host } {
+        // 100 distinct long values, each over 100 rows, clustered: a batch of 1_000 rows references
+        // only 10 of the 100 values. Both the chunk (10_000 >= 8 * 100) and the batch (1_000 >= 800)
+        // pay off, but 10 * 4 < 100, so the values are copied out to just the 10 referenced.
+        let texts = plasma.columnar.VarBinaryBuilder.with_capacity<i32>(10_000)
+        for v in 0..100u64 {
+            for _ in 0..100 {
+                texts.push(std.bytes.of_str("a long dictionary value number $v"))?
+            }
+        }
+        let batch = one_column(field("t", .Utf8, false), .Offsets32(texts.finish(.Utf8)?))?
+        let file = written(batch, WriteOptions { row_group_rows: 10_000 })?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        let r = Reader.new(file, metadata, ReadOptions { columns: .Some(["t"]), batch_rows: 1_000 })?
+        let batch = r.next_batch()? ?? fail malformed("no rows")
+        assert batch.rows() == 1_000
+        let .Dictionary(d) = batch.column(0) else { return assert false }
+        // Only the 10 referenced values are kept, not all 100.
+        assert d.values().len() == 10
+        for i in 0..batch.rows() {
+            assert cell(batch.column(0), i) == "a long dictionary value number ${i / 100}"
+        }
+    }
+}
