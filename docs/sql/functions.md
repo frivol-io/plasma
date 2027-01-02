@@ -32,7 +32,8 @@ doctest.
 | `avg(x)` | integers, `real`, `double precision` | `double precision` | every input is null |
 | | `decimal(p, s)` | the type of `sum(x) / count(x)`: `decimal(38, max(s, 6))` | |
 | `min(x)`, `max(x)` | any type but `boolean` | the type of `x` | every input is null |
-| `any_value(x)` | any type | the type of `x`, from any row | every input is null |
+| `any_value(x [ORDER BY y, ...])` | any type | the type of `x`, from any row, or from the first row that has `x` with `ORDER BY` | every input is null |
+| `first(x ORDER BY y, ...)`, `last(x ORDER BY y, ...)` | any type | the type of `x`, from the first or last row | `x` of that row is null |
 | `arg_max(x, y)`, `arg_min(x, y)` | any type, and any type to compare by | the type of `x`, from the row with the largest or smallest `y` | no row has both `x` and `y` |
 | `bool_and(x)`, `every(x)` | `boolean` | `boolean`: whether every input is true | every input is null |
 | `bool_or(x)` | `boolean` | `boolean`: whether any input is true | every input is null |
@@ -164,6 +165,23 @@ as `arg_max`, and `min_by` and `argmin` the same as `arg_min`:
 ...         AS people(name, born)
 ... """).to_arrow().to_pydict()
 {'names': ['Alan, Grace, Ada']}
+```
+
+`group_concat` and `listagg` are the same as `string_agg`, but use a comma if you leave out the separator. `listagg` also
+takes its order from `WITHIN GROUP (ORDER BY ...)`.
+
+`first(x ORDER BY y)` gives the `x` of the first row in that order, and `last` of the last row. Both can be null.
+`any_value(x ORDER BY y)` skips the rows where `x` is null:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         first(price ORDER BY day) AS first,
+...         last(price ORDER BY day) AS last,
+...         any_value(price ORDER BY day DESC) AS last_known
+...     FROM (VALUES (1, 20), (2, 25), (3, NULL)) AS t(day, price)
+... """).to_arrow().to_pydict()
+{'first': [20], 'last': [None], 'last_known': [25]}
 ```
 
 The statistical aggregates take any number and return `double precision`. `var` and `stddev`
@@ -300,6 +318,7 @@ Some functions also have the name that they have in DuckDB. Both names do the sa
 | `min_by`, `argmin` | `arg_min` |
 | `geomean` | `geometric_mean` |
 | `wavg` | `weighted_avg` |
+| `group_concat`, `listagg` | `string_agg` |
 | `len` | `length` |
 | `strlen` | `octet_length` |
 | `substr` | `substring` |
@@ -381,7 +400,9 @@ arguments. `start` and `length` are `integer`.
 
 ## Differences from PostgreSQL
 
-- `ORDER BY` inside a call works in `string_agg` only, and the separator of `string_agg` has to be a constant. It does not take `bytea`.
+- `ORDER BY` inside a call works in `string_agg`, `any_value`, `first` and `last` only. The separator of `string_agg` has to be a constant, and it does not take `bytea`.
+- `first`, `last`, `group_concat` and `listagg` are additions. DuckDB also has `first` and `last` without `ORDER BY`. Here
+  they need one, because rows have no order of their own.
 - `arg_max`, `arg_min` and their other names are additions.
 - `quantile_cont(x, p)` and `mode(x)` are additions; PostgreSQL only has the forms with `WITHIN GROUP`.
 - `quantile_disc(x, p)` is an addition too, and `percentile_disc` does not take `DESC` yet.
