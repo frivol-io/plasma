@@ -41,7 +41,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `strip_suffix(s, suffix)` | `s` without `suffix` at the end, when it ends with it |
 | `ascii(s)` | the code point of the first character of `s`, as `integer`; 0 for an empty string |
 | `chr(n)` | the character with code point `n`; outside 1 to 1114111, or a surrogate, is an error |
-| `to_hex(n)` | `n` in lowercase hexadecimal; 8 digits, or 16 for a `bigint` |
+| `to_hex(n)` | `n` in lowercase hexadecimal; a negative `n` has 8 digits, or 16 if it is a `bigint` |
 | `md5(s)` | the MD5 digest of `s` as 32 lowercase hexadecimal characters |
 | `crc32(b)` | the CRC-32 (IEEE) checksum of a `bytea`, as an unsigned `bigint` | `crc32(decode('68656c6c6f', 'hex'))` | `907060870` |
 | `sha1(b)` | the SHA-1 digest of a `bytea`, as a `bytea` |
@@ -153,7 +153,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 ...         to_hex(255) AS a, md5('abc') AS b,
 ...         like_escape('100%_off') AS c
 ... """).to_arrow().to_pydict()
-{'a': ['000000ff'],
+{'a': ['ff'],
  'b': ['900150983cd24fb0d6963f7d28e17f72'],
  'c': ['100\\%\\_off']}
 ```
