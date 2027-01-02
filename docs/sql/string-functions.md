@@ -71,9 +71,31 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `position(part IN s)` | the same as `strpos(s, part)` | `position('na' IN 'banana')` | `3` |
 | `instr(s, part)` | the same | `instr('banana', 'na')` | `3` |
 | `levenshtein(a, b)` | the fewest characters to add, remove or replace to turn `a` into `b` | `levenshtein('kitten', 'sitting')` | `3` |
+| `damerau_levenshtein(a, b)` | the same, but two neighbouring characters that change places count once | `damerau_levenshtein('form', 'from')` | `1` |
 | `hamming(a, b)` | the number of places where `a` and `b` have another character; an error if they are not equally long | `hamming('karolin', 'kathrin')` | `3` |
+| `jaccard(a, b)` | the characters that both have, divided by the characters that either has | `jaccard('duck', 'luck')` | `0.6` |
+| `jaro_similarity(a, b)` | how alike `a` and `b` are, from 0 to 1, by the characters at about the same place | `jaro_similarity('abc', 'abd')` | `0.7777777777777777` |
+| `jaro_winkler_similarity(a, b)` | the same, but higher if the first characters are equal | `jaro_winkler_similarity('abc', 'abd')` | `0.8222222222222222` |
+| `url_encode(s)` | `s` for use in a URL: every byte but ASCII letters, digits and `-._~` as `%` and two hexadecimal digits | `url_encode('a b')` | `'a%20b'` |
+| `url_decode(s)` | the inverse; a `+` stays a `+` | `url_decode('a%20b')` | `'a b'` |
+| `hex(v)` | the bytes of a text or `bytea`, or an integer, in uppercase hexadecimal | `hex('abc')` | `'616263'` |
+| `unhex(s)`, `from_hex(s)` | the same as `decode(s, 'hex')` | `hex(unhex('ff'))` | `'FF'` |
+| `unicode(s)`, `ord(s)` | like `ascii(s)`, but -1 for an empty string | `unicode('é')` | `233` |
 
-`concat_ws` is null only if the separator is.
+`concat_ws` is null only if the separator is. The three similarities are 0 if one of the texts is empty.
+
+To find names that are almost the same:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT name, jaro_winkler_similarity(name, 'Jansen') AS score
+...     FROM (VALUES ('Janssen'), ('Jensen'), ('Bakker')) AS p(name)
+...     WHERE jaro_winkler_similarity(name, 'Jansen') > 0.8
+...     ORDER BY score DESC
+... """).to_arrow().to_pydict()
+{'name': ['Janssen', 'Jensen'],
+ 'score': [0.9714285714285714, 0.9]}
+```
 
 ```{doctest}
 >>> pm.sql(r"""
