@@ -165,6 +165,11 @@ It counts borders, not full periods: from 23:59 to 00:00 is one day.
 
 DuckDB counts weeks and centuries in another way: there, the last expression in the table is `0`.
 
+## DATE_ADD
+
+`date_add(value, interval)` is the same as `value + interval`: `date_add(DATE '2024-01-01', INTERVAL '1 day')` is the
+`timestamp` `2024-01-02 00:00:00`. The value is a date or a timestamp, with or without time zone.
+
 ## STRFTIME
 
 `strftime(value, format)` writes a `date` or a `timestamp` without time zone as text. In `format`, these codes stand

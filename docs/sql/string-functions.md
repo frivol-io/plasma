@@ -52,6 +52,7 @@ in every Arrow layout. A null argument gives null, except in `concat` and `conca
 | `set_bit(b, n, v)` | `b` with the bit at `n` set to `v`, 0 or 1 | `encode(set_bit(decode('00ff10', 'hex'), 0, 1), 'hex')` | `'80ff10'` |
 | `encode(b, format)` | `b` (a `bytea`) as text in `format`, one of `'base64'` or `'hex'` |
 | `decode(s, format)` | the inverse of `encode`: text in `format` as `bytea`; invalid data is an error |
+| `to_base64(b)`, `from_base64(s)` | the same as `encode` and `decode` with `'base64'`, but `to_base64` does not break the text into lines of 76 characters, and also takes text |
 | `convert_to(s, enc)` | `s` as `bytea` in encoding `enc`, only `'UTF8'` | `encode(convert_to('héllo', 'UTF8'), 'hex')` | `'68c3a96c6c6f'` |
 | `convert_from(b, enc)` | `b` as text in encoding `enc`, only `'UTF8'`; invalid bytes are an error | `convert_from(convert_to('héllo', 'UTF8'), 'UTF8')` | `'héllo'` |
 
