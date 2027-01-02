@@ -1,7 +1,12 @@
 namespace plasma.exec.operators
 
 priv struct BuiltJoin {
-    batch: plasma.columnar.RecordBatch,
+    // The build payload as the pieces the workers produced, never concatenated into one batch. An empty
+    // build side is one empty batch, so its columns still answer width and type questions.
+    batches: Vec<plasma.columnar.RecordBatch>,
+    // The first global row of each piece; a global row lives in the last piece that starts at or before it.
+    starts: Vec<u64>,
+    rows: u64,
     index: Option<plasma.kernels.JoinIndex> = .None,
     key_types: Vec<plasma.columnar.DataType>,
     matched: Vec<bool>,
@@ -175,7 +180,8 @@ priv fn build_join_with_types(move batches: Vec<plasma.columnar.RecordBatch>, ke
     }
     let shards = order_shards(shard_count, mut shard_states)?
     let index = plasma.kernels.JoinIndex.new(builders.view_of(), move layout, move shards) catch { plasma.kernels.JoinError { message } => fail Error { message } }
-    BuiltJoin { batch: one_batch(move batches, schema, settings)?, index: .Some(index), key_types: types, matched: Vec.new<bool>() }
+    let (pieces, piece_starts, rows) = payload_pieces(move batches, schema)?
+    BuiltJoin { batches: pieces, starts: piece_starts, rows, index: .Some(index), key_types: types, matched: Vec.new<bool>() }
 }
 
 priv fn order_pieces(count: u64, mut states: Vec<DealState>) -> Vec<plasma.kernels.JoinDeal> fails { Error } {
@@ -212,15 +218,55 @@ priv fn order_shards(count: u64, mut states: Vec<ShardState>) -> Vec<plasma.kern
     out
 }
 
-priv fn one_batch(move batches: Vec<plasma.columnar.RecordBatch>, schema: plasma.plan.Schema, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
-    if batches.is_empty() { return empty_batch(schema)? }
-    concat_parallel(move batches, settings)?
+// The payload of a build side as the pieces the workers produced, with the global row each starts at. An
+// empty side becomes one empty batch, so its columns still answer width and type questions. Like the
+// concatenation this replaces, the pieces must share one width and one type per column, and a column whose
+// type cannot be gathered from pieces is refused here rather than at the first probe.
+priv fn payload_pieces(move batches: Vec<plasma.columnar.RecordBatch>, schema: plasma.plan.Schema) -> (Vec<plasma.columnar.RecordBatch>, Vec<u64>, u64) fails { Error } {
+    if batches.is_empty() {
+        return ([empty_batch(schema)?], [0u64], 0u64)
+    }
+    let starts = Vec.with_capacity<u64>(batches.len())
+    let total: u64 = 0
+    let width = batches[0].column_count()
+    for b in batches {
+        if b.column_count() != width {
+            fail Error { message: "cannot concatenate a batch of ${b.column_count()} columns onto one of $width" }
+        }
+        starts.push(total)
+        total = total + b.rows()
+    }
+    if batches.len() > 1 {
+        for c in 0..width {
+            let t = batches[0].column(c).data_type()
+            for b in batches {
+                let a = b.column(c)
+                if a.data_type() != t {
+                    fail Error { message: "cannot concatenate ${plasma.kernels.type_label(a.data_type())} onto ${plasma.kernels.type_label(t)}; cast them to one type first" }
+                }
+            }
+            if !pieces_gatherable(t) {
+                fail Error { message: "cannot concatenate ${plasma.kernels.type_label(t)} arrays yet" }
+            }
+        }
+    }
+    (batches, starts, total)
+}
+
+// Whether a column of type `t` can be gathered from the pieces of a build side, which is what concatenating
+// the build side into one batch supported.
+priv fn pieces_gatherable(t: plasma.columnar.DataType) -> bool {
+    match t {
+        .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Float32 | .Float64 | .Date32 | .Date64 | .Time32 { .. } | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } | .Decimal128 { .. } | .Utf8 | .LargeUtf8 | .Binary | .LargeBinary | .Utf8View | .BinaryView => true,
+        .Dictionary { value, .. } => pieces_gatherable(value.view().to_owned()),
+        _ => false,
+    }
 }
 
 priv fn probe_batch(probe: Probe, built: BuiltJoin, batch: plasma.columnar.RecordBatch, mut matches: plasma.kernels.JoinMatches, mut marks: Vec<bool>) -> plasma.columnar.RecordBatch fails { Error } {
     // With the sides swapped the hash table holds the left input, so its columns come first in a pair.
     let order = if built.swapped { plasma.plan.JoinKind.Right } else { probe.kind }
-    if probe.kind == .Anti && built.batch.rows() == 0 { return batch.clone() }
+    if probe.kind == .Anti && built.rows == 0 { return batch.clone() }
     let .Some(index) = built.index else { fail Error { message: "a hash probe found no index to look its keys up in" } }
     let owned = Vec.new<plasma.columnar.Array>()
     let views = Vec.new<view plasma.columnar.Array>()
@@ -235,7 +281,7 @@ priv fn probe_batch(probe: Probe, built: BuiltJoin, batch: plasma.columnar.Recor
     match probe.kind {
         .Inner => {
             index.pairs(mut matches)
-            pair_rows(order, batch, matches.probe_rows.view_of(), built.batch, matches.build_rows.view_of(), .None)?
+            pair_rows(order, batch, matches.probe_rows.view_of(), built, matches.build_rows.view_of(), .None)?
         },
         .Semi | .Anti => {
             matches.found_rows(probe.kind == .Semi)
@@ -243,15 +289,15 @@ priv fn probe_batch(probe: Probe, built: BuiltJoin, batch: plasma.columnar.Recor
         },
         .RightSemi | .RightAnti => {
             index.pairs(mut matches)
-            if marks.len() == 0 { marks = Vec.filled<bool>(built.batch.rows(), false) }
+            if marks.len() == 0 { marks = Vec.filled<bool>(built.rows, false) }
             for r in matches.build_rows { marks[r.to_u64()] = true }
-            take_rows(built.batch, [])?
+            take_rows(built.batches[0], [])?
         },
         .Left | .Right | .Full | .Single => {
             if probe.kind == .Single && index.most_found(matches) > 1 { fail more_than_one_row() }
             index.outer(mut matches)
             let full = probe.kind == .Full
-            if full && marks.len() == 0 { marks = Vec.filled<bool>(built.batch.rows(), false) }
+            if full && marks.len() == 0 { marks = Vec.filled<bool>(built.rows, false) }
             let n = matches.build_rows.len()
             let valid = plasma.columnar.BitmapBuilder.with_capacity(n)
             for i in 0..n {
@@ -265,7 +311,7 @@ priv fn probe_batch(probe: Probe, built: BuiltJoin, batch: plasma.columnar.Recor
                 }
             }
             let bits = valid.finish()
-            pair_rows(order, batch, matches.probe_rows.view_of(), built.batch, matches.build_rows.view_of(), .Some(bits.view()))?
+            pair_rows(order, batch, matches.probe_rows.view_of(), built, matches.build_rows.view_of(), .Some(bits.view()))?
         },
     }
 }
@@ -276,7 +322,7 @@ priv fn probe_with_condition(probe: Probe, condition: plasma.plan.BoundExpr, ord
     let probe_rows = matches.probe_rows.view_of()
     let build_rows = matches.build_rows.view_of()
     let pass = Vec.filled<bool>(n, true)
-    let pairs = pair_rows(order, batch, probe_rows, built.batch, build_rows, .None)?
+    let pairs = pair_rows(order, batch, probe_rows, built, build_rows, .None)?
     let mask = evaluate(condition, pairs)?
     if mask is .Boolean(m) {
         let v = m.view()
@@ -293,7 +339,7 @@ priv fn probe_with_condition(probe: Probe, condition: plasma.plan.BoundExpr, ord
         fail Error { message: "a join condition must be boolean" }
     }
     match probe.kind {
-        .Inner => pair_rows(order, batch, probe_rows, built.batch, build_rows, .None)?,
+        .Inner => pair_rows(order, batch, probe_rows, built, build_rows, .None)?,
         .Semi | .Anti => {
             let hit = Vec.filled<bool>(batch.rows(), false)
             for i in 0..n {
@@ -312,19 +358,19 @@ priv fn probe_with_condition(probe: Probe, condition: plasma.plan.BoundExpr, ord
         },
         .RightSemi | .RightAnti => {
             if marks.len() == 0 {
-                marks = Vec.filled<bool>(built.batch.rows(), false)
+                marks = Vec.filled<bool>(built.rows, false)
             }
             for i in 0..n {
                 if pass[i] {
                     marks[build_rows[i].to_u64()] = true
                 }
             }
-            take_rows(built.batch, [])?
+            take_rows(built.batches[0], [])?
         },
         .Left | .Right | .Full | .Single => {
             let full = probe.kind == .Full
             if full && marks.len() == 0 {
-                marks = Vec.filled<bool>(built.batch.rows(), false)
+                marks = Vec.filled<bool>(built.rows, false)
             }
             let out_probe = Vec.with_capacity<u32>(n)
             let out_build = Vec.with_capacity<u32>(n)
@@ -353,7 +399,7 @@ priv fn probe_with_condition(probe: Probe, condition: plasma.plan.BoundExpr, ord
                 }
             }
             let bits = valid.finish()
-            pair_rows(order, batch, out_probe.view_of(), built.batch, out_build.view_of(), .Some(bits.view()))?
+            pair_rows(order, batch, out_probe.view_of(), built, out_build.view_of(), .Some(bits.view()))?
         },
     }
 }
@@ -362,15 +408,16 @@ priv fn more_than_one_row() -> Error {
     Error { message: "a subquery used as a value returned more than one row; use an aggregate such as max, or add a condition that leaves one row" }
 }
 
-priv fn pair_rows(kind: plasma.plan.JoinKind, probe_side: plasma.columnar.RecordBatch, probe_rows: [u32], build_side: plasma.columnar.RecordBatch, build_rows: [u32], valid: Option<plasma.columnar.BitmapView>) -> plasma.columnar.RecordBatch fails { Error } {
-    let fields = Vec.with_capacity<plasma.columnar.Field>(probe_side.column_count() + build_side.column_count())
-    let columns = Vec.with_capacity<plasma.columnar.Array>(probe_side.column_count() + build_side.column_count())
+priv fn pair_rows(kind: plasma.plan.JoinKind, probe_side: plasma.columnar.RecordBatch, probe_rows: [u32], built: BuiltJoin, build_rows: [u32], valid: Option<plasma.columnar.BitmapView>) -> plasma.columnar.RecordBatch fails { Error } {
+    let width = probe_side.column_count() + built.batches[0].column_count()
+    let fields = Vec.with_capacity<plasma.columnar.Field>(width)
+    let columns = Vec.with_capacity<plasma.columnar.Array>(width)
     if kind == .Right {
-        gather(build_side, build_rows, valid, mut fields, mut columns)?
+        gather_pieces(built, build_rows, valid, mut fields, mut columns)?
         gather(probe_side, probe_rows, .None, mut fields, mut columns)?
     } else {
         gather(probe_side, probe_rows, .None, mut fields, mut columns)?
-        gather(build_side, build_rows, valid, mut fields, mut columns)?
+        gather_pieces(built, build_rows, valid, mut fields, mut columns)?
     }
     new_batch(move fields, move columns, probe_rows.len())?
 }
@@ -389,6 +436,22 @@ priv fn gather(b: plasma.columnar.RecordBatch, rows: [u32], valid: Option<plasma
     }
 }
 
+// The columns of the build payload at the global `rows`, gathered from the pieces it was built from.
+priv fn gather_pieces(built: BuiltJoin, rows: [u32], valid: Option<plasma.columnar.BitmapView>, mut fields: Vec<plasma.columnar.Field>, mut columns: Vec<plasma.columnar.Array>) fails { Error } {
+    let taken = plasma.kernels.take_pieces(built.batches.view_of(), built.starts.view_of(), rows, valid) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+    let gathered = taken.schema().fields.clone()
+    let c = 0u64
+    for a in move taken.into_columns() {
+        let f = gathered[c]
+        fields.push(plasma.columnar.Field { name: f.name.clone(), data_type: a.data_type(), nullable: f.nullable || valid is .Some(_) })
+        columns.push(move a)
+        c = c + 1
+    }
+}
+
 // Whether a probe marks the build rows it matches, which come out once every probe row was compared.
 priv fn marks_build(kind: plasma.plan.JoinKind) -> bool {
     kind is .Full | .RightSemi | .RightAnti
@@ -396,12 +459,12 @@ priv fn marks_build(kind: plasma.plan.JoinKind) -> bool {
 
 priv fn unmatched_units(output: plasma.plan.Schema, built: BuiltJoin, morsel_rows: u64, matched: bool) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
     let rows = Vec.new<u32>()
-    for r in 0..built.batch.rows() {
+    for r in 0..built.rows {
         if (built.matched.len() > 0 && built.matched[r]) == matched {
             rows.push(r.to_u32())
         }
     }
-    let right = built.batch.column_count()
+    let right = built.batches[0].column_count()
     if output.len() < right {
         fail Error { message: "a full join's unmatched rows have ${output.len()} columns, fewer than the ${right} of its hash table" }
     }
@@ -413,7 +476,7 @@ priv fn unmatched_units(output: plasma.plan.Schema, built: BuiltJoin, morsel_row
         fields.push(plasma.columnar.Field { name: output.fields[c].name.name.clone(), data_type: a.data_type(), nullable: true })
         columns.push(move a)
     }
-    gather(built.batch, rows.view_of(), .None, mut fields, mut columns)?
+    gather_pieces(built, rows.view_of(), .None, mut fields, mut columns)?
     let units = Vec.new<plasma.columnar.RecordBatch>()
     split_into(mut units, new_batch(move fields, move columns, rows.len())?, morsel_rows)?
     units
@@ -424,7 +487,7 @@ priv fn merge_marks(mut built: BuiltJoin, marks: [bool]) {
         return
     }
     if built.matched.len() == 0 {
-        built.matched = Vec.filled<bool>(built.batch.rows(), false)
+        built.matched = Vec.filled<bool>(built.rows, false)
     }
     for r in 0..marks.len() {
         if marks[r] {
@@ -439,7 +502,7 @@ priv fn merge_worker_marks(mut built: BuiltJoin, marks: [[bool]], settings: plas
     let any = false
     for m in marks { any = any || m.len() > 0 }
     if !any { return }
-    let rows = built.batch.rows()
+    let rows = built.rows
     let matched = if built.matched.len() == rows { std.mem.take(mut built.matched) } else { Vec.filled(rows, false) }
     let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { .. } => 1 }
     let chunk = std.num.max(1, rows / (4 * workers))

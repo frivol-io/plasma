@@ -324,7 +324,7 @@ priv fn marks_batch(rows: u64) -> plasma.columnar.RecordBatch fails { plasma.col
 }
 
 priv fn marks_built(rows: u64, preset: bool) -> BuiltJoin fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
-    BuiltJoin { batch: marks_batch(rows)?, index: .None, key_types: [.Int64], matched: if preset { Vec.filled(rows, false) } else { [] }, swapped: false, key_filters: [] }
+    BuiltJoin { batches: [marks_batch(rows)?], starts: [0u64], rows, index: .None, key_types: [.Int64], matched: if preset { Vec.filled(rows, false) } else { [] }, swapped: false, key_filters: [] }
 }
 
 test "the matched-row marks of all workers combine on many cores as on one" {
@@ -355,3 +355,99 @@ test "the matched-row marks of all workers combine on many cores as on one" {
         }
     }
 }
+
+priv fn pieces_fields() -> Vec<plasma.plan.Field> {
+    [
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("k"), data_type: .BigInt, nullable: false },
+        plasma.plan.Field { name: plasma.plan.ColumnName.new("v"), data_type: .BigInt, nullable: true },
+    ]
+}
+
+priv fn pieces_batch(k: [i64], v: [Option<i64>]) -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } requires k.len() == v.len() {
+    let kb = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(k.len())
+    let vb = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(k.len())
+    for i in 0..k.len() {
+        kb.push(k[i])
+        vb.push_option(v[i])
+    }
+    let fields: Vec<plasma.columnar.Field> = [
+        plasma.columnar.Field { name: "k", data_type: .Int64 },
+        plasma.columnar.Field { name: "v", data_type: .Int64 },
+    ]
+    let columns: Vec<plasma.columnar.Array> = [.I64(kb.finish(.Int64)?), .I64(vb.finish(.Int64)?)]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+// The build side "pb" arrives as three batches and the key 7 lives in two of them, so one probe row matches
+// rows of different pieces; the probe side "pp" also holds a key that matches nothing.
+priv fn pieces_join_tables() -> Tables fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let t = Tables.new()
+    t.add("pb", [
+        pieces_batch([7, 1], [.Some(70), .Some(11)])?,
+        pieces_batch([8], [.Some(81)])?,
+        pieces_batch([7, 2, 7], [.Some(72), .Some(12), .None])?,
+    ])
+    t.add("pp", [
+        pieces_batch([7, 9], [.Some(700), .Some(900)])?,
+        pieces_batch([8], [.Some(800)])?,
+    ])
+    t
+}
+
+priv fn pieces_join(kind: plasma.plan.JoinKind) -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let pp = plasma.plan.Plan.scan("pp", pieces_fields(), [0, 1])?
+    let pb = plasma.plan.Plan.scan("pb", pieces_fields(), [0, 1])?
+    let placeholder = plasma.plan.Plan.join(pp.clone(), pb.clone(), .Inner, .None)?
+    let on = compare(.Eq, col(placeholder, 0)?, col(placeholder, 2)?)?
+    plasma.plan.Plan.join(pp, pb, kind, .Some(on))?
+}
+
+priv fn pieces_text(batches: [plasma.columnar.RecordBatch]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in batches {
+        for r in 0..b.rows() {
+            let cells: Vec<str> = []
+            for c in 0..b.column_count() {
+                let a = b.column(c)
+                if a is .I64(x) {
+                    cells.push(if x.view().get(r) is .Some(v) { "$v" } else { "null" })
+                } else {
+                    cells.push("?")
+                }
+            }
+            out.push(std.text.join(cells, ","))
+        }
+    }
+    out
+}
+
+test "a probe gathers matches from every build batch and outer joins emit the unmatched rows" {
+    let tables = pieces_join_tables() catch {
+        _ => return assert false
+    }
+    let matched: Vec<str> = ["7,700,7,70", "7,700,7,72", "7,700,7,null", "8,800,8,81"]
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let extras: Vec<(plasma.plan.JoinKind, Vec<str>)> = [
+            (plasma.plan.JoinKind.Inner, []),
+            (plasma.plan.JoinKind.Left, ["9,900,null,null"]),
+            (plasma.plan.JoinKind.Full, ["9,900,null,null", "null,null,1,11", "null,null,2,12"]),
+        ]
+        for (kind, extra) in extras {
+            let want = matched.clone()
+            for e in extra { want.push(e.clone()) }
+            want.sort()
+            for workers in [1u64, 4] {
+                for morsel_rows in [1u64, 100] {
+                    let physical = plan_pipelines(pieces_join(kind)?)?
+                    let batches = execute(physical, tables, plasma.exec.scheduler.Settings { workers, morsel_rows })?
+                    let got = pieces_text(batches.view_of())
+                    got.sort()
+                    std.test.assert_eq("$kind on $workers workers, morsel_rows $morsel_rows", std.text.join(got, "\n"), std.text.join(want, "\n"))
+                }
+            }
+        }
+    }
+}
+
+
+
