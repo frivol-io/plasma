@@ -185,3 +185,60 @@ test "frames in one long partition are right on every worker" {
         }
     }
 }
+
+// One count(DISTINCT x) call over (PARTITION BY k ORDER BY o), built by hand so that `with_firsts` can be tested
+// directly: the plan evaluates the columns [k, o, x] and expects the firsts column after them, at index 3.
+priv fn firsts_plan() -> WindowPlan fails { Error, plasma.types.TypeError } {
+    let k = e_column(0, .BigInt)?
+    let o = e_column(1, .BigInt)?
+    let x = e_column(2, .BigInt)?
+    let shape = plasma.plan.WindowShape {
+        inputs: 1,
+        has_filter: false,
+        partitions: 1,
+        orders: [plasma.plan.WindowOrder { descending: false, nulls_first: false }],
+        frame: plasma.plan.WindowFrame.standard(),
+        ignore_nulls: false,
+        distinct: true,
+    }
+    let call = plasma.plan.BoundExpr.window(plasma.plan.BoundFunction { name: "count", returns: .BigInt, nulls: .Possible }, shape, [x.clone(), k.clone(), o.clone()])?
+    let named = plasma.plan.NamedExpr { expr: move call, name: plasma.plan.ColumnName.new("c") }
+    window_plan([k], [plasma.plan.SortKey { expr: move o, descending: false, nulls_first: false }], [named])?
+}
+
+// The columns [k, o, x] that `firsts_plan` evaluates. The (k, x) pairs repeat across the units that the test
+// splits the rows into, and the last two rows are nulls.
+priv fn firsts_batch() -> plasma.columnar.RecordBatch fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let cells: Vec<Vec<Option<i64>>> = [
+        [.Some(1), .Some(1), .Some(2), .Some(1), .Some(1), .Some(2), .Some(1), .Some(2), .Some(1), .Some(1), .Some(1), .Some(2)],
+        [.Some(0), .Some(1), .Some(2), .Some(3), .Some(4), .Some(5), .Some(6), .Some(7), .Some(8), .Some(9), .Some(10), .Some(11)],
+        [.Some(10), .Some(20), .Some(10), .Some(10), .Some(20), .Some(10), .Some(30), .Some(10), .Some(10), .Some(20), .None, .None],
+    ]
+    let columns: Vec<plasma.columnar.Array> = []
+    for column in cells {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(column.len())
+        for cell in column { b.push_option(cell) }
+        columns.push(.I64(b.finish(.Int64)?))
+    }
+    let fields: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: n.clone(), data_type: .Int64, nullable: true } for n in ["k", "o", "x"]]
+    plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?
+}
+
+test "with_firsts keeps each value only in the first row of its partition and value pair" {
+    // Row order is the order the rows are sorted in; the first row of each (k, x) pair keeps its value, the
+    // repeats are null, and a null value is null whether or not its row is the first of its pair.
+    let want = "10;20;10;null;null;null;30;null;null;null;null;null"
+    let splits: Vec<Vec<u64>> = [[0, 12], [0, 4, 8, 12], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], [0, 5, 7, 12]]
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for starts in splits {
+            for workers in [1u64, 4] {
+                let plan = firsts_plan()?
+                let out = with_firsts(firsts_batch()?, 2, plan, starts, plasma.exec.scheduler.Settings { workers, morsel_rows: 2 })?
+                assert out.rows() == 12 && out.column_count() == 4
+                let got: Vec<str> = []
+                for r in 0..12 { got.push(cell_text(out.column(3), r)) }
+                expect("workers $workers, units ${starts.len() - 1}", std.text.join(got, ";"), want)
+            }
+        }
+    }
+}
