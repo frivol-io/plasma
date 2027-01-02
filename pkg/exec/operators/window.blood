@@ -13,6 +13,8 @@ priv struct WindowCall {
     ignore_nulls: bool,
     // For STRING_AGG.
     separator: str,
+    // Which value the quantiles give, 0.5 for MEDIAN.
+    fraction: f64,
 }
 
 @derive(Copy, Eq)
@@ -51,15 +53,18 @@ priv fn window_plan(partition: [plasma.plan.BoundExpr], order: [plasma.plan.Sort
         let kind = window_kind(function.name, shape.inputs)?
         let inputs = [a.clone() for a in c.expr.args()[0..shape.inputs]]
         let separator = ""
+        let fraction = 0.5
         if kind is .Aggregate(func) {
             let second: Option<plasma.plan.BoundExpr> = .None
             if func == .StringAgg {
-                if inputs.len() > 2 { fail Error { message: "string_agg with ORDER BY does not work with OVER yet; the texts are joined in the order of the window, so sort that instead" } }
+                if inputs.len() > 2 { fail Error { message: "string_agg with ORDER BY does not work with OVER yet; put the order in the window instead, as in string_agg(x, ',') OVER (ORDER BY y)" } }
                 separator = constant_separator(inputs[1])?
             } else if func == .ArgMin {
                 let (value, key) = value_and_key(function.name, inputs)?
                 inputs[0] = move value
                 second = .Some(move key)
+            } else if is_quantile(kind) {
+                if inputs.len() == 2 { fraction = constant_fraction(function.name, inputs[1])? }
             } else if inputs.len() == 2 {
                 second = .Some(inputs[1].clone())
             }
@@ -86,7 +91,7 @@ priv fn window_plan(partition: [plasma.plan.BoundExpr], order: [plasma.plan.Sort
             }
         }
         let field = plasma.columnar.Field { name: c.name.name.clone(), data_type: c.expr.data_type().to_arrow(), nullable: c.expr.nullable() }
-        out.push(WindowCall { kind, inputs: move positions, frame: shape.frame, start: bounds[0], end: bounds[1], fixed, field, ignore_nulls: shape.ignore_nulls, separator })
+        out.push(WindowCall { kind, inputs: move positions, frame: shape.frame, start: bounds[0], end: bounds[1], fixed, field, ignore_nulls: shape.ignore_nulls, separator, fraction })
     }
     exprs.append_move(move extra)
     let orders = [plasma.plan.WindowOrder { descending: k.descending, nulls_first: k.nulls_first } for k in order]
@@ -130,6 +135,8 @@ priv fn window_kind(name: str, inputs: u64) -> WindowKind fails { Error } {
         "covar_samp" => .Aggregate(.CovarSamp),
         "arg_min" | "arg_max" => .Aggregate(.ArgMin),
         "string_agg" => .Aggregate(.StringAgg),
+        "median" | "quantile_cont" | "percentile_cont" => .Aggregate(.Median),
+        "quantile_disc" | "percentile_disc" => .Aggregate(.QuantileDisc),
         _ => fail Error { message: "$name() with OVER can't run yet" },
     }
 }
@@ -237,8 +244,13 @@ priv fn window_rows(move batches: Vec<plasma.columnar.RecordBatch>, plan: Window
     groups.push(rows.to_u32())
     let input = WindowInput { plan, columns, partitions, groups }
     let trees = Vec.with_capacity<Vec<plasma.kernels.Accumulator>>(plan.calls.len())
-    for call in plan.calls { trees.push(if needs_tree(input, call, starts)? { totals_tree(input, call, settings)? } else { [] }) }
-    let results = in_parallel(ComputeWindow { input, trees, starts }, units.len(), settings)?
+    let ranks = Vec.with_capacity<Option<plasma.kernels.RowRanks>>(plan.calls.len())
+    for call in plan.calls {
+        let help = needs_tree(input, call, starts)?
+        ranks.push(if help && is_quantile(call.kind) { .Some(row_ranks(input, call, settings)?) } else { .None })
+        trees.push(if help && !is_quantile(call.kind) { totals_tree(input, call, settings)? } else { [] })
+    }
+    let results = in_parallel(ComputeWindow { input, trees, ranks, starts }, units.len(), settings)?
     let out = Vec.with_capacity<plasma.columnar.RecordBatch>(units.len())
     for b in move units {
         let fields = b.schema().fields.clone()
@@ -300,6 +312,8 @@ priv struct ComputeWindow {
     input: WindowInput,
     // One for each call, empty if it does not need one.
     trees: view Vec<Vec<plasma.kernels.Accumulator>>,
+    // For quantiles instead.
+    ranks: view Vec<Option<plasma.kernels.RowRanks>>,
     starts: view Vec<u64>,
 }
 
@@ -307,7 +321,9 @@ impl PartWork<Vec<plasma.columnar.Array>> for ComputeWindow {
     fn part(job: ComputeWindow, index: u64) -> Vec<plasma.columnar.Array> fails { Error } {
         let out = Vec.with_capacity<plasma.columnar.Array>(job.input.plan.calls.len())
         for i in 0..job.input.plan.calls.len() {
-            out.push(window_column(job.input, job.input.plan.calls[i], job.trees[i], job.starts[index], job.starts[index + 1])?)
+            let call: view WindowCall = job.input.plan.calls[i]
+            let (from, to) = (job.starts[index], job.starts[index + 1])
+            out.push(if job.ranks[i] is .Some(ranks) { frame_quantiles(job.input, call, ranks, from, to)? } else { window_column(job.input, call, job.trees[i], from, to)? })
         }
         out
     }

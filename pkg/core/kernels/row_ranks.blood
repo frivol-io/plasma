@@ -1,0 +1,221 @@
+namespace plasma.kernels
+
+/// Finds the n-th smallest value of any range of rows, in time that only grows with the number of digits of the
+/// largest partition's size. It is a wavelet matrix over the place of each row in its sorted partition. See Claude,
+/// Navarro and Ordóñez, "The wavelet matrix: An efficient wavelet tree for large alphabets" (2015).
+pub struct RowRanks {
+    // The rows of each partition, sorted by value with nulls last.
+    priv sorted: Vec<u32>,
+    // How many of the rows before each row have a value.
+    priv present: Vec<u32>,
+    // One for each binary digit of a place, the highest first.
+    priv digits: Vec<RankDigit>,
+}
+
+priv struct RankDigit {
+    words: Vec<u64>,
+    // The ones before each word.
+    ones: Vec<u32>,
+    zeros: u64,
+}
+
+/// The rows of `values`, which start at row `from` of a column, sorted within the partitions that start at `starts`.
+pub fn sorted_partitions(values: plasma.columnar.Array, starts: [u32], from: u64) -> Vec<u32> fails { SortError } {
+    let order = SortKey { descending: false, nulls_first: false }
+    if starts.len() == 1 {
+        let rows = sorted_numbers(values, from) ?? { return [(r + from).to_u32() for r in sort_indices([values.clone()], [order])?] }
+        return rows
+    }
+    let b = plasma.columnar.PrimitiveBuilder.with_capacity<u32>(values.len())
+    for p in 0..starts.len() {
+        let end = if p + 1 < starts.len() { starts[p + 1].to_u64() - from } else { values.len() }
+        for _ in starts[p].to_u64() - from..end { b.push(p.to_u32()) }
+    }
+    let partition = b.finish(.UInt32) catch { plasma.columnar.InvalidArray { message } => fail SortError { message } }
+    [(r + from).to_u32() for r in sort_indices([.U32(partition), values.clone()], [order, order])?]
+}
+
+// None for values that don't fit in 64 bits.
+priv fn sorted_numbers(values: plasma.columnar.Array, from: u64) -> Option<Vec<u32>> {
+    match values {
+        .I8(x) => .Some(sorted_words(x.view(), from)),
+        .I16(x) => .Some(sorted_words(x.view(), from)),
+        .I32(x) => .Some(sorted_words(x.view(), from)),
+        .I64(x) => .Some(sorted_words(x.view(), from)),
+        .U8(x) => .Some(sorted_words(x.view(), from)),
+        .U16(x) => .Some(sorted_words(x.view(), from)),
+        .U32(x) => .Some(sorted_words(x.view(), from)),
+        .U64(x) => .Some(sorted_words(x.view(), from)),
+        .F32(x) => .Some(sorted_words(x.view(), from)),
+        .F64(x) => .Some(sorted_words(x.view(), from)),
+        _ => .None,
+    }
+}
+
+// Sorts byte by byte, the lowest byte first. Bytes that are the same in every value take no time.
+priv fn sorted_words<T: CastNative + plasma.columnar.Native + Copy>(v: plasma.columnar.PrimitiveView<T>, from: u64) -> Vec<u32> {
+    let xs = v.values()
+    let validity = present(v.validity())
+    let words = Vec.with_capacity<u64>(xs.len())
+    let rows = Vec.with_capacity<u32>(xs.len())
+    let nulls: Vec<u32> = []
+    for r in 0..xs.len() {
+        let row = (r + from).to_u32()
+        if validity is .Some(bits) && !bits.get(r) {
+            nulls.push(row)
+            continue
+        }
+        words.push(word_of(xs[r]))
+        rows.push(row)
+    }
+    let n = words.len()
+    let counts: Vec<u32> = Vec.filled(8 * 256, 0)
+    for w in words {
+        for byte in 0..8u64 {
+            let slot = byte * 256 + ((w >> (8 * byte)) & 255)
+            counts[slot] = counts[slot] + 1
+        }
+    }
+    let (other_words, other_rows): (Vec<u64>, Vec<u32>) = (Vec.filled(n, 0), Vec.filled(n, 0))
+    for byte in 0..8u64 {
+        let next = counts[byte * 256..byte * 256 + 256].to_vec()
+        if next.any({ c => c.to_u64() == n }) { continue }
+        let total: u32 = 0
+        for i in 0..256u64 {
+            let here = next[i]
+            next[i] = total
+            total += here
+        }
+        for i in 0..n {
+            let slot = (words[i] >> (8 * byte)) & 255
+            let at = next[slot].to_u64()
+            other_words[at] = words[i]
+            other_rows[at] = rows[i]
+            next[slot] = next[slot] + 1
+        }
+        std.mem.swap(mut words, mut other_words)
+        std.mem.swap(mut rows, mut other_rows)
+    }
+    rows.append_move(move nulls)
+    rows
+}
+
+/// `sorted` is from `sorted_partitions`, for all rows. `partitions` has the first row of each partition, then the
+/// number of rows.
+pub fn RowRanks.new(values: plasma.columnar.Array, move sorted: Vec<u32>, partitions: [u32]) -> RowRanks {
+    let n = sorted.len()
+    let present = Vec.with_capacity<u32>(n + 1)
+    let count: u32 = 0
+    for r in 0..n {
+        present.push(count)
+        if values.is_valid(r) { count += 1 }
+    }
+    present.push(count)
+    let places: Vec<u32> = Vec.filled(n, 0)
+    let largest: u32 = 1
+    for p in 1..partitions.len() {
+        let (from, to) = (partitions[p - 1], partitions[p])
+        largest = std.num.max(largest, to - from)
+        for at in from..to { places[sorted[at.to_u64()].to_u64()] = at - from }
+    }
+    let digits: Vec<RankDigit> = []
+    let bit: u32 = 0
+    while bit < 31 && (1u32 << bit) < largest { bit += 1 }
+    while bit > 0 {
+        bit -= 1
+        let (digit, next) = split_by_digit(places, bit)
+        digits.push(move digit)
+        places = move next
+    }
+    RowRanks { sorted, present, digits }
+}
+
+// Puts the places without this digit before those with it.
+priv fn split_by_digit(places: [u32], bit: u32) -> (RankDigit, Vec<u32>) {
+    let n = places.len()
+    let words: Vec<u64> = Vec.filled(n / 64 + 1, 0)
+    for i in 0..n { words[i / 64] = words[i / 64] | ((places[i] >> bit) & 1).to_u64() << (i % 64) }
+    let ones = Vec.with_capacity<u32>(words.len())
+    let total: u64 = 0
+    for w in words {
+        ones.push(total.to_u32())
+        total += std.u64.popcount(w)
+    }
+    let zeros = n - total
+    let next: Vec<u32> = Vec.filled(n, 0)
+    let (low, high) = (0u64, zeros)
+    for x in places {
+        if (x >> bit) & 1 == 0 {
+            next[low] = x
+            low += 1
+        } else {
+            next[high] = x
+            high += 1
+        }
+    }
+    (RankDigit { words, ones, zeros }, next)
+}
+
+@inline
+priv fn RankDigit.ones_before(d: RankDigit, at: u64) -> u64 {
+    d.ones[at / 64].to_u64() + std.u64.popcount(d.words[at / 64] & ((1u64 << (at % 64)) - 1))
+}
+
+/// How many rows in these ranges have a value.
+pub fn RowRanks.count(r: RowRanks, parts: [(u64, u64); 3]) -> u64 {
+    let n: u64 = 0
+    for (a, b) in parts { if a < b { n += (r.present[b] - r.present[a]).to_u64() } }
+    n
+}
+
+/// The row in these ranges that sorting their values would put at `k`. The ranges lie in the partition that starts at
+/// `begin` and don't overlap.
+pub fn RowRanks.row_at(r: RowRanks, begin: u64, parts: [(u64, u64); 3], k: u64) -> u32 {
+    let (ranges, left) = (parts, k)
+    for i in 0..3 { if ranges[i].0 >= ranges[i].1 { ranges[i] = (0, 0) } }
+    let place: u64 = 0
+    for d in r.digits {
+        let ones = [(0u64, 0u64); 3]
+        let low: u64 = 0
+        for i in 0..3 {
+            let (a, b) = ranges[i]
+            if a == b { continue }
+            ones[i] = (d.ones_before(a), d.ones_before(b))
+            low += b - a - (ones[i].1 - ones[i].0)
+        }
+        let high = left >= low
+        place = place * 2 + if high { 1 } else { 0 }
+        if high { left -= low }
+        for i in 0..3 {
+            let (a, b) = ranges[i]
+            if a == b { continue }
+            ranges[i] = if high { (d.zeros + ones[i].0, d.zeros + ones[i].1) } else { (a - ones[i].0, b - ones[i].1) }
+        }
+    }
+    r.sorted[begin + place]
+}
+
+/// Which of `n` sorted values QUANTILE_DISC gives.
+pub fn disc_place(fraction: f64, n: u64) -> u64 { rows_up_to(fraction, n) - 1 }
+
+/// The value of `n` sorted ones from which QUANTILE_CONT starts, and how far it goes towards the next one, from 0 to 1.
+pub fn cont_place(fraction: f64, n: u64) -> (u64, f64) requires n > 0 {
+    let place = fraction * (n - 1).to_f64()
+    let at = std.f64.floor(place).to_u64()
+    (at, place - at.to_f64())
+}
+
+/// For each row, the number at `part` of the way from `low` to `high`, null if `low` is null.
+pub fn between(move low: plasma.columnar.Array, move high: plasma.columnar.Array, part: [f64]) -> plasma.columnar.Array fails { AggregateError } requires low.len() == part.len() && high.len() == part.len() {
+    let (a, b) = (as_f64(low)?, as_f64(high)?)
+    let out = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(part.len())
+    for i in 0..part.len() {
+        if a.view().get(i) is .Some(x) && b.view().get(i) is .Some(y) { out.push(on_line(x, y, part[i])) } else { out.push_null() }
+    }
+    .F64(primitive_out(move out, .Float64)?)
+}
+
+@inline
+priv fn on_line(low: f64, high: f64, part: f64) -> f64 {
+    if part == 0.0 { low } else if part == 0.5 { (low + high) / 2.0 } else if low == high { low } else { low + part * (high - low) }
+}

@@ -1,0 +1,90 @@
+namespace plasma.exec.operators
+
+// The rows that one worker sorts, unless a partition is larger.
+priv const SORT_BLOCK: u64 = 65536
+
+@derive(Copy)
+priv struct SortPartitions {
+    values: view plasma.columnar.Array,
+    partitions: view Vec<u32>,
+    // The first partition of each block, then the number of partitions.
+    blocks: view Vec<u64>,
+}
+
+impl PartWork<Vec<u32>> for SortPartitions {
+    fn part(job: SortPartitions, index: u64) -> Vec<u32> fails { Error } {
+        let (first, last) = (job.blocks[index], job.blocks[index + 1])
+        let (from, to) = (job.partitions[first].to_u64(), job.partitions[last].to_u64())
+        try {
+            plasma.kernels.sorted_partitions(plasma.kernels.slice(job.values, from, to - from)?, job.partitions[first..last], from)?
+        } catch {
+            plasma.kernels.SortError { message } => fail Error { message },
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+        }
+    }
+}
+
+priv fn is_quantile(kind: WindowKind) -> bool {
+    kind is .Aggregate(.Median | .QuantileDisc)
+}
+
+priv fn row_ranks(w: WindowInput, call: WindowCall, settings: plasma.exec.scheduler.Settings) -> plasma.kernels.RowRanks needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let values: view plasma.columnar.Array = w.columns.column(call.inputs[0])
+    let blocks: Vec<u64> = [0]
+    let from: u64 = 0
+    for p in 1..w.partitions.len() {
+        let at = w.partitions[p].to_u64()
+        if at - from >= SORT_BLOCK || p + 1 == w.partitions.len() {
+            blocks.push(p)
+            from = at
+        }
+    }
+    let sorted = Vec.with_capacity<u32>(values.len())
+    for rows in move in_parallel(SortPartitions { values, partitions: w.partitions, blocks }, blocks.len() - 1, settings)? { sorted.append_move(move rows) }
+    plasma.kernels.RowRanks.new(values, move sorted, w.partitions.view_of())
+}
+
+priv fn frame_quantiles(w: WindowInput, call: WindowCall, ranks: plasma.kernels.RowRanks, from: u64, to: u64) -> plasma.columnar.Array fails { Error } {
+    let (starts, ends) = frames_of(w, call, from, to)?
+    let values: view plasma.columnar.Array = w.columns.column(call.inputs[0])
+    let between = call.kind == .Aggregate(.Median)
+    let (low, high): (Vec<u32>, Vec<u32>) = ([], [])
+    let parts_of_way: Vec<f64> = []
+    let found = plasma.columnar.BitmapBuilder.with_capacity(to - from)
+    let s = spot_at(w, from)
+    let before: [(u64, u64); 3] = [(0, 0); 3]
+    for i in 0..to - from {
+        let own = frame_parts(call.frame.exclude, s, starts[i], ends[i])
+        if i > 0 && own == before {
+            low.push(low[i - 1])
+            high.push(high[i - 1])
+            parts_of_way.push(parts_of_way[i - 1])
+            found.push(ranks.count(own) > 0)
+            next_spot(w, mut s)
+            continue
+        }
+        before = own
+        let n = ranks.count(own)
+        let (row, next, way): (u32, u32, f64) = (0, 0, 0.0)
+        if n > 0 {
+            let (at, rest) = if between { plasma.kernels.cont_place(call.fraction, n) } else { (plasma.kernels.disc_place(call.fraction, n), 0.0f64) }
+            row = ranks.row_at(s.begin, own, at)
+            next = if rest == 0.0 { row } else { ranks.row_at(s.begin, own, at + 1) }
+            way = rest
+        }
+        low.push(row)
+        high.push(next)
+        parts_of_way.push(way)
+        found.push(n > 0)
+        next_spot(w, mut s)
+    }
+    let bits = found.finish()
+    try {
+        let lows = plasma.kernels.take_nullable(values, low, bits.view())?
+        if !between { return lows }
+        plasma.kernels.between(move lows, plasma.kernels.take_nullable(values, high, bits.view())?, parts_of_way)?
+    } catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.kernels.AggregateError { message } => fail Error { message },
+    }
+}

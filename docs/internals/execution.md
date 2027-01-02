@@ -568,7 +568,7 @@ only one partition:
 1. Sort the rows by the partition keys and the order, as the `Sort` sink does. Without keys they stay as they are.
 2. Evaluate the arguments of the calls, one batch at a time, and put them side by side.
 3. Find the rows where a partition or a group of ties starts.
-4. Build a tree of totals for each aggregate that needs one.
+4. Build a tree of totals for each aggregate that needs one, or `RowRanks` for a quantile.
 5. Compute the results for `morsel_rows` rows at a time.
 
 A moving aggregate is not computed again for every row, because that takes rows times frame length:
@@ -578,6 +578,10 @@ A moving aggregate is not computed again for every row, because that takes rows 
 - Other frames use the tree. Its lowest level has a total for each 16 rows, the next for each 256, and so on. A frame
   adds the largest nodes that lie inside it and the single rows at its ends, so the work grows with the logarithm of its length.
 - `EXCLUDE` cuts a frame into at most three parts, which are added up as one.
+- `string_agg` joins the texts of every frame anew. Each result has a copy of them anyway.
+
+Quantiles have no totals. [`RowRanks`](kernels.md#quantiles-of-a-range) sorts each partition once and then finds the
+value of a frame in a few steps, however long the frame is. Only frames and partitions of up to 64 rows go row by row.
 
 A sum of `bigint` or `ubigint` is computed as a decimal and converted at the end, because the total of a node can be out of
 range where the result is not. Sums of floats can differ in their last digits when the frame is long, because the

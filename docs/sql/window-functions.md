@@ -120,9 +120,8 @@ function; it does not order the result of the query. Nulls sort as in
 {'x': [1, 2, 3], 'f': [1, 1, 1], 'l': [3, 3, 3], 'n': [2, 2, 2]}
 ```
 
-Every [aggregate function](functions.md#aggregate-functions) but `median`, `mode`, `quantile_cont`,
-`percentile_cont`, `quantile_disc`, `percentile_disc`, `string_agg`, `arg_max`, `arg_min`, `corr`, `covar_pop` and
-`covar_samp` also works with `OVER`, with the same types and nulls. It uses the rows in the frame.
+Every [aggregate function](functions.md#aggregate-functions) but `mode` also works with `OVER`, with the same types
+and nulls. It uses the rows in the frame.
 
 ```{doctest}
 >>> pm.sql("""
@@ -133,6 +132,24 @@ Every [aggregate function](functions.md#aggregate-functions) but `median`, `mode
 ...     ORDER BY kind, x
 ... """).to_arrow().to_pydict()
 {'x': [1, 2, 10], 'kind': ['a', 'a', 'b'], 'running': [1, 3, 10]}
+```
+
+`string_agg` joins the texts in the order of the window. `median` takes little more time for a long frame than for a
+short one:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         x,
+...         median(x) OVER (ORDER BY x ROWS 2 PRECEDING) AS mid,
+...         string_agg(name, '+') OVER (ORDER BY x) AS names
+...     FROM (VALUES (1, 'a'), (2, 'b'), (10, 'c'), (20, 'd'))
+...         AS t(x, name)
+...     ORDER BY x
+... """).to_arrow().to_pydict()
+{'x': [1, 2, 10, 20],
+ 'mid': [1.0, 1.5, 2.0, 10.0],
+ 'names': ['a', 'a+b', 'a+b+c', 'a+b+c+d']}
 ```
 
 Rows that `ORDER BY` does not tell apart are *ties*. Their order is not fixed, so `row_number`,
@@ -239,7 +256,8 @@ null values when it steps; the default is `RESPECT NULLS`.
 
 These give an error:
 
-- `median`, `mode`, `string_agg`, `arg_max`, `arg_min`, `quantile_cont`, `percentile_cont`, `quantile_disc`, `percentile_disc`, `corr`, `covar_pop` and `covar_samp` with `OVER`
+- `mode` with `OVER`
+- `string_agg` with an `ORDER BY` inside the call and `OVER`. Put the order in the window instead
 - `DISTINCT` in a call, such as `count(DISTINCT x) OVER ()`. PostgreSQL does not have it either
 - a subquery as the offset of a frame
 - a window function in a query with `GROUPING SETS`, `ROLLUP` or `CUBE`. Group in a subquery in
@@ -253,3 +271,4 @@ These give an error:
   integers is an error only if the result for some row does not fit in 64 bits.
 - In a text without a type, as in `RANGE '7 days' PRECEDING`, PostgreSQL finds an interval. Plasma
   needs `INTERVAL '7' DAY`.
+- `percentile_cont` and `percentile_disc` also work with `OVER`. In PostgreSQL they don't.
