@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Compare a CI TPC-H run with the committed baseline, for the `bench-tpch` workflow.
+"""Compare a CI TPC-H run with the base branch, for the `bench-tpch` workflow.
 
-`bench/tpch/run.py` prints Plasma's times as Markdown. This script reads that output, reads the
-committed baseline (the newest `bench/results/tpch/plasma-sf<scale>-<stamp>.md` or `.json`) from
-the base branch of a pull request, and writes:
+`bench/tpch/run.py` prints Plasma's times as Markdown. This script reads that output and compares
+it with the base branch, which the workflow runs on the same runner in the same workflow
+(`--baseline-run`, so the ratios are comparable), falling back to the committed baseline (the
+newest `bench/results/tpch/plasma-sf<scale>-<stamp>.md` or `.json`, `--baseline-dir`) when no
+same-runner run is available. It writes:
 
 - a JSON record under `bench/results/tpch/`, named like the saved baselines, so that a maintainer
   can commit the artifact of a run on `main` as the new baseline by hand (the workflow never
@@ -48,6 +50,12 @@ def baseline_files(folder: pathlib.Path, scale: str) -> list[pathlib.Path]:
             *folder.glob(f"plasma-sf{scale}-[0-9]*.json"),
         ]
     )
+
+
+def parse_baseline_run(path: pathlib.Path) -> dict:
+    """A run of the base branch on the same runner, printed by bench/tpch/run.py, as a baseline."""
+    run = parse_run(path)
+    return {"path": path, "header": run["header"], "queries": run["queries"], "same_runner": True}
 
 
 def parse_baseline(path: pathlib.Path) -> dict:
@@ -194,12 +202,18 @@ def comment_of(args: argparse.Namespace, run: dict, rows: list[dict], totals: di
     ]
     if baseline is not None:
         bh = baseline["header"]
-        lines += [
-            f"- **Baseline**: `{baseline['path'].name}` from the base branch: {bh.get('Machine', '?')}, {bh.get('OS', '?')}, "
-            f"Plasma `{bh.get('Plasma', '?')[:12]}`. The machines differ, so the absolute times are not comparable; the ratios are what the gate uses.",
-        ]
+        if baseline.get("same_runner"):
+            lines += [
+                f"- **Baseline**: the base branch run in this same workflow on the same runner, "
+                f"Plasma `{bh.get('Plasma', '?')[:12]}`. Same machine, same data, same protocol, so the ratios are comparable.",
+            ]
+        else:
+            lines += [
+                f"- **Baseline**: `{baseline['path'].name}` from the base branch: {bh.get('Machine', '?')}, {bh.get('OS', '?')}, "
+                f"Plasma `{bh.get('Plasma', '?')[:12]}`. The machines differ, so the absolute times are not comparable; the ratios are what the gate uses.",
+            ]
     else:
-        lines += ["- **Baseline**: none found in the base branch, no gate."]
+        lines += ["- **Baseline**: none found, no gate."]
     lines += [
         "",
         "| Query | base (ms) | this run (ms) | delta vs base | ratio | rows |",
@@ -235,7 +249,8 @@ def comment_of(args: argparse.Namespace, run: dict, rows: list[dict], totals: di
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True, type=pathlib.Path, help="the Markdown that bench/tpch/run.py printed")
-    parser.add_argument("--baseline-dir", required=True, type=pathlib.Path, help="where the committed baselines are, such as ../base/bench/results/tpch on a PR")
+    parser.add_argument("--baseline-dir", type=pathlib.Path, default=None, help="where the committed baselines are, such as ../base/bench/results/tpch on a PR; not needed with --baseline-run")
+    parser.add_argument("--baseline-run", type=pathlib.Path, default=None, help="the Markdown of a run of the base branch on the same runner in the same workflow; compared directly instead of a committed baseline")
     parser.add_argument("--scale", default="1", help="scale factor, as given to prepare.py and run.py")
     parser.add_argument("--json", type=pathlib.Path, default=None, help="where to save the JSON record; the default is bench/results/tpch/plasma-sf<scale>-<stamp>.json")
     parser.add_argument("--comment", type=pathlib.Path, default=None, help="where to write the pull-request comment")
@@ -244,10 +259,13 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
 
     run = parse_run(arguments.run)
-    found = baseline_files(arguments.baseline_dir, arguments.scale)
-    baseline = parse_baseline(found[-1]) if found else None
+    if arguments.baseline_run is not None:
+        baseline = parse_baseline_run(arguments.baseline_run)
+    else:
+        found = baseline_files(arguments.baseline_dir, arguments.scale) if arguments.baseline_dir else []
+        baseline = parse_baseline(found[-1]) if found else None
     if baseline is None:
-        print(f"warning: no plasma-sf{arguments.scale}-<stamp>.md or .json in {arguments.baseline_dir}")
+        print(f"warning: no baseline given (pass --baseline-run or --baseline-dir with a plasma-sf{arguments.scale}-<stamp>.md or .json)")
     rows, totals = compare(run, baseline)
     print_table(rows, totals)
 
@@ -256,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         if totals["ok"] != totals["of"]:
             gate_result = f"FAIL ({totals['ok']} of {totals['of']} answers right)"
         elif baseline is None or totals["ratio"] is None:
-            gate_result = "FAIL (no committed baseline to compare with)"
+            gate_result = "FAIL (no baseline to compare with)"
         elif totals["ratio"] > arguments.gate:
             gate_result = f"FAIL ({totals['ratio']:g}x > {arguments.gate:g}x)"
         else:

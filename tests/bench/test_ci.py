@@ -1,4 +1,4 @@
-"""Tests for bench/tpch/ci.py, which compares a CI TPC-H run with the committed baseline.
+"""Tests for bench/tpch/ci.py, which compares a CI TPC-H run with the base branch (same-runner run or committed baseline).
 
 Run them with: uv run --no-sync pytest tests/bench/test_ci.py -q
 """
@@ -156,7 +156,48 @@ def test_main_fails_the_gate_without_a_baseline(tmp_path: pathlib.Path) -> None:
     code, saved, comment = run_ci(tmp_path, RUN, None, "--gate", "1.05")
     assert code == 3
     assert json.loads(saved.read_text())["baseline"] == {"file": None, "note": "no committed baseline found"}
-    assert "no committed baseline" in comment.read_text()
+    assert "none found, no gate" in comment.read_text()
+
+
+def test_main_compares_against_a_same_runner_baseline_run(tmp_path: pathlib.Path) -> None:
+    """--baseline-run compares with a run of the base branch on the same runner, not a committed file."""
+    run = write(tmp_path, "run.md", RUN)
+    base_run = write(tmp_path, "base-run.md", BASELINE)
+    saved = tmp_path / "record.json"
+    comment = tmp_path / "comment.md"
+    code = ci.main(
+        [
+            "--run", str(run),
+            "--baseline-run", str(base_run),
+            "--scale", "1",
+            "--json", str(saved),
+            "--comment", str(comment),
+            "--gate", "1.05",
+        ]
+    )
+    assert code == 0
+    record = json.loads(saved.read_text())
+    assert record["totals"]["ratio"] == 1.008
+    assert record["baseline"]["file"] == "base-run.md"
+    text = comment.read_text()
+    assert "same runner" in text
+    assert "| 1 | 590.0 | 600.0 | +1.7% | 1.02 | 4 |" in text
+    assert "**Gate**" in text and "PASS" in text
+
+
+def test_main_gates_against_a_same_runner_baseline_run(tmp_path: pathlib.Path) -> None:
+    run = write(tmp_path, "run.md", RUN)
+    base_run = write(tmp_path, "base-run.md", BASELINE_SLOW)
+    code = ci.main(
+        [
+            "--run", str(run),
+            "--baseline-run", str(base_run),
+            "--scale", "1",
+            "--json", str(tmp_path / "record.json"),
+            "--gate", "1.05",
+        ]
+    )
+    assert code == 3
 
 
 def test_a_saved_json_record_is_a_baseline_too(tmp_path: pathlib.Path) -> None:
