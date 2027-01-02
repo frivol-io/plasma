@@ -31,12 +31,19 @@ priv struct UnitGroups {
 priv struct GroupUnits {
     plan: view WindowPlan,
     units: view Vec<plasma.columnar.RecordBatch>,
+    firsts: view Option<FirstValues>,
+}
+
+// The columns of all units that the plan evaluates, and after them those from `with_firsts`.
+priv struct FirstValues {
+    columns: plasma.columnar.RecordBatch,
+    starts: Vec<u64>,
 }
 
 impl PartWork<UnitGroups> for GroupUnits {
     fn part(job: GroupUnits, index: u64) -> UnitGroups fails { Error } {
         let batch = job.units[index]
-        let columns = [evaluate(e, batch)? for e in job.plan.exprs]
+        let columns = if job.firsts is .Some(f) { unit_columns(f, index)? } else { [evaluate(e, batch)? for e in job.plan.exprs] }
         let types = [c.data_type() for c in columns]
         let ids: Vec<u64> = []
         let table = partition_table(job.plan, types)?
@@ -55,14 +62,14 @@ impl PartWork<UnitGroups> for GroupUnits {
         }
         let totals = Vec.with_capacity<plasma.kernels.Accumulator>(job.plan.calls.len())
         for call in job.plan.calls {
-            let acc = partition_totals(call, types)?
+            let acc = partition_totals(call, types, job.firsts.is_some())?
             try {
                 if call.kind == .CountRows {
                     acc.update_rows(ids, count)
                 } else if call.inputs.len() > 1 {
                     acc.update_pair(ids, count, columns[call.inputs[0]].clone(), columns[call.inputs[1]].clone())?
                 } else {
-                    acc.update(ids, count, columns[call.inputs[0]])?
+                    acc.update(ids, count, columns[if job.firsts.is_some() { call.firsts ?? call.inputs[0] } else { call.inputs[0] }])?
                 }
             } catch { plasma.kernels.AggregateError { message } => fail Error { message } }
             totals.push(move acc)
@@ -71,16 +78,37 @@ impl PartWork<UnitGroups> for GroupUnits {
     }
 }
 
+priv fn unit_columns(f: FirstValues, unit: u64) -> Vec<plasma.columnar.Array> fails { Error } {
+    let (from, to) = (f.starts[unit], f.starts[unit + 1])
+    let out: Vec<plasma.columnar.Array> = []
+    for c in 0..f.columns.schema().fields.len() {
+        out.push(plasma.kernels.slice(f.columns.column(c), from, to - from) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+    }
+    out
+}
+
+// With DISTINCT, the totals of a partition keep a set of its values. That is a lot of work to merge, so the repeated values
+// are left out before. STRING_AGG needs the set, because it sorts the values.
+priv fn first_values(units: view Vec<plasma.columnar.RecordBatch>, plan: WindowPlan, settings: plasma.exec.scheduler.Settings) -> Option<FirstValues> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    if plan.distinct.is_empty() { return .None }
+    for call in plan.calls { if call.firsts.is_some() && call.kind == .Aggregate(.StringAgg) { return .None } }
+    let starts: Vec<u64> = [0]
+    for unit in units { starts.push(starts[starts.len() - 1] + unit.rows()) }
+    let columns = concat_parallel(move in_parallel(EvaluateWindow { exprs: plan.exprs, units }, units.len(), settings)?, settings)?
+    for at in plan.distinct { columns = with_firsts(move columns, at, plan, starts, settings)? }
+    .Some(FirstValues { columns, starts })
+}
+
 priv fn partition_table(plan: WindowPlan, types: [plasma.columnar.DataType]) -> Option<plasma.kernels.GroupTable> fails { Error } {
     if plan.partitions == 0 { return .None }
     .Some(plasma.kernels.GroupTable.new(types[0..plan.partitions].to_vec()) catch { plasma.kernels.GroupError { message } => fail Error { message } })
 }
 
-priv fn partition_totals(call: WindowCall, types: [plasma.columnar.DataType]) -> plasma.kernels.Accumulator fails { Error } {
+priv fn partition_totals(call: WindowCall, types: [plasma.columnar.DataType], once: bool) -> plasma.kernels.Accumulator fails { Error } {
     try {
         let .Aggregate(func) = call.kind else { return plasma.kernels.Accumulator.new(.CountStar, .Int64)? }
         let acc = new_accumulator(call, func, types[call.inputs[0]].clone())?
-        if call.firsts.is_some() { acc.distinct(false)? } else { acc }
+        if call.firsts.is_some() && !once { acc.distinct(false)? } else { acc }
     } catch {
         plasma.kernels.AggregateError { message } => fail Error { message },
         Error { message } => fail Error { message },
@@ -100,13 +128,15 @@ priv struct MergeGroups {
     found: view Vec<UnitGroups>,
     // For each unit and part, the partitions of the unit that the part merges.
     split: view Vec<Vec<Vec<u64>>>,
+    // Whether the repeated values are gone already.
+    once: bool,
 }
 
 impl PartWork<MergedGroups> for MergeGroups {
     fn part(job: MergeGroups, index: u64) -> MergedGroups fails { Error } {
         let types = job.found[0].types
         let table = partition_table(job.plan, types)?
-        let totals = [partition_totals(call, types)? for call in job.plan.calls]
+        let totals = [partition_totals(call, types, job.once)? for call in job.plan.calls]
         let places = Vec.with_capacity<Vec<u64>>(job.found.len())
         let count: u64 = 1
         try {
@@ -168,7 +198,9 @@ impl PartWork<Vec<plasma.columnar.Array>> for SpreadResults {
 
 // The results of the calls for each unit, whose rows can be in any order.
 priv fn grouped_results(units: view Vec<plasma.columnar.RecordBatch>, plan: WindowPlan, settings: plasma.exec.scheduler.Settings) -> Vec<Vec<plasma.columnar.Array>> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
-    let found = in_parallel(GroupUnits { plan, units }, units.len(), settings)?
+    let firsts = first_values(units, plan, settings)?
+    let once = firsts.is_some()
+    let found = in_parallel(GroupUnits { plan, units, firsts }, units.len(), settings)?
     let groups: u64 = 0
     for unit in found { groups += unit.count }
     let parts: u64 = 1
@@ -179,7 +211,7 @@ priv fn grouped_results(units: view Vec<plasma.columnar.RecordBatch>, plan: Wind
     for unit in found {
         split.push(if unit.table is .Some(t) { t.partition_groups(parts) catch { plasma.kernels.GroupError { message } => fail Error { message } } } else { [[0]] })
     }
-    let merged = in_parallel(MergeGroups { plan, found, split }, parts, settings)?
+    let merged = in_parallel(MergeGroups { plan, found, split, once }, parts, settings)?
     let pieces = Vec.with_capacity<plasma.columnar.RecordBatch>(parts)
     for i in 0..merged.len() {
         let fields = [plasma.columnar.Field { name: "", data_type: call.field.data_type.clone(), nullable: true } for call in plan.calls]
