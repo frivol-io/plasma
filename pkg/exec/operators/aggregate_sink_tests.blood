@@ -267,10 +267,12 @@ test "a hot table whose partial states do not fit scatters its rows instead" {
     let w = hot_worker(plan, 8)?
     w.limited = true
     let memory = plasma.memory.Manager.new(16)
-    aggregate_into(mut w, plan, batches[0].view()) catch { Error { message } => return std.test.fail_msg(message) }
-    flush_hot(mut w, plan, memory)?
-    assert w.grouped == 0 && w.flushed.is_empty() && w.scattered.len() == 4
-    if w.table is .Some(t) { assert t.len() > 8 } else { assert false }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        aggregate_into(mut w, plan, batches[0].view()) catch { Error { message } => return std.test.fail_msg(message) }
+        flush_hot(mut w, plan, memory)?
+        assert w.grouped == 0 && w.flushed.is_empty() && w.scattered.len() == 4
+        if w.table is .Some(t) { assert t.len() > 8 } else { assert false }
+    }
 }
 
 test "flushed partial states of a spilled aggregate go to disk before the merge and give the same groups" {
@@ -421,7 +423,7 @@ priv fn halves_plan() -> AggPlan fails { plasma.types.TypeError, Error } {
 }
 
 // Units go to two workers in turns, as the scheduler hands them out.
-priv fn unit_workers(plan: AggPlan, units: [plasma.columnar.RecordBatch], order: [u64]) -> Vec<WorkerAgg> fails { Error } {
+priv fn unit_workers(plan: AggPlan, units: [plasma.columnar.RecordBatch], order: [u64]) -> Vec<WorkerAgg> needs { std.tasks.Tasks } fails { Error } {
     let workers: Vec<WorkerAgg> = [hot_worker(plan, 64)?, hot_worker(plan, 64)?]
     for i in 0..order.len() {
         let u = order[i]
@@ -498,5 +500,70 @@ test "workers with a slot for every key combine slot by slot, and keys outside t
         }
         for w in workers { assert w.flushed.is_empty() && w.scattered.is_empty() }
         std.test.assert_eq("merged", hot_merged(move workers, plan), want)
+    }
+}
+
+priv fn many_agg_plan() -> plasma.plan.Plan fails { plasma.types.TypeError } {
+    let t = driver_scan("t")?
+    let groups: Vec<plasma.plan.BoundExpr> = [bin(.Arithmetic(.Rem), col(t, 0)?, big(97)?)?]
+    let calls: Vec<plasma.plan.BoundExpr> = [
+        agg_call("count", [], false)?,
+        agg_call("sum", [col(t, 1)?], false)?,
+        agg_call("avg", [col(t, 1)?], false)?,
+        agg_call("min", [col(t, 0)?], false)?,
+        agg_call("max", [col(t, 0)?], false)?,
+        agg_call("count", [col(t, 1)?], false)?,
+        agg_call("sum", [col(t, 0)?], false)?,
+        agg_call("avg", [col(t, 0)?], false)?,
+        agg_call("max", [col(t, 1)?], false)?,
+        agg_call("min", [col(t, 1)?], false)?,
+    ]
+    plasma.plan.Plan.aggregate(move t, move groups, move calls)?
+}
+
+test "many aggregates on one worker give the same groups as on four" {
+    let tables = driver_tables() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let plan = many_agg_plan() catch { plasma.types.TypeError { message } => { assert message == ""; return } }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let one = agg_sorted(run_plan(plan, tables, 1, 1000))
+        assert one.split(";").len() == 97
+        assert one == agg_sorted(run_plan(plan, tables, 4, 333))
+        assert one == agg_sorted(run_plan(plan, tables, 0, 97))
+    }
+}
+
+priv fn many_agg_aggplan() -> AggPlan fails { plasma.types.TypeError, Error } {
+    let p = many_agg_plan()?
+    let .Aggregate { groups, aggregates } = p.op() else { fail Error { message: "not an aggregate" } }
+    agg_plan(groups, aggregates, [])?
+}
+
+priv fn finished_text(mut w: WorkerAgg, plan: AggPlan) -> str fails { Error } {
+    let count = if w.table is .Some(t) { t.len() } else { 0 }
+    let batch = finish_groups(mut w, plan, count)?
+    driver_text([batch])
+}
+
+test "aggregates updated in parallel across expressions match sequential updates" {
+    let batches = driver_table() catch {
+        plasma.columnar.InvalidArray { .. } => return assert false,
+        plasma.columnar.InvalidBatch { .. } => return assert false,
+    }
+    let plan = many_agg_aggplan() catch {
+        plasma.types.TypeError { message } => { assert message == ""; return },
+        Error { message } => { assert message == ""; return },
+    }
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let sequential = new_worker_agg(plan)?
+        let parallel = new_worker_agg(plan)?
+        parallel.par_agg = true
+        for b in batches {
+            aggregate_into(mut sequential, plan, b.view())?
+            aggregate_into(mut parallel, plan, b.view())?
+        }
+        std.test.assert_eq("parallel aggregates", finished_text(mut parallel, plan)?, finished_text(mut sequential, plan)?)
     }
 }
