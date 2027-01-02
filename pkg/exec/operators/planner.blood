@@ -71,7 +71,15 @@ priv fn draft_pipelines(move plan: plasma.plan.Plan, statistics: plasma.optimize
             },
             .Limit { count, offset } => {
                 drafts[at].operators.push(.Limit { count, offset })
-                if count is .Some(n) && n <= std.u64.MAX - offset { wanted = .Some(n + offset) }
+                // Rows of the input this node needs: its own count past the offset, narrowed to the
+                // rows a node above needs of this node's output.
+                let take: Option<u64> = match (count, first) {
+                    (.Some(c), .Some(b)) => .Some(std.num.min(c, b)),
+                    (.Some(c), .None) => .Some(c),
+                    (.None, .Some(b)) => .Some(b),
+                    (.None, .None) => .None,
+                }
+                if take is .Some(t) && t <= std.u64.MAX - offset { wanted = .Some(t + offset) }
             },
             .Sort { keys } => {
                 below = open_pipeline(mut drafts, .Sort { keys, first })
@@ -108,7 +116,15 @@ priv fn draft_pipelines(move plan: plasma.plan.Plan, statistics: plasma.optimize
                     let ids = [open_pipeline(mut drafts, .Union { into: at }) for _ in 0..inputs.len()]
                     for i in ids {
                         let input = inputs.pop() catch { NotFound => break }
-                        tasks.push(Task { node: move input, pipeline: i, first: .None, repeated })
+                        // A bound on the union's output bounds each input: the union takes its
+                        // inputs in order, so each one may have to supply all of the bound. The
+                        // bound holds on the input pipeline's sink only while the input is a plain
+                        // chain of row-preserving nodes; anything that opens a pipeline below keeps
+                        // its own hint mechanics.
+                        if first is .Some(b) && stays_in_pipeline(input) {
+                            drafts[i].needed = std.num.min(drafts[i].needed, b)
+                        }
+                        tasks.push(Task { node: move input, pipeline: i, first: first, repeated })
                     }
                     ids.reverse()
                     drafts[at].source = .Union { inputs: move ids }
@@ -237,8 +253,17 @@ priv fn with_sides_swapped(move left: plasma.plan.Plan, move right: plasma.plan.
     plasma.plan.Plan.project(move joined, move back)?
 }
 
+// Whether a bound on a node's output also bounds the rows its pipeline emits at the sink: the node
+// stays in the pipeline as a source or a row-preserving operator, so its output is what the sink emits.
+priv fn stays_in_pipeline(p: plasma.plan.Plan) -> bool {
+    match p.op() {
+        .Scan { .. } | .Values { .. } | .Filter { .. } | .Project { .. } | .Limit { .. } => true,
+        _ => false,
+    }
+}
+
 priv fn open_pipeline(mut drafts: Vec<Pipeline>, move sink: Sink) -> u64 {
-    drafts.push(Pipeline { source: .Union { inputs: [] }, input: plasma.plan.Schema { fields: [] }, operators: [], sink, depends_on: [] })
+    drafts.push(Pipeline { source: .Union { inputs: [] }, input: plasma.plan.Schema { fields: [] }, operators: [], sink, depends_on: [], needed: std.u64.MAX })
     drafts.len() - 1
 }
 
@@ -289,7 +314,7 @@ priv fn in_run_order(move drafts: Vec<Pipeline>) -> PhysicalPlan {
 }
 
 priv fn renumbered(move p: Pipeline, positions: [u64]) -> Pipeline {
-    let Pipeline { source, input, operators, sink, depends_on } = move p
+    let Pipeline { source, input, operators, sink, depends_on, needed } = move p
     let new_source: Source = match move source {
         .Union { inputs } => .Union { inputs: [positions[i] for i in inputs] },
         .Aggregated { of } => .Aggregated { of: positions[of] },
@@ -326,7 +351,7 @@ priv fn renumbered(move p: Pipeline, positions: [u64]) -> Pipeline {
     steps.reverse()
     let after = [positions[d] for d in depends_on]
     after.sort()
-    Pipeline { source: move new_source, input, operators: move steps, sink: move new_sink, depends_on: move after }
+    Pipeline { source: move new_source, input, operators: move steps, sink: move new_sink, depends_on: move after, needed }
 }
 
 // Whole numbers up to this have an exact `f64`, with room for the margin.
