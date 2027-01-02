@@ -297,7 +297,13 @@ each is allocated before the old one is freed. The keys a batch encodes (`batch_
 scattering the batch encodes them too, like the batch itself.
 Once the batch is in, the worker frees what they did not use. A hot table that flushes reserves its partial
 states before it gives back the table's bytes; when they don't fit, the table stays and the worker scatters
-from then on. When the table can't grow, the worker stops adding
+from then on. An opt-in hot table (`hot_limit` on the worker, off by default) instead evicts only the coldest
+groups once the table holds twice the limit: `GroupTable.evict` tombstones their slots in constant time each,
+the next inserts reuse the tombstones, and no other group moves or rehashes, so the frequent keys keep their
+groups and accumulators between batches. The evicted keys' hashes go to a frequency sketch that grows the
+limit when repeatedly evicted keys dominate the evictions. Evicted ids stay allocated, so accumulators
+indexed by group id keep their layout; once the allocated ids outnumber the live groups four times over, the
+worker flushes all live groups and starts a fresh table. When the table can't grow, the worker stops adding
 groups before the batch and scatters rows instead: it encodes their keys into `KeyRows` and files them with their aggregate inputs by
 hash partition, eight partitions per worker. Those chunks are reserved too.
 When a chunk can't be, the worker finishes its morsel, marks itself paused and returns `Stop`, which ends the
