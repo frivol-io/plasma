@@ -36,6 +36,16 @@ at a time.
   is their place. Several integer keys become one word when their ranges allow, and a single string key is
   indexed by its own bytes; no key is encoded unless it has to be
   ([kernels](kernels.md#hash-join)).
+- Without a memory limit an inner join can still change sides at runtime (`join_swap.blood`): once the
+  build pipeline has collected its side, the driver samples the probe side's source — a quarter of the
+  build side's rows, `SAMPLE_ROWS` at most — runs the sample through the scan filter and the operators
+  before the probe, and builds the probe side instead when it counts smaller: exactly when the sample
+  covered the whole table, and by a 4x margin otherwise, because a wrong-way swap builds the larger side.
+  The build pipeline then keeps its rows instead of hashing them, and the probe pipeline collects its own
+  side, hashes it with the planned build side's key types, and probes with the kept rows;
+  `BuiltJoin.swapped` puts the output columns back in the plan's order. Below 4096 build rows, under a
+  memory limit, inside a recursion, and for every kind but `Inner` — outer joins keep their order, and
+  semi and anti joins return one side's rows — the planned side is built as written.
 
 ## Spilling
 
