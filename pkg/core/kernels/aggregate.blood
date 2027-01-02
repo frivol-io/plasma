@@ -48,12 +48,6 @@ priv enum Kind {
     Bool,
     Bytes,
     Decimal,
-    // State layouts only, never the kind of an input: a variance of floats spills sum and sum of
-    // squares as two float columns, corr spills its five sums, and ARG_MIN
-    // the value and the sort key.
-    VarFloat,
-    CorrSums,
-    BestRow,
 }
 
 // What CORR(x, y) and the covariances keep for a group, with the number of rows in `counts`. The last three are sums of products of
@@ -305,18 +299,50 @@ pub fn Accumulator.distinct(acc: Accumulator, descending: bool) -> Accumulator f
     out
 }
 
-// Whether the per-group state of `acc` uses the i128 lanes: decimals always do, variances of integers do.
-priv fn uses_i128(acc: Accumulator) -> bool {
-    acc.kind == .Decimal || (is_var(acc.func) && acc.kind != .Float)
+// Which of the four word lanes a group's state keeps. A lane that no read or write of the accumulator
+// touches is never allocated, so a sum of decimals pays for its counts and its i128 sum and nothing else.
+priv fn uses_ints(acc: Accumulator) -> bool {
+    (acc.func is .Sum | .Min | .Max) && (acc.kind is .Signed | .Bool)
+}
+
+priv fn uses_uints(acc: Accumulator) -> bool {
+    is_bits(acc.func) || ((acc.func is .Sum | .Min | .Max) && acc.kind == .Unsigned)
+}
+
+priv fn uses_floats(acc: Accumulator) -> bool {
+    if acc.func == .Avg && acc.kind != .Decimal { return true }
+    if is_var(acc.func) && acc.kind == .Float { return true }
+    acc.kind == .Float && (acc.func is .Sum | .Min | .Max | .Product | .Avg)
+}
+
+// The i128 lanes: a sum or average of decimals keeps the sum in `dsums`, a minimum or maximum the
+// extreme value in `decimals`, and a variance of integers or decimals both.
+priv fn uses_decimals(acc: Accumulator) -> bool {
+    ((acc.func is .Min | .Max) && acc.kind == .Decimal) || (is_var(acc.func) && acc.kind != .Float)
+}
+
+priv fn uses_dsums(acc: Accumulator) -> bool {
+    ((acc.func is .Sum | .Avg) && acc.kind == .Decimal) || (is_var(acc.func) && acc.kind != .Float)
+}
+
+// Whether a partial state of `func` can carry the counts as one bit per group, because every read of
+// the counts only asks whether a group has a row at all. An average divides by the counts and the
+// variances and moments combine them, so they keep the full counts.
+priv fn presence_counts(func: AggFunc) -> bool {
+    func is .Sum | .Min | .Max | .Product | .BitAnd | .BitOr | .BitXor
 }
 
 pub fn Accumulator.growth(acc: Accumulator, groups: u64) -> u64 {
     let len = acc.counts.len()
     if groups <= len { return 0 }
     let add = groups - len
-    let n = vec_growth(len, acc.counts.cap(), add, 8) + vec_growth(len, acc.ints.cap(), add, 8) + vec_growth(len, acc.uints.cap(), add, 8) + vec_growth(len, acc.floats.cap(), add, 8)
+    let n = vec_growth(len, acc.counts.cap(), add, 8)
+    if uses_ints(acc) { n += vec_growth(len, acc.ints.cap(), add, 8) }
+    if uses_uints(acc) { n += vec_growth(len, acc.uints.cap(), add, 8) }
+    if uses_floats(acc) { n += vec_growth(len, acc.floats.cap(), add, 8) }
     if acc.kind == .Bytes { n += vec_growth(len, acc.texts.cap(), add, 24) }
-    if uses_i128(acc) { n += vec_growth(len, acc.decimals.cap(), add, 16) + vec_growth(len, acc.dsums.cap(), add, 16) }
+    if uses_decimals(acc) { n += vec_growth(len, acc.decimals.cap(), add, 16) }
+    if uses_dsums(acc) { n += vec_growth(len, acc.dsums.cap(), add, 16) }
     if is_var(acc.func) && acc.kind == .Float { n += vec_growth(len, acc.sumsqs.cap(), add, 8) }
     if keeps_sums(acc.func) { n += vec_growth(len, acc.corr.cap(), add, 40) }
     if keeps_words(acc.func) { n += vec_growth(len, acc.words.cap(), add, 24) }
@@ -786,7 +812,7 @@ priv fn merge_entry(mut acc: Accumulator, other: Accumulator, i: u64, g: u64) fa
                     acc.text_bytes += acc.texts[g].cap() - before
                 }
             },
-            .Decimal | .VarFloat | .CorrSums | .BestRow => {},
+            .Decimal => {},
         }
     }
 }
@@ -1144,7 +1170,8 @@ priv fn values_is_null(a: plasma.columnar.Array, r: u64) -> bool {
     }
 }
 
-// Every state starts at the value that does not change a result.
+// Every state starts at the value that does not change a result. Only the lanes the accumulator reads
+// and writes are allocated: a lane nothing touches would cost its width per group for nothing.
 priv fn ensure_groups(mut acc: Accumulator, n: u64) {
     if acc.counts.len() >= n { return }
     let (int, uint, float): (i64, u64, f64) = match acc.func {
@@ -1156,16 +1183,21 @@ priv fn ensure_groups(mut acc: Accumulator, n: u64) {
         _ => (0, 0, 0.0),
     }
     let decimal = decimal_identity(acc.func)
+    let ints = uses_ints(acc)
+    let uints = uses_uints(acc)
+    let floats = uses_floats(acc)
+    let decs = uses_decimals(acc)
+    let dsums = uses_dsums(acc)
     while acc.counts.len() < n {
         acc.counts.push(0)
-        acc.ints.push(int)
-        acc.uints.push(uint)
-        acc.floats.push(float)
+        if ints { acc.ints.push(int) }
+        if uints { acc.uints.push(uint) }
+        if floats { acc.floats.push(float) }
         if acc.kind == .Bytes {
             acc.texts.push(Vec.new<u8>())
-        } else if uses_i128(acc) {
-            acc.decimals.push(decimal)
-            acc.dsums.push(plasma.columnar.Int128 { lo: 0, hi: 0 })
+        } else {
+            if decs { acc.decimals.push(decimal) }
+            if dsums { acc.dsums.push(plasma.columnar.Int128 { lo: 0, hi: 0 }) }
         }
         if is_var(acc.func) && acc.kind == .Float {
             acc.sumsqs.push(0.0)

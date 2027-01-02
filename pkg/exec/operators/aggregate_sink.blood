@@ -523,8 +523,25 @@ priv fn flush_hot(mut w: WorkerAgg, plan: AggPlan, memory: plasma.memory.Manager
         return
     }
     if w.hot_groups == 0 { return }
-    if w.table is .Some(t) && (t.len() <= w.hot_groups || t.is_rising() || t.slots() > 0) { return }
-    flush_all(mut w, plan, memory)?
+    let over_groups = if w.table is .Some(t) { t.len() > w.hot_groups && !t.is_rising() && t.slots() == 0 } else { false }
+    if w.limited {
+        // Under a grant the live table also stays within its share of it: once the table and the
+        // accumulators hold more than their part of the budget, the groups move to partial states
+        // by partition, which cost a fraction of a live group, and the table starts empty again.
+        // This bounds the scan phase by the grant instead of spilling raw rows at the wall, and it
+        // applies to rising tables too, which the group-count bound spares. A plan whose aggregates
+        // have no partial states never gets here (hot_groups is 0) and keeps the wall.
+        let live = if w.table is .Some(t) { t.byte_size() - t.batch_bytes() + accumulator_bytes(w.accs) } else { 0 }
+        let bound = memory.budget() / std.num.max(w.partitions, 1)
+        let over_bytes = live > bound && w.table is .Some(t) && t.len() > 0
+        if over_groups || over_bytes {
+            flush_all(mut w, plan, memory)?
+        }
+        return
+    }
+    if over_groups {
+        flush_all(mut w, plan, memory)?
+    }
 }
 
 // Moves every live group of the table to `flushed` as partial states by partition and starts an empty
@@ -930,7 +947,9 @@ priv fn reserve_growth(mut w: WorkerAgg, rows: u64, memory: plasma.memory.Manage
         for a in w.accs { need += a.growth(t.len() + fresh) }
         if need == 0 { return }
         let fits = try { let _ = memory.reserve(need)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
-        if fits { w.table_bytes += need } else { start_scatter(mut w) }
+        if fits { w.table_bytes += need } else {
+            start_scatter(mut w)
+        }
     }
 }
 
@@ -939,7 +958,9 @@ priv fn account_agg(mut w: WorkerAgg, memory: plasma.memory.Manager) {
         let bytes = t.byte_size() - t.batch_bytes() + accumulator_bytes(w.accs)
         if bytes > w.table_bytes && w.scattered.is_empty() {
             let grew = try { let _ = memory.reserve(bytes - w.table_bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
-            if grew { w.table_bytes = bytes } else { start_scatter(mut w) }
+            if grew { w.table_bytes = bytes } else {
+                start_scatter(mut w)
+            }
         } else if bytes < w.table_bytes {
             memory.free(w.table_bytes - bytes)
             w.table_bytes = bytes
@@ -947,7 +968,9 @@ priv fn account_agg(mut w: WorkerAgg, memory: plasma.memory.Manager) {
     }
     if w.chunk_bytes > w.chunk_reserved {
         let held = try { let _ = memory.reserve(w.chunk_bytes - w.chunk_reserved)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
-        if held { w.chunk_reserved = w.chunk_bytes } else { w.paused = true }
+        if held { w.chunk_reserved = w.chunk_bytes } else {
+            w.paused = true
+        }
     }
 }
 
@@ -1160,6 +1183,18 @@ priv fn assemble(move keys: Vec<plasma.columnar.Array>, mut accs: Vec<plasma.ker
 // Under a memory limit the merged groups are kept while half the limit stays free, which leaves the merge room,
 // and once a batch does not fit the rest go to `runs`.
 priv fn merge_workers(move workers: Vec<WorkerAgg>, plan: AggPlan, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, memory: plasma.memory.Manager, mut runs: Vec<plasma.memory.SpillRun>) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    // The scan phase's tables and flushed partial states are transformed into the merged output as
+    // the merge runs, and the output reserves itself as keep_merged keeps it. Holding both
+    // reservations would count the same bytes twice and spill the output of an aggregate that
+    // fits, so the scan reservations are released here. The scattered chunks keep theirs until
+    // merge_rounds releases them, because the merge still reads them.
+    let scanned: u64 = 0
+    for w in 0..workers.len() {
+        scanned += workers[w].table_bytes + workers[w].flushed_bytes
+        workers[w].table_bytes = 0
+        workers[w].flushed_bytes = 0
+    }
+    memory.free(scanned)
     if plan.groups.len() == 0 {
         let out: Vec<plasma.columnar.RecordBatch> = [merge_totals(workers.view_of(), plan)?]
         return out
@@ -1420,6 +1455,7 @@ priv fn finish_without(mut w: WorkerAgg, without: [u64], plan: AggPlan) -> plasm
 
 priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.scheduler.Settings, mut files: Vec<plasma.memory.SpillFile>, mut partials: Vec<Option<plasma.memory.SpillRun>>, partitions: u64, round: u64, memory: plasma.memory.Manager, mut runs: Vec<plasma.memory.SpillRun>, reserved: u64, limited: bool) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
     let spilling = false
+    let held: u64 = 0
     let slots = Vec.with_capacity<Vec<plasma.columnar.RecordBatch>>(partitions)
     for _ in 0..partitions {
         slots.push(Vec.new<plasma.columnar.RecordBatch>())
@@ -1432,7 +1468,7 @@ priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.sch
             let alone = Vec.new<plasma.columnar.RecordBatch>()
             merge_oversized(mut job, end - 1, f, partial, memory, mut alone)?
             let over = Vec.new<plasma.columnar.RecordBatch>()
-            for batch in move alone { keep_merged(move batch, mut slots[end - 1], mut over, mut spilling, limited, memory) }
+            for batch in move alone { held = keep_merged(move batch, mut slots[end - 1], mut over, mut spilling, held, limited, memory) }
             if write_spool(move over, .None, memory)? is .Some(run) { runs.push(run) }
             end -= 1
             continue
@@ -1472,7 +1508,7 @@ priv fn merge_rounds(mut job: MergeJob, plan: AggPlan, settings: plasma.exec.sch
             while pieces.len() > 0 {
                 let piece = pieces.pop() catch { std.NotFound { .. } => break }
                 let Piece { index, batch } = move piece
-                keep_merged(move batch, mut slots[index], mut over, mut spilling, limited, memory)
+                held = keep_merged(move batch, mut slots[index], mut over, mut spilling, held, limited, memory)
             }
         }
         if write_spool(move over, .None, memory)? is .Some(run) { runs.push(run) }
@@ -1755,17 +1791,33 @@ priv fn read_partials(run: plasma.memory.SpillRun, mut out: Vec<Partial>) needs 
     }
 }
 
-// Keeps `batch` in `slot` while half the limit stays free, and puts it in `over` once it does not.
-priv fn keep_merged(move batch: plasma.columnar.RecordBatch, mut slot: Vec<plasma.columnar.RecordBatch>, mut over: Vec<plasma.columnar.RecordBatch>, mut spilling: bool, limited: bool, memory: plasma.memory.Manager) {
+// Keeps `batch` in `slot` while the output kept so far and this batch together leave a quarter of the
+// budget free for the merge, and puts it in `over` once they do not. The kept bytes are counted in
+// `held`, which the caller carries over the rounds, instead of being reserved: the driver holds the
+// merged output after the merge without reserving it, so a reservation here would only leak. Answers
+// the kept bytes after this batch.
+priv fn keep_merged(move batch: plasma.columnar.RecordBatch, mut slot: Vec<plasma.columnar.RecordBatch>, mut over: Vec<plasma.columnar.RecordBatch>, mut spilling: bool, held: u64, limited: bool, memory: plasma.memory.Manager) -> u64 {
+    let bytes = batch.byte_size()
     if !limited || batch.rows() == 0 {
         slot.push(move batch)
-        return
+        return held + bytes
     }
     if !spilling {
-        let bytes = batch.byte_size()
-        spilling = memory.available() < bytes + memory.budget() / 2 || try { let _ = memory.reserve(bytes)?; false } catch { plasma.memory.OutOfMemory { .. } => true }
+        let room = memory.budget() - memory.budget() / 4
+        spilling = held + bytes > room || memory.available() < bytes + memory.budget() / 4
     }
-    if spilling { over.push(move batch) } else { slot.push(move batch) }
+    if spilling {
+        over.push(move batch)
+        return held
+    }
+    let kept = try { let _ = memory.reserve(bytes)?; true } catch { plasma.memory.OutOfMemory { .. } => false }
+    if kept {
+        slot.push(move batch)
+        return held + bytes
+    }
+    spilling = true
+    over.push(move batch)
+    held
 }
 
 /// What one aggregate worker holds when the scan phase ends, as EXPLAIN ANALYZE reports it: the rows it
