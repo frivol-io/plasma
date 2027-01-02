@@ -115,6 +115,11 @@ Bug fixes start with a failing test that reproduces the bug.
 - **Performance is a feature.** Hot loops work on slices of whole batches, avoid per-row allocation,
   and use `std.simd` where it measurably helps. Check `heap_allocs()` stays flat in hot paths.
   Back performance claims with `blood bench --compare` numbers in the PR.
+- **Design first, metric second.** Judge a change by both what it does for the design and what it
+  does for the metric. A change that removes a redundant representation or pass, or does strictly
+  less work per row with the same semantics, is worth landing even when a benchmark cannot see it —
+  say so in the PR. Prefer designs that need no second copy of the data over designs that optimize
+  the copy.
 - Overflow traps by default. Use `@overflow(wrap)` only where wrapping is the intended semantics
   (hashing, checksums), never to silence a real overflow; SQL arithmetic must raise errors.
 - Keep the in-memory layout Arrow-compatible (see the design page). Anything crossing the C API uses the Arrow
