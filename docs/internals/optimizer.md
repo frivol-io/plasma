@@ -106,6 +106,19 @@ These are not folded yet, so expressions with them stay as they are: `LIKE`, fun
 arithmetic including a minus sign in front of an interval, comparing booleans, and casts from or to times, intervals and `timestamp with time zone`. An operation on a `NULL` literal does not need a kernel
 and becomes null. Add an operation to `evaluate.blood` once it has a kernel.
 
+## Removing redundant nodes
+
+| Rule | What it does |
+|---|---|
+| `flatten_unions` | a `Union` whose input is itself a `Union` returns the inner inputs instead, in their order |
+| `collapse_sorts` | a `Sort` directly over a `Sort` becomes one `Sort` over the inner input: the outer keys, then the inner keys whose expression the outer keys do not already have |
+| `repeated_sort_keys` | a sort key that repeats an earlier key with the same direction and the same nulls is dropped |
+
+`collapse_sorts` relies on the sort being [stable](kernels.md#sorting): rows the outer keys tie keep the
+order the inner sort gave them, which is the order the added keys give. A key whose expression the outer
+sort already has ties exactly where the outer sort ties, so it decided nothing, whatever its direction or
+nulls. A `Limit` between two sorts keeps them apart, because it would pick other rows.
+
 ## Moving filters down
 
 `push_filters` splits a condition at its `AND`s and moves each part as far down as it can go.
