@@ -233,3 +233,164 @@ test "a parallel read of a damaged buffer reports the damaged line" {
         }
     }
 }
+
+// Reads the file chunk by chunk, the way the executor does: the layout comes from the file and each
+// chunk is read on its own bytes.
+priv fn file_chunked_read(text: [u8], options: ReadOptions, chunk_bytes: u64, batch_rows: u64) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.write("/t.ndjson", text.to_vec())?
+            let layout = FileLayout.open("/t.ndjson", "/t.ndjson", options.clone(), chunk_bytes)?
+            let rows: Vec<str> = []
+            let chunk_options = layout.options.clone()
+            for c in layout.chunks.view_of() {
+                let r = ChunkReader.over("/t.ndjson", text[c.start..c.end], layout.schema.clone(), chunk_options, c.line, batch_rows)
+                while r.next_batch()? is .Some(b) {
+                    for i in 0..b.rows() {
+                        rows.push(chunk_row_text(b, i))
+                    }
+                }
+            }
+            rows
+        } catch {
+            Error { source, line, message } => ["$source:$line: $message"],
+            std.sys.IoError { .. } => ["io error"],
+        }
+    }
+}
+
+priv fn file_same_as_whole(name: str, text: [u8], options: ReadOptions) needs { std.test.Asserts } {
+    let want = whole_read(text, options)
+    for size in 1..text.len() + 2 {
+        let got = file_chunked_read(text, options, size, 2)
+        if got != want {
+            std.r#test.fail_msg("$name, chunks of $size bytes: got ${std.text.join(got, " | ")}, want ${std.text.join(want, " | ")}")
+        }
+    }
+}
+
+test "a file layout reads an NDJSON file in chunks as a whole read does" {
+    file_same_as_whole("flat", std.bytes.of_str("{\"name\": \"alice\", \"age\": 30, \"score\": 9.5, \"active\": true}\n{\"name\": \"bob\", \"age\": 25, \"score\": 7.0, \"active\": false}\n{\"name\": \"cy\"}\n").view_of(), .{})
+    file_same_as_whole("blank lines", std.bytes.of_str("\n\n{\"a\": 1}\n\n{\"a\": 2}\n\n").view_of(), .{})
+    file_same_as_whole("crlf", std.bytes.of_str("{\"a\": 1}\r\n{\"a\": 2}\r\n").view_of(), .{})
+    file_same_as_whole("no last line end", std.bytes.of_str("{\"a\": 1}\n{\"a\": 2}").view_of(), .{})
+    file_same_as_whole("escaped line end in a string", std.bytes.of_str("{\"t\": \"one\\ntwo\"}\n{\"t\": \"three\"}\n").view_of(), .{})
+    file_same_as_whole("nulls and missing fields", std.bytes.of_str("{\"a\": 1, \"b\": \"x\"}\n{\"a\": null, \"b\": \"y\"}\n{\"a\": 3}\n").view_of(), .{})
+    file_same_as_whole("mixed int and float", std.bytes.of_str("{\"v\": 1}\n{\"v\": 2.5}\n{\"v\": 3}\n").view_of(), .{})
+    file_same_as_whole("unicode", std.bytes.of_str("{\"city\": \"Amsterdam\"}\n{\"city\": \"São Paulo\"}\n{\"city\": \"東京\"}\n").view_of(), .{})
+    file_same_as_whole("nested values", std.bytes.of_str("{\"obj\": {\"x\": 1}, \"arr\": [1, 2]}\n{\"obj\": null, \"arr\": []}\n{\"obj\": {\"x\": 2}, \"arr\": [3]}\n").view_of(), .{})
+    file_same_as_whole("given schema", std.bytes.of_str("{\"a\": \"2024-01-31\", \"b\": 1}\n{\"a\": \"2024-02-01\", \"b\": 2}\n").view_of(), ReadOptions { schema: .Some(plasma.columnar.Schema { fields: [plasma.columnar.Field { name: "a", data_type: .Date32, nullable: true }, plasma.columnar.Field { name: "b", data_type: .Int64, nullable: true }], metadata: [] }) })
+    file_same_as_whole("empty", std.bytes.of_str("").view_of(), .{})
+    file_same_as_whole("only blank lines", std.bytes.of_str("\n\n\n").view_of(), .{})
+}
+
+// The layout of the file holding `text`, on an in-memory file system.
+priv fn file_layout_of(text: [u8], options: ReadOptions, chunk_bytes: u64) -> FileLayout fails { Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/t.ndjson", text.to_vec())?
+        FileLayout.open("/t.ndjson", "/t.ndjson", options.clone(), chunk_bytes)?
+    }
+}
+
+test "a file layout splits a top-level JSON array at its element boundaries" {
+    let texts = [
+        "[{\"a\": 1, \"b\": \"x\"}, {\"a\": 2}, {\"a\": 3, \"b\": \"z\"}]",
+        "[\n  {\"a\": 1},\n  {\"a\": 2}\n]",
+        "[{\"a\": [1, 2], \"b\": {\"c\": \",\"}} , {\"a\": 3}]",
+        "[{\"t\": \"a \\\"quoted, \\\" value\"}, {\"t\": \"b\"}]",
+        "[{\"a\": 1}]",
+        "[]",
+        "[{\"a\": 1}]\n",
+        "[{\"a\": 1}, {\"a\": 2}",
+    ]
+    let options = ReadOptions { format: .Array }
+    for text in texts {
+        let data = std.bytes.of_str(text).view_of()
+        file_same_as_whole(text, data, options)
+        for size in 1..data.len() + 2 {
+            let layout = file_layout_of(data, options, size)?
+            assert layout.chunks.len() > 0
+            assert data[layout.chunks[0].start - 1] == 91
+            let at = layout.chunks[0].start
+            for c in layout.chunks.view_of() {
+                std.test.assert_eq("chunks of $size bytes start where the last ended", c.start, at)
+                assert c.end > c.start
+                assert c.end == data.len() || data[c.end - 1] == 44
+                at = c.end
+            }
+            std.test.assert_eq("chunks of $size bytes cover the file", at, data.len())
+        }
+    }
+}
+
+test "an error in a late chunk of a file names its line in the file" {
+    let text = ""
+    for i in 0..50u64 {
+        text.push("{\"a\": $i}\n")
+    }
+    text.push("{\"a\": broken}\n")
+    let data = std.bytes.of_str(text).view_of()
+    let want = whole_read(data, .{})
+    std.test.assert_eq(std.text.join(want, " | "), want.len(), 1u64)
+    assert want[0].starts_with("/t.ndjson:51:")
+    for size in 1..data.len() {
+        let got = file_chunked_read(data, .{}, size, 2)
+        if got != want {
+            std.r#test.fail_msg("chunks of $size bytes: got ${std.text.join(got, " | ")}")
+        }
+    }
+}
+
+test "a file layout infers the schema from the head of the file" {
+    let text = ""
+    for i in 0..300u64 {
+        text.push("{\"a\": $i, \"b\": \"x\"}\n")
+    }
+    text.push("{\"a\": \"late\", \"b\": \"x\"}\n")
+    let data = std.bytes.of_str(text).view_of()
+    let options = ReadOptions { sample_rows: 10 }
+    let layout = file_layout_of(data, options, 64)?
+    std.test.assert_eq("column a stays Int64", layout.schema.fields[0].data_type, plasma.columnar.DataType.Int64)
+    std.test.assert_eq("rows", layout.rows, 301u64)
+    assert layout.chunks.len() > 1
+    std.test.assert_eq("the late row fails as a whole read does", file_chunked_read(data, options, 64, 2), whole_read(data, options))
+}
+
+test "a file layout infers an array's schema from its first elements" {
+    let text = "["
+    for i in 0..300u64 {
+        text.push("{\"a\": $i},")
+    }
+    text.push("{\"a\": \"late\"}]")
+    let data = std.bytes.of_str(text).view_of()
+    let options = ReadOptions { format: .Array, sample_rows: 10 }
+    let layout = file_layout_of(data, options, 64)?
+    std.test.assert_eq("column a stays Int64", layout.schema.fields[0].data_type, plasma.columnar.DataType.Int64)
+    std.test.assert_eq("elements", layout.rows, 301u64)
+    assert layout.chunks.len() > 1
+    std.test.assert_eq("the late element fails as a whole read does", file_chunked_read(data, options, 64, 2), whole_read(data, options))
+}
+
+test "a file that does not start with '[' is rejected for the array format" {
+    provide { std.sys.MemFs } {
+        for text in ["{\"a\": 1}", "", "  \n  "] {
+            std.sys.Fs.write("/t.ndjson", std.bytes.of_str(text))?
+            let outcome = try {
+                let _ = FileLayout.open("/t.ndjson", "/t.ndjson", ReadOptions { format: .Array }, 4)?
+                "ok"
+            } catch {
+                Error { message, .. } => message,
+                std.sys.IoError { .. } => "io error",
+            }
+            assert outcome.contains("expected a JSON array")
+        }
+    }
+}
+
+test "a file layout rejects an array of scalars as a whole read does" {
+    let data = std.bytes.of_str("[1, 2, 3]").view_of()
+    let options = ReadOptions { format: .Array }
+    for size in [1u64, 2, 4, 1 << 20] {
+        std.test.assert_eq("chunks of $size bytes", file_chunked_read(data, options, size, 2), whole_read(data, options))
+    }
+}
