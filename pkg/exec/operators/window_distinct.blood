@@ -124,6 +124,106 @@ impl PartWork<plasma.columnar.RecordBatch> for KeepFirsts {
     }
 }
 
+
+// The single-pass distinct: every row is scattered by the hash of its (partition, value) key into one shard, and
+// each shard builds its pair table directly, so every pair is inserted once and nothing is merged or re-inserted.
+// The output per unit is the global rows that are the first of their pair, which is all an aggregate over the
+// distinct values of a partition needs.
+priv struct DistinctPairs {
+    // For each unit, the global rows that are the first of their (partition, value) pair.
+    unit_rows: Vec<Vec<u32>>,
+}
+
+@derive(Copy)
+priv struct Scatter {
+    keys: view Vec<u64>,
+    columns: view plasma.columnar.RecordBatch,
+    starts: view Vec<u64>,
+    parts: u64,
+}
+
+priv struct UnitScatter {
+    ranges: Vec<Option<plasma.kernels.KeyRange>>,
+    // For each shard, the global rows of the unit that hash to it.
+    rows: Vec<Vec<u32>>,
+}
+
+impl PartWork<UnitScatter> for Scatter {
+    fn part(job: Scatter, index: u64) -> UnitScatter fails { Error } {
+        let (from, to) = (job.starts[index], job.starts[index + 1])
+        let n = to - from
+        let ranges: Vec<Option<plasma.kernels.KeyRange>> = []
+        let hashes = Vec.with_capacity<u64>(n)
+        let rows: Vec<Vec<u32>> = []
+        for _ in 0..job.parts { rows.push(Vec.new<u32>()) }
+        for c in job.keys {
+            let part = plasma.kernels.slice(job.columns.column(c), from, n) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+            ranges.push(if integer_range(part) is .Some((low, high)) { .Some(plasma.kernels.KeyRange { low, high }) } else { .None })
+            plasma.kernels.hash_column(part, mut hashes)
+        }
+        for i in 0..n { rows[hashes[i] % job.parts].push((from + i).to_u32()) }
+        UnitScatter { ranges, rows }
+    }
+}
+
+// One row of each pair of one shard, as global rows.
+impl PartWork<Vec<u32>> for ShardOf {
+    fn part(job: ShardOf, index: u64) -> Vec<u32> fails { Error } {
+        try {
+            let rows: Vec<u32> = []
+            for unit in job.scattered { for r in unit.rows[index] { rows.push(r) } }
+            let keys: Vec<plasma.columnar.Array> = []
+            for c in job.keys { keys.push(plasma.kernels.take(job.columns.column(c), rows.view_of())?) }
+            let types = [k.data_type() for k in keys]
+            let table = plasma.kernels.GroupTable.with_ranges(types.clone(), job.ranges.view_of())?
+            let views = Vec.new<view plasma.columnar.Array>()
+            for i in 0..keys.len() { let key: view plasma.columnar.Array = keys[i]; views.push(key) }
+            let ids: Vec<u64> = []
+            table.insert(views.view_of(), mut ids)?
+            let first: Vec<u32> = []
+            for i in 0..ids.len() { if ids[i] == first.len() { first.push(rows[i]) } }
+            first
+        } catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.kernels.GroupError { message } => fail Error { message },
+        }
+    }
+}
+
+priv fn unit_of(starts: view Vec<u64>, row: u64) -> u64 {
+    let u: u64 = 0
+    while u + 1 < starts.len() && starts[u + 1] <= row { u += 1 }
+    u
+}
+
+// Scatter the rows once and deduplicate per shard; no merge pass.
+priv fn pair_shards(columns: view plasma.columnar.RecordBatch, at: u64, plan: WindowPlan, starts: view Vec<u64>, settings: plasma.exec.scheduler.Settings) -> DistinctPairs needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let units = starts.len() - 1
+    let keys = key_columns(plan, at)
+    let workers = plasma.exec.scheduler.worker_count(settings, 8) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    let parts = std.num.max(std.num.min(workers * 4, MAX_PARTS), 1)
+    let scattered = in_parallel(Scatter { keys, columns, starts, parts }, units, settings)?
+    let ranges: Vec<Option<plasma.kernels.KeyRange>> = Vec.filled(keys.len(), .None)
+    for unit in scattered.view_of() {
+        for k in 0..keys.len() { ranges[k] = wider(ranges[k], unit.ranges[k]) }
+    }
+    let firsts = in_parallel(ShardOf { keys, columns, ranges, scattered }, parts, settings)?
+    let unit_rows: Vec<Vec<u32>> = []
+    for _ in 0..units { unit_rows.push(Vec.new<u32>()) }
+    for shard in firsts {
+        for r in shard { unit_rows[unit_of(starts, r.to_u64())].push(r) }
+    }
+    DistinctPairs { unit_rows }
+}
+
+@derive(Copy)
+priv struct ShardOf {
+    keys: view Vec<u64>,
+    columns: view plasma.columnar.RecordBatch,
+    ranges: view Vec<Option<plasma.kernels.KeyRange>>,
+    scattered: view Vec<UnitScatter>,
+}
+
 // The columns and after them the one at `at`, with null where the partition has the value in an earlier row. An
 // aggregate over the rows from the start of the partition then uses each value once.
 priv fn with_firsts(move columns: plasma.columnar.RecordBatch, at: u64, plan: WindowPlan, starts: view Vec<u64>, settings: plasma.exec.scheduler.Settings) -> plasma.columnar.RecordBatch needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
