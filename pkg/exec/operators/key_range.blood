@@ -61,7 +61,7 @@ priv fn add_key_ranges(mut out: ScanFilter, probe: Probe, at: [Option<u64>], tab
         if filtered && built.key_filters[k] is .Some(f) && f.filters_rows() {
             out.members.push(ScanMember { column: t, filter: f.clone() })
         }
-        let range = if filtered && built.key_filters[k] is .Some(f) { filter_range(f, field.data_type) } else { value_range(built.batch.column(b), field.data_type) }
+        let range = if filtered && built.key_filters[k] is .Some(f) { filter_range(f, field.data_type) } else { built_value_range(built, b, field.data_type) }
         let .Some((low, high)) = range else { continue }
         let column = plasma.plan.BoundExpr.column(plasma.plan.BoundColumn { index: t, name: field.name.clone(), data_type: field.data_type.clone(), nullable: true })
         let range = plasma.plan.BoundExpr.between(move column, plasma.plan.BoundExpr.literal(move low), plasma.plan.BoundExpr.literal(move high), false) catch { plasma.types.TypeError { .. } => continue }
@@ -81,7 +81,7 @@ priv fn scan_key(probe: Probe, keys: [JoinKey], k: u64, at: [Option<u64>], table
     if probe.keys[k].nulls_equal { return .None }
     let .Column(c) = probe.keys[k].expr.op() else { return .None }
     let .Column(b) = keys[k].expr.op() else { return .None }
-    if c.index >= at.len() || b.index >= built.batch.column_count() { return .None }
+    if c.index >= at.len() || b.index >= built.batches[0].column_count() { return .None }
     let .Some(t) = at[c.index] else { return .None }
     let field = table[t]
     if c.data_type != field.data_type || b.data_type != field.data_type { return .None }
@@ -107,7 +107,7 @@ priv fn prepare_key_filters(plan: PhysicalPlan, i: u64, mut joins: Vec<Option<Bu
 priv fn key_filter(built: BuiltJoin, key: JoinKey, k: u64) -> Option<plasma.kernels.KeyFilter> needs { std.tasks.Tasks } {
     if key.nulls_equal { return .None }
     let .Column(b) = key.expr.op() else { return .None }
-    if b.index >= built.batch.column_count() { return .None }
+    if b.index >= built.batches[0].column_count() { return .None }
     if !(b.data_type is .TinyInt | .SmallInt | .Integer | .BigInt | .UTinyInt | .USmallInt | .UInteger | .Date) { return .None }
     let .Some(index) = built.index else { return .None }
     let plan = index.filter_plan(k) ?? return .None
@@ -126,10 +126,32 @@ priv fn filter_range(f: plasma.kernels.KeyFilter, t: plasma.types.SqlType) -> Op
     whole_literals(f.low, f.high, t)
 }
 
-// The smallest and largest value of a column of integers, dates or decimals, without its nulls.
-priv fn value_range(a: plasma.columnar.Array, t: plasma.types.SqlType) -> Option<(plasma.plan.Literal, plasma.plan.Literal)> {
-    if a is .I128(x) { return decimal_range(x.view(), t) }
-    let (low, high) = integer_range(a) ?? return .None
+// The smallest and largest value of column `b` over all the payload pieces, without its nulls.
+priv fn built_value_range(built: BuiltJoin, b: u64, t: plasma.types.SqlType) -> Option<(plasma.plan.Literal, plasma.plan.Literal)> {
+    if built.batches[0].column(b) is .I128(_) {
+        if !(t is .Decimal { .. }) { return .None }
+        let found: Option<(plasma.columnar.Int128, plasma.columnar.Int128)> = .None
+        for i in 0..built.batches.len() {
+            if built.batches[i].column(b) is .I128(x) {
+                if decimal_bounds(x.view()) is .Some((low, high)) {
+                    found = .Some(if found is .Some((l, h)) { (if before(low, l) { low } else { l }, if before(h, high) { high } else { h }) } else { (low, high) })
+                }
+            }
+        }
+        let (low, high) = found ?? return .None
+        let small = plasma.plan.Literal.exact(low, t) catch { plasma.types.TypeError { .. } => return .None }
+        let large = plasma.plan.Literal.exact(high, t) catch { plasma.types.TypeError { .. } => return .None }
+        return .Some((small, large))
+    }
+    let (low, high, any) = (std.i64.MAX, std.i64.MIN, false)
+    for i in 0..built.batches.len() {
+        if integer_range(built.batches[i].column(b)) is .Some((l, h)) {
+            if l < low { low = l }
+            if h > high { high = h }
+            any = true
+        }
+    }
+    if !any { return .None }
     whole_literals(low, high, t)
 }
 
@@ -168,17 +190,13 @@ priv fn whole_range<T: plasma.columnar.Native + Copy>(v: plasma.columnar.Primiti
     if any { .Some((low, high)) } else { .None }
 }
 
-priv fn decimal_range(v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>, t: plasma.types.SqlType) -> Option<(plasma.plan.Literal, plasma.plan.Literal)> {
-    if !(t is .Decimal { .. }) { return .None }
+priv fn decimal_bounds(v: plasma.columnar.PrimitiveView<plasma.columnar.Int128>) -> Option<(plasma.columnar.Int128, plasma.columnar.Int128)> {
     let found: Option<(plasma.columnar.Int128, plasma.columnar.Int128)> = .None
     for r in 0..v.len() {
         let .Some(x) = v.get(r) else { continue }
         found = .Some(if found is .Some((low, high)) { (if before(x, low) { x } else { low }, if before(high, x) { x } else { high }) } else { (x, x) })
     }
-    let (low, high) = found ?? return .None
-    let small = plasma.plan.Literal.exact(low, t) catch { plasma.types.TypeError { .. } => return .None }
-    let large = plasma.plan.Literal.exact(high, t) catch { plasma.types.TypeError { .. } => return .None }
-    .Some((small, large))
+    found
 }
 
 priv fn before(a: plasma.columnar.Int128, b: plasma.columnar.Int128) -> bool {
