@@ -61,6 +61,11 @@ type `decimal(3, 2)`. `Literal.number` reads a written number and picks the smal
 number that needs more than 38 digits is an error. `Literal.quoted` is a string whose type comes from
 its context, and `Literal.text` is a string known to be text; both print as `'...'`.
 
+Arithmetic between two exact literals is computed while binding, keeping the scale the digits spell:
+`1.10 + 2.20` binds as the literal `3.30` at `decimal(3, 2)`, and a result that would need more than
+38 digits is an error at bind time. Integer-only pairs, division and operands that are not exact
+literals are left to the optimizer's constant folding.
+
 Two literals are equal when their types and bits are, so `NaN` equals `NaN` and `0.0` differs from
 `-0.0`.
 
