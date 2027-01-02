@@ -1,0 +1,89 @@
+namespace plasma.formats.csv
+
+/// Where a streaming read cuts the file before it parses it. A chunk is read from disk whole, so only
+/// one chunk of the file is in memory at a time, besides the batch being decoded.
+pub const STREAM_CHUNK_BYTES: u64 = 1 << 20
+
+/// A CSV file read incrementally from disk, one chunk at a time. The file is laid out once, a block at
+/// a time, by `FileLayout.open`, which cuts it where rows end; each `next_batch` then reads the bytes
+/// of one chunk from disk and parses them with `Reader.chunk`, so a file larger than memory still
+/// reads and only the chunk in flight and the batch being decoded stay in memory. The batches come
+/// back in file order, as one `Reader` over the whole file would return them, though cut at chunk
+/// boundaries instead of only at `batch_rows`.
+pub struct StreamReader {
+    priv source: str,
+    priv path: str,
+    priv layout: FileLayout,
+    priv next_chunk: u64,
+    priv reader: Option<Reader>,
+}
+
+/// Lays out the file at `path` for an incremental read. The schema is `schema` when given, checked
+/// against the header like `Reader.open` checks it, or the types of the first `options.sample_rows`
+/// rows, inferred from the head of the file. Every chunk holds at least `chunk_bytes` bytes and ends
+/// where a row ends, so no row is split between two chunks.
+pub fn StreamReader.open(path: str, move schema: Option<plasma.columnar.Schema>, move options: ReadOptions, chunk_bytes: u64) -> StreamReader needs { std.sys.Fs } fails { std.sys.IoError, InvalidOptions, Error } requires chunk_bytes > 0 {
+    let layout = FileLayout.open(path, move options, chunk_bytes)?
+    let resolved = if schema is .Some(given) { with_schema(path, move given, move layout)? } else { move layout }
+    StreamReader { source: path.clone(), path: path.clone(), layout: resolved, next_chunk: 0, reader: .None }
+}
+
+// The layout of `path` with the columns of `given` instead of the inferred ones, after checking that
+// the header names them the same, like `Reader.open` does.
+priv fn with_schema(path: str, move given: plasma.columnar.Schema, move layout: FileLayout) -> FileLayout fails { Error } {
+    let FileLayout { schema: inferred, options, inferred: was_inferred, chunks, rows } = move layout
+    if given.fields.len() != inferred.fields.len() {
+        fail Error { source: path.clone(), line: 1, column: 1, message: "the schema has ${given.fields.len()} columns, but the file has ${inferred.fields.len()}" }
+    }
+    for i in 0..given.fields.len() {
+        if inferred.fields[i].name != given.fields[i].name {
+            fail Error { source: path.clone(), line: 1, column: 1, message: "the header names this column `${inferred.fields[i].name}`, but the schema names it `${given.fields[i].name}`" }
+        }
+    }
+    FileLayout { schema: move given, options, inferred: false, chunks, rows }
+}
+
+pub fn StreamReader.schema(s: StreamReader) -> view plasma.columnar.Schema {
+    s.layout.schema
+}
+
+/// The next batch of the file, or `.None` at its end. The bytes of one chunk are read from disk when
+/// the chunks before it are parsed, so at most one chunk of the file is in memory.
+pub fn StreamReader.next_batch(mut s: StreamReader) -> Option<plasma.columnar.RecordBatch> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    loop {
+        let current = std.mem.replace(mut s.reader, .None)
+        if current is .Some(r) {
+            let next = r.next_batch()?
+            if next is .Some(b) {
+                s.reader = .Some(r)
+                break .Some(move b)
+            }
+            continue
+        }
+        if s.next_chunk >= s.layout.chunks.len() {
+            break .None
+        }
+        let c = s.layout.chunks[s.next_chunk]
+        s.next_chunk += 1
+        let fd = std.sys.Fs.open(s.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let data = std.sys.Fs.read_exact_at(fd, c.start, c.end - c.start)?
+        s.reader = .Some(Reader.chunk(s.source.clone(), move data, s.layout, c.line, s.layout.options.batch_rows))
+    }
+}
+
+/// Reads the whole file at `path` into batches, as the collect over `StreamReader.open`: the file is
+/// read incrementally, a chunk at a time, and only the batches that are collected stay in memory.
+pub fn read_csv(path: str, move schema: Option<plasma.columnar.Schema>, move options: ReadOptions) -> Vec<plasma.columnar.RecordBatch> needs { std.sys.Fs } fails { std.sys.IoError, InvalidOptions, Error } {
+    let s = StreamReader.open(path, move schema, move options, STREAM_CHUNK_BYTES)?
+    let out = Vec.new<plasma.columnar.RecordBatch>()
+    while true {
+        let next = s.next_batch()?
+        if next is .Some(b) {
+            out.push(move b)
+        } else {
+            break
+        }
+    }
+    out
+}
