@@ -165,6 +165,28 @@ It counts borders, not full periods: from 23:59 to 00:00 is one day.
 
 DuckDB counts weeks and centuries in another way: there, the last expression in the table is `0`.
 
+## DATE_SUB
+
+`date_sub(field, a, b)` counts the whole periods of `field` between `a` and `b`, where [`date_diff`](#date_diff) counts
+borders. Use it for an age. `datesub` is the same function. The values, the fields and nulls work as in `date_diff`.
+
+| Expression | `date_sub` | `date_diff` |
+|---|---|---|
+| `('year', DATE '2000-06-15', DATE '2024-06-14')` | `23` | `24` |
+| `('month', DATE '2024-01-31', DATE '2024-02-29')` | `1` | `1` |
+| `('hour', TIMESTAMP '2024-01-01 10:59', TIMESTAMP '2024-01-01 12:00')` | `1` | `2` |
+
+If the last month is too short for the day of `a`, its last day completes the month, as in the second row. To take
+time off a date, subtract an interval: `DATE '2024-01-31' - INTERVAL '1 day'`.
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT date_sub('year', DATE '2000-06-15',
+...         DATE '2024-06-14') AS age
+... """).to_arrow().to_pydict()
+{'age': [23]}
+```
+
 ## DATE_ADD
 
 `date_add(value, interval)` is the same as `value + interval`: `date_add(DATE '2024-01-01', INTERVAL '1 day')` is the
