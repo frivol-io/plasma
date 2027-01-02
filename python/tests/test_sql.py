@@ -484,3 +484,12 @@ def test_string_agg_in_many_groups_agrees_with_pandas():
     out = pm.sql("SELECT k, string_agg(t, '; ' ORDER BY x DESC) AS t FROM t GROUP BY k ORDER BY k", t=pa.Table.from_pandas(frame)).to_pandas()
     wanted = frame.sort_values("x", ascending=False).groupby("k")["t"].agg("; ".join)
     assert out["t"].tolist() == wanted.tolist()
+
+
+def test_a_result_that_failed_halfway_fails_again(tmp_path):
+    numbers = tmp_path / "numbers.parquet"
+    pq.write_table(pa.table({"n": range(400_000)}), numbers, row_group_size=1000)
+    result = pm.sql("SELECT 10 / (n - 399999) AS x FROM numbers", numbers=numbers)
+    for read in (lambda: result.num_rows, lambda: result.num_rows, result.to_arrow):
+        with pytest.raises(pm.SqlError, match="division by zero"):
+            read()
