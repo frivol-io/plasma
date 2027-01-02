@@ -121,8 +121,8 @@ function; it does not order the result of the query. Nulls sort as in
 ```
 
 Every [aggregate function](functions.md#aggregate-functions) but `median`, `mode`, `quantile_cont`,
-`percentile_cont`, `string_agg`, `arg_max`, `arg_min`, `corr`, `covar_pop` and `covar_samp` also works with `OVER`,
-with the same types and nulls. It uses the rows in the frame.
+`percentile_cont`, `quantile_disc`, `percentile_disc`, `string_agg`, `arg_max`, `arg_min`, `corr`, `covar_pop` and
+`covar_samp` also works with `OVER`, with the same types and nulls. It uses the rows in the frame.
 
 ```{doctest}
 >>> pm.sql("""
@@ -239,7 +239,7 @@ null values when it steps; the default is `RESPECT NULLS`.
 
 These give an error:
 
-- `median`, `mode`, `string_agg`, `arg_max`, `arg_min`, `quantile_cont`, `percentile_cont`, `corr`, `covar_pop` and `covar_samp` with `OVER`
+- `median`, `mode`, `string_agg`, `arg_max`, `arg_min`, `quantile_cont`, `percentile_cont`, `quantile_disc`, `percentile_disc`, `corr`, `covar_pop` and `covar_samp` with `OVER`
 - `DISTINCT` in a call, such as `count(DISTINCT x) OVER ()`. PostgreSQL does not have it either
 - a subquery as the offset of a frame
 - a window function in a query with `GROUPING SETS`, `ROLLUP` or `CUBE`. Group in a subquery in

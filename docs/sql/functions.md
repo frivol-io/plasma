@@ -40,6 +40,7 @@ doctest.
 | `median(x)` | any number | `double precision` | every input is null |
 | `mode(x)`, `mode() WITHIN GROUP (ORDER BY x)` | any type | the type of `x` | every input is null |
 | `percentile_cont(p) WITHIN GROUP (ORDER BY x)`, `quantile_cont(x, p)` | any number, and a constant from 0 to 1 | `double precision` | every input is null |
+| `percentile_disc(p) WITHIN GROUP (ORDER BY x)`, `quantile_disc(x, p)` | any type, and a constant from 0 to 1 | the type of `x` | every input is null |
 | `string_agg(x, separator [ORDER BY y, ...])` | text, and a constant text | `text` | every input is null |
 | `var(x)`, `variance(x)`, `var_samp(x)` | any number | `double precision` | fewer than two inputs |
 | `var_pop(x)` | any number | `double precision` | every input is null |
@@ -108,6 +109,18 @@ standard:
 ...     FROM waits
 ... """).to_arrow().to_pydict()
 {'p90': [136.0], 'p50': [30.0]}
+```
+
+`quantile_disc` and `percentile_disc` always give a value that one of the rows has. They take any type, such as text and
+dates:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT quantile_disc(ms, 0.9) AS p90,
+...            percentile_disc(0.5) WITHIN GROUP (ORDER BY ms) AS p50
+...     FROM waits
+... """).to_arrow().to_pydict()
+{'p90': [200], 'p50': [30]}
 ```
 
 `mode` is the value that occurs most often. If several do, it is the smallest of them:
@@ -289,8 +302,9 @@ arguments. `start` and `length` are `integer`.
 - `ORDER BY` inside a call works in `string_agg` only, and the separator of `string_agg` has to be a constant. It does not take `bytea`.
 - `arg_max`, `arg_min` and their other names are additions.
 - `quantile_cont(x, p)` and `mode(x)` are additions; PostgreSQL only has the forms with `WITHIN GROUP`.
+- `quantile_disc(x, p)` is an addition too, and `percentile_disc` does not take `DESC` yet.
 - `mode() WITHIN GROUP` does not take `DESC`, which in PostgreSQL gives the largest of the most common values.
-- The fraction of `percentile_cont` has to be one constant. PostgreSQL also takes null, which gives null, and an array.
+- The fraction of `percentile_cont` and `percentile_disc` has to be one constant. PostgreSQL also takes null, which gives null, and an array.
 - `sum(bigint)` is `bigint`, and a sum that does not fit is an error. PostgreSQL returns `numeric`.
 - `avg` of integers is `double precision`. PostgreSQL returns `numeric`.
 - `median`, `var`, `stddev` and `corr` return `double precision` for every input; PostgreSQL returns `numeric` for exact numeric inputs.
