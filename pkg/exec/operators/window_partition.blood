@@ -1,0 +1,735 @@
+namespace plasma.exec.operators
+
+// The fewest and most buckets a window hash-partitions its rows into, and the buckets per worker
+// the evaluation aims for when it chooses the count from the rows.
+priv const WINDOW_MIN_PARTS: u64 = 16
+priv const WINDOW_PARTS_PER_WORKER: u64 = 16
+priv const WINDOW_MAX_PARTS: u64 = 1024
+// Below this many rows per bucket, fewer buckets are used.
+priv const WINDOW_MIN_ROWS_PER_PART: u64 = 4096
+// Sizing the buckets never assumes a budget below this, and a bucket file is only worth creating
+// above this many bytes: below it the file overhead is most of the cost.
+priv const WINDOW_MIN_SIZING_BUDGET: u64 = 67108864
+priv const WINDOW_MIN_FRAME_BYTES: u64 = 1048576
+// A bucket that needs too much memory is split again at most this many times, into at most this many parts at once.
+priv const WINDOW_RESPLIT_DEPTH: u64 = 3
+priv const WINDOW_RESPLIT_PARTS: u64 = 64
+// Rows below this many fit the u32 indices the window evaluation and the gathers use.
+priv const WINDOW_U32_ROWS: u64 = 0xffffffff
+
+// The sink of a window that hash-partitions its rows on the partition keys only. The rows are held as they
+// come and filed by bucket when they do not fit in memory; each bucket is then sorted by the partition and
+// order keys and evaluated on its own, in batches that fit the memory budget.
+priv struct WindowPartsPlan {
+    keys: Vec<JoinKey>,
+    types: Vec<plasma.columnar.DataType>,
+    parts: u64,
+}
+
+priv fn window_parts_plan(partition: [plasma.plan.BoundExpr], budget: u64) -> WindowPartsPlan {
+    let keys = Vec.with_capacity<JoinKey>(partition.len())
+    let types = Vec.with_capacity<plasma.columnar.DataType>(partition.len())
+    for e in partition {
+        keys.push(JoinKey { expr: e.clone(), nulls_equal: true })
+        types.push(e.data_type().to_arrow())
+    }
+    // The buckets the rows are filed into as they arrive: a quarter of the budget spread over
+    // bucket files of at least WINDOW_MIN_FRAME_BYTES, at least a few buckets and never more than
+    // the cap. Without a limit the rows are never filed, so the cap is used.
+    let sizing = if budget == std.u64.MAX { std.u64.MAX } else { std.num.max(budget, WINDOW_MIN_SIZING_BUDGET) }
+    let by_budget = if sizing == std.u64.MAX { WINDOW_MAX_PARTS } else { (sizing / 4) / WINDOW_MIN_FRAME_BYTES }
+    let parts = std.num.min(std.num.max(by_budget, WINDOW_MIN_PARTS), WINDOW_MAX_PARTS)
+    WindowPartsPlan { keys, types, parts }
+}
+
+priv fn clone_window_parts_plan(plan: WindowPartsPlan) -> WindowPartsPlan {
+    WindowPartsPlan { keys: clone_keys(plan.keys.view_of()), types: clone_types(plan.types.view_of()), parts: plan.parts }
+}
+
+// Whether a window node hash-partitions instead of sorting globally: it has partition keys and does not
+// evaluate whole partitions. Without partition keys a hash bucket is the whole input, so those windows keep
+// the sorted path, which also streams them partition by partition when they spill.
+priv fn window_uses_parts(partition: [plasma.plan.BoundExpr], plan: WindowPlan) -> bool {
+    !partition.is_empty() && !whole_partitions(plan)
+}
+
+// Whether the rows the sink holds would leave no room for the copies that evaluating them makes.
+priv fn window_parts_over_budget(states: [PhaseState], memory: plasma.memory.Manager) -> bool {
+    let held: u64 = 0
+    for s in states { held += s.sink_held }
+    held > 0 && !reserves(memory, held * (WINDOW_COPIES - 1))
+}
+
+// Files the rows that `states` hold by bucket, one run per bucket in bucket order, and frees their memory.
+priv fn spill_window_parts(mut states: Vec<PhaseState>, mut runs: Vec<plasma.memory.SpillRun>, plan: WindowPartsPlan, memory: plasma.memory.Manager) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let files = Vec.new_linear<plasma.memory.SpillFile>()
+    let failed = try {
+        for s in 0..states.len() {
+            let pieces = std.mem.take(mut states[s].pieces)
+            for piece in move pieces {
+                file_by_partition(mut files, piece.batch, plan.keys.view_of(), plan.types.view_of(), plan.parts, 0, memory)?
+            }
+            memory.free(states[s].sink_held)
+            states[s].sink_held = 0
+            states[s].sink_paused = false
+        }
+        ""
+    } catch { Error { message } => message }
+    if !failed.is_empty() {
+        remove_spills(move files)
+        fail Error { message: failed }
+    }
+    keep_partitions(move files, mut runs)?
+}
+
+// The rows of one bucket: the unit and the row in it of each row, in input order.
+priv struct BucketRows {
+    units: Vec<u32>,
+    rows: Vec<u32>,
+    level: u64,
+}
+
+// The number of buckets for `rows` rows that each need `work_per_row` bytes of working memory: enough that
+// the work of `workers` buckets fits in half the budget, at least a few per worker, and never more buckets
+// than rows per bucket allows.
+priv fn window_part_count(rows: u64, work_per_row: u64, workers: u64, budget: u64) -> u64 {
+    let t = std.num.max(workers, 1)
+    let min_parts = WINDOW_PARTS_PER_WORKER * t
+    if rows == 0 { return min_parts }
+    let work = rows.saturating_mul(work_per_row)
+    let n_memory = if budget == std.u64.MAX { 0u64 } else { work.saturating_mul(2 * t) / budget }
+    let n = ((n_memory + t - 1) / t).saturating_mul(t)
+    let clamped = std.num.min(std.num.max(n, min_parts), std.num.max(WINDOW_MAX_PARTS, min_parts))
+    std.num.min(clamped, std.num.max(rows / WINDOW_MIN_ROWS_PER_PART, 1))
+}
+
+// The values of `exprs` for every row of `batch`, as one batch.
+priv fn eval_columns(exprs: [plasma.plan.BoundExpr], batch: plasma.columnar.RecordBatch) -> plasma.columnar.RecordBatch fails { Error } {
+    let fields = Vec.with_capacity<plasma.columnar.Field>(exprs.len())
+    let columns = Vec.with_capacity<plasma.columnar.Array>(exprs.len())
+    for e in exprs {
+        let a = evaluate(e, batch)?
+        fields.push(plasma.columnar.Field { name: "", data_type: a.data_type(), nullable: true })
+        columns.push(move a)
+    }
+    new_batch(move fields, move columns, batch.rows())?
+}
+
+@derive(Copy)
+priv struct HashKeys {
+    evals: [plasma.columnar.RecordBatch],
+    keys: u64,
+    parts: u64,
+}
+
+impl PartWork<Vec<u32>> for HashKeys {
+    fn part(job: HashKeys, index: u64) -> Vec<u32> fails { Error } {
+        let views = Vec.with_capacity<view plasma.columnar.Array>(job.keys)
+        for c in 0..job.keys {
+            let k: view plasma.columnar.Array = job.evals[index].column(c)
+            views.push(k)
+        }
+        plasma.kernels.spill_partitions(views.view_of(), job.parts, 0) catch { plasma.kernels.JoinError { message } => fail Error { message } }
+    }
+}
+
+// The bucket of every row, as lists of (unit, row) in input order.
+priv fn bucket_rows(units: [plasma.columnar.RecordBatch], pids: [Vec<u32>], parts: u64) -> Vec<BucketRows> {
+    let buckets = Vec.with_capacity<BucketRows>(parts)
+    for _ in 0..parts { buckets.push(BucketRows { units: [], rows: [], level: 0 }) }
+    for u in 0..units.len() {
+        for r in 0..units[u].rows() {
+            let p = pids[u][r].to_u64()
+            buckets[p].units.push(u.to_u32())
+            buckets[p].rows.push(r.to_u32())
+        }
+    }
+    buckets
+}
+
+// The evaluated columns of a bucket's rows, gathered from the units in input order, and the input row of
+// each row as a u64 array.
+priv fn gather_bucket(b: BucketRows, evals: [plasma.columnar.RecordBatch], starts: [u64]) -> (plasma.columnar.RecordBatch, plasma.columnar.Array) fails { Error } {
+    let batches: Vec<plasma.columnar.RecordBatch> = []
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<u64>(b.rows.len())
+    let i: u64 = 0
+    let n = b.rows.len()
+    while i < n {
+        let u = b.units[i].to_u64()
+        let j = i
+        while j < n && b.units[j].to_u64() == u { j += 1 }
+        let rows = Vec.with_capacity<u32>(j - i)
+        for k in i..j {
+            rows.push(b.rows[k])
+            ids.push(starts[u] + b.rows[k].to_u64())
+        }
+        batches.push(plasma.kernels.take_batch(evals[u], rows.view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        })
+        i = j
+    }
+    let gathered = if batches.len() == 1 {
+        batches.pop() catch { std.NotFound { .. } => fail Error { message: "a window bucket has no rows. This is a bug in Plasma; please report it with the query" } }
+    } else {
+        plasma.kernels.concat_batches(batches.view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+    }
+    let id_column: plasma.columnar.Array = .U64(ids.finish(.UInt64) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+    (gathered, id_column)
+}
+
+// Splits the buckets whose working memory exceeds `max_work` again, with new hashes, and returns the non-empty
+// ones. A bucket whose rows all land in one part again, as with a single key, is kept whole.
+priv fn resplit_buckets(move buckets: Vec<BucketRows>, plan: WindowPlan, evals: [plasma.columnar.RecordBatch], starts: [u64], work_per_row: u64, max_work: u64) -> Vec<BucketRows> fails { Error } {
+    let out: Vec<BucketRows> = []
+    let todo = move buckets
+    while !todo.is_empty() {
+        let b = todo.pop() catch { std.NotFound { .. } => break }
+        let rows = b.rows.len()
+        if rows == 0 { continue }
+        let work = rows.saturating_mul(work_per_row)
+        if work <= max_work || b.level >= WINDOW_RESPLIT_DEPTH {
+            out.push(move b)
+            continue
+        }
+        let parts = std.num.min(std.num.max((work + max_work - 1) / max_work, 2), WINDOW_RESPLIT_PARTS)
+        let (gathered, _) = gather_bucket(b, evals, starts)?
+        let views = Vec.with_capacity<view plasma.columnar.Array>(plan.partitions)
+        for c in 0..plan.partitions {
+            let k: view plasma.columnar.Array = gathered.column(c)
+            views.push(k)
+        }
+        let pids = plasma.kernels.spill_partitions(views.view_of(), parts, b.level + 1) catch { plasma.kernels.JoinError { message } => fail Error { message } }
+        let subs = Vec.with_capacity<BucketRows>(parts)
+        for _ in 0..parts { subs.push(BucketRows { units: [], rows: [], level: b.level + 1 }) }
+        for i in 0..rows {
+            let p = pids[i].to_u64()
+            subs[p].units.push(b.units[i])
+            subs[p].rows.push(b.rows[i])
+        }
+        let whole = false
+        for s in subs { if s.rows.len() == rows { whole = true } }
+        if whole {
+            out.push(move b)
+            continue
+        }
+        for s in move subs {
+            if !s.rows.is_empty() { todo.push(move s) }
+        }
+    }
+    out
+}
+
+// The sort orders of a window bucket: the partition keys ascending with nulls last, then the order keys.
+priv fn bucket_orders(plan: WindowPlan) -> Vec<plasma.kernels.SortKey> {
+    let orders = Vec.with_capacity<plasma.kernels.SortKey>(plan.partitions + plan.orders.len())
+    for _ in 0..plan.partitions { orders.push(plasma.kernels.SortKey { descending: false, nulls_first: false }) }
+    for ord in plan.orders { orders.push(plasma.kernels.SortKey { descending: ord.descending, nulls_first: ord.nulls_first }) }
+    orders
+}
+
+// Sorts the evaluated columns of one bucket by the partition keys, then the order keys, and permutes the row
+// ids with them. Returns the sorted columns, the sorted row ids, and the number of morsel-sized chunks.
+priv fn sort_bucket(gathered: plasma.columnar.RecordBatch, ids: plasma.columnar.Array, plan: WindowPlan, morsel_rows: u64) -> (plasma.columnar.RecordBatch, plasma.columnar.Array, u64) fails { Error } {
+    let p = plan.partitions
+    let o = plan.orders.len()
+    let keys = Vec.with_capacity<plasma.columnar.Array>(p + o)
+    for c in 0..p + o {
+        keys.push(gathered.column(c).to_owned())
+    }
+    let orders = bucket_orders(plan)
+    let perm = plasma.kernels.sort_indices(keys.view_of(), orders.view_of()) catch { plasma.kernels.SortError { message } => fail Error { message } }
+    let rows = Vec.with_capacity<u32>(perm.len())
+    for x in perm { rows.push(x.to_u32()) }
+    let sorted = plasma.kernels.take_batch(gathered, rows.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+    let sorted_ids = plasma.kernels.take(ids, rows.view_of()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+    let chunks = (sorted.rows() + std.num.max(morsel_rows, 1) - 1) / std.num.max(morsel_rows, 1)
+    (sorted, sorted_ids, chunks)
+}
+
+// One bucket sorted and ready to evaluate: the evaluated columns, the row ids, and the chunk count.
+priv struct SortedBucket {
+    columns: plasma.columnar.RecordBatch,
+    ids: plasma.columnar.Array,
+    chunks: u64,
+}
+
+@derive(Copy)
+priv struct SortBucket {
+    plan: view WindowPlan,
+    evals: [plasma.columnar.RecordBatch],
+    starts: [u64],
+    buckets: [BucketRows],
+    morsel_rows: u64,
+}
+
+impl PartWork<SortedBucket> for SortBucket {
+    fn part(job: SortBucket, index: u64) -> SortedBucket fails { Error } {
+        let rows = job.buckets[index].rows.len()
+        if rows >= WINDOW_U32_ROWS {
+            fail Error { message: "a window partition with $rows rows needs an external sort per partition, which isn't supported yet; split the partition keys finer so that no partition reaches ${WINDOW_U32_ROWS} rows" }
+        }
+        let (gathered, ids) = gather_bucket(job.buckets[index], job.evals, job.starts)?
+        let (columns, sorted_ids, chunks) = sort_bucket(gathered, ids, job.plan, job.morsel_rows)?
+        SortedBucket { columns, ids: sorted_ids, chunks }
+    }
+}
+
+// The estimated bytes of the window columns of one row, with the row id.
+priv fn window_bytes_per_row(plan: WindowPlan) -> u64 {
+    let n: u64 = 8
+    for call in plan.calls { n += call.field.data_type.byte_width() ?? 16 }
+    n
+}
+
+// The position of the last start that is not after `row`.
+priv fn last_start_u64(starts: [u64], row: u64) -> u64 {
+    let (low, high) = (0u64, starts.len())
+    while low + 1 < high {
+        let mid = low + (high - low) / 2
+        if starts[mid] <= row { low = mid } else { high = mid }
+    }
+    low
+}
+
+// Evaluates the buckets of one batch: concatenates their sorted columns, computes the window over them in one
+// pass, and returns one batch per bucket, in bucket order, with the row id column first and one column per call.
+priv fn evaluate_batch(move sorted: Vec<SortedBucket>, plan: WindowPlan, settings: plasma.exec.scheduler.Settings, morsel_rows: u64) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let size = std.num.max(morsel_rows, 1)
+    let parts: Vec<plasma.columnar.RecordBatch> = []
+    let starts: Vec<u64> = [0]
+    // Per bucket: the chunk its columns start at, the row its ids start at, its row ids, and its chunk count.
+    let first_chunk: Vec<u64> = []
+    let first_row: Vec<u64> = []
+    let ids_list: Vec<plasma.columnar.Array> = []
+    let chunk_counts: Vec<u64> = []
+    let rows: u64 = 0
+    let chunks: u64 = 0
+    for b in move sorted {
+        if b.columns.rows() == 0 {
+            fail Error { message: "a window bucket has no rows. This is a bug in Plasma; please report it with the query" }
+        }
+        let nchunks = b.chunks
+        first_chunk.push(chunks)
+        first_row.push(rows)
+        rows += b.columns.rows()
+        chunks += nchunks
+        let at: u64 = 0
+        while at < b.columns.rows() {
+            let len = std.num.min(size, b.columns.rows() - at)
+            starts.push(starts[starts.len() - 1] + len)
+            at += len
+        }
+        ids_list.push(move b.ids)
+        chunk_counts.push(nchunks)
+        parts.push(move b.columns)
+    }
+    let columns = plasma.kernels.concat_batches(parts.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+    let results = window_compute(columns, starts, plan, settings)?
+    // One batch per bucket: its row ids, then the results of its chunks.
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    let calls = plan.calls.len()
+    for k in 0..parts.len() {
+        let pieces: Vec<plasma.columnar.RecordBatch> = []
+        let c0 = first_chunk[k]
+        let r0 = first_row[k]
+        for j in c0..c0 + chunk_counts[k] {
+            let from = starts[j]
+            let len = starts[j + 1] - from
+            let cols: Vec<plasma.columnar.Array> = [plasma.kernels.slice(ids_list[k], from - r0, len) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }]
+            let flds: Vec<plasma.columnar.Field> = [plasma.columnar.Field { name: "", data_type: .UInt64, nullable: false }]
+            let res: view Vec<plasma.columnar.Array> = results[j]
+            for c in 0..calls {
+                cols.push(res[c].clone())
+                flds.push(plan.calls[c].field.clone())
+            }
+            pieces.push(new_batch(move flds, move cols, len)?)
+        }
+        if pieces.len() == 1 {
+            let last = pieces.pop() catch { std.NotFound { .. } => fail Error { message: "a window bucket has no chunks. This is a bug in Plasma; please report it with the query" } }
+            out.push(move last)
+        } else {
+            let merged = plasma.kernels.concat_batches(pieces.view_of()) catch {
+                plasma.columnar.InvalidArray { message } => fail Error { message },
+                plasma.columnar.InvalidBatch { message } => fail Error { message },
+            }
+            out.push(move merged)
+        }
+    }
+    out
+}
+
+// Computes a window over rows held in memory by hash-partitioning them on the partition keys, evaluating each
+// bucket on its own in batches that fit the budget, and mapping the results back to the input rows with a row
+// id column. The output is the input batches in input order with the window columns appended.
+priv fn window_partitioned(move batches: Vec<plasma.columnar.RecordBatch>, plan: WindowPlan, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager, advice: str) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let units: Vec<plasma.columnar.RecordBatch> = []
+    let starts: Vec<u64> = [0]
+    let rows: u64 = 0
+    for b in move batches {
+        if b.rows() == 0 { continue }
+        rows += b.rows()
+        starts.push(rows)
+        units.push(move b)
+    }
+    if rows == 0 { return [] }
+    for u in units {
+        if u.rows() >= WINDOW_U32_ROWS {
+            fail Error { message: "a window input batch with ${u.rows()} rows needs an external sort, which isn't supported yet; use smaller batches" }
+        }
+    }
+    let workers = plasma.exec.scheduler.worker_count(settings, rows) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+    let bytes: u64 = 0
+    for u in units { bytes += u.byte_size() }
+    let work_per_row = std.num.max(WINDOW_COPIES * bytes / rows + 64, 1)
+    let budget = memory.budget()
+    let max_work = if budget == std.u64.MAX { std.u64.MAX } else { budget / 2 }
+    let parts = window_part_count(rows, work_per_row, workers, budget)
+    // The columns the plan evaluates, once per row, and the bucket of each row.
+    let evals = in_parallel(EvaluateWindow { exprs: plan.exprs, units }, units.len(), settings)?
+    let pids = in_parallel(HashKeys { evals: evals.view_of(), keys: plan.partitions, parts }, units.len(), settings)?
+    let buckets = resplit_buckets(bucket_rows(units.view_of(), pids.view_of(), parts), plan, evals.view_of(), starts.view_of(), work_per_row, max_work)?
+    // The largest buckets first, so the small ones fill up the last batches.
+    std.slice.sort_by(mut buckets) { a, b =>
+        if a.rows.len() == b.rows.len() { .Equal } else if a.rows.len() > b.rows.len() { .Less } else { .Greater }
+    }
+    // Evaluate the buckets in batches that fit the budget; results keeps the bucket order.
+    let results: Vec<plasma.columnar.RecordBatch> = []
+    let at: u64 = 0
+    while at < buckets.len() {
+        let end = at
+        let work: u64 = 0
+        let n: u64 = 0
+        while end < buckets.len() {
+            let w = buckets[end].rows.len().saturating_mul(work_per_row)
+            let r = buckets[end].rows.len()
+            if end > at && (work.saturating_add(w) > max_work || n + r >= WINDOW_U32_ROWS) { break }
+            work += w
+            n += r
+            end += 1
+        }
+        hold(memory, work, advice)?
+        let sorted = in_parallel(SortBucket { plan, evals: evals.view_of(), starts: starts.view_of(), buckets: buckets.view_of()[at..end], morsel_rows: settings.morsel_rows }, end - at, settings)?
+        let evaluated = evaluate_batch(move sorted, plan, settings, settings.morsel_rows)?
+        memory.free(work)
+        for res in move evaluated { results.push(move res) }
+        at = end
+    }
+    // Map the results back to the input rows, a group of consecutive units at a time so that the copies stay
+    // within the budget. Every input row is in exactly one bucket, so its row id appears exactly once.
+    let win_bytes = window_bytes_per_row(plan)
+    let group_rows = if budget == std.u64.MAX { WINDOW_U32_ROWS } else { std.num.max(budget / 8 / std.num.max(win_bytes, 1), 1) }
+    let group_first: Vec<u64> = []
+    let group_units: Vec<(u64, u64)> = []
+    let u: u64 = 0
+    while u < units.len() {
+        group_first.push(starts[u])
+        let e = u + 1
+        let n = units[u].rows()
+        while e < units.len() && n + units[e].rows() <= group_rows {
+            n += units[e].rows()
+            e += 1
+        }
+        group_units.push((u, e))
+        u = e
+    }
+    // For each bucket and group, the positions in the bucket's result of the rows that belong to the group.
+    let members: Vec<Vec<Vec<u32>>> = []
+    for i in 0..results.len() {
+        let per_group: Vec<Vec<u32>> = []
+        for _ in 0..group_units.len() { per_group.push([]) }
+        let res: view plasma.columnar.RecordBatch = results[i]
+        let ids = match res.column(0) {
+            .U64(x) => x.view(),
+            _ => fail Error { message: "the row id column of a window bucket is not u64. This is a bug in Plasma; please report it with the query" },
+        }
+        for j in 0..ids.len() {
+            let r = ids.get(j) ?? fail Error { message: "a window bucket has a null row id. This is a bug in Plasma; please report it with the query" }
+            per_group[last_start_u64(group_first.view_of(), r)].push(j.to_u32())
+        }
+        members.push(move per_group)
+    }
+    let appended: Vec<Vec<plasma.columnar.Array>> = []
+    for _ in 0..units.len() { appended.push([]) }
+    let calls = plan.calls.len()
+    for g in 0..group_units.len() {
+        let (uf, ue) = group_units[g]
+        let first = starts[uf]
+        let count = starts[ue] - first
+        let pieces: Vec<plasma.columnar.RecordBatch> = []
+        for i in 0..results.len() {
+            let positions: view Vec<u32> = members[i][g]
+            if positions.is_empty() { continue }
+            let taken = plasma.kernels.take_batch(results[i], positions.view_of()) catch {
+                plasma.columnar.InvalidArray { message } => fail Error { message },
+                plasma.columnar.InvalidBatch { message } => fail Error { message },
+            }
+            pieces.push(move taken)
+        }
+        if pieces.is_empty() {
+            fail Error { message: "a group of window input rows has no results. This is a bug in Plasma; please report it with the query" }
+        }
+        let table = plasma.kernels.concat_batches(pieces.view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+        let ids = match table.column(0) {
+            .U64(x) => x.view(),
+            _ => fail Error { message: "the row id column of a window bucket is not u64. This is a bug in Plasma; please report it with the query" },
+        }
+        let pos = Vec.filled<u32>(count, 0)
+        for j in 0..table.rows() {
+            let r = (ids.get(j) ?? fail Error { message: "a window bucket has a null row id. This is a bug in Plasma; please report it with the query" }) - first
+            pos[r] = j.to_u32()
+        }
+        for c in 0..calls {
+            let ordered = plasma.kernels.take(table.column(c + 1), pos.view_of()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+            for u in uf..ue {
+                let piece = plasma.kernels.slice(ordered, starts[u] - first, units[u].rows()) catch { plasma.columnar.InvalidArray { message } => fail Error { message } }
+                appended[u].push(move piece)
+            }
+        }
+    }
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    let u: u64 = 0
+    for b in move units {
+        let fields = b.schema().fields.clone()
+        for call in plan.calls { fields.push(call.field.clone()) }
+        let n = b.rows()
+        let columns = b.into_columns()
+        columns.append_move(std.mem.take(mut appended[u]))
+        out.push(new_batch(move fields, move columns, n)?)
+        u += 1
+    }
+    out
+}
+
+// A bucket of spilled rows waiting to be evaluated.
+priv struct SpilledBucket {
+    runs: Vec<plasma.memory.SpillRun>,
+    level: u64,
+}
+
+priv fn spilled_rows(runs: [plasma.memory.SpillRun]) -> u64 {
+    let n: u64 = 0
+    for r in runs { n += r.rows() }
+    n
+}
+
+// One spilled bucket read, evaluated and sorted: the evaluated columns, the full rows, and the chunk count.
+priv struct SortedSpilled {
+    columns: plasma.columnar.RecordBatch,
+    rows: plasma.columnar.RecordBatch,
+    chunks: u64,
+}
+
+@derive(Copy)
+priv struct SortSpilled {
+    plan: view WindowPlan,
+    // The full rows read from the runs of the buckets of the batch, and the offset of each bucket's first row.
+    batches: [plasma.columnar.RecordBatch],
+    offsets: [u64],
+    morsel_rows: u64,
+}
+
+impl PartWork<SortedSpilled> for SortSpilled {
+    fn part(job: SortSpilled, index: u64) -> SortedSpilled fails { Error } {
+        let from = job.offsets[index]
+        let to = if index + 1 < job.offsets.len() { job.offsets[index + 1] } else { job.batches.len() }
+        let rows: u64 = 0
+        for b in job.batches[from..to] { rows += b.rows() }
+        if rows >= WINDOW_U32_ROWS {
+            fail Error { message: "a window partition with $rows rows needs an external sort per partition, which isn't supported yet; split the partition keys finer so that no partition reaches ${WINDOW_U32_ROWS} rows" }
+        }
+        if rows == 0 {
+            fail Error { message: "a spilled window bucket has no rows. This is a bug in Plasma; please report it with the query" }
+        }
+        let full = if to - from == 1 {
+            job.batches[from].clone()
+        } else {
+            plasma.kernels.concat_batches(job.batches[from..to]) catch {
+                plasma.columnar.InvalidArray { message } => fail Error { message },
+                plasma.columnar.InvalidBatch { message } => fail Error { message },
+            }
+        }
+        let evaluated = eval_columns(job.plan.exprs.view_of(), full)?
+        let p = job.plan.partitions
+        let o = job.plan.orders.len()
+        let keys = Vec.with_capacity<plasma.columnar.Array>(p + o)
+        for c in 0..p + o {
+            keys.push(evaluated.column(c).to_owned())
+        }
+        let orders = bucket_orders(job.plan)
+        let perm = plasma.kernels.sort_indices(keys.view_of(), orders.view_of()) catch { plasma.kernels.SortError { message } => fail Error { message } }
+        let idx = Vec.with_capacity<u32>(perm.len())
+        for x in perm { idx.push(x.to_u32()) }
+        let columns = plasma.kernels.take_batch(evaluated, idx.view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+        let sorted_rows = plasma.kernels.take_batch(full, idx.view_of()) catch {
+            plasma.columnar.InvalidArray { message } => fail Error { message },
+            plasma.columnar.InvalidBatch { message } => fail Error { message },
+        }
+        let size = std.num.max(job.morsel_rows, 1)
+        SortedSpilled { columns, rows: sorted_rows, chunks: (rows + size - 1) / size }
+    }
+}
+
+// Evaluates the buckets of one spilled batch and returns the full rows with the window columns appended,
+// in bucket order.
+priv fn evaluate_spilled_batch(move sorted: Vec<SortedSpilled>, plan: WindowPlan, settings: plasma.exec.scheduler.Settings, morsel_rows: u64) -> Vec<plasma.columnar.RecordBatch> needs { std.tasks.Tasks, std.sys.Env } fails { Error } {
+    let size = std.num.max(morsel_rows, 1)
+    let parts: Vec<plasma.columnar.RecordBatch> = []
+    let starts: Vec<u64> = [0]
+    // Per bucket: the chunk its columns start at, the row its full rows start at, its full rows, and its chunk count.
+    let first_chunk: Vec<u64> = []
+    let first_row: Vec<u64> = []
+    let rows_list: Vec<plasma.columnar.RecordBatch> = []
+    let chunk_counts: Vec<u64> = []
+    let rows: u64 = 0
+    let chunks: u64 = 0
+    for b in move sorted {
+        let nchunks = b.chunks
+        first_chunk.push(chunks)
+        first_row.push(rows)
+        rows += b.columns.rows()
+        chunks += nchunks
+        let at: u64 = 0
+        while at < b.columns.rows() {
+            let len = std.num.min(size, b.columns.rows() - at)
+            starts.push(starts[starts.len() - 1] + len)
+            at += len
+        }
+        rows_list.push(move b.rows)
+        chunk_counts.push(nchunks)
+        parts.push(move b.columns)
+    }
+    let out: Vec<plasma.columnar.RecordBatch> = []
+    if rows == 0 { return out }
+    let columns = plasma.kernels.concat_batches(parts.view_of()) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+        plasma.columnar.InvalidBatch { message } => fail Error { message },
+    }
+    let results = window_compute(columns, starts, plan, settings)?
+    let calls = plan.calls.len()
+    for k in 0..parts.len() {
+        let c0 = first_chunk[k]
+        let r0 = first_row[k]
+        for j in c0..c0 + chunk_counts[k] {
+            let from = starts[j]
+            let len = starts[j + 1] - from
+            let rows_batch = slice_batch(rows_list[k], from - r0, len)?
+            let fields = rows_batch.schema().fields.clone()
+            for call in plan.calls { fields.push(call.field.clone()) }
+            let cols = rows_batch.into_columns()
+            let res: view Vec<plasma.columnar.Array> = results[j]
+            for c in 0..calls { cols.push(res[c].clone()) }
+            out.push(new_batch(move fields, move cols, len)?)
+        }
+    }
+    out
+}
+
+// Evaluates a window over the bucket runs that `spill_window_parts` filed, one batch of buckets at a time,
+// and returns the evaluated rows as runs in bucket order.
+priv fn window_partitioned_spilled(move runs: Vec<plasma.memory.SpillRun>, plan: WindowPartsPlan, wplan: WindowPlan, settings: plasma.exec.scheduler.Settings, memory: plasma.memory.Manager, advice: str) -> Vec<plasma.memory.SpillRun> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { Error } {
+    let parts = plan.parts
+    let buckets: Vec<SpilledBucket> = []
+    for _ in 0..parts { buckets.push(SpilledBucket { runs: [], level: 0 }) }
+    let k: u64 = 0
+    for r in move runs {
+        buckets[k % parts].runs.push(move r)
+        k += 1
+    }
+    let budget = memory.budget()
+    let max_work = if budget == std.u64.MAX { std.u64.MAX } else { budget / 2 }
+    // Split the buckets that need too much memory again, with new hashes.
+    let items: Vec<SpilledBucket> = []
+    let todo = move buckets
+    while !todo.is_empty() {
+        let b = todo.pop() catch { std.NotFound { .. } => break }
+        if b.runs.is_empty() { continue }
+        let work = run_bytes(b.runs.view_of()).saturating_mul(WINDOW_COPIES)
+        if work <= max_work || b.level >= WINDOW_RESPLIT_DEPTH {
+            items.push(move b)
+            continue
+        }
+        let level = b.level + 1
+        let sub_parts = std.num.min(std.num.max((work + max_work - 1) / max_work, 2), WINDOW_RESPLIT_PARTS)
+        let subs = repartition(b.runs.view_of(), plan.keys.view_of(), plan.types.view_of(), sub_parts, level, memory)?
+        let total = spilled_rows(b.runs.view_of())
+        let whole = false
+        for s in subs { if spilled_rows(s.view_of()) == total { whole = true } }
+        if whole {
+            for s in move subs { for r in move s { let _ = r.remove() } }
+            items.push(move b)
+            continue
+        }
+        for r in move b.runs { let _ = r.remove() }
+        for s in move subs {
+            if !s.is_empty() { todo.push(SpilledBucket { runs: move s, level }) }
+        }
+    }
+    // The largest buckets first, so the small ones fill up the last batches.
+    std.slice.sort_by(mut items) { a, b =>
+        let (x, y) = (run_bytes(a.runs.view_of()), run_bytes(b.runs.view_of()))
+        if x == y { .Equal } else if x > y { .Less } else { .Greater }
+    }
+    let out_runs: Vec<plasma.memory.SpillRun> = []
+    let failure = try {
+        let at: u64 = 0
+        while at < items.len() {
+            let end = at
+            let work: u64 = 0
+            let n: u64 = 0
+            while end < items.len() {
+                let w = run_bytes(items[end].runs.view_of()).saturating_mul(WINDOW_COPIES)
+                let r = spilled_rows(items[end].runs.view_of())
+                if end > at && (work.saturating_add(w) > max_work || n + r >= WINDOW_U32_ROWS) { break }
+                work += w
+                n += r
+                end += 1
+            }
+            hold(memory, work, advice)?
+            // Read the runs of the buckets of this batch, then sort them on all workers. A bucket without
+            // rows is dropped; its runs are removed below with the rest.
+            let read: Vec<plasma.columnar.RecordBatch> = []
+            let offsets: Vec<u64> = []
+            for i in at..end {
+                if spilled_rows(items[i].runs.view_of()) == 0 { continue }
+                offsets.push(read.len())
+                for r in items[i].runs {
+                    for b in 0..r.batches() { read.push(read_run(r, b)?) }
+                }
+            }
+            let sorted = in_parallel(SortSpilled { plan: wplan, batches: read.view_of(), offsets: offsets.view_of(), morsel_rows: settings.morsel_rows }, offsets.len(), settings)?
+            let out = evaluate_spilled_batch(move sorted, wplan, settings, settings.morsel_rows)?
+            memory.free(work)
+            if spill_batches(move out, memory)? is .Some(run) { out_runs.push(move run) }
+            // The runs of the evaluated buckets are read whole, so their files are gone with them.
+            for i in at..end {
+                for r in items[i].runs { let _ = r.remove() }
+            }
+            at = end
+        }
+        ""
+    } catch { Error { message } => message }
+    for it in items {
+        for r in it.runs { let _ = r.remove() }
+    }
+    if !failure.is_empty() {
+        for r in move out_runs { let _ = r.remove() }
+        fail Error { message: failure }
+    }
+    out_runs
+}

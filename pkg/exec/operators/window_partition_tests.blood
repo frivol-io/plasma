@@ -1,0 +1,168 @@
+namespace plasma.exec.operators
+
+// A table for the hash-partitioned window path: partition keys with nulls and a single-row key, order keys
+// with ties, values with nulls. With `rows` above a few thousand the rows spread over several buckets.
+priv fn parts_table(rows: u64) -> Items fails { plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch, plasma.plan.NameError } {
+    let ids = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+    let ks = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+    let os = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+    let xs = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(rows)
+    for i in 0..rows {
+        let id = i + 1
+        ids.push(id.to_i64())
+        if rows <= 24 {
+            // Keys 1, 2, 3 and nulls; key 9 has exactly one row.
+            if id % 5 == 0 { ks.push_null() } else if id == 7 { ks.push(9) } else { ks.push((id % 3 + 1).to_i64()) }
+            os.push((id % 4).to_i64())
+        } else {
+            if id % 101 == 0 { ks.push_null() } else { ks.push((i * 7919 % 500).to_i64()) }
+            os.push((id % 50).to_i64())
+        }
+        if id % 6 == 0 { xs.push_null() } else { xs.push((id % 97).to_i64()) }
+    }
+    let names: Vec<str> = ["id", "k", "o", "x"]
+    let types: Vec<plasma.types.SqlType> = [.BigInt, .BigInt, .BigInt, .BigInt]
+    let columns: Vec<plasma.columnar.Array> = [
+        .I64(ids.finish(.Int64)?),
+        .I64(ks.finish(.Int64)?),
+        .I64(os.finish(.Int64)?),
+        .I64(xs.finish(.Int64)?),
+    ]
+    let fields = [plasma.columnar.Field { name: names[i].clone(), data_type: types[i].to_arrow(), nullable: i > 0 } for i in 0..4]
+    let tables = Tables.new()
+    tables.add("p", [plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields }, move columns)?])
+    let catalog = plasma.plan.MemoryCatalog.new()
+    let described = [plasma.plan.TableColumn { name: names[i].clone(), data_type: types[i].clone(), nullable: i > 0 } for i in 0..4]
+    catalog.add(plasma.plan.Table { name: ["p"], source: "p", columns: described })?
+    Items { catalog, tables }
+}
+
+// The window query and the query that computes the same values with correlated subqueries, which run on
+// entirely different operators. The order keys are unique with the id tiebreak, so both are deterministic.
+priv fn part_cases() -> Vec<(str, str)> {
+    [
+        (
+            "SELECT id, row_number() OVER (PARTITION BY k ORDER BY o, id) FROM p ORDER BY id",
+            "SELECT id, (SELECT count(*) FROM p b WHERE b.k IS NOT DISTINCT FROM a.k AND (b.o < a.o OR (b.o = a.o AND b.id <= a.id))) FROM p a ORDER BY id",
+        ),
+        (
+            "SELECT id, sum(x) OVER (PARTITION BY k ORDER BY o, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM p ORDER BY id",
+            "SELECT id, (SELECT sum(b.x) FROM p b WHERE b.k IS NOT DISTINCT FROM a.k AND (b.o < a.o OR (b.o = a.o AND b.id <= a.id))) FROM p a ORDER BY id",
+        ),
+        (
+            "SELECT id, rank() OVER (PARTITION BY k ORDER BY o) FROM p ORDER BY id",
+            "SELECT id, 1 + (SELECT count(*) FROM p b WHERE b.k IS NOT DISTINCT FROM a.k AND b.o < a.o) FROM p a ORDER BY id",
+        ),
+        (
+            "SELECT id, dense_rank() OVER (PARTITION BY k ORDER BY o) FROM p ORDER BY id",
+            "SELECT id, 1 + (SELECT count(DISTINCT b.o) FROM p b WHERE b.k IS NOT DISTINCT FROM a.k AND b.o < a.o) FROM p a ORDER BY id",
+        ),
+    ]
+}
+
+// lag(x, 2) over (o, id) and first_value over the whole partition, worked out by hand on the 24 rows of
+// `parts_table`: each partition sorted by (o, id) is k=1: 12,24,9,21,6,18,3; k=2: 4,16,1,13,22,19;
+// k=3: 8,17,2,14,11,23; k=9: 7; null: 20,5,10,15.
+priv fn hand_cases() -> Vec<(str, str)> {
+    [
+        (
+            "SELECT id, lag(x, 2) OVER (PARTITION BY k ORDER BY o, id) FROM p ORDER BY id",
+            "1,4;2,8;3,null;4,null;5,null;6,9;7,null;8,null;9,null;10,20;11,2;12,null;13,16;14,17;15,5;16,null;17,null;18,21;19,13;20,null;21,null;22,1;23,14;24,null",
+        ),
+        (
+            "SELECT id, first_value(x) OVER (PARTITION BY k ORDER BY o, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM p ORDER BY id",
+            "1,4;2,8;3,null;4,4;5,20;6,null;7,7;8,8;9,null;10,20;11,8;12,null;13,4;14,8;15,20;16,4;17,8;18,null;19,4;20,20;21,null;22,4;23,8;24,null",
+        ),
+    ]
+}
+
+
+
+test "hash-partitioned windows give the same answers as correlated subqueries" {
+    let on = parts_table(24)?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for (windowed, correlated) in part_cases() {
+            for (workers, morsel_rows) in [(1u64, 1000u64), (4, 2), (4, 1000), (3, 7)] {
+                let got = optimized_answer(windowed, on, workers, morsel_rows)
+                let want = optimized_answer(correlated, on, workers, morsel_rows)
+                expect("$workers workers, $morsel_rows rows: $windowed", got, want)
+            }
+        }
+        for (windowed, want) in hand_cases() {
+            for (workers, morsel_rows) in [(1u64, 1000u64), (4, 2), (4, 1000), (3, 7)] {
+                expect("$workers workers, $morsel_rows rows: $windowed", optimized_answer(windowed, on, workers, morsel_rows), want)
+            }
+        }
+    }
+}
+
+// The answer of a query with a memory limit, and the bytes it spilled.
+priv fn answer_limited(query: str, on: Items, workers: u64, morsel_rows: u64, limit: u64) -> (str, u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env } {
+    try {
+        let plan = plasma.sql.plan_query(query, on.catalog)?
+        let done = execute_with_counts(plan_pipelines(move plan)?, on.tables, plasma.exec.scheduler.Settings { workers, morsel_rows, memory_limit: limit })?
+        let rows: Vec<str> = []
+        for b in done.batches {
+            for r in 0..b.rows() { rows.push(std.text.join([cell_text(b.column(c), r) for c in 0..b.column_count()], ",")) }
+        }
+        (std.text.join(rows, ";"), done.spilled)
+    } catch {
+        Error { message } => ("error: $message", 0),
+        plasma.sql.BindError { message, .. } => ("bind: $message", 0),
+        plasma.sql.SyntaxError { message, .. } => ("syntax: $message", 0),
+    }
+}
+
+test "hash-partitioned windows over many buckets are the same on any workers and morsel size" {
+    let on = parts_table(20000)?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let queries = [
+            "SELECT id, row_number() OVER (PARTITION BY k ORDER BY o, id), sum(x) OVER (PARTITION BY k ORDER BY o, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), rank() OVER (PARTITION BY k ORDER BY o) FROM p ORDER BY id",
+            "SELECT id, lag(x, 2) OVER (PARTITION BY k ORDER BY o, id), first_value(x) OVER (PARTITION BY k ORDER BY o, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), count(*) OVER (PARTITION BY k) FROM p ORDER BY id",
+        ]
+        for q in queries {
+            let want = answer(q, on, 1, 1000)
+            assert !want.starts_with("error")
+            for (workers, morsel_rows) in [(1u64, 1000u64), (4, 2), (4, 100000), (3, 7), (2, 5000)] {
+                expect("$workers workers, $morsel_rows rows: $q", answer(q, on, workers, morsel_rows), want)
+            }
+        }
+        // A sample of the rows against correlated subqueries over the whole table.
+        let windowed = "SELECT id, r FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY o, id) AS r FROM p) w WHERE id % 1000 = 0 ORDER BY id"
+        let correlated = "SELECT id, (SELECT count(*) FROM p b WHERE b.k IS NOT DISTINCT FROM a.k AND (b.o < a.o OR (b.o = a.o AND b.id <= a.id))) FROM p a WHERE a.id % 1000 = 0 ORDER BY id"
+        expect("sampled row_number", optimized_answer(windowed, on, 4, 100), optimized_answer(correlated, on, 4, 100))
+    }
+}
+
+test "a hash-partitioned window that spills gives the same answer and leaves no files" {
+    let on = parts_table(20000)?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT count(*), sum(r), sum(s), sum(f) FROM (SELECT row_number() OVER (PARTITION BY k ORDER BY o, id) AS r, sum(x) OVER (PARTITION BY k ORDER BY o, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s, first_value(x) OVER (PARTITION BY k ORDER BY o, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS f FROM p) w"
+        let (free, none) = answer_limited(q, on, 3, 256, 0)
+        assert none == 0 && !free.starts_with("error")
+        let before = spill_files()
+        for workers in [1u64, 3] {
+            let (tight, spilled) = answer_limited(q, on, workers, 256, 100 * 1024)
+            expect("$workers workers over the limit", tight, free)
+            assert spilled > 0
+        }
+        assert spill_files() == before
+    }
+}
+
+test "the partition count and the row id search stay within their bounds" {
+    // No rows: the minimum for the workers.
+    assert window_part_count(0, 100, 4, 1000000) == 64
+    // Few rows: one bucket.
+    assert window_part_count(100, 100, 4, 1000000) == 1
+    // A large input over a small budget: enough buckets, within the caps.
+    let parts = window_part_count(1000000000, 100, 4, 100000000)
+    assert parts >= 64 && parts <= 1024
+    // Without a budget the minimum for the workers is used.
+    assert window_part_count(1000000, 100, 4, std.u64.MAX) == 64
+    // Row ids above 2^32 still find their group.
+    let starts: Vec<u64> = [0, 4294967296, 8589934592]
+    assert last_start_u64(starts.view_of(), 3) == 0
+    assert last_start_u64(starts.view_of(), 4294967296 + 5) == 1
+    assert last_start_u64(starts.view_of(), 8589934592 + 5) == 2
+}
