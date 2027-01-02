@@ -222,6 +222,7 @@ priv fn computed(step: Instruction, values: [Value], selections: [Selection], ba
         .Restrict { to } => restricted(values[step.inputs[0]], selection, selections[to], batch)?,
         .Merge { any, right } => merged(values, step.inputs, any, selection, selections[right], batch)?,
         .Pick { selections: parts, data_type } => picked(values, step.inputs, parts, selection, selections, data_type, batch)?,
+        .Fused { steps, linear } => fused_value(steps.view_of(), linear, step.inputs.view_of(), values, selection, batch)?,
         _ => {
             // Comparisons and decimal arithmetic read their operands as views; copying them first is waste.
             if step.action is .Compare(op) {
@@ -265,6 +266,378 @@ priv fn computed(step: Instruction, values: [Value], selections: [Selection], ba
             let out = apply(step.action, args, [values[v] is .Same(_) for v in step.inputs], mut scratch)?
             if same { .Same(move out) } else { .Rows(move out) }
         },
+    }
+}
+
+// The leaf `i` of a fused chain, with a dictionary leaf replaced by its plain values.
+priv fn fused_leaf(raw: [view plasma.columnar.Array], decoded: [plasma.columnar.Array], spots: [u64], i: u64) -> view plasma.columnar.Array {
+    if spots[i] == std.u64.MAX { raw[i] } else { decoded[spots[i]] }
+}
+
+/// Runs a fused chain of elementwise arithmetic. When no overflow check trips, the whole chain is one
+/// pass over the rows that reads the leaves and writes one output, so no intermediate array exists. When
+/// a check trips, or the leaves are constants, the separate steps run instead, which raises the very
+/// errors and gives the very values the unfused program would.
+priv fn fused_value(steps: [FusedStep], linear: bool, inputs: [u64], values: [Value], selection: Selection, batch: plasma.columnar.BatchView) -> Value fails { Error } {
+    let count = selection.len(batch.rows())
+    let raw: Vec<view plasma.columnar.Array> = []
+    let same: Vec<bool> = []
+    let decoded: Vec<plasma.columnar.Array> = []
+    let spots: Vec<u64> = []
+    for v in inputs {
+        let a = array_of(values[v], batch)?
+        same.push(values[v] is .Same(_))
+        raw.push(a)
+        if a is .Dictionary(d) {
+            decoded.push(plasma.kernels.decode_dictionary(d) catch { plasma.columnar.InvalidArray { message } => fail Error { message } })
+            spots.push(decoded.len() - 1)
+        } else {
+            spots.push(std.u64.MAX)
+        }
+    }
+    let leaves: Vec<view plasma.columnar.Array> = []
+    for i in 0..raw.len() {
+        leaves.push(fused_leaf(raw.view_of(), decoded.view_of(), spots.view_of(), i))
+    }
+    // A chain of constants stays one value for all rows, like the separate steps give.
+    let all_same = true
+    for s in same.view_of() { if !s { all_same = false } }
+    if all_same { return .Same(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+    // A leaf whose length does not fit the selection makes the separate steps fail too; run those.
+    for i in 0..leaves.len() {
+        if same[i] {
+            if leaves[i].len() == 0 { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+        } else if leaves[i].len() != count {
+            return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+        }
+    }
+    match steps[steps.len() - 1].data_type {
+        .Int8 => {
+            let views: Vec<plasma.columnar.PrimitiveView<i8>> = []
+            for l in leaves.view_of() {
+                if l is .I8(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<i8>(count, 0i8)
+            if fused_run<i8>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.I8(fused_array<i8>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        .Int16 => {
+            let views: Vec<plasma.columnar.PrimitiveView<i16>> = []
+            for l in leaves.view_of() {
+                if l is .I16(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<i16>(count, 0i16)
+            if fused_run<i16>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.I16(fused_array<i16>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        .Int32 | .Date32 => {
+            let views: Vec<plasma.columnar.PrimitiveView<i32>> = []
+            for l in leaves.view_of() {
+                if l is .I32(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<i32>(count, 0i32)
+            if fused_run<i32>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.I32(fused_array<i32>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        .Int64 | .Date64 | .Timestamp { .. } | .Duration { .. } => {
+            let views: Vec<plasma.columnar.PrimitiveView<i64>> = []
+            for l in leaves.view_of() {
+                if l is .I64(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<i64>(count, 0i64)
+            if fused_run<i64>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.I64(fused_array<i64>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        .UInt8 => {
+            let views: Vec<plasma.columnar.PrimitiveView<u8>> = []
+            for l in leaves.view_of() {
+                if l is .U8(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<u8>(count, 0u8)
+            if fused_run<u8>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.U8(fused_array<u8>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        .UInt16 => {
+            let views: Vec<plasma.columnar.PrimitiveView<u16>> = []
+            for l in leaves.view_of() {
+                if l is .U16(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<u16>(count, 0u16)
+            if fused_run<u16>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.U16(fused_array<u16>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        .UInt32 => {
+            let views: Vec<plasma.columnar.PrimitiveView<u32>> = []
+            for l in leaves.view_of() {
+                if l is .U32(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<u32>(count, 0u32)
+            if fused_run<u32>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.U32(fused_array<u32>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        .UInt64 => {
+            let views: Vec<plasma.columnar.PrimitiveView<u64>> = []
+            for l in leaves.view_of() {
+                if l is .U64(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<u64>(count, 0u64)
+            if fused_run<u64>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.U64(fused_array<u64>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        .Float32 => {
+            let views: Vec<plasma.columnar.PrimitiveView<f32>> = []
+            for l in leaves.view_of() {
+                if l is .F32(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<f32>(count, 0.0f32)
+            if fused_run<f32>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.F32(fused_array<f32>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        .Float64 => {
+            let views: Vec<plasma.columnar.PrimitiveView<f64>> = []
+            for l in leaves.view_of() {
+                if l is .F64(x) { views.push(x.view()) } else { return .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?) }
+            }
+            let out = Vec.filled<f64>(count, 0.0f64)
+            if fused_run<f64>(steps, linear, views.view_of(), same.view_of(), count, mut out) is .Some(valid) {
+                .Rows(.F64(fused_array<f64>(move out, move valid, steps[steps.len() - 1].data_type)?))
+            } else {
+                .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?)
+            }
+        },
+        _ => .Rows(fused_fallback(steps, leaves.view_of(), same.view_of())?),
+    }
+}
+
+// One operand of a step inside a block of rows: a slice of values and a stride. A column leaf or an
+// earlier step reads `values[i]` (step 1); a constant leaf reads `values[0]` for every row (step 0), the
+// way the decimal kernels read their operands.
+@derive(Copy)
+priv struct FusedOperand<T: std.Discard> {
+    values: [T],
+    step: u64,
+}
+
+priv fn fused_leaf_operand<T: plasma.columnar.Native + Copy>(j: u64, base: u64, len: u64, leaves: [plasma.columnar.PrimitiveView<T>], same: [bool]) -> FusedOperand<T> from { leaves } {
+    if same[j] {
+        FusedOperand<T> { values: leaves[j].values, step: 0 }
+    } else {
+        FusedOperand<T> { values: leaves[j].values[base..base + len], step: 1 }
+    }
+}
+
+// The leaf a source reads, or 0 for a step source, which only appears where the shape guarantees a leaf.
+priv fn fused_leaf_index(src: FusedSource) -> u64 {
+    match src {
+        .Leaf(j) => j,
+        .Step(_) => 0,
+    }
+}
+
+// One step over one block of rows, with the operator chosen once per block so the rows run as a tight
+// loop. The wrapped result and the overflow flag are computed together, as the single-op kernels do.
+priv fn fused_step<T: plasma.columnar.Native + plasma.kernels.Numeric + Copy>(op: plasma.kernels.ArithOp, la: FusedOperand<T>, lb: FusedOperand<T>, mut dst: Vec<T>, len: u64, mut flags: Vec<i64>, s: u64) {
+    match op {
+        .Add => {
+            let f = flags[s]
+            for i in 0..len {
+                let x = la.values[i * la.step]
+                let y = lb.values[i * lb.step]
+                let r = plasma.kernels.Numeric.add_wrapped<T>(x, y)
+                dst[i] = r
+                f = f | plasma.kernels.Numeric.add_failed<T>(x, y, r)
+            }
+            flags[s] = f
+        },
+        .Sub => {
+            let f = flags[s]
+            for i in 0..len {
+                let x = la.values[i * la.step]
+                let y = lb.values[i * lb.step]
+                let r = plasma.kernels.Numeric.sub_wrapped<T>(x, y)
+                dst[i] = r
+                f = f | plasma.kernels.Numeric.sub_failed<T>(x, y, r)
+            }
+            flags[s] = f
+        },
+        .Mul => {
+            let f = flags[s]
+            for i in 0..len {
+                let x = la.values[i * la.step]
+                let y = lb.values[i * lb.step]
+                let r = plasma.kernels.Numeric.mul_wrapped<T>(x, y)
+                dst[i] = r
+                f = f | plasma.kernels.Numeric.mul_failed<T>(x, y, r)
+            }
+            flags[s] = f
+        },
+        .Div => {
+            let f = flags[s]
+            for i in 0..len {
+                let x = la.values[i * la.step]
+                let y = lb.values[i * lb.step]
+                let r = plasma.kernels.Numeric.div_wrapped<T>(x, y)
+                dst[i] = r
+                f = f | plasma.kernels.Numeric.div_failed<T>(x, y, r)
+            }
+            flags[s] = f
+        },
+        // `%` is never fused: it has no wrapped fast path. Tripping the flag sends the chain to the
+        // separate steps, which is always correct.
+        .Rem => flags[s] = -1,
+    }
+}
+
+// A linear chain runs in blocks of rows that stay in cache: each step reads the previous step's block
+// and one leaf and writes the other block, so no intermediate array is ever materialized and the operator
+// is chosen once per block instead of once per row. `cur` holds the latest block, `nxt` the one being
+// written; they swap after each step.
+priv fn fused_blocks<T: plasma.columnar.Native + plasma.kernels.Numeric + Copy + std.Storable>(steps: [FusedStep], leaves: [plasma.columnar.PrimitiveView<T>], same: [bool], count: u64, mut out: Vec<T>, mut flags: Vec<i64>) {
+    let n = steps.len()
+    let width = plasma.columnar.Native.byte_width<T>()
+    let room = 262144 / ((leaves.len() + 2) * width)
+    let block = if room < 256 { room } else { 256 }
+    let block = if block < n { n } else { block }
+    let block = if block < 1 { 1 } else { block }
+    let cur = Vec.filled<T>(block, plasma.columnar.Native.zero<T>())
+    let nxt = Vec.filled<T>(block, plasma.columnar.Native.zero<T>())
+    let base = 0
+    while base < count {
+        let len = if count - base < block { count - base } else { block }
+        // The first step reads two leaves; every later step reads the previous block and one leaf.
+        let la = fused_leaf_operand<T>(fused_leaf_index(steps[0].left), base, len, leaves, same)
+        let lb = fused_leaf_operand<T>(fused_leaf_index(steps[0].right), base, len, leaves, same)
+        fused_step<T>(steps[0].op, la, lb, mut cur, len, mut flags, 0)
+        let s = 1
+        while s < n {
+            let (la, lb) = if steps[s].left == .Step(s - 1) {
+                (FusedOperand<T> { values: cur[0..len], step: 1 }, fused_leaf_operand<T>(fused_leaf_index(steps[s].right), base, len, leaves, same))
+            } else {
+                (fused_leaf_operand<T>(fused_leaf_index(steps[s].left), base, len, leaves, same), FusedOperand<T> { values: cur[0..len], step: 1 })
+            }
+            fused_step<T>(steps[s].op, la, lb, mut nxt, len, mut flags, s)
+            let tmp = std.mem.replace(mut cur, Vec.new<T>())
+            cur = std.mem.replace(mut nxt, tmp)
+            s += 1
+        }
+        for i in 0..len { out[base + i] = cur[i].clone() }
+        base += len
+    }
+}
+
+// One pass over the rows for the whole chain, with wrapped ops and one overflow flag per step, writing
+// the output into `out`. Returns .None when any flag tripped, so the caller runs the separate steps
+// instead; a tripped flag never reaches the output, so the fast pass only runs when every row is exact.
+priv fn fused_run<T: plasma.columnar.Native + plasma.kernels.Numeric + Copy + std.Storable>(steps: [FusedStep], linear: bool, leaves: [plasma.columnar.PrimitiveView<T>], same: [bool], count: u64, mut out: Vec<T>) -> Option<Option<plasma.columnar.Bitmap>> {
+    let n = steps.len()
+    let flags = Vec.filled<i64>(n, 0)
+    // The result is null where any leaf is null; a null constant nulls every row.
+    let validity: Option<plasma.columnar.Bitmap> = .None
+    let all_null = false
+    for j in 0..leaves.len() {
+        if same[j] {
+            if !leaves[j].is_valid(0) { all_null = true }
+        } else if leaves[j].validity() is .Some(bits) {
+            validity = if validity is .Some(prev) { .Some(prev.view().and(bits)) } else { .Some(bits.to_bitmap()) }
+        }
+    }
+    if all_null { validity = .Some(plasma.columnar.Bitmap.filled(count, false)) }
+    if linear && steps_linear(steps) {
+        fused_blocks<T>(steps, leaves, same, count, mut out, mut flags)
+    } else {
+        // A branched chain runs one row at a time through its steps.
+        let acc = Vec.filled<T>(n, plasma.columnar.Native.zero<T>())
+        for i in 0..count {
+            for s in 0..n {
+                let a = fused_read<T>(steps[s].left, i, leaves, same, acc.view_of())
+                let b = fused_read<T>(steps[s].right, i, leaves, same, acc.view_of())
+                let (r, f) = fused_op<T>(steps[s].op, a, b)
+                acc[s] = r
+                flags[s] = flags[s] | f
+            }
+            out[i] = acc[n - 1].clone()
+        }
+    }
+    for s in 0..n { if flags[s] < 0 { return .None } }
+    .Some(move validity)
+}
+
+@inline(always)
+priv fn fused_read<T: plasma.columnar.Native + Copy>(src: FusedSource, i: u64, leaves: [plasma.columnar.PrimitiveView<T>], same: [bool], acc: [T]) -> T {
+    match src {
+        .Leaf(j) => if same[j] { leaves[j].values[0].clone() } else { leaves[j].values[i].clone() },
+        .Step(k) => acc[k].clone(),
+    }
+}
+
+@inline(always)
+priv fn fused_op<T: plasma.kernels.Numeric + Copy>(op: plasma.kernels.ArithOp, a: T, b: T) -> (T, i64) {
+    match op {
+        .Add => { let r = plasma.kernels.Numeric.add_wrapped<T>(a, b); (r, plasma.kernels.Numeric.add_failed<T>(a, b, r)) },
+        .Sub => { let r = plasma.kernels.Numeric.sub_wrapped<T>(a, b); (r, plasma.kernels.Numeric.sub_failed<T>(a, b, r)) },
+        .Mul => { let r = plasma.kernels.Numeric.mul_wrapped<T>(a, b); (r, plasma.kernels.Numeric.mul_failed<T>(a, b, r)) },
+        .Div => { let r = plasma.kernels.Numeric.div_wrapped<T>(a, b); (r, plasma.kernels.Numeric.div_failed<T>(a, b, r)) },
+        .Rem => (a, -1),
+    }
+}
+
+priv fn fused_array<T: plasma.columnar.Native + Copy>(move vals: Vec<T>, move valid: Option<plasma.columnar.Bitmap>, t: plasma.columnar.DataType) -> plasma.columnar.PrimitiveArray<T> fails { Error } {
+    plasma.columnar.PrimitiveArray.new(t.clone(), plasma.columnar.Buffer.from_vec(move vals), move valid) catch {
+        plasma.columnar.InvalidArray { message } => fail Error { message },
+    }
+}
+
+// The separate steps, run the way the unfused program runs them, so an overflow raises the same error
+// on the same rows and a constant side behaves the same.
+priv fn fused_fallback(steps: [FusedStep], leaves: [view plasma.columnar.Array], same: [bool]) -> plasma.columnar.Array fails { Error } {
+    let args: Vec<plasma.columnar.Array> = []
+    for l in leaves { args.push(l.to_owned()) }
+    let out: Vec<plasma.columnar.Array> = []
+    let out_same: Vec<bool> = []
+    for s in 0..steps.len() {
+        let result = match (steps[s].left, steps[s].right) {
+            (.Leaf(j), .Leaf(k)) => arithmetic(steps[s].op, args[j], args[k], same[j], same[k], steps[s].data_type)?,
+            (.Leaf(j), .Step(k)) => arithmetic(steps[s].op, args[j], out[k], same[j], out_same[k], steps[s].data_type)?,
+            (.Step(j), .Leaf(k)) => arithmetic(steps[s].op, out[j], args[k], out_same[j], same[k], steps[s].data_type)?,
+            (.Step(j), .Step(k)) => arithmetic(steps[s].op, out[j], out[k], out_same[j], out_same[k], steps[s].data_type)?,
+        }
+        out.push(move result)
+        out_same.push(fused_same(steps[s].left, same, out_same.view_of()) && fused_same(steps[s].right, same, out_same.view_of()))
+    }
+    out.pop() catch { std.NotFound { .. } => fail Error { message: "a fused chain has no steps. This is a bug in Plasma; please report it with the query" } }
+}
+
+priv fn fused_same(src: FusedSource, same: [bool], out_same: [bool]) -> bool {
+    match src {
+        .Leaf(j) => same[j],
+        .Step(k) => out_same[k],
     }
 }
 
