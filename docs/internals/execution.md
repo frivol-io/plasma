@@ -63,7 +63,7 @@ matches, so it must run inside the join: an outer join still returns a row whose
 
 The physical planner does not look at the size of the tables; the optimizer has already chosen which side is
 which from estimates and [samples](optimizer.md#samples). Left columns always come before right columns.
-Without a memory limit an inner join can still swap its sides at runtime from a sample of the probe side
+Unless you set a memory limit, an inner join can still swap its sides at runtime from a sample of the probe side
 ([hash joins](hash-joins.md#build-and-probe)). When a join runs with both sides filed by partition (see [spilling](#spilling-a-hash-join)), it compares their
 row counts first and, if the build side turned out larger than the probe side, swaps the two before any hash
 table is built: the probe side is hashed instead, and `Inner`, `Semi`, `Anti`, `RightSemi` and `RightAnti`
