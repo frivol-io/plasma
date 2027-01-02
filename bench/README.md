@@ -93,6 +93,7 @@ The `bench-tpch` workflow (`.github/workflows/bench-tpch.yml`) runs this suite o
   than 5% vs that baseline** (the rule in `bench/AGENTS.md`); a single query above 1.5x is only flagged in the
   comment. A maintainer can still merge with the `perf:accepted` label and a reason.
 - **Nightly on `main` only**: SF10 as well, too slow for every PR. No gate, no comment.
+- Reference engines are **not** re-run in CI: their numbers are pinned in `bench/results/tpch/references-ci-ubuntu-sf1.json` (SF1 on the ubuntu-24.04 runner, saved from the last `tpch-references` job before it was removed) and `references-apple-m4-sf10.json` (SF10 on the dev machine). PR tables use `bench/results/pr_table.py` with those files.
 - The SF1 data generation (`prepare.py`, under 2 minutes) is cached with `actions/cache`; SF10 is several GB of
   Parquet and is generated fresh.
 - Nothing is committed from CI. On `main`, the run's JSON record (`plasma-sf1-<timestamp>.json`, written by
