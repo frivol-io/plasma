@@ -123,9 +123,8 @@ and passing the result as a table run the rest of the query first and keep its b
 ## Sessions and catalog metadata
 
 `plasma_session_open` takes a JSON request `{"dir": ".plasma", "files": [{"name": "...", "path": "..."}], "memory_limit": 0}`
-and writes a handle to a `Session` (see `pkg/bindings/capi/session.blood`) into `handle`; every `.parquet`
-file directly in `dir` is registered as a table named after the file, like `CREATE TABLE AS` writes
-them. `plasma_session_close` frees the handle. The metadata calls answer from the session:
+and writes a handle to a `Session` (see `pkg/bindings/capi/session.blood`) into `handle`, with the
+[tables, views and schemas](../user-guide/connections.md#the-data-directory) that are in `dir`. `plasma_session_close` frees the handle. The metadata calls answer from the session:
 
 | Call | Does |
 |---|---|
@@ -135,12 +134,11 @@ them. `plasma_session_close` frees the handle. The metadata calls answer from th
 | `plasma_meta_statistics(request, out_schema, out_array, ...)` | Exports the flat statistics rows of `{"session": 7, "catalog": null, "db_schema": null, "table": null}` (patterns as above) as one batch: row count per table, plus per-column null count, distinct count and min/max from a Parquet footer when the table is a file. Flat because `plasma.columnar` has no union arrays, so the ADBC driver nests the rows into the statistics schema's dense-union value column in C |
 | `plasma_session_cancel(handle, ...)` | Marks the session cancelled if a statement is running on it; `plasma_session_cancelled(handle)` reports (and clears) a pending cancel |
 
-The plain functions `open_session`, `close_session`, `box_session`, `with_session`, `session_files`,
+The plain functions `open_session`, `close_session`, `box_session`, `with_session`, `open_session_query`,
 `objects_batch`, `table_schema_of`, `statistics_rows`, `statistics_batch`, `export_objects`,
 `export_table_schema`, `export_statistics`, `table_types_batch`, `session_cancel` and `session_cancelled`
-are what packages that wrap the C API (such as the ADBC driver) call directly. `session_files` gives the
-session's file tables as the `files` of a query request, so a query sees the same tables the metadata
-lists.
+are what packages that wrap the C API (such as the ADBC driver) call directly. `open_session_query` is
+`plasma_session_sql_open` for queries only.
 
 A session handle points at a small slot box holding the session's own box plus two atomics (running,
 cancelled). A statement takes the session box for its whole run, but the slot box is only borrowed

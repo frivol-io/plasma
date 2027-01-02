@@ -265,6 +265,26 @@ def test_drop_and_replace_a_table(connection):
     statement.close()
 
 
+def test_queries_see_schemas_and_views(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    for sql in [
+        "CREATE SCHEMA sales",
+        "CREATE TABLE sales.items AS SELECT 10 AS n",
+        "CREATE VIEW sales.v AS SELECT id + n AS id FROM items, sales.items AS s",
+    ]:
+        statement.set_sql_query(sql)
+        statement.execute_update()
+    statement.set_sql_query("SELECT v.id, s.n FROM sales.v, sales.items AS s ORDER BY id")
+    handle, _ = statement.execute_query()
+    assert read(handle).to_pydict() == {"id": [11, 12, 13], "n": [10, 10, 10]}
+    statement.close()
+    objects = read(connection.get_objects(depth=adbc_driver_manager.GetObjectsDepth.TABLES)).to_pylist()
+    assert [(s["db_schema_name"], [t["table_name"] for t in s["db_schema_tables"]]) for s in objects[0]["catalog_db_schemas"]] == [
+        ("public", ["items"]),
+        ("sales", ["items", "v"]),
+    ]
+
+
 def test_ingest_bind_stream(connection):
     ingest = adbc_driver_manager.AdbcStatement(connection)
     ingest.set_options(**{"adbc.ingest.target_table": "ing_stream"})
