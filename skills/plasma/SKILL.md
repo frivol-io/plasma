@@ -31,7 +31,7 @@ self-contained: import what the block uses, and create any files it needs in a t
 | `with pm.progress():` shows a progress bar for queries over half a second | available |
 | Delta Lake reads: `scan_delta`/`read_delta`/`pm.DeltaTable` with `version=`/`at=`, deletion vectors, column mapping, file skipping | available |
 | SQL `INTERVAL` literals and date/timestamp arithmetic | available |
-| `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS` | parsed and planned, but they need an engine session; `pm.sql` refuses them (see below) |
+| `CREATE VIEW`, `DROP VIEW`, `CREATE TABLE AS`, `DROP TABLE` | parsed and planned, but they need an engine session; `pm.sql` refuses them (see below) |
 | Delta Lake writes and `DELETE`/`UPDATE`/`MERGE` | Blood API only (`plasma.formats.delta` `TableWriter`/`DmlWriter`); not exposed from Python yet |
 | `EXPLAIN` inside `pm.sql` | refused (a plan has no rows); use `LazyFrame.explain()` |
 | Object storage (S3, GCS, Azure) | planned (M5), not for production |
@@ -247,7 +247,7 @@ with tempfile.TemporaryDirectory() as d:
 ## Statements `pm.sql` refuses
 
 `pm.sql` runs one statement per call and only statements that return rows. `CREATE VIEW`,
-`DROP VIEW` and `CREATE TABLE AS` are parsed and planned, but they change an engine session's catalog
+`DROP VIEW`, `CREATE TABLE AS` and `DROP TABLE` are parsed and planned, but they change an engine session's catalog
 or data directory, and `pm.sql` has no session, so they are refused. `EXPLAIN` is refused for the
 same reason (a plan has no rows) — use `LazyFrame.explain()`. `INSERT`, `UPDATE`, `DELETE` and other
 DML are syntax errors that name what is supported. A second statement in one call is an error too.
@@ -273,7 +273,7 @@ for stmt in [
 # 'CREATE TABLE t AS SELECT 1 AS x' -> syntax error: CREATE TABLE AS writes a file and returns no
 #   rows; run it as a statement on a session, not as a query
 # 'DELETE FROM t' -> syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN,
-#   CREATE VIEW, DROP VIEW and CREATE TABLE AS are supported so far
+#   CREATE VIEW, DROP VIEW, CREATE TABLE AS, DROP TABLE, INSERT and COPY are supported so far
 # 'EXPLAIN SELECT 1' -> syntax error: EXPLAIN shows the plans of a query and has no result to use
 #   here; leave it out
 # 'SELECT 1; SELECT 2' -> syntax error: found a second statement; run one statement at a time

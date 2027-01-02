@@ -171,7 +171,7 @@ The driver is a **skeleton** (issue #131). Supported:
 - `AdbcStatementSetSqlQuery` + `AdbcStatementExecuteQuery`: any row-returning statement, as an
   `ArrowArrayStream`; the query also sees the `.parquet` tables of the `uri` directory
 - `AdbcStatementExecuteUpdate` (through `ExecuteQuery` with no result set): DDL and DML on the
-  connection's session — `CREATE TABLE AS`, `INSERT`, `COPY` — with `rows_affected`
+  connection's session — `CREATE TABLE AS`, `DROP TABLE`, `INSERT`, `COPY` — with `rows_affected`
 - parameter binding: `AdbcStatementBind`/`AdbcStatementBindStream` with `$n` and `?` placeholders,
   `AdbcStatementGetParameterSchema`; see above
 - bulk ingest: the `adbc.ingest.*` options with a bound batch or stream, all four modes; see above

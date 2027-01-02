@@ -78,30 +78,11 @@ class PlasmaQuirks(model.DriverQuirks):
         if status is not None and int(status) == 3:  # AdbcStatusCode.NOT_FOUND
             return True
         text = str(error).lower()
-        if table_name is None and "drop table is not supported" in text:
-            # The suite tolerates a missing DROP IF EXISTS; Plasma has no DROP TABLE at
-            # all (a table of the uri directory is its .parquet file), which is the same
-            # "cannot drop" answer for these cleanup statements.
-            return True
         return "does not exist" in text or "not found" in text
 
     def split_statement(self, statement: str) -> list[str]:
         # One statement at a time; split on lines that end a statement.
         return quirks.split_statement(statement)
-
-    def try_drop_table(
-        self,
-        cursor,
-        *,
-        table_name: str,
-        schema_name: str | None = None,
-        catalog_name: str | None = None,
-        temporary: bool = False,
-    ) -> None:
-        # Plasma has no DROP TABLE: a table of the uri directory is its .parquet file.
-        uri = os.environ.get("PLASMA_ADBC_URI")
-        if uri:
-            (pathlib.Path(uri) / f"{table_name}.parquet").unlink(missing_ok=True)
 
 
 def get_quirks(param: str) -> PlasmaQuirks:

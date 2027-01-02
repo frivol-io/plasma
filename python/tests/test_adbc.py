@@ -239,14 +239,29 @@ def test_ingest_bind_create_and_append(connection):
 
 def test_ingest_replaces_the_query_of_a_statement(connection):
     statement = adbc_driver_manager.AdbcStatement(connection)
-    statement.set_sql_query("SELECT 1 AS x")
-    statement.execute_query()
+    statement.set_sql_query("DROP TABLE IF EXISTS after_query")
+    statement.execute_update()
     statement.set_options(**{"adbc.ingest.target_table": "after_query"})
     statement.bind(pa.record_batch([pa.array([1, 2, 3], type=pa.int64())], names=["n"]))
     assert statement.execute_update() == 3
     statement.set_sql_query("SELECT count(*) AS n FROM after_query")
     handle, _ = statement.execute_query()
     assert read(handle).to_pydict() == {"n": [3]}
+    statement.close()
+
+
+def test_drop_and_replace_a_table(connection):
+    statement = adbc_driver_manager.AdbcStatement(connection)
+    for sql, rows in [
+        ("CREATE TABLE gone AS SELECT 1 AS n", 1),
+        ("CREATE OR REPLACE TABLE gone AS SELECT 1 AS n UNION ALL SELECT n + 1 FROM gone", 2),
+        ("DROP TABLE gone", 0),
+    ]:
+        statement.set_sql_query(sql)
+        assert statement.execute_update() == rows
+    statement.set_sql_query("DROP TABLE gone")
+    with pytest.raises(Exception, match="NOT_FOUND"):
+        statement.execute_update()
     statement.close()
 
 

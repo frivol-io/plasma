@@ -15,6 +15,7 @@ priv fn run(mut s: Session, sql: str) -> str needs { std.tasks.Tasks, std.sys.En
         .Explained { text } => "explained\n$text",
         .ViewCreated { name } => "created view ${std.text.join(name, ".")}",
         .ViewsDropped { names } => "dropped ${std.text.join([std.text.join(n, ".") for n in names], ", ")}",
+        .TablesDropped { names, views } => "dropped tables ${std.text.join([std.text.join(n, ".") for n in names], ", ")}|${std.text.join([std.text.join(n, ".") for n in views], ", ")}",
         .TableCreated { name, path, rows } => "created table ${std.text.join(name, ".")} at $path with $rows rows",
         .RowsInserted { name, rows } => "inserted $rows rows into ${std.text.join(name, ".")}",
         .RowsLoaded { name, path, rows } => "loaded $rows rows from $path into ${std.text.join(name, ".")}",
@@ -67,7 +68,7 @@ test "DROP VIEW removes the view, with IF EXISTS and list forms" {
         assert run(mut s, "CREATE VIEW w AS SELECT a FROM v") == "created view w"
         assert run(mut s, "DROP VIEW v, w") == "dropped v, w"
         assert run(mut s, "SELECT * FROM w") == "error: table w does not exist; the tables are items"
-        assert run(mut s, "DROP VIEW items") == "error: items is a table, not a view; DROP TABLE is not supported yet"
+        assert run(mut s, "DROP VIEW items") == "error: items is a table, not a view; use DROP TABLE"
     }
 }
 
@@ -80,8 +81,111 @@ test "CREATE TABLE AS writes a Parquet file that later queries read" {
         assert out == "created table report at ${tmp.join("data/report.parquet")?} with 3 rows"
         assert std.sys.Fs.exists(tmp.join("data/report.parquet")?)?
         assert run(mut s, "SELECT ten, name FROM report ORDER BY ten") == "rows ten,name|20,b;30,c;40,d"
-        assert run(mut s, "CREATE TABLE report AS SELECT 1 AS x") == "error: table report already exists; choose another name"
+        assert run(mut s, "CREATE TABLE report AS SELECT 1 AS x") == "error: table report already exists; choose another name, or write CREATE OR REPLACE TABLE"
         assert run(mut s, "CREATE VIEW report AS SELECT 1 AS x") == "error: report is a table already; choose another name for the view"
+    }
+}
+
+test "DROP TABLE removes the file, and the name is free again" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let file = tmp.join("data/t.parquet")?
+        assert run(mut s, "CREATE TABLE t AS SELECT CAST(1 AS BIGINT) AS a") == "created table t at $file with 1 rows"
+        assert run(mut s, "DROP TABLE t, nosuch") == "error: table nosuch does not exist"
+        assert std.sys.Fs.exists(file)?
+        assert run(mut s, "DROP TABLE IF EXISTS nosuch, t, public.t") == "dropped tables t|"
+        assert !std.sys.Fs.exists(file)?
+        assert run(mut s, "SELECT * FROM t").starts_with("error: table t does not exist")
+        assert run(mut s, "DROP TABLE t") == "error: table t does not exist"
+        assert run(mut s, "CREATE TABLE t AS SELECT 2 AS b") == "created table t at $file with 1 rows"
+        // Someone removed the file by hand.
+        std.sys.Fs.remove(file)?
+        assert run(mut s, "DROP TABLE t, items") == "dropped tables t, items|"
+        assert run(mut s, "DROP TABLE IF EXISTS t") == "dropped tables |"
+    }
+}
+
+test "DROP TABLE keeps a file that is not the table's own" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let _ = run(mut s, "COPY items TO '${tmp.join("sales.parquet")?}'")
+        let _ = run(mut s, "CREATE TABLE t AS SELECT CAST(1 AS BIGINT) AS a")
+        s = s.add_file("sales", tmp.join("sales.parquet")?)?
+        s = s.add_file("other", tmp.join("data/t.parquet")?)?
+        assert run(mut s, "DROP TABLE sales, other") == "dropped tables sales, other|"
+        assert std.sys.Fs.exists(tmp.join("sales.parquet")?)? && std.sys.Fs.exists(tmp.join("data/t.parquet")?)?
+        assert run(mut s, "SELECT a FROM t") == "rows a|1"
+    }
+}
+
+test "a table that a view reads goes only with CASCADE" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let _ = run(mut s, "CREATE TABLE t AS SELECT id, name FROM items")
+        let _ = run(mut s, "CREATE VIEW v AS SELECT count(*) AS n FROM items WHERE id IN (SELECT id FROM t)")
+        assert run(mut s, "DROP TABLE t") == "error: view v reads t; drop that view first, or add CASCADE to drop it too"
+        let _ = run(mut s, "CREATE VIEW w AS SELECT n FROM v")
+        let _ = run(mut s, "CREATE VIEW free AS SELECT CAST(1 AS BIGINT) AS x")
+        assert run(mut s, "DROP TABLE t RESTRICT").starts_with("error: views v, w read t; drop those views first")
+        assert run(mut s, "SELECT n FROM w") == "rows n|4"
+        assert run(mut s, "DROP TABLE v") == "error: v is a view, not a table; use DROP VIEW"
+        assert run(mut s, "DROP TABLE t CASCADE") == "dropped tables t|v, w"
+        assert run(mut s, "SELECT x FROM free") == "rows x|1"
+    }
+}
+
+test "CREATE OR REPLACE TABLE replaces the rows and the columns" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let file = tmp.join("data/t.parquet")?
+        assert run(mut s, "CREATE OR REPLACE TABLE t AS SELECT id FROM items") == "created table t at $file with 4 rows"
+        assert run(mut s, "CREATE OR REPLACE TABLE t AS SELECT id + 10 AS id, 'x' AS k FROM t WHERE id > 2") == "created table t at $file with 2 rows"
+        assert run(mut s, "SELECT id, k FROM t ORDER BY id") == "rows id,k|13,x;14,x"
+        assert run(mut s, "CREATE OR REPLACE TABLE t AS SELECT 1 / (id - 13) AS id FROM t").starts_with("error: ")
+        assert run(mut s, "SELECT id, k FROM t ORDER BY id") == "rows id,k|13,x;14,x"
+        let _ = run(mut s, "CREATE VIEW v AS SELECT id FROM t")
+        assert run(mut s, "CREATE OR REPLACE TABLE t AS SELECT 1 AS a") == "error: view v reads t, and its columns would change; drop that view first"
+        assert run(mut s, "CREATE OR REPLACE TABLE public.t AS SELECT id, k FROM t WHERE id = 14") == "created table public.t at $file with 1 rows"
+        assert run(mut s, "SELECT id FROM v") == "rows id|14"
+        assert run(mut s, "CREATE OR REPLACE TABLE v AS SELECT CAST(1 AS BIGINT) AS a") == "error: view v already exists; choose another name for the table"
+    }
+}
+
+test "two tables never share a file" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let s = session_in(tmp)?
+        let _ = run(mut s, "CREATE TABLE sales.t AS SELECT CAST(1 AS BIGINT) AS a")
+        assert run(mut s, "CREATE OR REPLACE TABLE hr.t AS SELECT CAST(2 AS BIGINT) AS a").starts_with("error: table sales.t is stored in ")
+        assert run(mut s, "DROP TABLE hr.t") == "error: table hr.t does not exist"
+        assert run(mut s, "SELECT a FROM sales.t") == "rows a|1"
+        assert run(mut s, "CREATE TABLE \"../t\" AS SELECT CAST(1 AS BIGINT) AS a").contains("has a path separator")
+        assert run(mut s, "DROP TABLE IF EXISTS \"../data/t\"") == "dropped tables |"
+        assert run(mut s, "DROP TABLE sales.t") == "dropped tables sales.t|"
+    }
+}
+
+test "a table of an earlier session can be dropped and replaced" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-session")?
+        defer tmp.close_quiet()
+        let first = session_in(tmp)?
+        let _ = run(mut first, "CREATE TABLE t AS SELECT CAST(1 AS BIGINT) AS a")
+        let _ = run(mut first, "CREATE TABLE u AS SELECT CAST(1 AS BIGINT) AS a")
+        let s = session_in(tmp)?
+        assert run(mut s, "CREATE OR REPLACE TABLE t AS SELECT CAST(2 AS BIGINT) AS a").ends_with(" with 1 rows")
+        assert run(mut s, "SELECT a FROM t") == "rows a|2"
+        assert run(mut s, "DROP TABLE u") == "dropped tables u|"
+        assert !std.sys.Fs.exists(tmp.join("data/u.parquet")?)?
     }
 }
 
@@ -103,7 +207,6 @@ test "statements that Plasma does not support say so" {
         let s = session_in(tmp)?
         assert run(mut s, "UPDATE items SET id = 0").starts_with("error: syntax error: expected SELECT")
         assert run(mut s, "CREATE TABLE t (a INTEGER)").contains("CREATE TABLE with a column list is not supported")
-        assert run(mut s, "DROP TABLE items").contains("DROP TABLE is not supported yet")
     }
 }
 
@@ -156,7 +259,7 @@ test "a DDL or DML statement through run_sql is refused with its reason, like pm
         let batches: Vec<plasma.columnar.RecordBatch> = [items()?]
         assert answer("COPY items TO 'out.csv'", [], ["items"], move batches) == "error: syntax error: COPY moves rows between a table and a file and returns no rows; run it as a statement on a session, not as a query"
         let batches: Vec<plasma.columnar.RecordBatch> = [items()?]
-        assert answer("DELETE FROM items", [], ["items"], move batches) == "error: syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW, CREATE TABLE AS, INSERT and COPY are supported so far"
+        assert answer("DELETE FROM items", [], ["items"], move batches) == "error: syntax error: expected SELECT, but found `DELETE`; only queries, EXPLAIN, CREATE VIEW, DROP VIEW, CREATE TABLE AS, DROP TABLE, INSERT and COPY are supported so far"
     }
 }
 

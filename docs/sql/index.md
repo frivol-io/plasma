@@ -15,6 +15,7 @@ select
 common-table-expressions
 views
 create-table-as
+drop-table
 insert
 copy
 joins

@@ -471,8 +471,8 @@ def _run_record(session: Session, rec: Record, labels: dict[str, str], profile: 
 # --- the Plasma session: SELECT-only engine plus an emulated catalog ---
 
 _CREATE = re.compile(
-    r"(?is)^CREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?(?:(UNIQUE)\s+)?(TABLE|INDEX|VIEW|TRIGGER)\s+"
-    r"(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)\s*(.*)$"
+    r"(?is)^CREATE\s+(?P<replace>OR\s+REPLACE\s+)?(?:(?:TEMP|TEMPORARY)\s+)?(?P<unique>UNIQUE\s+)?(?P<kind>TABLE|INDEX|VIEW|TRIGGER)\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[^\s(]+)\s*(?P<rest>.*)$"
 )
 _INSERT = re.compile(
     r"(?is)^(?:INSERT|REPLACE)\s+(?:OR\s+\w+\s+)?INTO\s+([^\s(]+)\s*(?:\(([^)]*)\))?\s*(VALUES|SELECT|WITH)\b\s*(.*)$"
@@ -641,11 +641,11 @@ class PlasmaSession(Session):
         m = _CREATE.match(sql)
         if not m:
             raise Unsupported(f"cannot parse CREATE statement: {sql[:60]}")
-        kind = m.group(2).upper()
-        name = _unquote_name(m.group(3))
-        rest = m.group(4).strip()
+        kind = m["kind"].upper()
+        name = _unquote_name(m["name"])
+        rest = m["rest"].strip()
         if kind == "TABLE":
-            if name in self.columns or name in self.views:
+            if name in self.views or (name in self.columns and not m["replace"]):
                 raise ValueError(f"table {name} already exists")
             if re.match(r"(?is)^AS\b", rest):
                 rows, cols = self.execute_query_named(rest[2:])

@@ -66,4 +66,5 @@ DROP VIEW IF EXISTS expensive, totals;
 - Views are checked when they are created, and a view that later loses a table it reads fails when it
   runs; PostgreSQL also re-checks at query time.
 - `CREATE MATERIALIZED VIEW` does not exist; every view is lazy.
-- `DROP VIEW ... CASCADE` is not supported yet.
+- `DROP VIEW ... CASCADE` is not supported yet. [`DROP TABLE ... CASCADE`](drop-table.md) drops the views that
+  read the table.
