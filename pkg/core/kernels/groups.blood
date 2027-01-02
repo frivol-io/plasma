@@ -313,20 +313,35 @@ pub struct KeyRows {
     priv rows: Vec<u8>,
     priv starts: Vec<u64>,
     priv hashes: Vec<u64>,
+    // The width of every key when they all have one, 0 when they are variable and `starts` gives
+    // each key's end. Fixed-width keys need no starts, and their hashes are recomputed from the
+    // key when one is asked for, so a spilled or flushed group costs its key bytes and nothing else.
+    priv width: u64,
 }
 
 pub fn KeyRows.new() -> KeyRows {
     let starts = Vec.new<u64>()
     starts.push(0)
-    KeyRows { rows: Vec.new<u8>(), starts, hashes: Vec.new<u64>() }
+    KeyRows { rows: Vec.new<u8>(), starts, hashes: Vec.new<u64>(), width: 0 }
 }
 
 pub fn KeyRows.len(k: KeyRows) -> u64 {
-    k.hashes.len()
+    if k.width > 0 { k.rows.len() / k.width } else { k.hashes.len() }
 }
 
 pub fn KeyRows.byte_size(k: KeyRows) -> u64 {
-    k.rows.len() + 8 * (k.starts.len() + k.hashes.len())
+    let starts = if k.width > 0 { 0 } else { 8 * k.starts.len() }
+    k.rows.len() + starts + 8 * k.hashes.len()
+}
+
+// The key of row `r` and its hash, recomputed from the key when the rows carry no hashes.
+priv fn KeyRows.key_at(k: KeyRows, r: u64) -> ([u8], u64) {
+    if k.width > 0 {
+        let key = k.rows[r * k.width..(r + 1) * k.width]
+        (key, hash_bytes(key))
+    } else {
+        (k.rows[k.starts[r]..k.starts[r + 1]], k.hashes[r])
+    }
 }
 
 pub fn GroupTable.byte_size(t: GroupTable) -> u64 {
@@ -361,8 +376,17 @@ priv fn vec_growth(len: u64, cap: u64, add: u64, width: u64) -> u64 {
 
 /// The encoded keys as a `LargeBinary` array and their hashes as a `UInt64` array, so they can be spilled.
 pub fn KeyRows.into_arrays(move k: KeyRows) -> (plasma.columnar.Array, plasma.columnar.Array) fails { plasma.columnar.InvalidArray } {
-    let KeyRows { rows, starts, hashes } = move k
+    let KeyRows { rows, starts, hashes, width } = move k
     let offsets = Vec.with_capacity<i64>(starts.len())
+    if width > 0 {
+        let n = rows.len() / width
+        for r in 0..n + 1 { offsets.push((r * width).to_i64()) }
+        let hashed = Vec.with_capacity<u64>(n)
+        for r in 0..n { hashed.push(hash_bytes(rows[r * width..(r + 1) * width])) }
+        let keys = plasma.columnar.VarBinaryArray.new<i64>(.LargeBinary, plasma.columnar.Buffer.from_vec(move offsets), plasma.columnar.Buffer.from_vec(move rows), .None)?
+        let hashed_array = plasma.columnar.PrimitiveArray.new<u64>(.UInt64, plasma.columnar.Buffer.from_vec(move hashed), .None)?
+        return (.Offsets64(keys), .U64(hashed_array))
+    }
     for s in starts { offsets.push(s.to_i64()) }
     let keys = plasma.columnar.VarBinaryArray.new<i64>(.LargeBinary, plasma.columnar.Buffer.from_vec(move offsets), plasma.columnar.Buffer.from_vec(move rows), .None)?
     let hashed = plasma.columnar.PrimitiveArray.new<u64>(.UInt64, plasma.columnar.Buffer.from_vec(move hashes), .None)?
@@ -377,7 +401,7 @@ pub fn KeyRows.from_arrays(keys: plasma.columnar.Array, hashes: plasma.columnar.
     }
     let starts = Vec.with_capacity<u64>(k.len() + 1)
     for o in k.offsets() { starts.push(o.to_u64()) }
-    KeyRows { rows: k.data().to_vec(), starts, hashes: h.values().to_vec() }
+    KeyRows { rows: k.data().to_vec(), starts, hashes: h.values().to_vec(), width: 0 }
 }
 
 pub fn GroupTable.insert(mut t: GroupTable, keys: [view plasma.columnar.Array], mut ids: Vec<u64>) fails { GroupError } {
@@ -1087,7 +1111,8 @@ pub fn GroupTable.insert_rows(mut t: GroupTable, keys: KeyRows, mut ids: Vec<u64
     ids.clear()
     ids.reserve(keys.len())
     for r in 0..keys.len() {
-        ids.push(find_or_add(mut t, keys.rows[keys.starts[r]..keys.starts[r + 1]], keys.hashes[r]))
+        let (key, h) = keys.key_at(r)
+        ids.push(find_or_add(mut t, key, h))
     }
 }
 
@@ -1189,6 +1214,14 @@ pub fn GroupTable.partition_groups(t: GroupTable, partitions: u64) -> Vec<Vec<u6
 /// The keys of `groups` as rows, so that they can be spilled with the groups' partial states.
 pub fn GroupTable.key_rows(t: GroupTable, groups: [u64]) -> KeyRows {
     let out = KeyRows.new()
+    if t.width > 0 {
+        // Fixed-width keys: no starts and no stored hashes, both are derived from the key bytes.
+        out.width = t.width
+        for g in groups {
+            out.rows.push_bytes(stored_key(t, g))
+        }
+        return out
+    }
     for g in groups {
         out.rows.push_bytes(stored_key(t, g))
         out.starts.push(out.rows.len())

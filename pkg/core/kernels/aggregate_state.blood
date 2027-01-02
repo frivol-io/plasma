@@ -2,95 +2,99 @@ namespace plasma.kernels
 
 /// The partial state of `groups`, one row per group, as arrays that `merge_state` takes back. COUNT(DISTINCT) keeps
 /// its values in a table of its own and MEDIAN keeps a list of them, so neither has such a state, and neither have
-/// ENTROPY and MAD.
+/// ENTROPY and MAD. Only the lanes the accumulator actually keeps are emitted, and the counts are one bit per group
+/// for an aggregate that only asks whether a group has a row, so a spilled group costs its keys and its state and
+/// nothing else.
 pub fn Accumulator.state(acc: Accumulator, groups: [u64]) -> Vec<plasma.columnar.Array> fails { AggregateError } {
     if acc.func is .CountDistinct | .Entropy | .Median | .Mad {
         fail AggregateError { message: "${acc.func.name()} has no partial state to spill" }
     }
     let n = groups.len()
     let known = acc.counts.len()
-    let counts = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
-    for g in groups { counts.push(if g < known { acc.counts[g] } else { 0 }) }
-    let out: Vec<plasma.columnar.Array> = [.I64(primitive_out(move counts, .Int64)?)]
-    match state_kind(acc) {
-        .Signed => {
-            let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
-            for g in groups { b.push(if g < known { acc.ints[g] } else { 0 }) }
-            out.push(.I64(primitive_out(move b, .Int64)?))
-        },
-        .Unsigned => {
-            let b = plasma.columnar.PrimitiveBuilder.with_capacity<u64>(n)
-            for g in groups { b.push(if g < known { acc.uints[g] } else { 0 }) }
-            out.push(.U64(primitive_out(move b, .UInt64)?))
-        },
-        .Float => {
-            let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
-            for g in groups { b.push(if g < known { acc.floats[g] } else { 0.0 }) }
-            out.push(.F64(primitive_out(move b, .Float64)?))
-        },
-        .Bytes => {
-            let offsets = Vec.with_capacity<i64>(n + 1)
-            let data = Vec.new<u8>()
-            offsets.push(0)
-            for g in groups {
-                if g < known && g < acc.texts.len() { data.push_bytes(acc.texts[g].view_of()) }
-                offsets.push(data.len().to_i64())
-            }
-            let texts = plasma.columnar.VarBinaryArray.new<i64>(.LargeBinary, plasma.columnar.Buffer.from_vec(move offsets), plasma.columnar.Buffer.from_vec(move data), .None) catch {
-                plasma.columnar.InvalidArray { message } => fail AggregateError { message },
-            }
-            out.push(.Offsets64(texts))
-        },
-        .Decimal => {
-            let decimals = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
-            let sums = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
-            let zero = plasma.columnar.Int128 { lo: 0, hi: 0 }
-            for g in groups {
-                decimals.push(if g < known && g < acc.decimals.len() { acc.decimals[g] } else { zero })
-                sums.push(if g < known && g < acc.dsums.len() { acc.dsums[g] } else { zero })
-            }
-            out.push(.I128(primitive_out(move decimals, .Decimal128 { precision: 38, scale: 0 })?))
-            out.push(.I128(primitive_out(move sums, .Decimal128 { precision: 38, scale: 0 })?))
-        },
-        // A variance of integers spills its i128 sum and sum of squares like a decimal state; a variance
-        // of floats spills two float columns.
-        .VarFloat => {
-            let sums = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
-            let sqs = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
-            for g in groups {
-                sums.push(if g < known { acc.floats[g] } else { 0.0 })
-                sqs.push(if g < known { acc.sumsqs[g] } else { 0.0 })
-            }
-            out.push(.F64(primitive_out(move sums, .Float64)?))
-            out.push(.F64(primitive_out(move sqs, .Float64)?))
-        },
-        .CorrSums => {
-            let sx = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
-            let sy = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
-            let sxy = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
-            let sx2 = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
-            let sy2 = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
-            let zero = CorrState { sum_x: 0.0, sum_y: 0.0, dist_xy: 0.0, dist_x2: 0.0, dist_y2: 0.0 }
-            for g in groups {
-                let c = if g < known { acc.corr[g] } else { zero }
-                sx.push(c.sum_x)
-                sy.push(c.sum_y)
-                sxy.push(c.dist_xy)
-                sx2.push(c.dist_x2)
-                sy2.push(c.dist_y2)
-            }
-            out.push(.F64(primitive_out(move sx, .Float64)?))
-            out.push(.F64(primitive_out(move sy, .Float64)?))
-            out.push(.F64(primitive_out(move sxy, .Float64)?))
-            out.push(.F64(primitive_out(move sx2, .Float64)?))
-            out.push(.F64(primitive_out(move sy2, .Float64)?))
-        },
-        .BestRow => {
-            let (values, keys) = best_of(acc, groups)?
-            out.push(move values)
-            out.push(move keys)
-        },
-        .Bool => {},
+    let out: Vec<plasma.columnar.Array> = []
+    if presence_counts(acc.func) {
+        let b = plasma.columnar.BooleanBuilder.with_capacity(n)
+        for g in groups { b.push(g < known && acc.counts[g] > 0) }
+        out.push(.Boolean(b.finish()))
+    } else {
+        let counts = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+        for g in groups { counts.push(if g < known { acc.counts[g] } else { 0 }) }
+        out.push(.I64(primitive_out(move counts, .Int64)?))
+    }
+    if uses_ints(acc) {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(n)
+        for g in groups { b.push(if g < known { acc.ints[g] } else { 0 }) }
+        out.push(.I64(primitive_out(move b, .Int64)?))
+    }
+    if uses_uints(acc) {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<u64>(n)
+        for g in groups { b.push(if g < known { acc.uints[g] } else { 0 }) }
+        out.push(.U64(primitive_out(move b, .UInt64)?))
+    }
+    if uses_floats(acc) {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+        for g in groups { b.push(if g < known { acc.floats[g] } else { 0.0 }) }
+        out.push(.F64(primitive_out(move b, .Float64)?))
+    }
+    if is_var(acc.func) && acc.kind == .Float {
+        let b = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+        for g in groups { b.push(if g < known { acc.sumsqs[g] } else { 0.0 }) }
+        out.push(.F64(primitive_out(move b, .Float64)?))
+    }
+    if acc.kind == .Bytes && acc.func != .ArgMin {
+        let offsets = Vec.with_capacity<i64>(n + 1)
+        let data = Vec.new<u8>()
+        offsets.push(0)
+        for g in groups {
+            if g < known && g < acc.texts.len() { data.push_bytes(acc.texts[g].view_of()) }
+            offsets.push(data.len().to_i64())
+        }
+        let texts = plasma.columnar.VarBinaryArray.new<i64>(.LargeBinary, plasma.columnar.Buffer.from_vec(move offsets), plasma.columnar.Buffer.from_vec(move data), .None) catch {
+            plasma.columnar.InvalidArray { message } => fail AggregateError { message },
+        }
+        out.push(.Offsets64(texts))
+    }
+    if uses_decimals(acc) {
+        let decimals = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
+        let zero = plasma.columnar.Int128 { lo: 0, hi: 0 }
+        for g in groups {
+            decimals.push(if g < known && g < acc.decimals.len() { acc.decimals[g] } else { zero })
+        }
+        out.push(.I128(primitive_out(move decimals, .Decimal128 { precision: 38, scale: 0 })?))
+    }
+    if uses_dsums(acc) {
+        let sums = plasma.columnar.PrimitiveBuilder.with_capacity<plasma.columnar.Int128>(n)
+        let zero = plasma.columnar.Int128 { lo: 0, hi: 0 }
+        for g in groups {
+            sums.push(if g < known && g < acc.dsums.len() { acc.dsums[g] } else { zero })
+        }
+        out.push(.I128(primitive_out(move sums, .Decimal128 { precision: 38, scale: 0 })?))
+    }
+    if keeps_sums(acc.func) {
+        let sx = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+        let sy = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+        let sxy = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+        let sx2 = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+        let sy2 = plasma.columnar.PrimitiveBuilder.with_capacity<f64>(n)
+        let zero = CorrState { sum_x: 0.0, sum_y: 0.0, dist_xy: 0.0, dist_x2: 0.0, dist_y2: 0.0 }
+        for g in groups {
+            let c = if g < known { acc.corr[g] } else { zero }
+            sx.push(c.sum_x)
+            sy.push(c.sum_y)
+            sxy.push(c.dist_xy)
+            sx2.push(c.dist_x2)
+            sy2.push(c.dist_y2)
+        }
+        out.push(.F64(primitive_out(move sx, .Float64)?))
+        out.push(.F64(primitive_out(move sy, .Float64)?))
+        out.push(.F64(primitive_out(move sxy, .Float64)?))
+        out.push(.F64(primitive_out(move sx2, .Float64)?))
+        out.push(.F64(primitive_out(move sy2, .Float64)?))
+    }
+    if acc.func == .ArgMin {
+        let (values, keys) = best_of(acc, groups)?
+        out.push(move values)
+        out.push(move keys)
     }
     out
 }
@@ -98,92 +102,98 @@ pub fn Accumulator.state(acc: Accumulator, groups: [u64]) -> Vec<plasma.columnar
 /// Merges the partial states that `state` gave, row `r` into group `ids[r]`.
 pub fn Accumulator.merge_state(mut acc: Accumulator, state: [plasma.columnar.Array], ids: [u64], group_count: u64) fails { AggregateError } {
     let other = Accumulator.new(acc.func, acc.input.clone())?
-    let width = state_width(state_kind(acc))
+    let width = acc.state_columns()
     if state.len() != width {
         fail AggregateError { message: "a partial state of ${acc.func.name()} has ${state.len()} columns but needs $width" }
     }
-    let .I64(counts) = state[0] else { fail bad_state(acc, 0) }
-    let n = counts.len()
-    if n != ids.len() {
-        fail AggregateError { message: "a partial state has $n rows but ${ids.len()} target groups; pass one target per row" }
+    if state.is_empty() {
+        fail AggregateError { message: "a partial state of ${acc.func.name()} has no counts column" }
+    }
+    let n = ids.len()
+    ensure_groups(mut other, n)
+    let at: u64 = 1
+    if presence_counts(acc.func) {
+        let .Boolean(bits) = state[0] else { fail bad_state(acc, 0) }
+        if bits.len() != n {
+            fail AggregateError { message: "a partial state has ${bits.len()} rows but ${n} target groups; pass one target per row" }
+        }
+        let view = bits.view()
+        for r in 0..n { other.counts[r] = if view.get(r) == .Some(true) { 1 } else { 0 } }
+    } else {
+        let .I64(counts) = state[0] else { fail bad_state(acc, 0) }
+        if counts.len() != n {
+            fail AggregateError { message: "a partial state has ${counts.len()} rows but ${n} target groups; pass one target per row" }
+        }
+        other.counts = counts.values().to_vec()
     }
     if acc.func == .ArgMin {
         ensure_groups(mut acc, group_count)
         return add_best(mut acc, ids, state[1], state[2]) catch { plasma.columnar.InvalidArray { message } => fail AggregateError { message } }
     }
-    ensure_groups(mut other, n)
-    other.counts = counts.values().to_vec()
-    match state_kind(acc) {
-        .Signed => {
-            let .I64(x) = state[1] else { fail bad_state(acc, 1) }
-            other.ints = x.values().to_vec()
-        },
-        .Unsigned => {
-            let .U64(x) = state[1] else { fail bad_state(acc, 1) }
-            other.uints = x.values().to_vec()
-        },
-        .Float => {
-            let .F64(x) = state[1] else { fail bad_state(acc, 1) }
-            other.floats = x.values().to_vec()
-        },
-        .Bytes => {
-            let .Offsets64(x) = state[1] else { fail bad_state(acc, 1) }
-            for r in 0..n {
-                other.texts[r].clear()
-                if x.get(r) is .Some(bytes) { other.texts[r].push_bytes(bytes) }
-            }
-        },
-        .Decimal => {
-            let .I128(d) = state[1] else { fail bad_state(acc, 1) }
-            let .I128(sums) = state[2] else { fail bad_state(acc, 2) }
-            other.decimals = d.values().to_vec()
-            other.dsums = sums.values().to_vec()
-        },
-        .VarFloat => {
-            let .F64(x) = state[1] else { fail bad_state(acc, 1) }
-            let .F64(q) = state[2] else { fail bad_state(acc, 2) }
-            other.floats = x.values().to_vec()
-            other.sumsqs = q.values().to_vec()
-        },
-        .CorrSums => {
-            let cols: Vec<Vec<f64>> = []
-            for j in 1..6 {
-                let .F64(c) = state[j] else { fail bad_state(acc, j) }
-                cols.push(c.values().to_vec())
-            }
-            for r in 0..n {
-                other.corr[r] = CorrState { sum_x: cols[0][r], sum_y: cols[1][r], dist_xy: cols[2][r], dist_x2: cols[3][r], dist_y2: cols[4][r] }
-            }
-        },
-        .BestRow | .Bool => {},
+    if uses_ints(acc) {
+        let .I64(x) = state[at] else { fail bad_state(acc, at) }
+        other.ints = x.values().to_vec()
+        at += 1
+    }
+    if uses_uints(acc) {
+        let .U64(x) = state[at] else { fail bad_state(acc, at) }
+        other.uints = x.values().to_vec()
+        at += 1
+    }
+    if uses_floats(acc) {
+        let .F64(x) = state[at] else { fail bad_state(acc, at) }
+        other.floats = x.values().to_vec()
+        at += 1
+    }
+    if is_var(acc.func) && acc.kind == .Float {
+        let .F64(x) = state[at] else { fail bad_state(acc, at) }
+        other.sumsqs = x.values().to_vec()
+        at += 1
+    }
+    if acc.kind == .Bytes && acc.func != .ArgMin {
+        let .Offsets64(x) = state[at] else { fail bad_state(acc, at) }
+        for r in 0..n {
+            other.texts[r].clear()
+            if x.get(r) is .Some(bytes) { other.texts[r].push_bytes(bytes) }
+        }
+        at += 1
+    }
+    if uses_decimals(acc) {
+        let .I128(d) = state[at] else { fail bad_state(acc, at) }
+        other.decimals = d.values().to_vec()
+        at += 1
+    }
+    if uses_dsums(acc) {
+        let .I128(sums) = state[at] else { fail bad_state(acc, at) }
+        other.dsums = sums.values().to_vec()
+        at += 1
+    }
+    if keeps_sums(acc.func) {
+        let cols: Vec<Vec<f64>> = []
+        for j in 0..5 {
+            let .F64(c) = state[at + j] else { fail bad_state(acc, at + j) }
+            cols.push(c.values().to_vec())
+        }
+        for r in 0..n {
+            other.corr[r] = CorrState { sum_x: cols[0][r], sum_y: cols[1][r], dist_xy: cols[2][r], dist_x2: cols[3][r], dist_y2: cols[4][r] }
+        }
     }
     acc.merge(other, ids, group_count)?
 }
 
 /// How many arrays `state` gives.
 pub fn Accumulator.state_columns(acc: Accumulator) -> u64 {
-    state_width(state_kind(acc))
-}
-
-// AVG of integers adds them up as floats. A variance of integers spills like a decimal state, so that
-// its i128 sum and sum of squares survive the spill.
-priv fn state_kind(acc: Accumulator) -> Kind {
-    if acc.func == .Avg && (acc.kind == .Signed || acc.kind == .Unsigned) { return .Float }
-    if is_bits(acc.func) { return .Unsigned }
-    if is_var(acc.func) { return if acc.kind == .Float { .VarFloat } else { .Decimal } }
-    if keeps_sums(acc.func) { return .CorrSums }
-    if acc.func == .ArgMin { return .BestRow }
-    if acc.kind == .Bool && (acc.func == .Min || acc.func == .Max) { return .Signed }
-    acc.kind
-}
-
-priv fn state_width(kind: Kind) -> u64 {
-    match kind {
-        .Signed | .Unsigned | .Float | .Bytes => 2,
-        .Decimal | .VarFloat | .BestRow => 3,
-        .CorrSums => 6,
-        .Bool => 1,
-    }
+    let n: u64 = 1
+    if uses_ints(acc) { n += 1 }
+    if uses_uints(acc) { n += 1 }
+    if uses_floats(acc) { n += 1 }
+    if is_var(acc.func) && acc.kind == .Float { n += 1 }
+    if acc.kind == .Bytes && acc.func != .ArgMin { n += 1 }
+    if uses_decimals(acc) { n += 1 }
+    if uses_dsums(acc) { n += 1 }
+    if keeps_sums(acc.func) { n += 5 }
+    if acc.func == .ArgMin { n += 2 }
+    n
 }
 
 priv fn bad_state(acc: Accumulator, column: u64) -> AggregateError {
