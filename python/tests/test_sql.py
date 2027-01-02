@@ -484,3 +484,11 @@ def test_string_agg_in_many_groups_agrees_with_pandas():
     out = pm.sql("SELECT k, string_agg(t, '; ' ORDER BY x DESC) AS t FROM t GROUP BY k ORDER BY k", t=pa.Table.from_pandas(frame)).to_pandas()
     wanted = frame.sort_values("x", ascending=False).groupby("k")["t"].agg("; ".join)
     assert out["t"].tolist() == wanted.tolist()
+
+
+def test_sql_refuses_a_lazy_frame_table():
+    import pytest
+
+    lf = pm.DataFrame({"a": [1, 2]}).lazy()
+    with pytest.raises(TypeError, match="LazyFrame"):
+        pm.sql("SELECT * FROM lf", lf=lf)

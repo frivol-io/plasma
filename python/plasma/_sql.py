@@ -209,7 +209,9 @@ def sql(query: str, /, **tables) -> Result:
     its global variables. A table is a ``pyarrow.Table`` or ``RecordBatch``, a ``pandas.DataFrame``,
     a :class:`Result`, or any object with ``__arrow_c_stream__``. A keyword argument may also be the
     path of a Parquet file (``.parquet``), a CSV file, or the folder of a Delta Lake table (the one with
-    a ``_delta_log`` folder); use :class:`plasma.DeltaTable` for an older version or a time. Unquoted
+    a ``_delta_log`` folder); use :class:`plasma.DeltaTable` for an older version or a time. A plasma
+    :class:`LazyFrame` is refused: exporting it would collect it before the query runs, so pass the
+    path it scans instead. Unquoted
     names in SQL are lower case, so a variable with capitals needs double quotes: ``FROM "Orders"``.
 
     Raises :class:`SqlError` if the query is refused or fails.
@@ -305,6 +307,11 @@ def _run(query: str, tables: dict) -> Result:
                     files.append({"name": name, "path": path})
             elif isinstance(value, Result) and value._table is None:
                 results.append({"name": name, "handle": value._handle})
+            elif type(value).__module__ == "plasma.frame" and type(value).__name__ == "LazyFrame":
+                raise TypeError(
+                    f"table `{name}` is a plasma LazyFrame, which __arrow_c_stream__ would collect before the "
+                    "query runs; pass the file path it scans, an Arrow table, or collect it into a DataFrame first"
+                )
             elif _is_table(value):
                 for schema, array in _export(value):
                     names.append(name)
