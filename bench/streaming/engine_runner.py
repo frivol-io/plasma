@@ -1,0 +1,309 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["duckdb==2.0.1", "polars==2.2.0"]
+# ///
+"""Run TPC-H queries on one reference engine in its streaming mode, emitting JSON lines.
+
+This is a subprocess of bench/streaming/run.py, which measures the peak memory of the process and
+collects the JSON lines into one record. DuckDB runs with `SET memory_limit` so that it spills what
+does not fit; Polars runs with `collect(engine="streaming")`, which processes the data in morsels
+instead of materializing it. The query texts, data files, run protocol and answer checks are the
+ones of bench/compare/run.py, so `ok` and `WRONG` mean the same here as there.
+"""
+
+import argparse
+import json
+import pathlib
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+TPCH_TABLES = ("region", "nation", "supplier", "customer", "part", "partsupp", "orders", "lineitem")
+
+
+def first_line(error: Exception) -> str:
+    return str(error).strip().splitlines()[0] if str(error).strip() else error.__class__.__name__
+
+
+class DuckDB:
+    name = "duckdb"
+
+    def __init__(self, memory_limit: str) -> None:
+        import duckdb
+
+        self.duckdb = duckdb
+        self.con = duckdb.connect()
+        self.con.execute(f"SET memory_limit = '{memory_limit}'")
+
+    def version(self) -> str:
+        return self.duckdb.__version__
+
+    def settings(self) -> str:
+        threads = self.con.execute("SELECT current_setting('threads')").fetchone()[0]
+        limit = self.con.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+        return f"memory_limit={limit}, {threads} threads"
+
+    def open_tpch(self, folder: pathlib.Path, file_format: str) -> None:
+        for table in TPCH_TABLES:
+            file = folder / f"{table}.{file_format}"
+            if not file.exists():
+                sys.exit(f"{file} is missing; first run: uv run --script bench/tpch/prepare.py --scale {folder.name[2:]}")
+            quoted = "'" + str(file).replace("'", "''") + "'"
+            if file_format == "parquet":
+                reader = f"read_parquet({quoted})"
+            else:
+                reader = f"read_csv({quoted}, header = true)"
+            self.con.execute(f"CREATE OR REPLACE VIEW {table} AS SELECT * FROM {reader}")
+
+    def execute(self, sql: str) -> tuple[list[str], list[tuple]]:
+        cursor = self.con.execute(sql)
+        columns = [d[0] for d in cursor.description] if cursor.description else []
+        return columns, cursor.fetchall()
+
+
+class Polars:
+    name = "polars"
+
+    def __init__(self, memory_limit: str) -> None:
+        import polars as pl
+
+        self.pl = pl
+        self.ctx = pl.SQLContext()
+
+    def version(self) -> str:
+        return self.pl.__version__
+
+    def settings(self) -> str:
+        import os
+
+        size = getattr(self.pl, "thread_pool_size", None) or getattr(self.pl, "threadpool_size", None)
+        threads = size() if size else os.cpu_count()
+        return f"engine=streaming, {threads} threads"
+
+    def open_tpch(self, folder: pathlib.Path, file_format: str) -> None:
+        for table in TPCH_TABLES:
+            file = folder / f"{table}.{file_format}"
+            if not file.exists():
+                sys.exit(f"{file} is missing; first run: uv run --script bench/tpch/prepare.py --scale {folder.name[2:]}")
+            if file_format == "parquet":
+                frame = self.pl.scan_parquet(str(file))
+            else:
+                frame = self.pl.scan_csv(str(file), has_header=True, try_parse_dates=True)
+            self.ctx.register(table, frame)
+
+    def execute(self, sql: str) -> tuple[list[str], list[tuple]]:
+        frame = self.ctx.execute(sql, eager=False).collect(engine="streaming")
+        return frame.columns, [tuple(row) for row in frame.rows()]
+
+
+# The answer checks are the ones of bench/compare/run.py and bench/tpch/answer.blood.
+
+PROMISES = {
+    1: ([0, 1], [6, 7, 8]),
+    2: ([0, 2, 1, 3], []),
+    3: ([1, 2], []),
+    5: ([1], []),
+    6: ([], []),
+    7: ([0, 1, 2], []),
+    8: ([0], [1]),
+    9: ([0, 1], []),
+    10: ([2], []),
+    11: ([1], []),
+    13: ([1, 0], []),
+    14: ([], [0]),
+    16: ([3, 0, 1, 2], []),
+    17: ([], [0]),
+    18: ([4, 3], []),
+    19: ([], []),
+    21: ([1, 0], []),
+}
+
+
+def promise_of(query: int) -> tuple[list[int], list[int]]:
+    return PROMISES.get(query, ([0], []))
+
+
+def parse_answer(text: str) -> tuple[int, list[list[str | None]]]:
+    lines = text.split("\n")
+    columns = len(lines[0].split("|"))
+    rows = []
+    for line in lines[1:]:
+        if line or columns == 1:
+            rows.append([cell if cell else None for cell in line.split("|")])
+    if text.endswith("\n") and columns == 1:
+        rows.pop()
+    return columns, rows
+
+
+def cell_of(value) -> str | None:
+    return None if value is None else str(value)
+
+
+def checker_for(answer_text: str, promise: tuple[list[int], list[int]]):
+    want = parse_answer(answer_text)
+
+    def check(columns: list[str], rows: list[tuple]) -> str | None:
+        got = (len(columns), [[cell_of(v) for v in row] for row in rows])
+        return difference(got, want, promise)
+
+    return check
+
+
+def difference(got, want, promise) -> str | None:
+    keys, approximate = promise
+    if got[0] != want[0]:
+        return f"{got[0]} columns instead of {want[0]}"
+    if len(got[1]) != len(want[1]):
+        return f"{len(got[1])} rows instead of {len(want[1])}"
+    for r in range(len(got[1])):
+        for k in keys:
+            if not same_cell(got[1][r][k], want[1][r][k], k in approximate):
+                return f"row {r + 1} is {shown(got[1][r])} instead of {shown(want[1][r])}"
+    start = 0
+    count = len(got[1])
+    while start < count:
+        end = start + 1
+        while end < count and same_keys(want[1][start], want[1][end], keys):
+            end += 1
+        taken = [False] * (end - start)
+        for r in range(start, end):
+            for w in range(start, end):
+                if taken[w - start] or not same_row(got[1][r], want[1][w], promise):
+                    continue
+                taken[w - start] = True
+                break
+            else:
+                return f"row {r + 1} is {shown(got[1][r])} instead of {shown(want[1][r])}"
+        start = end
+    return None
+
+
+def same_keys(a, b, keys) -> bool:
+    return all(a[k] == b[k] for k in keys)
+
+
+def same_row(got, want, promise) -> bool:
+    keys, approximate = promise
+    return all(same_cell(got[c], want[c], c in approximate) for c in range(len(got)))
+
+
+def same_cell(got, want, approximate: bool) -> bool:
+    if got is None or want is None:
+        return got == want
+    if not approximate:
+        return plain(got) == plain(want)
+    try:
+        x = float(got)
+        y = float(want)
+    except ValueError:
+        return got == want
+    allowed = 0.0 if "e" in got else 10.0 ** -decimals_of(got)
+    return abs(x - y) <= allowed + 1e-12 * abs(y)
+
+
+def decimals_of(number: str) -> int:
+    at = number.find(".")
+    return 0 if at < 0 else len(number) - at - 1
+
+
+def plain(text: str) -> str:
+    digits = False
+    points = 0
+    for i, ch in enumerate(text):
+        if ch == ".":
+            points += 1
+        elif "0" <= ch <= "9":
+            digits = True
+        elif not (i == 0 and ch == "-"):
+            return text
+    if not digits or points != 1:
+        return text
+    end = len(text)
+    while text[end - 1] == "0":
+        end -= 1
+    if text[end - 1] == ".":
+        end -= 1
+    return text[:end]
+
+
+def shown(row) -> str:
+    return "|".join("NULL" if cell is None else cell for cell in row)
+
+
+def chosen(list_text: str, count: int) -> list[int]:
+    if not list_text:
+        return list(range(1, count + 1))
+    numbers = []
+    for part in list_text.split(","):
+        try:
+            number = int(part.strip())
+        except ValueError:
+            number = 0
+        if number < 1 or number > count:
+            sys.exit(f"'{part.strip()}' is not a TPC-H query; use numbers from 1 to {count}, such as 1,3,6")
+        numbers.append(number)
+    return numbers
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", choices=["duckdb", "polars"], required=True)
+    parser.add_argument("--folder", required=True, help="TPC-H data folder made by bench/tpch/prepare.py")
+    parser.add_argument("--format", choices=["parquet", "csv"], default="parquet")
+    parser.add_argument("--queries", default="", help="such as 1,3,6; all 22 if left out")
+    parser.add_argument("--runs", type=int, default=3, help="timed runs per query, after one that is not timed")
+    parser.add_argument("--memory-limit", default="64MiB", help="such as 64MiB; DuckDB sets it, Polars streams by design")
+    arguments = parser.parse_args()
+
+    folder = pathlib.Path(arguments.folder)
+    if not (folder / "queries").is_dir():
+        sys.exit(f"{folder} is missing; first run: uv run --script bench/tpch/prepare.py --scale {folder.name[2:]}")
+
+    engine = DuckDB(arguments.memory_limit) if arguments.engine == "duckdb" else Polars(arguments.memory_limit)
+    engine.open_tpch(folder, arguments.format)
+
+    print(json.dumps({"event": "header", "engine": engine.name, "version": engine.version(), "settings": engine.settings()}), flush=True)
+
+    numbers = chosen(arguments.queries, 22)
+    right = 0
+    for number in numbers:
+        sql = (folder / "queries" / f"{number}.sql").read_text().strip().rstrip(";")
+        check = checker_for((folder / "answers" / f"{number}.txt").read_text(), promise_of(number))
+        times: list[int] = []
+        rows = 0
+        status = "ok"
+        note = ""
+        for run in range(arguments.runs + 1):
+            started = time.perf_counter_ns()
+            try:
+                columns, result_rows = engine.execute(sql)
+            except Exception as error:
+                status, note = "failed", first_line(error)
+                break
+            elapsed = time.perf_counter_ns() - started
+            problem = check(columns, result_rows)
+            if problem is not None:
+                status, note = "WRONG", problem
+                break
+            if run > 0:
+                times.append(elapsed)
+            rows = len(result_rows)
+        if status == "ok":
+            right += 1
+        times.sort()
+        print(json.dumps({
+            "event": "query",
+            "query": number,
+            "nanoseconds": times,
+            "rows": rows,
+            "result": status,
+            "note": note,
+        }), flush=True)
+
+    print(json.dumps({"event": "done", "right": right, "total": len(numbers)}), flush=True)
+    return 0 if right == len(numbers) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
