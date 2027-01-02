@@ -42,6 +42,7 @@ doctest.
 | `geometric_mean(x)` | numbers above 0 | `double precision` | every input is null |
 | `weighted_avg(x, w)` | a number, and its weight | `double precision`: `sum(x * w) / sum(w)` over the rows that have `x` | every input is null, or the weights add up to 0 |
 | `median(x)` | any number | `double precision` | every input is null |
+| `mad(x)` | any number | `double precision`: the median of the distances to the median | every input is null |
 | `mode(x)`, `mode() WITHIN GROUP (ORDER BY x)` | any type | the type of `x` | every input is null |
 | `percentile_cont(p) WITHIN GROUP (ORDER BY x)`, `quantile_cont(x, p)` | any number, and a constant from 0 to 1 | `double precision` | every input is null |
 | `percentile_disc(p) WITHIN GROUP (ORDER BY x)`, `quantile_disc(x, p)` | any type, and a constant from 0 to 1 | the type of `x` | every input is null |
@@ -50,9 +51,11 @@ doctest.
 | `var_pop(x)` | any number | `double precision` | every input is null |
 | `stddev(x)`, `stddev_samp(x)` | any number | `double precision` | fewer than two inputs |
 | `stddev_pop(x)` | any number | `double precision` | every input is null |
+| `sem(x)` | any number | `double precision`: the standard error of the mean, `stddev_pop(x) / sqrt(count(x))` | every input is null |
 | `skewness(x)` | any number | `double precision`: how far the values lean to one side, 0 if they are even | fewer than three inputs, or all are the same |
 | `kurtosis(x)` | any number | `double precision`: how heavy the tails are compared with a normal distribution, which has 0; for a sample | fewer than four inputs, or all are the same |
 | `kurtosis_pop(x)` | any number | the same, for all values instead of a sample | fewer than two inputs, or all are the same |
+| `entropy(x)` | any type | `double precision`: how evenly the rows are spread over the values, in bits; 0 if all are the same | every input is null |
 | `corr(x, y)` | two numbers | `double precision` | fewer than two paired rows, or zero variance in either input |
 | `covar_pop(x, y)` | two numbers | `double precision` | no paired rows |
 | `covar_samp(x, y)` | two numbers | `double precision` | fewer than two paired rows |
@@ -203,6 +206,19 @@ where neither side is null:
 ...     FROM (VALUES (1, 1), (2, 2), (3, 3)) AS t(a, b)
 ... """).to_arrow().to_pydict()
 {'c': [1.0]}
+```
+
+Two values that are as common as each other have an `entropy` of 1 bit, and four of them 2 bits. `mad` shows how far
+the values are apart, like `stddev`, but a few values that are far away hardly change it:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT entropy(team) AS bits, mad(score) AS mad,
+...            stddev(score) AS sd
+...     FROM (VALUES ('a', 1), ('b', 2), ('a', 3), ('b', 99))
+...         AS t(team, score)
+... """).to_arrow().to_pydict()
+{'bits': [1.0], 'mad': [1.0], 'sd': [48.50687236533259]}
 ```
 
 As in PostgreSQL, `var_samp` and `stddev_samp` of a single row are null, `var_pop` and
@@ -411,7 +427,8 @@ arguments. `start` and `length` are `integer`.
 - `sum(bigint)` is `bigint`, and a sum that does not fit is an error. PostgreSQL returns `numeric`.
 - `avg` of integers is `double precision`. PostgreSQL returns `numeric`.
 - `median`, `var`, `stddev` and `corr` return `double precision` for every input; PostgreSQL returns `numeric` for exact numeric inputs.
-- `product` is an addition; PostgreSQL does not have it.
+- `product`, `entropy`, `mad` and `sem` are additions; PostgreSQL does not have them. DuckDB gives 0 for the `entropy`
+  of no values. Its `mad` keeps the type of a `decimal` and also takes dates and times.
 - `sum(real)` is `double precision`. PostgreSQL returns `real`.
 - `sum` and `avg` do not take intervals or times yet.
 - `min` and `max` also take `bytea`, which PostgreSQL 16 refuses.

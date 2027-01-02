@@ -493,3 +493,18 @@ def test_a_result_that_failed_halfway_fails_again(tmp_path):
     for read in (lambda: result.num_rows, lambda: result.num_rows, result.to_arrow):
         with pytest.raises(pm.SqlError, match="division by zero"):
             read()
+
+
+def test_entropy_mad_and_sem_in_many_groups_agree_with_pandas():
+    rng = np.random.default_rng(11)
+    cents = rng.integers(-900, 900, 60_000)
+    frame = pd.DataFrame({"k": rng.integers(0, 5_000, 60_000), "x": cents / 100})
+    table = pa.table({"k": frame["k"], "x": pa.array(cents / 100).cast(pa.decimal128(10, 2))})
+    query = "SELECT k, entropy(x) AS e, mad(x) AS m, sem(x) AS s FROM t GROUP BY k ORDER BY k"
+    groups = frame.groupby("k")["x"]
+    shares = frame.groupby(["k", "x"]).size() / frame.groupby("k").size()
+    for t in (table, pa.Table.from_pandas(frame)):
+        out = pm.sql(query, t=t).to_pandas()
+        np.testing.assert_allclose(out["e"], -(shares * np.log2(shares)).groupby("k").sum(), atol=1e-12)
+        np.testing.assert_allclose(out["m"], groups.apply(lambda v: (v - v.median()).abs().median()), atol=1e-12)
+        np.testing.assert_allclose(out["s"], groups.sem(ddof=0), atol=1e-12)

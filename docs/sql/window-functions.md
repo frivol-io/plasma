@@ -121,7 +121,7 @@ function; it does not order the result of the query. Nulls sort as in
 ```
 
 Every [aggregate function](functions.md#aggregate-functions) also works with `OVER`, with the same types
-and nulls. It uses the rows in the frame. `mode` needs a window without `ORDER BY`.
+and nulls. It uses the rows in the frame. `mode`, `entropy` and `mad` need a window without `ORDER BY`.
 
 ```{doctest}
 >>> pm.sql("""
