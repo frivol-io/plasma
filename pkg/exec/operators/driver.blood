@@ -119,6 +119,8 @@ priv struct PhaseJob {
     sink: SinkPlan,
     joins: Vec<Option<BuiltJoin>>,
     agg_partitions: u64,
+    // The workers the aggregate sink plans for, before a memory limit multiplies its partitions.
+    agg_workers: u64 = 0,
     memory: view plasma.memory.Manager,
     // What to do when it runs out.
     advice: str,
@@ -150,6 +152,7 @@ priv fn start_phase(job: PhaseJob, worker: u64) -> PhaseState {
             w.hot_groups = hot_groups(plan, job.agg_partitions, job.morsel_rows)
         }
         w.limited = job.memory.budget() != std.u64.MAX
+        w.par_agg = job.agg_workers > 0 && job.agg_workers <= PAR_AGG_WORKERS
         use_slots(mut w, plan, job.agg_partitions, job.morsel_rows) catch {
             Error { message } => {
                 state.error = .Some(message)
@@ -161,7 +164,7 @@ priv fn start_phase(job: PhaseJob, worker: u64) -> PhaseState {
     state
 }
 
-priv fn step_phase(job: PhaseJob, mut state: PhaseState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow needs { std.sys.Fs } {
+priv fn step_phase(job: PhaseJob, mut state: PhaseState, m: plasma.exec.scheduler.Morsel) -> plasma.exec.scheduler.Flow needs { std.tasks.Tasks, std.sys.Fs } {
     if state.error is .Some(_) {
         return .Stop
     }
@@ -169,7 +172,7 @@ priv fn step_phase(job: PhaseJob, mut state: PhaseState, m: plasma.exec.schedule
     step_at(job, mut state, job.start_at + m.index)
 }
 
-priv fn step_at(job: PhaseJob, mut state: PhaseState, at: u64) -> plasma.exec.scheduler.Flow needs { std.sys.Fs } {
+priv fn step_at(job: PhaseJob, mut state: PhaseState, at: u64) -> plasma.exec.scheduler.Flow needs { std.tasks.Tasks, std.sys.Fs } {
     start_laps(mut state.scratch.laps)
     let flow = run_step(job, mut state, at)
     lap_sink(mut state.scratch.laps)
@@ -177,7 +180,7 @@ priv fn step_at(job: PhaseJob, mut state: PhaseState, at: u64) -> plasma.exec.sc
     flow
 }
 
-priv fn run_step(job: PhaseJob, mut state: PhaseState, at: u64) -> plasma.exec.scheduler.Flow needs { std.sys.Fs } {
+priv fn run_step(job: PhaseJob, mut state: PhaseState, at: u64) -> plasma.exec.scheduler.Flow needs { std.tasks.Tasks, std.sys.Fs } {
     if state.error is .Some(_) {
         return .Stop
     }
@@ -338,7 +341,7 @@ priv fn read_ahead(src: GroupSource, start_at: u64, j: u64, units: u64, pool: st
 }
 
 // Decodes row group `g` and sends each of its batches through the operators as part of one unit.
-priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64) needs { std.sys.Fs } fails { Error } {
+priv fn run_group(job: PhaseJob, mut state: PhaseState, src: GroupSource, g: u64) needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
     let extra: Option<plasma.formats.parquet.Condition> = .None
     let bound = job.bound.load(.Acquire)
     if bound != NO_BOUND && job.top is .Some(top) && top.column is .Some(column) { extra = bound_condition(top, column, bound) }
@@ -368,7 +371,7 @@ priv enum Unit {
     Owned(plasma.columnar.RecordBatch),
 }
 
-priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: Unit, index: u64) fails { Error } {
+priv fn run_unit(job: PhaseJob, mut state: PhaseState, move input: Unit, index: u64) needs { std.tasks.Tasks } fails { Error } {
     let loops: Vec<WorkAt> = []
     let from = job.first_operator
     let rows = match input { .View(v) => v.rows(), .Owned(b) => b.rows() }
@@ -453,7 +456,7 @@ priv fn built_join(joins: [Option<BuiltJoin>], build: u64) -> view BuiltJoin fai
 // `Stop` if the unit has returned all rows that are needed of it.
 // The aggregate sink reads its input as a view, so a scan window that no operator materialized reaches it
 // without a copy.
-priv fn agg_sink_batch(job: PhaseJob, mut state: PhaseState, batch: plasma.columnar.BatchView, index: u64) -> plasma.exec.scheduler.Flow fails { Error } {
+priv fn agg_sink_batch(job: PhaseJob, mut state: PhaseState, batch: plasma.columnar.BatchView, index: u64) -> plasma.exec.scheduler.Flow needs { std.tasks.Tasks } fails { Error } {
     let .Aggregate(plan) = job.sink else { fail Error { message: "not an aggregate sink" } }
     if std.mem.take(mut state.agg) is .Some(w) {
         start_unit(mut w, plan, index)?
@@ -466,7 +469,7 @@ priv fn agg_sink_batch(job: PhaseJob, mut state: PhaseState, batch: plasma.colum
     .Continue
 }
 
-priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move unit: Unit, index: u64) -> plasma.exec.scheduler.Flow fails { Error } {
+priv fn sink_batch(job: PhaseJob, mut state: PhaseState, move unit: Unit, index: u64) -> plasma.exec.scheduler.Flow needs { std.tasks.Tasks } fails { Error } {
     if job.sink is .Aggregate(_) {
         match move unit {
             .View(v) => return agg_sink_batch(job, mut state, v, index)?,
@@ -1013,7 +1016,8 @@ priv fn phase_with(move operators: Vec<Operator>, move input: Input, needed: u64
     let sort_copy: Option<SortPlan> = if sink is .Sort(plan) { .Some(clone_sort_plan(plan)) } else { .None }
     let job = PhaseJob { units: Vec.new<plasma.columnar.RecordBatch>(), scan: .None, groups: .None, chunks: .None, merge: .None, spilled: .None, first_operator: 0, first_index: 0, operators, morsel_rows: settings.morsel_rows, needed, emitted: std.sync.Atomic.new(0u64), sink, joins: std.mem.take(mut joins), agg_partitions: 1, memory, advice: advice.clone(), start_at: 0, loaded: LoadedGroups { parts: [], offsets: [] }, range_from: 0, range_to: std.u64.MAX, top: .None, bound: std.sync.Atomic.new(NO_BOUND), meter }
     if plan_copy is .Some(_) {
-        job.agg_partitions = plasma.exec.scheduler.worker_count(settings, 0xffffffff) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+        job.agg_workers = plasma.exec.scheduler.worker_count(settings, 0xffffffff) catch { plasma.exec.scheduler.SettingsError { message } => fail Error { message } }
+        job.agg_partitions = job.agg_workers
         if memory.budget() != std.u64.MAX { job.agg_partitions = job.agg_partitions * SPILL_PARTITIONS_PER_WORKER }
     }
     let states = Vec.new<PhaseState>()
