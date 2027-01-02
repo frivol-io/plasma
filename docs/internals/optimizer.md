@@ -325,6 +325,16 @@ and `AND`, `OR`, `NOT` of those. If the filter keeps every row the aggregate is 
 keeps none, the aggregate is over no rows: `count` is 0 and `min` and `max` are null. Anything else leaves the
 plan alone.
 
+## Grouping the values of DISTINCT aggregates
+
+`group_distinct_values` changes `SELECT k, sum(DISTINCT x) FROM t GROUP BY k` into
+`SELECT k, sum(x) FROM (SELECT k, x FROM t GROUP BY k, x) GROUP BY k`. A `DISTINCT` aggregate keeps its values in one
+table for each worker. Grouping splits that work over the cores and can spill, so it is faster and needs less memory.
+
+All aggregates of the node have to use the same `x`, without `FILTER`. Next to them, only aggregates that don't care
+about repeated values may use `x` without `DISTINCT`, such as `min`. `string_agg` stays, because it puts its values in
+order.
+
 ## Ordering joins
 
 `order_joins` chooses the order of inner joins and which side of a join gets the hash table. It is not a `Rule`,
