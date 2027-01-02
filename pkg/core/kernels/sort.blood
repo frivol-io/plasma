@@ -117,6 +117,9 @@ priv fn radix_fixed<T: CastNative + plasma.columnar.Native + Copy>(v: plasma.col
     }
 }
 
+// The row count above which the counting passes run on worker threads.
+priv const PAR_COUNT_ROWS: u64 = 32768
+
 // One stable counting-sort pass over the byte of `words` at `shift`.
 priv fn radix_pass(src: [u64], mut dst: Vec<u64>, words: [u64], shift: u64) {
     let counts = Vec.filled<u64>(256, 0)
@@ -138,6 +141,85 @@ priv fn radix_pass(src: [u64], mut dst: Vec<u64>, words: [u64], shift: u64) {
 priv fn radix_pass_markers(src: [u64], mut dst: Vec<u64>, markers: [u8]) {
     let counts = Vec.filled<u64>(3, 0)
     for r in src { counts[markers[r].to_u64()] = counts[markers[r].to_u64()] + 1 }
+    let sum = 0u64
+    for c in 0..3u64 {
+        let x = counts[c]
+        counts[c] = sum
+        sum = sum + x
+    }
+    for r in src {
+        let d = markers[r].to_u64()
+        dst[counts[d]] = r
+        counts[d] = counts[d] + 1
+    }
+}
+
+// The histogram of the byte of `words` at `shift` over `src`, built by `workers` threads each
+// counting a chunk of `src`, then summed. The result equals the serial histogram.
+priv fn radix_count_par(src: [u64], words: [u64], shift: u64, workers: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let n = src.len()
+    let chunk = (n + workers - 1) / workers
+    let partials = std.tasks.run_workers(workers, { w =>
+        let counts = Vec.filled<u64>(256, 0)
+        let start = w * chunk
+        let end = std.num.min(start + chunk, n)
+        for i in start..end {
+            let d = (words[src[i]] >> shift) & 255
+            counts[d] = counts[d] + 1
+        }
+        counts
+    })
+    let total = Vec.filled<u64>(256, 0)
+    for p in partials.view_of() {
+        for d in 0..256u64 {
+            total[d] = total[d] + p[d]
+        }
+    }
+    total
+}
+
+// The same over the marker bytes.
+priv fn radix_count_markers_par(src: [u64], markers: [u8], workers: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let n = src.len()
+    let chunk = (n + workers - 1) / workers
+    let partials = std.tasks.run_workers(workers, { w =>
+        let counts = Vec.filled<u64>(3, 0)
+        let start = w * chunk
+        let end = std.num.min(start + chunk, n)
+        for i in start..end {
+            let d = markers[src[i]].to_u64()
+            counts[d] = counts[d] + 1
+        }
+        counts
+    })
+    let total = Vec.filled<u64>(3, 0)
+    for p in partials.view_of() {
+        for d in 0..3u64 {
+            total[d] = total[d] + p[d]
+        }
+    }
+    total
+}
+
+// One counting-sort pass with the histogram built on `workers` threads; the scatter stays serial.
+priv fn radix_pass_par(src: [u64], mut dst: Vec<u64>, words: [u64], shift: u64, workers: u64) needs { std.tasks.Tasks } {
+    let counts = radix_count_par(src, words, shift, workers)
+    let sum = 0u64
+    for c in 0..256u64 {
+        let x = counts[c]
+        counts[c] = sum
+        sum = sum + x
+    }
+    for r in src {
+        let d = (words[r] >> shift) & 255
+        dst[counts[d]] = r
+        counts[d] = counts[d] + 1
+    }
+}
+
+// The same over the marker bytes.
+priv fn radix_pass_markers_par(src: [u64], mut dst: Vec<u64>, markers: [u8], workers: u64) needs { std.tasks.Tasks } {
+    let counts = radix_count_markers_par(src, markers, workers)
     let sum = 0u64
     for c in 0..3u64 {
         let x = counts[c]
@@ -174,6 +256,36 @@ pub fn radix_rows(keys: [plasma.columnar.Array], orders: [SortKey], n: u64) -> O
             cur = !cur
         }
         if cur { radix_pass_markers(a.view_of(), mut b, rk.markers.view_of()) } else { radix_pass_markers(b.view_of(), mut a, rk.markers.view_of()) }
+        cur = !cur
+    }
+    if cur { .Some(move a) } else { .Some(move b) }
+}
+
+// The same as `radix_rows`, with the counting passes of each radix pass split over `workers` threads
+// when there are at least PAR_COUNT_ROWS rows. The output is byte-identical to `radix_rows`.
+pub fn radix_rows_par(keys: [plasma.columnar.Array], orders: [SortKey], n: u64, workers: u64) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    if n < PAR_COUNT_ROWS || workers <= 1 {
+        return radix_rows(keys, orders, n)
+    }
+    let rkeys: Vec<RadixKey> = []
+    for c in 0..keys.len() {
+        let .Some(rk) = radix_key(keys[c], orders[c]) else { return .None }
+        rkeys.push(move rk)
+    }
+    let a = Vec.filled<u64>(n, 0)
+    let b = Vec.filled<u64>(n, 0)
+    for r in 0..n { a[r] = r }
+    let cur = true
+    for c in 0..keys.len() {
+        let rk = rkeys[keys.len() - 1 - c]
+        let words = rk.words.view_of()
+        for byte in 0..8u64 {
+            if !rk.varies[byte] { continue }
+            let shift = 8 * byte
+            if cur { radix_pass_par(a.view_of(), mut b, words, shift, workers) } else { radix_pass_par(b.view_of(), mut a, words, shift, workers) }
+            cur = !cur
+        }
+        if cur { radix_pass_markers_par(a.view_of(), mut b, rk.markers.view_of(), workers) } else { radix_pass_markers_par(b.view_of(), mut a, rk.markers.view_of(), workers) }
         cur = !cur
     }
     if cur { .Some(move a) } else { .Some(move b) }
