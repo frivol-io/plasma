@@ -54,6 +54,22 @@ def test_a_view_has_the_time_of_the_statement_that_reads_it(con):
     assert rows(con.sql("SELECT t FROM clock"))["t"] > first
 
 
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("zone", [None, "UTC", "Asia/Tokyo"])
+def test_a_time_has_the_same_type_before_and_after_reopening(tmp_path, unit, zone):
+    times = pa.table({"t": pa.array([0, 1_700_000_000, None], pa.int64()).cast(pa.timestamp("s")).cast(pa.timestamp(unit, zone))})
+    with pm.connect(tmp_path) as con:
+        con.sql("CREATE TABLE t AS SELECT t FROM times", times=times)
+        con.sql("CREATE VIEW v AS SELECT t FROM t")
+        con.sql("CREATE OR REPLACE TABLE t AS SELECT t FROM times", times=times)
+        before = con.sql("SELECT t FROM t").to_arrow()
+    with pm.connect(tmp_path) as con:
+        after = con.sql("SELECT t FROM v").to_arrow()
+    assert before.schema == after.schema
+    assert before == after
+    assert after.column("t").cast(times.schema.field("t").type).to_pylist() == times.column("t").to_pylist()
+
+
 def test_a_given_table_with_a_dot_in_its_name_is_not_a_table_of_a_schema(tmp_path):
     with pm.connect(tmp_path) as con:
         con.sql("CREATE SCHEMA sales")

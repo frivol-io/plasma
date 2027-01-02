@@ -391,12 +391,10 @@ priv fn Session.run_planned(mut s: Session, move planned: plasma.sql.StatementPl
         .DropSchema { names, if_exists, cascade } => s.drop_schemas(names, if_exists, cascade)?,
         .CreateTableAs { name, or_replace, plan } => {
             let old = s.replaced_by(name.view_of(), or_replace, "choose another name, or write CREATE OR REPLACE TABLE")?
-            let columns: Vec<plasma.plan.TableColumn> = [plasma.plan.TableColumn { name: f.name.name.clone(), data_type: f.data_type.clone(), nullable: f.nullable } for f in plan.schema().fields]
-            s.check_views(name.view_of(), old, columns)?
             let schema = arrow_schema(plan.schema().fields)
             let physical = prepare(move plan, s.tables, s.sources.view_of(), s.settings)?
             let batches = plasma.exec.operators.execute_into_batches(physical, s.tables, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
-            let rows = s.write_table(name.view_of(), move schema, move columns, batches.view_of(), move old)?
+            let rows = s.write_table(name.view_of(), move schema, batches.view_of(), move old)?
             .TableCreated { path: path_of(s, name.view_of())?, name, rows }
         },
         .Insert { name, plan } => {
@@ -483,16 +481,13 @@ pub fn Session.ingest(mut s: Session, name: Vec<str>, columns: [str], move batch
     }
     if create {
         let old = s.replaced_by(name.view_of(), mode is .Replace, "choose another name, or ingest with mode append, replace or create_append")?
-        let table_columns = Vec.with_capacity<plasma.plan.TableColumn>(schema.fields.len())
         for f in schema.fields {
-            let t = plasma.types.SqlType.from_arrow(f.data_type) catch {
+            let _ = plasma.types.SqlType.from_arrow(f.data_type) catch {
                 plasma.types.TypeError { message } => fail QueryError { code: .Query, message: "column `${f.name}` of the ingested data: $message" },
             }
-            table_columns.push(plasma.plan.TableColumn { name: f.name.clone(), data_type: t, nullable: f.nullable })
         }
         check_batches(batches.view_of(), schema.fields.view_of(), "the ingested rows")?
-        s.check_views(name.view_of(), old, table_columns)?
-        return s.write_table(name.view_of(), plasma.columnar.Schema { fields: schema.fields.clone() }, move table_columns, batches.view_of(), move old)?
+        return s.write_table(name.view_of(), plasma.columnar.Schema { fields: schema.fields.clone() }, batches.view_of(), move old)?
     }
     // Append to an existing table, like the Insert branch of run: scan the batches under a fresh source and
     // let append_plan align them with the table's columns.
@@ -652,11 +647,22 @@ priv fn Session.check_views(s: Session, name: [str], old: Option<plasma.plan.Tab
 }
 
 // Writes the batches to the file of the table `name` and registers it in the place of `old`. The old file stays until the
-// new one is complete. Returns the number of rows.
-priv fn Session.write_table(mut s: Session, name: [str], move schema: plasma.columnar.Schema, move columns: Vec<plasma.plan.TableColumn>, batches: [plasma.columnar.RecordBatch], move old: Option<plasma.plan.Table>) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
+// new one is complete, and if a view would no longer fit the new columns. Returns the number of rows.
+priv fn Session.write_table(mut s: Session, name: [str], move schema: plasma.columnar.Schema, batches: [plasma.columnar.RecordBatch], move old: Option<plasma.plan.Table>) -> u64 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } fails { QueryError } {
     let path = path_of(s, name)?
     let tmp = "$path.plasma-new"
     let rows = plasma.exec.operators.write_parquet(tmp, move schema, plasma.formats.parquet.WriteOptions {}, batches, s.settings) catch { plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message } }
+    // A Parquet file cannot hold every type, such as a time in seconds, so the columns are those of the file.
+    let columns = try {
+        let written = plasma.exec.operators.file_table_as(path.clone(), tmp, .Parquet, plasma.formats.csv.ReadOptions {})?
+        s.check_views(name, old, written.columns)?
+        written.columns.clone()
+    } catch {
+        QueryError { message, code } => { let _ = try std.sys.Fs.remove(tmp); fail QueryError { code, message } },
+        plasma.exec.operators.Error { message } => fail QueryError { code: .Execution, message },
+        plasma.types.TypeError { message } => fail QueryError { code: .Query, message },
+        std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot read $tmp: ${kind.message()}" },
+    }
     std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { kind, .. } => fail QueryError { code: .Io, message: "cannot replace $path: ${kind.message()}" } }
     // Views find a table by its source, so a replaced table keeps it.
     let table = match move old {
