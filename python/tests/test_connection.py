@@ -43,6 +43,18 @@ def test_tables_stay_after_closing_and_views_do_not(tmp_path):
             con.sql("SELECT x FROM v")
 
 
+def test_a_given_table_with_a_dot_in_its_name_is_not_a_table_of_a_schema(tmp_path):
+    with pm.connect(tmp_path) as con:
+        con.sql("CREATE SCHEMA sales")
+        con.sql("CREATE TABLE sales.report AS SELECT 1 AS x")
+        given = {"sales.report": pa.table({"x": [2]})}
+        both = con.sql('SELECT a.x AS a, b.x AS b FROM sales.report AS a, "sales.report" AS b', **given)
+        assert both.to_arrow().to_pylist() == [{"a": 1, "b": 2}]
+        with pytest.raises(pm.SqlError, match="only there for this statement"):
+            con.sql('DROP TABLE "sales.report"', **given)
+        assert con.sql("SELECT x FROM sales.report").to_arrow().to_pylist() == [{"x": 1}]
+
+
 def test_a_closed_connection_says_so_and_keeps_its_results(tmp_path):
     con = pm.connect(tmp_path)
     result = con.sql("SELECT 1 AS x")

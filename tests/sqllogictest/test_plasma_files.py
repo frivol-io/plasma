@@ -34,7 +34,7 @@ FAILING = {
 }
 
 
-@pytest.mark.parametrize("path", sorted(HERE.glob("*.test")), ids=lambda path: path.name)
+@pytest.mark.parametrize("path", sorted([*HERE.glob("*.test"), *HERE.glob("connection/*.test")]), ids=lambda path: path.name)
 def test_every_record_passes(path, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     [report] = run_files([path], root=HERE)

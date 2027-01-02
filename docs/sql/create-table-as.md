@@ -7,7 +7,8 @@ CREATE [OR REPLACE] TABLE name AS query
 `CREATE TABLE name AS query` runs the query and writes its rows to a new table. The table has the columns of
 the query, with the same types.
 
-The table is a [Parquet](../formats/parquet.md) file `<name>.parquet` in the data directory of the session.
+The table is a [Parquet](../formats/parquet.md) file `<name>.parquet` in the
+[data directory](../user-guide/connections.md#the-data-directory) of the session.
 You can use it in the same session, and in later sessions that open the same directory:
 
 ```sql
@@ -21,8 +22,8 @@ ORDER BY kind;
 SELECT * FROM report;
 ```
 
-The name may be qualified, `CREATE TABLE sales.report AS ...`, and the file is named after the last
-part. So `sales.report` and `hr.report` cannot exist together, and a name cannot have a `/` or `\`.
+The name can have a [schema](create-schema.md): the file of `sales.report` is `sales/report.parquet`. Because the
+name is also the name of a file, it cannot have a `/` or `\`, or start with a dot.
 Creating a table whose name is already a table, a view or a file in the data directory is an
 error. To remove a table, use [`DROP TABLE`](drop-table.md). The query is any [query](select.md), including one that reads [views](views.md).
 

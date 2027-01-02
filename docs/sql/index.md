@@ -14,6 +14,7 @@ statements
 select
 common-table-expressions
 views
+create-schema
 create-table-as
 drop-table
 insert

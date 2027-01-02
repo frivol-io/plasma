@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import re
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -880,7 +881,38 @@ def _rel(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
-def run_files(files: list[Path], session_factory=PlasmaSession, root: Path = HERE, skip_list: dict[str, str] | None = None) -> list[FileReport]:
+class ConnectionSession(Session):
+    """Run records with ``plasma.connect`` on an empty data directory. Plasma runs every statement itself."""
+
+    def __init__(self) -> None:
+        import plasma as pm
+
+        self._dir = tempfile.TemporaryDirectory()
+        self._con = pm.connect(self._dir.name)
+
+    def execute_statement(self, sql: str) -> None:
+        self._con.sql(sql).to_arrow()
+
+    def execute_query(self, sql: str) -> list[tuple]:
+        return self.execute_query_named(sql)[0]
+
+    def execute_query_named(self, sql: str) -> tuple[list[tuple], list[str]]:
+        table = self._con.sql(sql).to_arrow()
+        return [tuple(row) for row in zip(*(c.to_pylist() for c in table.columns))], table.column_names
+
+
+def session_for(rel_path: str) -> type[Session]:
+    """The session that runs a .test file, by where it lives.
+
+    >>> session_for("connection/create_schema.test").__name__
+    'ConnectionSession'
+    >>> session_for("joins.test").__name__
+    'PlasmaSession'
+    """
+    return ConnectionSession if rel_path.startswith("connection/") else PlasmaSession
+
+
+def run_files(files: list[Path], session_factory=None, root: Path = HERE, skip_list: dict[str, str] | None = None) -> list[FileReport]:
     """Execute files (fresh session per file) and return one report per file."""
     skips = load_skip_list() if skip_list is None else skip_list
     reports: list[FileReport] = []
@@ -890,7 +922,7 @@ def run_files(files: list[Path], session_factory=PlasmaSession, root: Path = HER
         if reason is not None:
             reports.append(FileReport(rel, skip_reason=reason))
             continue
-        report = execute_records(run_file(f), session_factory(), rel, profile_for(rel))
+        report = execute_records(run_file(f), (session_factory or session_for(rel))(), rel, profile_for(rel))
         reports.append(report)
     return reports
 
