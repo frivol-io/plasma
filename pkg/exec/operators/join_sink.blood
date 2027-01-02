@@ -9,7 +9,9 @@ priv struct BuiltJoin {
     rows: u64,
     index: Option<plasma.kernels.JoinIndex> = .None,
     key_types: Vec<plasma.columnar.DataType>,
-    matched: Vec<bool>,
+    // One bit per build row and one word per 64 rows, set once a probe row matched the build row. Atomic
+    // because the probe workers share the join; the unmatched emission reads whole words.
+    matched: Vec<std.sync.Atomic<u64>>,
     // Set when the sides were swapped at runtime: the hash table holds the left input, not the right one.
     swapped: bool = false,
     // The filter of each key that the scan of the probe side may test its rows with, worked out when a scan asks.
@@ -18,6 +20,9 @@ priv struct BuiltJoin {
 
 priv struct ProbeScratch {
     matches: plasma.kernels.JoinMatches,
+    // Per-operator mark vectors the driver still threads through and merges after each round. Probing marks
+    // the build side's shared bitmap itself, so these stay empty; merge_worker_marks or-s anything a caller
+    // puts in them into that bitmap.
     marks: Vec<Vec<bool>>,
     laps: Laps,
     // The filter and projection expressions of the operators, compiled once per phase instead of per batch.
@@ -181,7 +186,12 @@ priv fn build_join_with_types(move batches: Vec<plasma.columnar.RecordBatch>, ke
     let shards = order_shards(shard_count, mut shard_states)?
     let index = plasma.kernels.JoinIndex.new(builders.view_of(), move layout, move shards) catch { plasma.kernels.JoinError { message } => fail Error { message } }
     let (pieces, piece_starts, rows) = payload_pieces(move batches, schema)?
-    BuiltJoin { batches: pieces, starts: piece_starts, rows, index: .Some(index), key_types: types, matched: Vec.new<bool>() }
+    BuiltJoin { batches: pieces, starts: piece_starts, rows, index: .Some(index), key_types: types, matched: matched_words(rows) }
+}
+
+// The matched-row bitmap of a build side of `rows` rows: one word per 64 rows, every bit clear.
+priv fn matched_words(rows: u64) -> Vec<std.sync.Atomic<u64>> {
+    [std.sync.Atomic.new(0u64) for _ in 0..(rows + 63) / 64]
 }
 
 priv fn order_pieces(count: u64, mut states: Vec<DealState>) -> Vec<plasma.kernels.JoinDeal> fails { Error } {
@@ -288,16 +298,15 @@ priv fn probe_batch(probe: Probe, built: BuiltJoin, batch: plasma.columnar.Recor
             take_rows(batch, matches.probe_rows.view_of())?
         },
         .RightSemi | .RightAnti => {
-            index.pairs(mut matches)
-            if marks.len() == 0 { marks = Vec.filled<bool>(built.rows, false) }
-            for r in matches.build_rows { marks[r.to_u64()] = true }
+            index.mark_found(matches, built.matched.view_of())
             take_rows(built.batches[0], [])?
         },
         .Left | .Right | .Full | .Single => {
             if probe.kind == .Single && index.most_found(matches) > 1 { fail more_than_one_row() }
             index.outer(mut matches)
-            let full = probe.kind == .Full
-            if full && marks.len() == 0 { marks = Vec.filled<bool>(built.rows, false) }
+            // The build rows this batch matched, marked in the bitmap the unmatched emission scans. A probe
+            // worker marks the shared words itself, so no per-worker marks are collected afterwards.
+            if probe.kind == .Full { index.mark_found(matches, built.matched.view_of()) }
             let n = matches.build_rows.len()
             let valid = plasma.columnar.BitmapBuilder.with_capacity(n)
             for i in 0..n {
@@ -307,7 +316,6 @@ priv fn probe_batch(probe: Probe, built: BuiltJoin, batch: plasma.columnar.Recor
                     matches.build_rows[i] = 0
                 } else {
                     valid.push(true)
-                    if full { marks[r.to_u64()] = true }
                 }
             }
             let bits = valid.finish()
@@ -357,21 +365,15 @@ priv fn probe_with_condition(probe: Probe, condition: plasma.plan.BoundExpr, ord
             take_rows(batch, rows.view_of())?
         },
         .RightSemi | .RightAnti => {
-            if marks.len() == 0 {
-                marks = Vec.filled<bool>(built.rows, false)
-            }
             for i in 0..n {
                 if pass[i] {
-                    marks[build_rows[i].to_u64()] = true
+                    plasma.kernels.mark_build_row(built.matched.view_of(), build_rows[i].to_u64())
                 }
             }
             take_rows(built.batches[0], [])?
         },
         .Left | .Right | .Full | .Single => {
             let full = probe.kind == .Full
-            if full && marks.len() == 0 {
-                marks = Vec.filled<bool>(built.rows, false)
-            }
             let out_probe = Vec.with_capacity<u32>(n)
             let out_build = Vec.with_capacity<u32>(n)
             let valid = plasma.columnar.BitmapBuilder.with_capacity(n)
@@ -387,7 +389,7 @@ priv fn probe_with_condition(probe: Probe, condition: plasma.plan.BoundExpr, ord
                         valid.push(true)
                         any = true
                         if full {
-                            marks[build_rows[i].to_u64()] = true
+                            plasma.kernels.mark_build_row(built.matched.view_of(), build_rows[i].to_u64())
                         }
                     }
                     i = i + 1
@@ -459,11 +461,8 @@ priv fn marks_build(kind: plasma.plan.JoinKind) -> bool {
 
 priv fn unmatched_units(output: plasma.plan.Schema, built: BuiltJoin, morsel_rows: u64, matched: bool) -> Vec<plasma.columnar.RecordBatch> fails { Error } {
     let rows = Vec.new<u32>()
-    for r in 0..built.rows {
-        if (built.matched.len() > 0 && built.matched[r]) == matched {
-            rows.push(r.to_u32())
-        }
-    }
+    // One bitmap word per 64 build rows, so the emission reads a word at a time instead of every row.
+    let _ = plasma.kernels.scan_build_rows(built.matched.view_of(), built.rows, matched, mut rows)
     let right = built.batches[0].column_count()
     if output.len() < right {
         fail Error { message: "a full join's unmatched rows have ${output.len()} columns, fewer than the ${right} of its hash table" }
@@ -482,44 +481,17 @@ priv fn unmatched_units(output: plasma.plan.Schema, built: BuiltJoin, morsel_row
     units
 }
 
-priv fn merge_marks(mut built: BuiltJoin, marks: [bool]) {
-    if marks.len() == 0 {
-        return
-    }
-    if built.matched.len() == 0 {
-        built.matched = Vec.filled<bool>(built.rows, false)
-    }
-    for r in 0..marks.len() {
-        if marks[r] {
-            built.matched[r] = true
-        }
-    }
-}
-
-// Combines the matched-row marks of all workers, split by row range over all cores: each chunk of rows is OR-ed
-// over every worker's marks by one worker, instead of every worker's marks being walked on one thread.
-priv fn merge_worker_marks(mut built: BuiltJoin, marks: [[bool]], settings: plasma.exec.scheduler.Settings) needs { std.tasks.Tasks, std.sys.Env } {
-    let any = false
-    for m in marks { any = any || m.len() > 0 }
-    if !any { return }
-    let rows = built.rows
-    let matched = if built.matched.len() == rows { std.mem.take(mut built.matched) } else { Vec.filled(rows, false) }
-    let workers = plasma.exec.scheduler.worker_count(settings, std.u64.MAX) catch { plasma.exec.scheduler.SettingsError { .. } => 1 }
-    let chunk = std.num.max(1, rows / (4 * workers))
-    std.tasks.par_for_chunks_mut(mut matched, chunk, { u, mut one =>
-        let base = u * chunk
-        for r in 0..one.len() {
-            if !one[r] {
-                for m in marks {
-                    if m.len() > base + r && m[base + r] {
-                        one[r] = true
-                        break
-                    }
-                }
+// Combines the matched-row marks of all workers into the build side's bitmap. Probing sets the bits of the
+// shared bitmap itself, so the per-worker vectors this still takes are empty; any marks a caller passes are
+// or-ed into the bitmap here, row by row over the rows they cover.
+priv fn merge_worker_marks(mut built: BuiltJoin, marks: [[bool]], settings: plasma.exec.scheduler.Settings) {
+    for m in marks {
+        for r in 0..m.len() {
+            if m[r] && r < built.rows {
+                plasma.kernels.mark_build_row(built.matched.view_of(), r)
             }
         }
-    })
-    built.matched = move matched
+    }
 }
 
 /// The key of every row of `batch` as a view, without copying a plain column key. Keys that are not a
