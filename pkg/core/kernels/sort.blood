@@ -46,22 +46,160 @@ pub fn sort_indices(keys: [plasma.columnar.Array], orders: [SortKey]) -> Vec<u64
     std.mem.take(mut run.rows)
 }
 
+
+// A fixed-width key as radix words: the value bytes as one big-endian u64 per row (flipped for descending,
+// exactly the bytes `write_sort_fixed` writes) and the marker byte the encoding writes (1 for a value, 0 or 2
+// for a null, never flipped). Keys of any other type return .None and keep the comparison sort.
+priv struct RadixKey {
+    words: Vec<u64>,
+    markers: Vec<u8>,
+    // Whether each of the 8 value bytes differs between rows, so its pass can be skipped.
+    varies: Vec<bool>,
+}
+
+priv fn radix_key(a: plasma.columnar.Array, key: SortKey) -> Option<RadixKey> {
+    let words = Vec.with_capacity<u64>(a.len())
+    let markers = Vec.with_capacity<u8>(a.len())
+    match a {
+        .Boolean(x) => {
+            let v = x.view()
+            for r in 0..v.len() {
+                if v.get(r) is .Some(b) {
+                    let bits = if b { 1u64 } else { 0u64 }
+                    words.push(if key.descending { ~bits } else { bits })
+                    markers.push(1)
+                } else {
+                    words.push(0)
+                    markers.push(if key.nulls_first { 0 } else { 2 })
+                }
+            }
+        },
+        .I8(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        .I16(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        .I32(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        .I64(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        .U8(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        .U16(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        .U32(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        .U64(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        .F32(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        .F64(x) => radix_fixed(x.view(), key, mut words, mut markers),
+        _ => return .None,
+    }
+    let varies = Vec.filled<bool>(8, false)
+    let ors = Vec.filled<u64>(8, 0)
+    let ands = Vec.filled<u64>(8, 255)
+    for w in words.view_of() {
+        for b in 0..8u64 {
+            let byte = (w >> (8 * b)) & 255
+            ors[b] = ors[b] | byte
+            ands[b] = ands[b] & byte
+        }
+    }
+    for b in 0..8u64 { varies[b] = ors[b] != ands[b] }
+    .Some(RadixKey { words, markers, varies })
+}
+
+priv fn radix_fixed<T: CastNative + plasma.columnar.Native + Copy>(v: plasma.columnar.PrimitiveView<T>, key: SortKey, mut words: Vec<u64>, mut markers: Vec<u8>) {
+    for r in 0..v.len() {
+        if v.is_valid(r) {
+            let bits = match CastNative.widen<T>(v.values[r]) {
+                .Signed(x) => x.to_u64() ^ (1u64 << 63),
+                .Unsigned(x) => x,
+                .Float(x) => ordered_float_bits(x),
+            }
+            words.push(if key.descending { ~bits } else { bits })
+            markers.push(1)
+        } else {
+            words.push(0)
+            markers.push(if key.nulls_first { 0 } else { 2 })
+        }
+    }
+}
+
+// One stable counting-sort pass over the byte of `words` at `shift`.
+priv fn radix_pass(src: [u64], mut dst: Vec<u64>, words: [u64], shift: u64) {
+    let counts = Vec.filled<u64>(256, 0)
+    for r in src { counts[(words[r] >> shift) & 255] = counts[(words[r] >> shift) & 255] + 1 }
+    let sum = 0u64
+    for c in 0..256u64 {
+        let x = counts[c]
+        counts[c] = sum
+        sum = sum + x
+    }
+    for r in src {
+        let d = (words[r] >> shift) & 255
+        dst[counts[d]] = r
+        counts[d] = counts[d] + 1
+    }
+}
+
+// The same pass over the marker bytes (0, 1 or 2), the most significant digit of a key.
+priv fn radix_pass_markers(src: [u64], mut dst: Vec<u64>, markers: [u8]) {
+    let counts = Vec.filled<u64>(3, 0)
+    for r in src { counts[markers[r].to_u64()] = counts[markers[r].to_u64()] + 1 }
+    let sum = 0u64
+    for c in 0..3u64 {
+        let x = counts[c]
+        counts[c] = sum
+        sum = sum + x
+    }
+    for r in src {
+        let d = markers[r].to_u64()
+        dst[counts[d]] = r
+        counts[d] = counts[d] + 1
+    }
+}
+
+// The rows in the order of the keys, by stable LSD radix passes: the least significant key first, and within
+// a key the least significant value byte first and the marker last, so the marker and the earlier keys
+// dominate. .None when a key is not a fixed-width number.
+priv fn radix_rows(keys: [plasma.columnar.Array], orders: [SortKey], n: u64) -> Option<Vec<u64>> {
+    let rkeys: Vec<RadixKey> = []
+    for c in 0..keys.len() {
+        let .Some(rk) = radix_key(keys[c], orders[c]) else { return .None }
+        rkeys.push(move rk)
+    }
+    let a = Vec.filled<u64>(n, 0)
+    let b = Vec.filled<u64>(n, 0)
+    for r in 0..n { a[r] = r }
+    let cur = true
+    for c in 0..keys.len() {
+        let rk = rkeys[keys.len() - 1 - c]
+        let words = rk.words.view_of()
+        for byte in 0..8u64 {
+            if !rk.varies[byte] { continue }
+            let shift = 8 * byte
+            if cur { radix_pass(a.view_of(), mut b, words, shift) } else { radix_pass(b.view_of(), mut a, words, shift) }
+            cur = !cur
+        }
+        if cur { radix_pass_markers(a.view_of(), mut b, rk.markers.view_of()) } else { radix_pass_markers(b.view_of(), mut a, rk.markers.view_of()) }
+        cur = !cur
+    }
+    if cur { .Some(move a) } else { .Some(move b) }
+}
+
 pub fn sort_run(keys: [plasma.columnar.Array], orders: [SortKey]) -> SortedRun fails { SortError } {
     let n = check_keys(keys, orders)?
     let offsets = Vec.new<u64>()
     let bytes = Vec.new<u8>()
     encode_sort_keys(keys, orders, n, mut offsets, mut bytes)
-    let prefixes = key_prefixes(bytes, offsets, n)
-    let rows = Vec.with_capacity<u64>(n)
-    for r in 0..n {
-        rows.push(r)
-    }
-    std.slice.sort_by(mut rows) { a, b =>
-        if prefixes[a] != prefixes[b] {
-            if prefixes[a] < prefixes[b] { .Less } else { .Greater }
-        } else {
-            row_cmp(bytes, offsets, a, b)
+    let rows = if radix_rows(keys, orders, n) is .Some(r) {
+        r
+    } else {
+        let prefixes = key_prefixes(bytes, offsets, n)
+        let rows = Vec.with_capacity<u64>(n)
+        for r in 0..n {
+            rows.push(r)
         }
+        std.slice.sort_by(mut rows) { a, b =>
+            if prefixes[a] != prefixes[b] {
+                if prefixes[a] < prefixes[b] { .Less } else { .Greater }
+            } else {
+                row_cmp(bytes, offsets, a, b)
+            }
+        }
+        rows
     }
     new_run(keys, orders, move bytes, move offsets, move rows)
 }
