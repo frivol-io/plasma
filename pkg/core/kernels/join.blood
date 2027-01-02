@@ -16,6 +16,11 @@ priv const NARROW: u64 = 65536
 priv const SHARD_ROWS: u64 = 32768
 priv const MAX_SHARD_BITS: u64 = 10
 priv const PROBE_BLOCK: u64 = 256
+// A membership bitmap over one integer key's range is kept when the range holds fewer values than this
+// (2M values, 256 KiB of bits) and fewer than this many values for each build row: beyond either, the
+// hash table the bitmap accompanies is smaller and quicker to probe than the bitmap is to test.
+priv const BITMAP_MAX_VALUES: u64 = 1 << 21
+priv const BITMAP_VALUES_PER_KEY: u64 = 128
 
 @derive(Copy, Eq)
 priv enum KeyShape {
@@ -79,6 +84,13 @@ pub struct JoinLayout {
     priv shift: u64,
     priv shards: u64,
     priv keys: u64,
+    // A direct-addressed bitmap over the range of one integer key, one bit per value in the range, kept
+    // for semi and anti joins: filled with atomic word ORs as the keys are dealt, and tested with one
+    // bit per probe row instead of a hash and a probe chain. Empty unless the range is small enough
+    // that the bitmap beats the hash table it accompanies.
+    priv key_bits: Vec<std.sync.Atomic<u64>>,
+    priv bit_base: u64,
+    priv bit_values: u64,
 }
 
 /// One builder's keys, dealt to the shards of a layout.
@@ -341,6 +353,9 @@ pub fn JoinLayout.of(builders: [JoinBuilder]) -> JoinLayout fails { JoinError } 
         shift: first.bits,
         shards: 1u64 << first.bits,
         keys,
+        key_bits: [],
+        bit_base: 0,
+        bit_values: 0,
     }
     if first.shape != .Words { return out }
     for b in builders {
@@ -374,6 +389,17 @@ pub fn JoinLayout.of(builders: [JoinBuilder]) -> JoinLayout fails { JoinError } 
     }
     out.shift = shard_bits(keys)
     out.shards = 1u64 << out.shift
+    // One integer key whose range is narrow enough that one bit per value beats a hash probe: keep a
+    // membership bitmap over the range, which semi and anti joins test instead of probing the hash
+    // index. The bitmap is filled as the keys are dealt, below.
+    if out.placing == .Hashed && width == 1 {
+        let span = out.high[0] - out.low[0]
+        if span < std.num.min(BITMAP_MAX_VALUES, BITMAP_VALUES_PER_KEY * keys) {
+            out.bit_base = out.low[0]
+            out.bit_values = span + 1
+            out.key_bits = [std.sync.Atomic.new(0u64) for _ in 0..(span + 64) / 64]
+        }
+    }
     out
 }
 
@@ -432,7 +458,17 @@ pub fn JoinBuilder.deal(b: JoinBuilder, l: JoinLayout) -> JoinDeal {
         }
     }
     let to = Vec.with_capacity<u64>(n)
+    // The membership bitmap, when the layout keeps one: each key sets the bit of its place in the key
+    // range. The deals of the builders run on different workers, so the words are atomic; setting a bit
+    // twice changes nothing.
+    let bits = l.key_bits.view_of()
     for w in words {
+        if bits.len() > 0 {
+            let place = w - l.bit_base
+            if place < l.bit_values {
+                let _ = bits[place >> 6].fetch_or(1u64 << (place & 63), .Relaxed)
+            }
+        }
         to.push(if l.placing == .Direct { (w - l.base) >> l.shift } else { shard_of(hash_value(w), l.shift) })
     }
     let next = Vec.filled<u64>(l.shards, 0)
@@ -686,6 +722,12 @@ pub fn JoinIndex.is_fused(ix: JoinIndex) -> bool {
     ix.layout.fused
 }
 
+/// Whether the index keeps a membership bitmap over its one integer key's range, which a semi or anti
+/// join tests with one bit per probe row instead of probing the hash index.
+pub fn JoinIndex.has_key_bitmap(ix: JoinIndex) -> bool {
+    ix.layout.key_bits.len() > 0
+}
+
 pub fn JoinMatches.new() -> JoinMatches {
     JoinMatches { probe_rows: [], build_rows: [], hits: [], words: [], offsets: [], scratch: [], hashes: Vec.filled<u64>(PROBE_BLOCK, 0) }
 }
@@ -849,6 +891,69 @@ priv fn seek_bytes(ix: JoinIndex, n: u64, mut m: JoinMatches, value: u64 -> Opti
             m.hits[i] = found(p, t.heads[s])
         }
         start = end
+    }
+}
+
+/// The probe rows whose key the membership bitmap marks, or with `found` false those it does not mark,
+/// appended to `out` in row order. Answers false when the index keeps no bitmap over its key range, so
+/// the caller falls back to the hash probe. One integer key only: each bit is tested straight from the
+/// key column, with no hashing and no copy of the keys into words. A null key marks nothing, exactly as
+/// the hash probe answers it.
+pub fn JoinIndex.seek_membership(ix: JoinIndex, keys: [view plasma.columnar.Array], found: bool, mut out: Vec<u32>) -> bool {
+    let l = ix.layout
+    if l.key_bits.len() == 0 || keys.len() != 1 || ix.types.len() != 1 { return false }
+    let key = keys[0]
+    if key.data_type() != ix.types[0] { return false }
+    out.clear()
+    let bits = l.key_bits.view_of()
+    match key {
+        .I8(x) => membership_bits(x.view(), TOP, l.bit_base, l.bit_values, bits, found, mut out),
+        .I16(x) => membership_bits(x.view(), TOP, l.bit_base, l.bit_values, bits, found, mut out),
+        .I32(x) => membership_bits(x.view(), TOP, l.bit_base, l.bit_values, bits, found, mut out),
+        .I64(x) => membership_bits(x.view(), TOP, l.bit_base, l.bit_values, bits, found, mut out),
+        .U8(x) => membership_bits(x.view(), 0, l.bit_base, l.bit_values, bits, found, mut out),
+        .U16(x) => membership_bits(x.view(), 0, l.bit_base, l.bit_values, bits, found, mut out),
+        .U32(x) => membership_bits(x.view(), 0, l.bit_base, l.bit_values, bits, found, mut out),
+        .U64(x) => membership_bits(x.view(), 0, l.bit_base, l.bit_values, bits, found, mut out),
+        _ => return false,
+    }
+    true
+}
+
+// Whether the key word `w` is in the bitmap: its place in the key range is in bounds and its bit set.
+@inline(always)
+@overflow(wrap)
+priv fn key_bit_set(w: u64, base: u64, cover: u64, bits: [std.sync.Atomic<u64>]) -> bool {
+    let place = w - base
+    place < cover && bits[place >> 6].load(.Relaxed) & (1u64 << (place & 63)) != 0
+}
+
+// The rows of `xs` whose key word the bitmap marks, or with `found` false those it does not.
+@inline(never)
+@overflow(wrap)
+priv fn membership_run<T: HashKey + Copy>(xs: [T], flip: u64, base: u64, cover: u64, bits: [std.sync.Atomic<u64>], found: bool, mut out: Vec<u32>) {
+    for r in 0..xs.len() {
+        let member = key_bit_set(HashKey.key_bits<T>(xs[r]) ^ flip, base, cover, bits)
+        if member == found { out.push(r.to_u32()) }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn membership_bits<T: HashKey + Copy>(v: plasma.columnar.PrimitiveView<T>, flip: u64, base: u64, cover: u64, bits: [std.sync.Atomic<u64>], found: bool, mut out: Vec<u32>) {
+    match v.validity {
+        .Some(valid) => {
+            if valid.count_unset() == 0 {
+                membership_run(v.values, flip, base, cover, bits, found, mut out)
+            } else {
+                // A null key matches nothing, so it is left out of a semi join and kept by an anti one.
+                for r in 0..v.values.len() {
+                    let member = valid.get(r) && key_bit_set(HashKey.key_bits<T>(v.values[r]) ^ flip, base, cover, bits)
+                    if member == found { out.push(r.to_u32()) }
+                }
+            }
+        },
+        .None => membership_run(v.values, flip, base, cover, bits, found, mut out),
     }
 }
 
