@@ -113,3 +113,81 @@ test "a query over its memory limit fails with the limit in the message" {
         assert message.starts_with("the query needs more memory than its limit of 8 bytes")
     }
 }
+
+// A request that plans a frame into the query as the table `t`, over the file `frame_src`.
+priv fn framed_request(query: str, path: str, ops: str) -> Vec<u8> {
+    std.bytes.of_str("{\"query\": \"$query\", \"files\": [{\"name\": \"frame_src\", \"path\": \"$path\"}], \"tables\": [], \"frames\": [{\"name\": \"t\", \"source\": \"frame_src\", \"ops\": [$ops]}]}")
+}
+
+priv fn qty_over(n: i64) -> str {
+    "{\"filter\": {\"Bin\": {\"op\": \">\", \"args\": [{\"Col\": {\"name\": \"qty\"}}, {\"Lit\": {\"value\": {\"Int\": {\"value\": $n}}}}]}}}"
+}
+
+test "a query reads a frame planned into it as a table" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi")?
+        defer tmp.close_quiet()
+        let path = tmp.join("pets.csv")?
+        std.sys.Fs.write(path, std.bytes.of_str("name,qty\na,2\nb,5\nc,3\n"))?
+        // The frame keeps qty > 2, so the query sees b and c, not a.
+        let request = framed_request("SELECT name FROM t ORDER BY name", path, qty_over(2))
+        let handle = open_request(request.view_of(), [], [])?
+        assert drained(handle)?.0 == "name|b;c"
+        result_close(handle)
+        // The query's own filter composes with the frame's: qty > 2 and qty < 5 keeps only c.
+        let request = framed_request("SELECT name FROM t WHERE qty < 5 ORDER BY name", path, qty_over(2))
+        let handle = open_request(request.view_of(), [], [])?
+        assert drained(handle)?.0 == "name|c"
+        result_close(handle)
+    }
+}
+
+test "a frame planned into a query filters before the query reads it" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("plasma-capi")?
+        defer tmp.close_quiet()
+        let path = tmp.join("pets.csv")?
+        std.sys.Fs.write(path, std.bytes.of_str("name,qty\na,2\nb,5\nc,3\n"))?
+        // The frame keeps only qty > 4, so the query sees one row although the file has three.
+        let request = framed_request("SELECT count(*) AS n, sum(qty) AS total FROM t", path, qty_over(4))
+        let handle = open_request(request.view_of(), [], [])?
+        assert drained(handle)?.0 == "n,total|1,5"
+        result_close(handle)
+        // Without the frame's operation the same query sees every row.
+        let plain = std.bytes.of_str("{\"query\": \"SELECT count(*) AS n, sum(qty) AS total FROM frame_src\", \"files\": [{\"name\": \"frame_src\", \"path\": \"$path\"}], \"tables\": []}")
+        let handle = open_request(plain.view_of(), [], [])?
+        assert drained(handle)?.0 == "n,total|3,10"
+        result_close(handle)
+    }
+}
+
+// A query with a frame planned into it, over batches in memory, as `name|rows` or `error: ...`.
+priv fn framed_answer(request: [u8], move batches: Vec<plasma.columnar.RecordBatch>) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let r = parse_request(request) catch { QueryError { message, .. } => return "error: $message" }
+    let Prepared { plan, tables, settings } = prepare_query(r.query, r.files, r.delta, r.tables, move batches, plasma.exec.scheduler.Settings {}, r.frames, r.blobs) catch { QueryError { message, .. } => return "error: $message" }
+    let b = plasma.exec.operators.execute_into_batch(plan, tables, settings) catch { plasma.exec.operators.Error { message } => return "error: $message" }
+    "${names_text(b)}|${rows_text(b)}"
+}
+
+test "a frame planned into a query over a table in memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let id_over = "{\"filter\": {\"Bin\": {\"op\": \">\", \"args\": [{\"Col\": {\"name\": \"id\"}}, {\"Lit\": {\"value\": {\"Int\": {\"value\": 1}}}}]}}}"
+        let request = std.bytes.of_str("{\"query\": \"SELECT sum(id) AS total FROM t\", \"files\": [], \"tables\": [\"frame_src\", \"frame_src\"], \"frames\": [{\"name\": \"t\", \"source\": \"frame_src\", \"ops\": [$id_over]}]}")
+        let batches: Vec<plasma.columnar.RecordBatch> = [people([1, 2], ["ann", "bob"])?, people([3], ["cy"])?]
+        assert framed_answer(request.view_of(), move batches) == "total|5"
+        // The request parses its frames.
+        let r = parse_request(request.view_of())?
+        assert r.frames.len() == 1 && r.frames[0].name == "t" && r.frames[0].ops.len() == 1
+    }
+}
+
+test "a frame planned into a query says when its source is missing" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.Host } {
+        let request = std.bytes.of_str("{\"query\": \"SELECT 1 FROM t\", \"files\": [], \"tables\": [], \"frames\": [{\"name\": \"t\", \"source\": \"nowhere\", \"ops\": []}]}")
+        let message = try { let _ = open_request(request.view_of(), [], [])?; "ran" } catch {
+            QueryError { message, .. } => message,
+            CDataError { message } => message,
+        }
+        assert message.starts_with("source `nowhere`: table nowhere does not exist")
+    }
+}

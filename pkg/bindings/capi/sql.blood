@@ -14,6 +14,18 @@ pub struct FileSource {
     pub path: str,
 }
 
+/// A dataframe planned into the query as a table, so the query and the frame optimize and run
+/// together instead of the frame being collected first. `name` is the table name in the SQL text;
+/// `source` and `ops` are the frame's plan, as in a `plasma_frame` request. The inputs the plan
+/// reads are the files, Delta tables, blobs, results and in-memory tables of the same request,
+/// under the names `source` and the join operations name.
+@derive(std.Json)
+priv struct FrameSource {
+    name: str,
+    source: str,
+    ops: Vec<FrameOp> = [],
+}
+
 // `delta` holds the Delta tables of a request; `files` the Parquet and CSV files.
 @derive(std.Json)
 priv struct SqlRequest {
@@ -22,6 +34,8 @@ priv struct SqlRequest {
     delta: Vec<DeltaSource> = [],
     tables: Vec<str>,
     results: Vec<ResultSource> = [],
+    frames: Vec<FrameSource> = [],
+    blobs: Vec<BlobJson> = [],
     memory_limit: u64 = 0,
     progress: u64 = 0,
 }
@@ -67,7 +81,9 @@ pub struct QueryError {
 /// batch. `request` is JSON: `{"query": "...", "files": [{"name": "...", "path": "..."}], "delta": [{"name": "...", "path": "...", "version": 3}], "tables": [...]}`.
 /// `tables` names the table of each record batch in `schemas` and `arrays`; a table may have several.
 /// An optional `"memory_limit"` caps the bytes the query holds; 0 or none defaults to 80% of the machine's memory.
-/// Returns 0, or the length of the message written into `error`.
+/// `"frames": [{"name": "t", "source": "...", "ops": [...]}]` plans a dataframe into the query as the
+/// table `name`, like a view of its plan, and `"blobs"` are inline tables the plan may read; both as in
+/// a `plasma_frame` request. Returns 0, or the length of the message written into `error`.
 @export("plasma_sql")
 pub fn sql(request: [u8], schemas: [u64], arrays: [u64], out_schema: u64, out_array: u64, release_schema: u64, release_array: u64, mut error: [u8]) -> u64 {
     provide { std.Unsafe, Heap, Raw, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, LastError } {
@@ -102,7 +118,7 @@ priv struct Prepared {
 priv fn prepare_request(request: [u8], schemas: [u64], arrays: [u64]) -> Prepared needs { std.Unsafe, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError, CDataError } {
     let r = parse_request(request)?
     let (names, batches) = input_batches(r.tables, r.results, schemas, arrays)?
-    prepare_query(r.query, r.files, r.delta, names, move batches, plasma.exec.scheduler.Settings { memory_limit: r.memory_limit, progress: r.progress })?
+    prepare_query(r.query, r.files, r.delta, names, move batches, plasma.exec.scheduler.Settings { memory_limit: r.memory_limit, progress: r.progress }, r.frames, r.blobs)?
 }
 
 // The batches that a request passes as Arrow arrays and as results of earlier queries, and the table of each.
@@ -156,7 +172,7 @@ pub fn run_sql_delta_batches(query: str, deltas: [DeltaSource], files: [FileSour
     (out, delta_reports)
 }
 
-priv fn prepare_query(query: str, files: [FileSource], deltas: [DeltaSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings) -> Prepared needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
+priv fn prepare_query(query: str, files: [FileSource], deltas: [DeltaSource], names: [str], move batches: Vec<plasma.columnar.RecordBatch>, settings: plasma.exec.scheduler.Settings, frames: [FrameSource] = [], blobs: [BlobJson] = []) -> Prepared needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { QueryError } {
     // One reading of the clock per statement: now() and friends are constant within it.
     let now_ns = std.time.wall_ns()
     if names.len() != batches.len() {
@@ -194,7 +210,23 @@ priv fn prepare_query(query: str, files: [FileSource], deltas: [DeltaSource], na
         catalog.add(table) catch { plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message } }
         tables.add(name, std.mem.take(mut grouped[g]))
     }
-    let plan = plasma.sql.plan_query_with_views(query, catalog, plasma.plan.NoViews {}, .Some(now_ns)) catch {
+    for b in blobs {
+        sources.push(b.name.clone())
+        add_blob(mut catalog, mut tables, b.clone())?
+    }
+    // A frame binds as a view of its name, so the binder substitutes its plan for the table and
+    // the optimizer sees one plan; the plan's columns are renamed to the name, as CREATE VIEW stores them.
+    let views = plasma.plan.MemoryViews.new()
+    for f in frames {
+        let frame = build_frame(catalog, f.source, f.ops)?
+        let plan = plasma.plan.Plan.rename(plasma.dataframe.Frame.plan(move frame), f.name, []) catch {
+            plasma.types.TypeError { message } => fail QueryError { code: .Query, message: "table `${f.name}`: $message" },
+        }
+        views.add(plasma.plan.View { name: [f.name.clone()], columns: [], plan: move plan }) catch {
+            plasma.plan.NameError { message, .. } => fail QueryError { code: .Query, message },
+        }
+    }
+    let plan = plasma.sql.plan_query_with_views(query, catalog, views, .Some(now_ns)) catch {
         plasma.sql.SyntaxError { message, .. } => fail QueryError { code: .Query, message: "syntax error: $message" },
         plasma.sql.BindError { message, .. } => fail QueryError { code: .Query, message },
     }
