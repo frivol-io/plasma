@@ -98,13 +98,17 @@ test "a read that filters rows keeps those that meet the condition" {
     }
 }
 
-test "parts of a condition that one selected column cannot decide filter nothing" {
+test "parts of a condition that the reader cannot decide filter nothing" {
     provide { std.sys.Host } {
         let file = fixture("page_index")?
         let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        // A part that reads a nested column, one whose value does not fit its column, and one that
+        // compares columns that do not read as the same type are left to whoever filters the batches.
         let cases: Vec<(Vec<str>, Condition)> = [
-            (FLAT.to_vec(), .Any { parts: [is("id", .Less, whole_number(10)), is("price", .Greater, .Exact { unscaled: plasma.columnar.Int128.from_i64(29), scale: 1 })] }),
             (["id", "tags"], is("id", .Equal, whole_number(301))),
+            (FLAT.to_vec(), is("id", .Equal, .Text("301"))),
+            (FLAT.to_vec(), .CompareColumns { left: "id", comparison: .Less, right: "price" }),
+            (FLAT.to_vec(), .Substring { column: "id", start: 1, length: 2, comparison: .Equal, value: .Text("30") }),
         ]
         for (columns, condition) in cases {
             let (got, _) = filtered(file, metadata, columns, condition.clone(), 2_048, true)?
@@ -293,5 +297,139 @@ test "readers name their key filter by position and borrow one copy of all of th
         std.test.assert_eq("first", first, " 5 300")
         std.test.assert_eq("second", second, " 7 599")
         assert missing.split(" ").len() == 601
+    }
+}
+
+/// A file with two integer columns and two string columns, for the parts of a condition that read
+/// several columns or compute an expression over one. `a` and `s` have nulls at rows 1, 4 and 7.
+priv fn parts_file(dictionary_bytes: u64) -> (Vec<u8>, FileMetadata) fails { Error, plasma.columnar.InvalidArray, plasma.columnar.InvalidBatch } {
+    let a = numbers(.Int64, [1i64, 5, 3, 8, 2, 7, 4, 6], true)?
+    let b = numbers(.Int64, [2i64, 4, 3, 6, 9, 1, 8, 5], false)?
+    let s = texts(.Utf8, ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"], true)?
+    let t = texts(.Utf8, ["beta", "alpha", "delta", "gamma", "zeta", "epsilon", "theta", "eta"], false)?
+    let batch = plasma.columnar.RecordBatch.new(plasma.columnar.Schema { fields: [
+        field("a", .Int64, true), field("b", .Int64, false), field("s", .Utf8, true), field("t", .Utf8, false),
+    ] }, [.I64(a), .I64(b), .Offsets32(s), .Offsets32(t)])?
+    let file = written(batch, WriteOptions { row_group_rows: 4, dictionary_bytes })?
+    let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+    (file, metadata)
+}
+
+/// Like `filtered`, reading the string columns as views.
+priv fn filtered_views(file: [u8], metadata: FileMetadata, columns: [str], move condition: Condition, batch_rows: u64, filter_rows: bool) -> (str, ReadCounts) fails { Error } {
+    let r = Reader.new(file, metadata, ReadOptions { columns: .Some(columns.to_vec()), condition: .Some(condition), batch_rows, filter_rows, string_views: true })?
+    let out = ""
+    while r.next_batch()? is .Some(batch) {
+        for i in 0..batch.rows() {
+            for c in 0..batch.column_count() {
+                out.push(cell(batch.column(c), i))
+                out.push(if c + 1 < batch.column_count() { "," } else { ";" })
+            }
+        }
+    }
+    (out, r.counts())
+}
+
+test "a part that reads several columns filters the rows that meet it" {
+    provide { std.sys.Host } {
+        let (file, metadata) = parts_file(1_048_576)?
+        let columns = ["a", "b", "s", "t"]
+        // a < b holds for rows 0 and 6; a null on either side meets none of the comparisons.
+        let condition = Condition.CompareColumns { left: "a", comparison: .Less, right: "b" }
+        let (got, counts) = filtered(file, metadata, columns, condition.clone(), 2_048, true)?
+        std.test.assert_eq("a < b", got, "1,2,alpha,beta;4,8,eta,theta;")
+        let (all, whole) = filtered(file, metadata, columns, condition.clone(), 2_048, false)?
+        assert rows_of(all) == 8 && counts.values_read < whole.values_read
+        // The columns of the part are decoded for every row, the others only for the kept ones:
+        // a and b for all 8 rows, s and t for the 2 kept ones.
+        std.test.assert_eq("values read", counts.values_read, 20u64)
+        // The columns of the part need not be selected; they are decoded on cursors of their own.
+        let (some, _) = filtered(file, metadata, ["s"], condition.clone(), 2_048, true)?
+        std.test.assert_eq("unselected columns", some, "alpha;eta;")
+        // A single-column part and a several-column part work together: the second is evaluated on
+        // the rows the first kept.
+        let both = Condition.All { parts: [
+            is("a", .GreaterOrEqual, whole_number(3)),
+            Condition.CompareColumns { left: "a", comparison: .Less, right: "b" },
+        ] }
+        let (got2, _) = filtered(file, metadata, columns, both, 2_048, true)?
+        std.test.assert_eq("a >= 3 and a < b", got2, "4,8,eta,theta;")
+        // A part that reads several columns inside an any-of works too.
+        let either = Condition.Any { parts: [
+            is("a", .Equal, whole_number(1)),
+            Condition.CompareColumns { left: "b", comparison: .Less, right: "a" },
+        ] }
+        let (got3, _) = filtered(file, metadata, columns, either, 2_048, true)?
+        std.test.assert_eq("a = 1 or b < a", got3, "1,2,alpha,beta;8,6,delta,gamma;7,1,zeta,epsilon;")
+        // A part that compares a column with itself is decided by that column alone: a < a holds for
+        // no row.
+        let itself = Condition.CompareColumns { left: "a", comparison: .Less, right: "a" }
+        let (none, _) = filtered(file, metadata, columns, itself.clone(), 2_048, true)?
+        std.test.assert_eq("a < a", none, "")
+        let (all2, _) = filtered(file, metadata, columns, itself, 2_048, false)?
+        assert rows_of(all2) == 8
+        // Two string columns compare as text, as plain strings and as views.
+        let text = Condition.CompareColumns { left: "s", comparison: .Less, right: "t" }
+        let (got4, _) = filtered(file, metadata, columns, text.clone(), 2_048, true)?
+        std.test.assert_eq("s < t", got4, "1,2,alpha,beta;8,6,delta,gamma;4,8,eta,theta;")
+        let (got5, _) = filtered_views(file, metadata, columns, text, 2_048, true)?
+        std.test.assert_eq("s < t as views", got5, "1,2,alpha,beta;8,6,delta,gamma;4,8,eta,theta;")
+    }
+}
+
+test "a substring part filters the rows whose substring meets it" {
+    provide { std.sys.Host } {
+        for dictionary_bytes in [0u64, 1_048_576] {
+            let (file, metadata) = parts_file(dictionary_bytes)?
+            // The first two characters are al, null, ga, de, null, ze, et, null.
+            let condition = Condition.SubstringIn { column: "s", start: 1, length: 2, values: [.Text("al"), .Text("et")] }
+            let (got, counts) = filtered(file, metadata, ["a", "s"], condition.clone(), 2_048, true)?
+            std.test.assert_eq("substring In, dictionary $dictionary_bytes", got, "1,alpha;4,eta;")
+            let (all, whole) = filtered(file, metadata, ["a", "s"], condition.clone(), 2_048, false)?
+            assert rows_of(all) == 8 && counts.values_read < whole.values_read
+            // The column of the part need not be selected.
+            let (some, _) = filtered(file, metadata, ["a"], condition.clone(), 2_048, true)?
+            std.test.assert_eq("unselected column, dictionary $dictionary_bytes", some, "1;4;")
+            // A comparison other than equality works too: the first character above d.
+            let above = Condition.Substring { column: "s", start: 1, length: 1, comparison: .Greater, value: .Text("d") }
+            let (got2, _) = filtered(file, metadata, ["s"], above, 2_048, true)?
+            std.test.assert_eq("substring > d, dictionary $dictionary_bytes", got2, "gamma;zeta;eta;")
+            // Characters 2 to 4 of gamma are amm.
+            let middle = Condition.Substring { column: "s", start: 2, length: 3, comparison: .Equal, value: .Text("amm") }
+            let (got3, _) = filtered(file, metadata, ["s"], middle, 2_048, true)?
+            std.test.assert_eq("substring = amm, dictionary $dictionary_bytes", got3, "gamma;")
+            // A null column meets no comparison, even ones its values would meet.
+            let nulls = Condition.SubstringIn { column: "s", start: 1, length: 2, values: [.Text("be"), .Text("ep"), .Text("th")] }
+            let (got4, _) = filtered(file, metadata, ["s"], nulls, 2_048, true)?
+            std.test.assert_eq("null substrings, dictionary $dictionary_bytes", got4, "")
+            // The same read with the strings as views.
+            let (got5, _) = filtered_views(file, metadata, ["a", "s"], condition.clone(), 2_048, true)?
+            std.test.assert_eq("substring In as views, dictionary $dictionary_bytes", got5, "1,alpha;4,eta;")
+        }
+    }
+}
+
+test "a substring part counts characters, not bytes" {
+    provide { std.sys.Host } {
+        let file = fixture("page_index")?
+        let metadata = read_metadata(file, DEFAULT_MAX_MEMORY)?
+        // The text of row i is é repeated i / 100 times and then i / 3 zero-padded to three digits,
+        // so its first character is é from row 100 on. é takes two bytes, and a substring that
+        // counted bytes would not find it.
+        let condition = Condition.Substring { column: "text", start: 1, length: 1, comparison: .Equal, value: .Text("é") }
+        let (got, counts) = filtered(file, metadata, ["id", "text"], condition.clone(), 2_048, true)?
+        let (all, whole) = filtered(file, metadata, ["id", "text"], condition, 2_048, false)?
+        // Rows 100 and on meet it, without the nulls every eleventh row.
+        let expected = ""
+        for row in all.split(";") {
+            if row.is_empty() { continue }
+            let id = std.num.parse_u64(row.split(",")[0]) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            if id >= 100 && id % 11 != 0 {
+                expected.push(row)
+                expected.push(";")
+            }
+        }
+        std.test.assert_eq("first character é", got, expected)
+        assert rows_of(got) > 100 && counts.values_read < whole.values_read
     }
 }

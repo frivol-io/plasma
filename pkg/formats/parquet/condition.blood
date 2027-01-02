@@ -12,6 +12,18 @@ pub enum Condition {
     /// `Reader.with_key_filters`). Skips no row group or page; with `filter_rows`, drops the rows the filter
     /// rejects while the column is decoded.
     Member { column: str, filter: u64 },
+    /// The row meets it when the `left` column compares with the `right` column like `comparison`. A null
+    /// on either side meets none of them. Skips no row group or page; with `filter_rows`, the reader
+    /// evaluates it on the decoded columns, on the rows the single-column parts kept. Only columns that
+    /// read as the same type are evaluated; anything else is left to whoever filters the batches.
+    CompareColumns { left: str, comparison: Comparison, right: str },
+    /// The substring of `column` from `start`, counted from 1, of `length` characters compares with
+    /// `value`. A null column meets none of the comparisons. Skips no row group or page; with
+    /// `filter_rows`, the reader evaluates it while the column is decoded.
+    Substring { column: str, start: i64, length: i64, comparison: Comparison, value: Literal },
+    /// The substring of `column` from `start`, counted from 1, of `length` characters equals one of the
+    /// `values`. Like `Substring`, for a list of values.
+    SubstringIn { column: str, start: i64, length: i64, values: Vec<Literal> },
     All { parts: Vec<Condition> },
     Any { parts: Vec<Condition> },
 }
@@ -48,6 +60,12 @@ priv enum Check {
     IsNull { column: u64 },
     IsNotNull { column: u64 },
     Member { column: u64, filter: u64 },
+    /// The columns at `left` and `right` compare like this. The metadata of one column says nothing
+    /// about it, so it skips nothing; the reader evaluates it on the decoded columns.
+    CompareColumns { left: u64, comparison: Comparison, right: u64 },
+    /// The substring of the column at `column`, from `start` of `length` characters, compares with one
+    /// of `values`. It skips nothing; the reader evaluates it on the decoded values.
+    Substring { column: u64, start: i64, length: i64, comparison: Comparison, values: Vec<Key> },
     All { parts: Vec<Check> },
     Any { parts: Vec<Check> },
 }
@@ -78,9 +96,41 @@ priv fn compile(c: Condition, metadata: FileMetadata, mut columns: Vec<CheckedCo
         .IsNull { column } => .IsNull { column: checked_column(metadata, column, mut columns) ?? return .Open },
         .IsNotNull { column } => .IsNotNull { column: checked_column(metadata, column, mut columns) ?? return .Open },
         .Member { column, filter } => .Member { column: checked_column(metadata, column, mut columns) ?? return .Open, filter },
+        .CompareColumns { left, comparison, right } => {
+            let li = checked_column(metadata, left, mut columns) ?? return .Open
+            let ri = checked_column(metadata, right, mut columns) ?? return .Open
+            // Only leaves that read as the same type compare without a cast, so only they are
+            // evaluated while decoding; the rest is left to whoever filters the batches.
+            if !same_kind(columns[li].leaf, columns[ri].leaf) { return .Open }
+            .CompareColumns { left: li, comparison, right: ri }
+        },
+        .Substring { column, start, length, comparison, value } => {
+            // A negative length fails the substring kernel, so the part is left to whoever filters
+            // the batches, which fails the query as it does today.
+            if length < 0 { return .Open }
+            if !(value is .Text(_)) { return .Open }
+            let i = checked_column(metadata, column, mut columns) ?? return .Open
+            let key = literal_key(columns[i].leaf, value) ?? return .Open
+            .Substring { column: i, start, length, comparison, values: [key] }
+        },
+        .SubstringIn { column, start, length, values } => {
+            if length < 0 { return .Open }
+            let i = checked_column(metadata, column, mut columns) ?? return .Open
+            let keys = Vec.with_capacity<Key>(values.len())
+            for value in values {
+                if !(value is .Text(_)) { return .Open }
+                keys.push(literal_key(columns[i].leaf, value) ?? return .Open)
+            }
+            .Substring { column: i, start, length, comparison: .Equal, values: move keys }
+        },
         .All { parts } => .All { parts: [compile(p, metadata, mut columns) for p in parts] },
         .Any { parts } => .Any { parts: [compile(p, metadata, mut columns) for p in parts] },
     }
+}
+
+/// Whether two leaves read as the same type, so that their values compare without a cast.
+priv fn same_kind(a: Leaf, b: Leaf) -> bool {
+    a.physical == b.physical && a.logical == b.logical && a.width == b.width
 }
 
 priv fn compare_check(leaf: Leaf, column: u64, comparison: Comparison, move values: Vec<Key>) -> Check {
@@ -107,7 +157,7 @@ priv fn checked_column(metadata: FileMetadata, name: str, mut columns: Vec<Check
 /// Whether some row may meet the condition. `known` has one entry per checked column.
 priv fn may_match(file: FileBytes, check: Check, known: Vec<Facts>) -> bool {
     match check {
-        .Open | .Member { .. } => true,
+        .Open | .Member { .. } | .CompareColumns { .. } | .Substring { .. } => true,
         .Compare { column, .. } | .IsNull { column } | .IsNotNull { column } => row_may_match(file, check, known[column]),
         .All { parts } => parts.all { p => may_match(file, p, known) },
         .Any { parts } => parts.any { p => may_match(file, p, known) },
@@ -125,7 +175,7 @@ priv fn row_may_match(file: FileBytes, check: Check, f: Facts) -> bool {
         },
         .IsNull { .. } => f.nulls,
         .IsNotNull { .. } => f.values,
-        .Open | .Member { .. } | .All { .. } | .Any { .. } => true,
+        .Open | .Member { .. } | .All { .. } | .Any { .. } | .CompareColumns { .. } | .Substring { .. } => true,
     }
 }
 

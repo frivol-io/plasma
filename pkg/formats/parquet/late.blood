@@ -18,26 +18,61 @@ priv struct FilterColumn {
     kept: u64 = 0,
 }
 
-/// The flat columns that parts of `c` depend on alone, with those parts. A part that uses several
-/// columns is left to whoever filters the batches.
-priv fn filter_columns(c: Condition, metadata: FileMetadata, selected: Vec<Selected>) -> Vec<FilterColumn> {
+/// A column that only the parts of the condition reading several columns depend on.
+priv struct RestColumn {
+    /// The selected column that the parts read, or `.None` when the read does not select it.
+    selected: Option<u64>,
+    /// Position of the column's chunk in `RowGroup.chunks`.
+    chunk: u64,
+    leaf: Leaf,
+    name: str,
+    /// The Arrow type to decode an unselected column into, set when the reader opens.
+    data_type: Option<plasma.columnar.DataType> = .None,
+    /// Where the cursor of the column's chunk is among the open row group's.
+    cursor_at: u64 = 0,
+}
+
+/// The parts of the condition that read several columns, and the columns they read. The reader
+/// evaluates them on the rows the single-column filters kept, before the other columns are decoded.
+priv struct RestFilter {
+    checks: Vec<Check> = [],
+    columns: Vec<RestColumn> = [],
+}
+
+/// The flat columns that parts of `c` depend on alone, with those parts, and the parts that read
+/// several columns with the columns they read. A part that cannot be worked out is left to whoever
+/// filters the batches.
+priv fn filter_columns(c: Condition, metadata: FileMetadata, selected: Vec<Selected>) -> (Vec<FilterColumn>, RestFilter) {
     let out: Vec<FilterColumn> = []
+    let rest = RestFilter {}
+    let rest_checked: Vec<CheckedColumn> = []
     let parts: Vec<Condition> = []
     conjuncts(c, mut parts)
     for part in parts {
         let columns: Vec<CheckedColumn> = []
         let check = compile(part, metadata, mut columns)
-        if columns.len() != 1 || check is .Open { continue }
-        let cc = columns[0]
-        if out.find_index({ f => f.chunk == cc.chunk }) is .Some(at) {
-            out[at].checks.push(move check)
+        if check is .Open { continue }
+        if columns.len() == 1 {
+            let cc = columns[0]
+            if out.find_index({ f => f.chunk == cc.chunk }) is .Some(at) {
+                out[at].checks.push(move check)
+                continue
+            }
+            let name = metadata.columns[cc.field].name.clone()
+            let chosen = selected.find_index({ s => !s.nested && s.first_chunk == cc.chunk })
+            out.push(FilterColumn { selected: chosen, chunk: cc.chunk, leaf: cc.leaf, name, checks: [move check] })
             continue
         }
+        // A part that reads several columns is evaluated on the rows the single-column filters keep,
+        // so it is compiled into the shared list of the columns such parts read.
+        rest.checks.push(compile(part, metadata, mut rest_checked))
+    }
+    for cc in rest_checked.view_of() {
         let name = metadata.columns[cc.field].name.clone()
         let chosen = selected.find_index({ s => !s.nested && s.first_chunk == cc.chunk })
-        out.push(FilterColumn { selected: chosen, chunk: cc.chunk, leaf: cc.leaf, name, checks: [move check] })
+        rest.columns.push(RestColumn { selected: chosen, chunk: cc.chunk, leaf: cc.leaf, name })
     }
-    out
+    (out, rest)
 }
 
 priv fn conjuncts(c: Condition, mut out: Vec<Condition>) {
@@ -114,7 +149,7 @@ priv fn bits_of(bools: [bool]) -> Bits {
 /// Whether a check needs an array to be worked out, such as a key filter or a 96-bit timestamp.
 priv fn needs_array(check: Check, leaf: Leaf) -> bool {
     match check {
-        .Member { .. } => true,
+        .Member { .. } | .Substring { .. } | .CompareColumns { .. } => true,
         .All { parts } | .Any { parts } => parts.any { p => needs_array(p, leaf) },
         .Open | .Compare { .. } | .IsNull { .. } | .IsNotNull { .. } => leaf.physical is .Int96 | .FixedLenByteArray,
     }
@@ -163,7 +198,7 @@ priv fn check_values(check: Check, leaf: Leaf, valid: view Bits, v: view Values,
         },
         .IsNull { .. } => .Some(null_bits(leaf, valid, rows, false)),
         .IsNotNull { .. } => .Some(null_bits(leaf, valid, rows, true)),
-        .Member { .. } => .None,
+        .Member { .. } | .Substring { .. } | .CompareColumns { .. } => .None,
         .Compare { comparison, values, .. } => compare_values(comparison, values.view_of(), leaf, valid, v, rows),
     }
 }
@@ -381,6 +416,13 @@ priv fn check_rows(check: Check, leaf: Leaf, keys: Option<[plasma.kernels.KeyFil
         .IsNull { .. } => [!a.is_valid(i) for i in 0..n],
         .IsNotNull { .. } => [a.is_valid(i) for i in 0..n],
         .Member { filter, .. } => if scale_of(leaf) == 0 && keys is .Some(k) && filter < k.len() { k[filter].rows(a) ?? Vec.filled(n, true) } else { Vec.filled(n, true) },
+        .Substring { start, length, comparison, values, .. } => substring_rows(comparison, values.view_of(), start, length, a),
+        // Both columns of a check in one filter column are that column, so it compares with itself.
+        .CompareColumns { left, comparison, right } => if left == right {
+            compare_column_rows(comparison, leaf, a, leaf, a)
+        } else {
+            Vec.filled(n, true)
+        },
         .Compare { comparison, values, .. } => {
             let out = Vec.filled(n, false)
             for v in values { compare_into(comparison, v, scale_of(leaf), a, mut out) }
@@ -579,4 +621,220 @@ priv fn positions(of: Vec<RowRange>, want: Vec<RowRange>) -> Vec<u32> {
 
 priv fn row_count(ranges: Vec<RowRange>) -> u64 {
     ranges.fold(0u64) { n, range => n + range.end - range.start }
+}
+
+/// The kernel operation of a comparison.
+priv fn cmp_op(comparison: Comparison) -> plasma.kernels.CmpOp {
+    match comparison {
+        .Equal => .Eq,
+        .NotEqual => .NotEq,
+        .Less => .Lt,
+        .LessOrEqual => .LtEq,
+        .Greater => .Gt,
+        .GreaterOrEqual => .GtEq,
+    }
+}
+
+/// An all-false bitmap of `rows` rows.
+priv fn all_false(rows: u64) -> Bits {
+    let out = Bits {}
+    push_run(mut out, false, rows)
+    out
+}
+
+/// The rows whose comparison result is true, never null, as a bitmap, word at a time.
+priv fn met_bits(found: plasma.columnar.BooleanArray) -> Bits {
+    let v = found.view()
+    let values = v.values()
+    let n = values.len
+    let out = Bits {}
+    match v.validity() {
+        .None => push_bits(mut out, values.bytes(), values.offset(), n),
+        .Some(valid) => {
+            let r: u64 = 0
+            while r < n {
+                let span = std.num.min(64, n - r)
+                push_word(mut out, values.word(r, span) & valid.word(r, span), span)
+                r += span
+            }
+        },
+    }
+    out
+}
+
+/// The booleans of a bitmap, word at a time.
+priv fn bools_of(b: Bits) -> Vec<bool> {
+    let n = b.len
+    let out = Vec.filled(n, false)
+    let bytes = b.bytes.view_of()
+    let r: u64 = 0
+    while r < n {
+        let span = std.num.min(64, n - r)
+        let word = load_wide(bytes, r, span)
+        for k in 0..span {
+            if word & (1u64 << k) != 0 { out[r + k] = true }
+        }
+        r += span
+    }
+    out
+}
+
+/// The rows whose comparison result is true, never null, as the filter above the scan counts them.
+priv fn met_rows(found: plasma.columnar.BooleanArray) -> Vec<bool> {
+    bools_of(met_bits(found))
+}
+
+/// Which rows meet a substring check, as a bitmap, worked out on the decoded array with the same
+/// kernels the filter above the scan uses. An array that is not text, or a substring that fails,
+/// counts as met, so that no row is lost.
+priv fn substring_bits(comparison: Comparison, values: [Key], start: i64, length: i64, a: plasma.columnar.Array) -> Bits {
+    let n = a.len()
+    if !(a is .Offsets32(_) || a is .Offsets64(_) || a is .Views(_)) {
+        return all_true(n)
+    }
+    let sub = plasma.kernels.substring_scalar(a, start, .Some(length)) catch {
+        plasma.kernels.StringError { .. } => return all_true(n)
+    }
+    let op = cmp_op(comparison)
+    match sub {
+        .Offsets32(x) => substring_into_bits(op, values, x),
+        .Offsets64(x) => substring_into_bits(op, values, x),
+        .Views(x) => substring_views_into_bits(op, values, x),
+        _ => all_true(n),
+    }
+}
+
+/// Which rows meet a substring check, as booleans; see `substring_bits`.
+priv fn substring_rows(comparison: Comparison, values: [Key], start: i64, length: i64, a: plasma.columnar.Array) -> Vec<bool> {
+    bools_of(substring_bits(comparison, values, start, length, a))
+}
+
+/// The rows whose substring compares with one of `values`, with the comparison kernel of the filter
+/// above the scan. A value that is not text counts as met, as `compare_strings` does.
+priv fn substring_into_bits<O: plasma.columnar.Offset + Copy>(op: plasma.kernels.CmpOp, values: [Key], x: plasma.columnar.VarBinaryArray<O>) -> Bits {
+    let out = all_false(x.len())
+    for key in values {
+        let .Bytes(bound) = key else { return all_true(x.len()) }
+        or_bits(mut out, met_bits(plasma.kernels.compare_utf8_scalar(op, x, .Some(bound.view_of()))))
+    }
+    out
+}
+
+/// Like `substring_into_bits`, for strings stored as views.
+priv fn substring_views_into_bits(op: plasma.kernels.CmpOp, values: [Key], x: plasma.columnar.ViewArray) -> Bits {
+    let out = all_false(x.len())
+    for key in values {
+        let .Bytes(bound) = key else { return all_true(x.len()) }
+        or_bits(mut out, met_bits(plasma.kernels.compare_views_scalar(op, x, .Some(bound.view_of()))))
+    }
+    out
+}
+
+/// Which rows meet all checks of `f`, as a bitmap, word at a time. Like `rows_meeting`, for the
+/// array path of `read_checked`.
+priv fn rows_meeting_bits(f: FilterColumn, keys: Option<[plasma.kernels.KeyFilter]>, a: plasma.columnar.Array) -> Bits {
+    let out = all_true(a.len())
+    for check in f.checks.view_of() { and_bits(mut out, check_bits(check, f.leaf, keys, a)) }
+    out
+}
+
+/// Which rows meet `check`, as a bitmap. Substring checks are worked out word at a time; anything
+/// else goes through `check_rows` and `bits_of`.
+priv fn check_bits(check: Check, leaf: Leaf, keys: Option<[plasma.kernels.KeyFilter]>, a: plasma.columnar.Array) -> Bits {
+    if check is .Substring { start, length, comparison, values, .. } {
+        substring_bits(comparison, values.view_of(), start, length, a)
+    } else {
+        bits_of(check_rows(check, leaf, keys, a))
+    }
+}
+
+/// Which rows meet `left <comparison> right`, as a bitmap, from the decoded arrays of the two
+/// columns, with the same kernels the filter above the scan uses. Pairs of arrays that have no
+/// kernel count as met, so that no row is lost.
+priv fn compare_column_bits(comparison: Comparison, left_leaf: Leaf, left: plasma.columnar.Array, right_leaf: Leaf, right: plasma.columnar.Array) -> Bits {
+    let n = left.len()
+    let op = cmp_op(comparison)
+    match (left, right) {
+        (.Dictionary(d), _) => {
+            let decoded = plasma.kernels.decode_dictionary(d) catch {
+                plasma.columnar.InvalidArray { .. } => return all_true(n)
+            }
+            compare_column_bits(comparison, left_leaf, decoded, right_leaf, right)
+        },
+        (_, .Dictionary(d)) => {
+            let decoded = plasma.kernels.decode_dictionary(d) catch {
+                plasma.columnar.InvalidArray { .. } => return all_true(n)
+            }
+            compare_column_bits(comparison, left_leaf, left, right_leaf, decoded)
+        },
+        (.Boolean(x), .Boolean(y)) => met_bits(boolean_column_found(op, x, y)),
+        (.Views(x), .Views(y)) => met_bits(plasma.kernels.compare_views(op, x, y)),
+        (.Offsets32(x), .Offsets32(y)) => met_bits(plasma.kernels.compare_utf8(op, x, y)),
+        (.Offsets64(x), .Offsets64(y)) => met_bits(plasma.kernels.compare_utf8(op, x, y)),
+        (.I8(x), .I8(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        (.I16(x), .I16(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        (.I32(x), .I32(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        (.I64(x), .I64(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        (.U8(x), .U8(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        (.U16(x), .U16(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        (.U32(x), .U32(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        (.U64(x), .U64(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        (.F32(x), .F32(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        (.F64(x), .F64(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        // Two decimal columns of the same leaf hold values of the same scale, so the unscaled
+        // integers compare like the decimals.
+        (.I128(x), .I128(y)) => met_bits(plasma.kernels.compare(op, x.view(), y.view())),
+        _ => all_true(n),
+    }
+}
+
+/// Like `compare_column_bits`, as booleans.
+priv fn compare_column_rows(comparison: Comparison, left_leaf: Leaf, left: plasma.columnar.Array, right_leaf: Leaf, right: plasma.columnar.Array) -> Vec<bool> {
+    bools_of(compare_column_bits(comparison, left_leaf, left, right_leaf, right))
+}
+
+/// The comparison of two boolean columns, as the filter above the scan works it out.
+priv fn boolean_column_found(op: plasma.kernels.CmpOp, x: plasma.columnar.BooleanArray, y: plasma.columnar.BooleanArray) -> plasma.columnar.BooleanArray {
+    let xv = x.view()
+    let yv = y.view()
+    plasma.kernels.compare_with(op, xv.len()) { i =>
+        let (a, b) = (xv.get(i), yv.get(i))
+        let order: std.Ordering = if a == b { .Equal } else if b == .Some(true) { .Less } else { .Greater }
+        plasma.kernels.Pair { left_null: a is .None, right_null: b is .None, order }
+    }
+}
+
+/// Which rows meet the comparison of two boolean columns, as the filter above the scan works it out.
+priv fn boolean_column_rows(op: plasma.kernels.CmpOp, x: plasma.columnar.BooleanArray, y: plasma.columnar.BooleanArray) -> Vec<bool> {
+    met_rows(boolean_column_found(op, x, y))
+}
+
+/// Which of the `rows` rows meet `check`, as a bitmap, from the decoded arrays of the columns it
+/// reads. A check that cannot be worked out from the arrays counts as met, so that no row is lost;
+/// the filter above the scan works it out.
+priv fn rest_bits(check: Check, columns: [RestColumn], arrays: [Option<plasma.columnar.Array>], keys: Option<[plasma.kernels.KeyFilter]>, rows: u64) -> Bits {
+    match check {
+        .Open => all_true(rows),
+        .All { parts } => {
+            let out = all_true(rows)
+            for p in parts { and_bits(mut out, rest_bits(p, columns, arrays, keys, rows)) }
+            out
+        },
+        .Any { parts } => {
+            let out = all_false(rows)
+            for p in parts { or_bits(mut out, rest_bits(p, columns, arrays, keys, rows)) }
+            out
+        },
+        .CompareColumns { left, comparison, right } => {
+            if arrays[left] is .Some(l) {
+                if arrays[right] is .Some(r) {
+                    return compare_column_bits(comparison, columns[left].leaf, l, columns[right].leaf, r)
+                }
+            }
+            all_true(rows)
+        },
+        .Compare { column, .. } | .IsNull { column } | .IsNotNull { column } | .Member { column, .. } | .Substring { column, .. } => {
+            if arrays[column] is .Some(a) { check_bits(check, columns[column].leaf, keys, a) } else { all_true(rows) }
+        },
+    }
 }

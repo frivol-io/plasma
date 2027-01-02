@@ -61,6 +61,8 @@ pub struct Reader {
     priv skipper: Option<Skipper>,
     priv counts: ReadCounts,
     priv filters: Vec<FilterColumn>,
+    /// The parts of the condition that read several columns, and the columns they read.
+    priv rest: RestFilter,
     priv key_filters: Option<[plasma.kernels.KeyFilter]>,
     /// The scan-shared filter selectivity, when the reader is one of many of a scan.
     priv selectivity: Option<view ScanSelectivity>,
@@ -162,13 +164,23 @@ priv fn Reader.open(file: FileBytes, metadata: FileMetadata, options: ReadOption
         }
     }
     let filters: Vec<FilterColumn> = []
+    let rest = RestFilter {}
     if options.filter_rows && options.condition is .Some(c) && selected.all({ s => !s.nested }) {
-        filters = filter_columns(c, metadata, selected)
+        let (found, parts) = filter_columns(c, metadata, selected)
+        filters = found
+        rest = parts
         for f in 0..filters.len() {
             if filters[f].selected is .None {
                 let leaf = filters[f].leaf
                 let name = filters[f].name.clone()
                 filters[f].data_type = .Some(arrow_type(name, leaf, options.wide_timestamp_unit)?)
+            }
+        }
+        for i in 0..rest.columns.len() {
+            if rest.columns[i].selected is .None {
+                let leaf = rest.columns[i].leaf
+                let name = rest.columns[i].name.clone()
+                rest.columns[i].data_type = .Some(arrow_type(name, leaf, options.wide_timestamp_unit)?)
             }
         }
     }
@@ -189,6 +201,7 @@ priv fn Reader.open(file: FileBytes, metadata: FileMetadata, options: ReadOption
         skipper: if options.condition is .Some(c) { .Some(skipper_of(c, metadata)) } else { .None },
         counts: ReadCounts {},
         filters,
+        rest,
         key_filters,
         selectivity: .None,
         filtered: 0,
@@ -297,10 +310,15 @@ pub fn Reader.next_batch(mut r: Reader) -> Option<plasma.columnar.RecordBatch> f
     }
 }
 
+/// Whether the reader decodes the columns of the condition before the others.
+priv fn Reader.staged(r: Reader) -> bool {
+    !r.filters.is_empty() || !r.rest.checks.is_empty()
+}
+
 /// Whether the next batch goes through the filter columns first: not once they kept more than half of the rows of
 /// the row group, as walking past a few rows at a time is then slower than decoding them.
 priv fn Reader.filters_now(r: Reader, rows: u64) -> bool {
-    !r.filters.is_empty() && rows <= std.u32.MAX.to_u64() && 2 * r.filter_kept <= r.filtered
+    r.staged() && rows <= std.u32.MAX.to_u64() && 2 * r.filter_kept <= r.filtered
 }
 
 priv fn Reader.read_whole(mut r: Reader, ranges: Vec<RowRange>, rows: u64) -> Vec<plasma.columnar.Array> fails { Error } {
@@ -368,6 +386,13 @@ priv fn Reader.read_filtered(mut r: Reader, ranges: Vec<RowRange>, rows: u64) ->
             }
         }
     }
+    // The parts that read several columns are evaluated on the rows the filters kept, before the
+    // other columns are decoded for the rows that meet them too.
+    if left > 0 && !r.rest.checks.is_empty() {
+        let (next, n) = r.eval_rest(kept, left, mut decoded, mut decoded_at)?
+        kept = move next
+        left = n
+    }
     r.filtered += rows
     r.filter_kept += left
     if left == 0 { return .None }
@@ -394,6 +419,49 @@ priv fn Reader.read_flat(mut r: Reader, i: u64, ranges: Vec<RowRange>, rows: u64
     }
     r.counts.values_read += rows
     array
+}
+
+/// Evaluates the parts of the condition that read several columns on the rows the filter columns
+/// kept, decoding the columns they read for those rows first. Returns the ranges that meet them all
+/// and how many rows they hold. The arrays of the selected columns stay in `decoded`, marked in
+/// `decoded_at` with the ranges they hold.
+priv fn Reader.eval_rest(mut r: Reader, kept: Vec<RowRange>, left: u64, mut decoded: Vec<Option<plasma.columnar.Array>>, mut decoded_at: Vec<Vec<RowRange>>) -> (Vec<RowRange>, u64) fails { Error } {
+    let arrays: Vec<Option<plasma.columnar.Array>> = [.None for _ in 0..r.rest.columns.len()]
+    for c in 0..r.rest.columns.len() {
+        if r.rest.columns[c].selected is .Some(i) {
+            if std.mem.take(mut decoded[i]) is .Some(a) {
+                // The column was decoded for the rows an earlier pass kept; narrow it to these.
+                arrays[c] = .Some(if decoded_at[i] == kept { a } else {
+                    plasma.kernels.take(a, positions(decoded_at[i], kept).view_of()) catch {
+                        plasma.columnar.InvalidArray { message } => fail malformed("${r.place(i)}: $message")
+                    }
+                })
+            } else {
+                arrays[c] = .Some(r.read_flat(i, kept, left)?)
+            }
+            decoded_at[i] = kept.clone()
+        } else {
+            let at = r.rest.columns[c].cursor_at
+            let name = r.rest.columns[c].name.clone()
+            let data_type = r.rest.columns[c].data_type.clone() ?? fail malformed("rest column `$name` has no type")
+            arrays[c] = .Some(read_array(r.file, data_type, kept, left, mut r.cursors[at], mut r.indices, mut r.memory) catch {
+                Error { kind, message } => fail Error { kind, message: "row group ${r.row_groups[r.next_group - 1]}, column `$name`, page at byte ${r.cursors[at].page_at}: $message" }
+            })
+            r.counts.values_read += left
+        }
+    }
+    let keep = all_true(left)
+    for check in r.rest.checks.view_of() {
+        and_bits(mut keep, rest_bits(check, r.rest.columns.view_of(), arrays.view_of(), r.key_filters, left))
+    }
+    // The arrays of the selected columns go back to `decoded`, holding the rows `kept` marks.
+    for c in 0..r.rest.columns.len() {
+        if r.rest.columns[c].selected is .Some(i) {
+            decoded[i] = std.mem.take(mut arrays[c])
+        }
+    }
+    let next = narrow(kept, keep)
+    (next, row_count(next))
 }
 
 /// Reads filter column `f` for the rows that the filters before it kept, and which of them meet its checks,
@@ -489,7 +557,7 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
                 Error { kind, message } => fail Error { kind, message: "${r.place(i)}: $message" }
             }
             cursor.count_from = from
-            if partial || !r.filters.is_empty() {
+            if partial || r.staged() {
                 cursor.pages = read_offset_index(r.file, r.metadata.row_groups[g].chunks[first_chunk + k], rows, r.memory.limit - r.memory.used)
                 r.memory.used += index_memory(cursor)
             }
@@ -507,11 +575,30 @@ priv fn Reader.open_row_group(mut r: Reader) fails { Error } {
         let cursor = open_chunk(r.file, leaf, r.metadata.row_groups[g].chunks[chunk], max_def, 0, .Some(rows), r.verify) catch {
             Error { kind, message } => fail Error { kind, message: "row group $g, column `$name`: $message" }
         }
-        if partial || !r.filters.is_empty() {
+        if partial || r.staged() {
             cursor.pages = read_offset_index(r.file, r.metadata.row_groups[g].chunks[chunk], rows, r.memory.limit - r.memory.used)
             r.memory.used += index_memory(cursor)
         }
         r.filters[f].cursor_at = at
+        r.cursors.push(move cursor)
+        at += 1
+    }
+    // Columns that only the parts reading several columns depend on, when the read does not select
+    // them, get a cursor of their own too.
+    for i in 0..r.rest.columns.len() {
+        if r.rest.columns[i].selected is .Some(_) { continue }
+        let leaf = r.rest.columns[i].leaf
+        let name = r.rest.columns[i].name.clone()
+        let chunk = r.rest.columns[i].chunk
+        let max_def = if leaf.optional { 1u32 } else { 0 }
+        let cursor = open_chunk(r.file, leaf, r.metadata.row_groups[g].chunks[chunk], max_def, 0, .Some(rows), r.verify) catch {
+            Error { kind, message } => fail Error { kind, message: "row group $g, column `$name`: $message" }
+        }
+        if partial || r.staged() {
+            cursor.pages = read_offset_index(r.file, r.metadata.row_groups[g].chunks[chunk], rows, r.memory.limit - r.memory.used)
+            r.memory.used += index_memory(cursor)
+        }
+        r.rest.columns[i].cursor_at = at
         r.cursors.push(move cursor)
         at += 1
     }
