@@ -24,6 +24,7 @@ doctest.
 |---|---|---|---|
 | `count(*)` | | `bigint` | never |
 | `count(x)` | any type | `bigint` | never |
+| `count_if(x)` | `boolean`; counts the rows where `x` is true | `bigint` | never |
 | `sum(x)` | signed integers | `bigint` | every input is null |
 | | unsigned integers | `ubigint` | |
 | | `real`, `double precision` | `double precision` | |
@@ -256,6 +257,40 @@ plasma._sql.SqlError: min takes one number, text, bytea, date or
 
 The functions that only work with `OVER`, such as `rank` and `lag`, are on the page about
 [window functions](window-functions.md#functions).
+
+## Other names
+
+Some functions also have the name that they have in DuckDB. Both names do the same.
+
+| Name | Same as |
+|---|---|
+| `mean` | `avg` |
+| `max_by`, `argmax` | `arg_max` |
+| `min_by`, `argmin` | `arg_min` |
+| `len` | `length` |
+| `strlen` | `octet_length` |
+| `substr` | `substring` |
+| `ucase`, `lcase` | `upper`, `lower` |
+| `prefix`, `suffix` | `starts_with`, `ends_with` |
+| `mismatches` | `hamming` |
+| `datepart`, `datetrunc`, `datediff` | `date_part`, `date_trunc`, `date_diff` |
+| `greatest_common_divisor`, `least_common_multiple` | `gcd`, `lcm` |
+| `typeof` | `pg_typeof` |
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         mean(price) AS mean,
+...         count_if(price > 5) AS above,
+...         substr('plasma', 2, 3) AS part,
+...         len('plasma') AS length
+...     FROM items
+... """).to_arrow().to_pydict()
+{'mean': [7.333333333333333], 'above': [2], 'part': ['las'],
+ 'length': [6]}
+```
+
+An error message uses the name in the right column.
 
 ## Other functions
 
