@@ -217,10 +217,13 @@ def sql(query: str, /, **tables) -> Result:
 
     Tables are found by name: first the keyword arguments, then the caller's local variables, then
     its global variables. A table is a ``pyarrow.Table`` or ``RecordBatch``, a ``pandas.DataFrame``,
-    a :class:`Result`, or any object with ``__arrow_c_stream__``. A keyword argument may also be the
-    path of a Parquet file (``.parquet``), a CSV file, or the folder of a Delta Lake table (the one with
-    a ``_delta_log`` folder); use :class:`plasma.DeltaTable` for an older version or a time. Unquoted
-    names in SQL are lower case, so a variable with capitals needs double quotes: ``FROM "Orders"``.
+    a :class:`Result`, or any object with ``__arrow_c_stream__``. A plasma :class:`DataFrame` or
+    :class:`LazyFrame` is a table too; a LazyFrame is planned into the query like a view, so the
+    frame and the query optimize and run together instead of the frame being collected first. A
+    keyword argument may also be the path of a Parquet file (``.parquet``), a CSV file, or the
+    folder of a Delta Lake table (the one with a ``_delta_log`` folder); use
+    :class:`plasma.DeltaTable` for an older version or a time. Unquoted names in SQL are lower case,
+    so a variable with capitals needs double quotes: ``FROM "Orders"``.
 
     Raises :class:`SqlError` if the query is refused or fails.
 
@@ -229,6 +232,9 @@ def sql(query: str, /, **tables) -> Result:
     >>> orders = pa.table({"city": ["Oslo", "Lima", "Oslo"], "qty": [2, 5, 3]})
     >>> pm.sql("SELECT city, sum(qty) AS total FROM orders GROUP BY city ORDER BY city").to_arrow().to_pydict()
     {'city': ['Lima', 'Oslo'], 'total': [5, 5]}
+    >>> lazy = pm.DataFrame({"a": [1, 2, 3]}).lazy().filter(pm.col("a") > 1)
+    >>> pm.sql("SELECT sum(a) AS total FROM t", t=lazy).to_arrow().to_pydict()
+    {'total': [5]}
     """
     caller = sys._getframe(1)
     found = dict(tables)
@@ -299,11 +305,16 @@ def _is_table(value) -> bool:
 
 
 def _run(query: str, tables: dict, session: int = 0, lock=None) -> Result:
+    from plasma.frame import LazyFrame
+
     files = []
     delta = []
     names = []
     results = []
     exported = []
+    frames = []
+    blobs = []
+    taken = set(tables)
     try:
         for name, value in tables.items():
             if isinstance(value, DeltaTable):
@@ -316,6 +327,15 @@ def _run(query: str, tables: dict, session: int = 0, lock=None) -> Result:
                     files.append({"name": name, "path": path})
             elif isinstance(value, Result) and value._table is None:
                 results.append({"name": name, "handle": value._handle})
+            elif session == 0 and isinstance(value, LazyFrame):
+                source = value._sql_source(name, taken)
+                files.extend(source["files"])
+                delta.extend(source["delta"])
+                results.extend(source["results"])
+                blobs.extend(source["blobs"])
+                names.extend(source["tables"])
+                exported.extend((schema, array, False) for schema, array in source["exported"])
+                frames.append(source["frame"])
             elif _is_table(value):
                 for schema, array in _export(value):
                     names.append(name)
@@ -323,10 +343,10 @@ def _run(query: str, tables: dict, session: int = 0, lock=None) -> Result:
             else:
                 raise TypeError(
                     f"table `{name}` is a {type(value).__name__}; pass a pyarrow Table or RecordBatch, a pandas "
-                    "DataFrame, a plasma Result, an object with __arrow_c_stream__, a file path, or a "
-                    "plasma.DeltaTable"
+                    "DataFrame, a plasma DataFrame or LazyFrame, a plasma Result, an object with __arrow_c_stream__, "
+                    "a file path, or a plasma.DeltaTable"
                 )
-        return _call(query, files, delta, names, results, exported, session, lock)
+        return _call(query, files, delta, names, results, exported, session, lock, frames, blobs)
     finally:
         for schema, array, owned in exported:
             if owned:
@@ -334,10 +354,14 @@ def _run(query: str, tables: dict, session: int = 0, lock=None) -> Result:
                 _release(schema, _SCHEMA_RELEASE)
 
 
-def _call(query, files, delta, names, results, exported, session, lock) -> Result:
+def _call(query, files, delta, names, results, exported, session, lock, frames=(), blobs=()) -> Result:
     tracker = Tracker()
     fields = {"query": query, "files": files, "tables": names, "results": results, "progress": tracker.handle}
     fields |= {"session": session} if session else {"delta": delta}
+    if frames:
+        fields["frames"] = list(frames)
+    if blobs:
+        fields["blobs"] = list(blobs)
     request = json.dumps(fields).encode()
     count = len(exported)
     schemas = (ctypes.c_uint64 * count)(*[ctypes.addressof(s) for s, _, _ in exported])

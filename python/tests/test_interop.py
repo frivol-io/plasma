@@ -4,6 +4,7 @@ import decimal
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import plasma as pm
@@ -178,6 +179,50 @@ def test_frames_are_tables_in_sql():
     assert pm.sql("SELECT sum(a) AS total FROM t", t=df).to_arrow().to_pydict() == {"total": [6]}
     lazy = pm.DataFrame({"a": [1, 2, 3]}).lazy().filter(pm.col("a") > 1)
     assert pm.sql("SELECT sum(a) AS total FROM t", t=lazy).to_arrow().to_pydict() == {"total": [5]}
+
+
+def test_a_lazy_frame_is_planned_into_the_query_not_collected(monkeypatch):
+    lazy = pm.DataFrame({"a": [1, 2, 3]}).lazy().filter(pm.col("a") > 1)
+
+    def collected(self, *args, **kwargs):
+        raise AssertionError("the frame was collected before the query")
+
+    monkeypatch.setattr(pm.LazyFrame, "collect", collected)
+    monkeypatch.setattr(pm.LazyFrame, "__arrow_c_stream__", collected)
+    assert pm.sql("SELECT sum(a) AS total FROM t", t=lazy).to_arrow().to_pydict() == {"total": [5]}
+    assert pm.sql("SELECT a FROM t WHERE a < 3 ORDER BY a", t=lazy).to_arrow().to_pydict() == {"a": [2]}
+
+
+def test_a_lazy_frame_over_a_file_is_planned_into_the_query_not_collected(monkeypatch, tmp_path):
+    path = tmp_path / "numbers.parquet"
+    pq.write_table(pa.table({"a": [1, 2, 3]}), path)
+    lazy = pm.scan_parquet(path).filter(pm.col("a") > 1)
+
+    def collected(self, *args, **kwargs):
+        raise AssertionError("the frame was collected before the query")
+
+    monkeypatch.setattr(pm.LazyFrame, "collect", collected)
+    monkeypatch.setattr(pm.LazyFrame, "__arrow_c_stream__", collected)
+    assert pm.sql("SELECT sum(a) AS total FROM t", t=lazy).to_arrow().to_pydict() == {"total": [5]}
+
+
+def test_a_lazy_frame_planned_into_sql_matches_the_collected_path():
+    query = "SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY a"
+    planned = pm.DataFrame({"a": [1, 2, 2, 3, 3, 3]}).lazy().filter(pm.col("a") > 1)
+    collected = pm.DataFrame({"a": [1, 2, 2, 3, 3, 3]}).lazy().filter(pm.col("a") > 1)
+    assert pm.sql(query, t=planned).to_arrow().to_pydict() == pm.sql(query, t=pa.table(collected)).to_arrow().to_pydict() == {"a": [2, 3], "n": [2, 3]}
+
+
+def test_two_lazy_frames_are_tables_in_one_query():
+    a = pm.DataFrame({"id": [1, 2], "x": [10, 20]}).lazy()
+    b = pm.DataFrame({"id": [1, 2], "y": [100, 200]}).lazy().filter(pm.col("y") > 150)
+    rows = pm.sql("SELECT x, y FROM a JOIN b ON a.id = b.id ORDER BY x", a=a, b=b).to_arrow().to_pydict()
+    assert rows == {"x": [20], "y": [200]}
+
+
+def test_a_lazy_frame_is_found_by_name_in_the_caller():
+    t = pm.DataFrame({"a": [1, 2, 3]}).lazy().filter(pm.col("a") > 1)
+    assert pm.sql("SELECT sum(a) AS total FROM t").to_arrow().to_pydict() == {"total": [5]}
 
 
 def test_to_arrow_shares_the_engines_buffers():
