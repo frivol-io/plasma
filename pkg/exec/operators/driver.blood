@@ -424,6 +424,28 @@ priv fn owned_of(move unit: Unit) -> plasma.columnar.RecordBatch fails { Error }
     }
 }
 
+// The compiled filter of operator `i`, compiled on the first batch and reused after.
+priv fn prog_at(mut scratch: ProbeScratch, i: u64, e: view plasma.plan.BoundExpr) -> view Compiled from { scratch } fails { Error } {
+    if scratch.progs[i] is .None { scratch.progs[i] = .Some(compile_expr(e.to_owned())?) }
+    match scratch.progs[i] {
+        .Some(c) => c,
+        .None => fail Error { message: "a filter was never compiled. This is a bug in Plasma; please report it with the query" },
+    }
+}
+
+// The compiled projection of operator `i`, compiled on the first batch and reused after.
+priv fn proj_at(mut scratch: ProbeScratch, i: u64, exprs: [plasma.plan.NamedExpr]) -> view Vec<Compiled> from { scratch } fails { Error } {
+    if scratch.proj[i] is .None {
+        let cs = Vec.with_capacity<Compiled>(exprs.len())
+        for e in exprs { cs.push(compile_expr(e.expr.clone())?) }
+        scratch.proj[i] = .Some(move cs)
+    }
+    match scratch.proj[i] {
+        .Some(cs) => cs,
+        .None => fail Error { message: "a projection was never compiled. This is a bug in Plasma; please report it with the query" },
+    }
+}
+
 priv fn built_join(joins: [Option<BuiltJoin>], build: u64) -> view BuiltJoin fails { Error } {
     if joins[build] is .Some(built) { built } else { fail Error { message: "pipeline ${build + 1} has no rows to join with" } }
 }
@@ -1379,7 +1401,7 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
     while i < operators.len() && owned is .None {
         match operators[i] {
             .Filter { condition } => {
-                let mask = evaluate_view(condition, view)?
+                let mask = run_compiled_view(prog_at(mut scratch, i, condition)?, view)?
                 if mask is .Boolean(m) {
                     let rows = plasma.kernels.SelectionVector.from_mask(m.view())
                     filtered = true
@@ -1412,7 +1434,7 @@ priv fn run_operators(operators: [Operator], from: u64, move input: Unit, joins:
                         plasma.columnar.InvalidBatch { message } => fail Error { message },
                     }
                 }
-                let made = project_batch(exprs, move batch)?
+                let made = project_batch(exprs, move batch, proj_at(mut scratch, i, exprs.view_of())?.view_of())?
                 lap(mut scratch.laps, i + 1, made.rows())
                 owned = .Some(move made)
             },
@@ -1466,7 +1488,7 @@ priv fn run_operators_owned(operators: [Operator], from: u64, move input: plasma
     for i in from..operators.len() {
         batch = match operators[i] {
             .Filter { condition } => {
-                let mask = evaluate(condition, batch)?
+                let mask = run_compiled_view(prog_at(mut scratch, i, condition)?, batch.view())?
                 if mask is .Boolean(m) {
                     plasma.kernels.filter_batch(batch, m.view()) catch {
                         plasma.columnar.InvalidArray { message } => fail Error { message },
@@ -1476,7 +1498,7 @@ priv fn run_operators_owned(operators: [Operator], from: u64, move input: plasma
                     fail Error { message: "WHERE needs a boolean condition" }
                 }
             },
-            .Project { exprs } => project_batch(exprs, move batch)?,
+            .Project { exprs } => project_batch(exprs, move batch, proj_at(mut scratch, i, exprs.view_of())?.view_of())?,
             .Limit { .. } => batch,
             .NestedLoop(_) | .Copies { .. } => return (batch, i),
             .HashProbe(probe) => {
@@ -1514,19 +1536,21 @@ priv fn project_batch_view(exprs: [plasma.plan.NamedExpr], b: plasma.columnar.Ba
 
 // Columns that pass through unchanged move out of the batch instead of being copied; a column used
 // again after that is copied from where it went.
-priv fn project_batch(exprs: [plasma.plan.NamedExpr], move batch: plasma.columnar.RecordBatch) -> plasma.columnar.RecordBatch fails { Error } {
+priv fn project_batch(exprs: [plasma.plan.NamedExpr], move batch: plasma.columnar.RecordBatch, progs: [Compiled]) -> plasma.columnar.RecordBatch fails { Error } {
     let rows = batch.rows()
     let width = batch.column_count()
     let values = Vec.with_capacity<Option<plasma.columnar.Array>>(exprs.len())
     let sources = Vec.with_capacity<Option<u64>>(exprs.len())
+    let j: u64 = 0
     for e in exprs {
         if e.expr.op() is .Column(c) && c.index < width {
             sources.push(.Some(c.index))
             values.push(.None)
         } else {
             sources.push(.None)
-            values.push(.Some(evaluate(e.expr, batch)?))
+            values.push(.Some(run_compiled_view(progs[j], batch.view())?))
         }
+        j = j + 1
     }
     let owned: Vec<Option<plasma.columnar.Array>> = []
     for a in move batch.into_columns() {
