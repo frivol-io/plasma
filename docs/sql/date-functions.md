@@ -375,6 +375,33 @@ does not exist, is an error.
  'c': ['2024-02-29 23:22:33']}
 ```
 
+## STRPTIME and TRY_STRPTIME
+
+`strptime(text, format)` reads a text as a `timestamp` with microseconds. It is the reverse of
+[`strftime`](#strftime) and has the same codes, apart from the weeks and the numbers for a weekday: `%G`, `%V`, `%U`,
+`%W`, `%u` and `%w`. For a date, cast the result to `date`.
+
+If a text does not fit the format, or the date does not exist, `strptime` is an error and `try_strptime` gives null:
+
+```{doctest}
+>>> pm.sql("""
+...     SELECT
+...         CAST(strptime('5 March 2024 4:07 PM',
+...             '%d %B %Y %I:%M %p') AS text) AS a,
+...         CAST(CAST(try_strptime('05/03/24', '%d/%m/%y')
+...             AS date) AS text) AS b,
+...         try_strptime('30/02/24', '%d/%m/%y') AS c
+... """).to_arrow().to_pydict()
+{'a': ['2024-03-05 16:07:00'], 'b': ['2024-03-05'], 'c': [None]}
+```
+
+- A number can have fewer digits than the code writes: `%m` reads `3` and `03`.
+- `%y` is 2000–2068 for 00–68 and 1969–1999 for 69–99.
+- Names can be in upper or lower case. The name of a weekday must be one, but it is not compared with the date.
+- A space in the format matches one or more spaces, tabs or line ends. Spaces around the text do not matter.
+- Parts that the format does not have are those of `1900-01-01 00:00:00`.
+- Null gives null. A format with an unknown code is an error for both functions.
+
 ## Differences from PostgreSQL
 
 The values are those of PostgreSQL 16. The differences are:

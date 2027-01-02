@@ -1,0 +1,162 @@
+namespace plasma.kernels
+
+@derive(Copy)
+priv enum FormatPart {
+    Code(u8),
+    Space,
+    Byte(u8),
+}
+
+/// Each text of `a` read as a timestamp, the way its format says, with the codes of `strftime`. Parts that the format does
+/// not have are those of 1900-01-01 00:00:00. A text that does not fit is null if `or_null` is true and an error if not.
+/// A format that is not valid is always an error.
+pub fn strptime(a: plasma.columnar.Array, formats: plasma.columnar.ViewArray, or_null: bool) -> plasma.columnar.Array fails { StringError, CastError } requires a.len() == formats.len() {
+    if !a.data_type().is_utf8() {
+        fail CastError { message: "strptime takes text, got ${type_label(a.data_type())}" }
+    }
+    let out = plasma.columnar.PrimitiveBuilder.with_capacity<i64>(a.len())
+    // Most columns have one format, so its parts are kept for the next row.
+    let known: Option<Vec<u8>> = .None
+    let parts: Vec<FormatPart> = []
+    each_text(a) { i, row =>
+        if row is .Some(text) && formats.get(i) is .Some(format) {
+            if !(known is .Some(k) && k == format) {
+                parts = format_parts(format)?
+                known = .Some(format.to_vec())
+            }
+            match read_moment(text, parts) {
+                .Some(v) => out.push(v),
+                .None => {
+                    if !or_null { fail StringError { message: "strptime cannot read ${dquoted(text)} with the format ${dquoted(format)}; change the format, or use try_strptime to get null" } }
+                    out.push_null()
+                },
+            }
+        } else {
+            out.push_null()
+        }
+    }?
+    .I64(out.finish(.Timestamp { unit: .Microsecond, timezone: .None }) catch { plasma.columnar.InvalidArray { message } => fail CastError { message } })
+}
+
+priv fn format_parts(format: [u8]) -> Vec<FormatPart> fails { StringError } {
+    let parts: Vec<FormatPart> = []
+    let i = 0u64
+    while i < format.len() {
+        let c = format[i]
+        if is_space(c) {
+            while i < format.len() && is_space(format[i]) { i += 1 }
+            parts.push(.Space)
+            continue
+        }
+        if c != '%' {
+            parts.push(.Byte(c))
+            i += 1
+            continue
+        }
+        let bare = i + 1 < format.len() && format[i + 1] == '-'
+        let at = i + if bare { 2 } else { 1 }
+        if at >= format.len() { fail StringError { message: "a strptime format cannot end in the middle of a code; write %% for a percent sign" } }
+        match format[at] {
+            'Y' | 'y' | 'm' | 'd' | 'j' | 'H' | 'I' | 'M' | 'S' | 'f' => parts.push(.Code(format[at])),
+            'e' | 'h' | 'b' | 'B' | 'a' | 'A' | 'p' if !bare => parts.push(.Code(format[at])),
+            '%' if !bare => parts.push(.Byte('%')),
+            'F' if !bare => parts.append_move(format_parts(b"%Y-%m-%d")?),
+            'T' if !bare => parts.append_move(format_parts(b"%H:%M:%S")?),
+            _ => {
+                let shown = std.text.from_utf8_lossy(format[i..])
+                fail StringError { message: "strptime does not know the code at the start of `$shown`; the codes are %Y %y %m %b %B %d %e %j %a %A %H %I %p %M %S %f %F %T and %%, and a number can have a minus sign, as in %-d" }
+            },
+        }
+        i = at + 1
+    }
+    parts
+}
+
+// Microseconds since 1970-01-01 00:00:00.
+priv fn read_moment(text: [u8], parts: [FormatPart]) -> Option<i64> {
+    let (year, month, day, hour, minute, second, micros) = (1900i64, 1i64, 1i64, 0i64, 0i64, 0i64, 0i64)
+    let year_day: Option<i64> = .None
+    let pm: Option<bool> = .None
+    let at = 0u64
+    while at < text.len() && is_space(text[at]) { at += 1 }
+    // As in DuckDB, the day of the year only counts if the format has no number for the month or the day.
+    let has_date = false
+    for part in parts {
+        if part is .Code('m' | 'd' | 'e') { has_date = true }
+        match part {
+            .Space => {
+                if at >= text.len() || !is_space(text[at]) { return .None }
+                while at < text.len() && is_space(text[at]) { at += 1 }
+            },
+            .Byte(b) => {
+                if at >= text.len() || text[at] != b { return .None }
+                at += 1
+            },
+            .Code(code) => match code {
+                'Y' => year = digits(text, mut at, 1, 4)?,
+                'y' => {
+                    let v = digits(text, mut at, 1, 2)?
+                    year = if v < 69 { 2000 + v } else { 1900 + v }
+                },
+                'm' => month = number_at(text, mut at, 2, 1, 12)?,
+                'd' => day = number_at(text, mut at, 2, 1, 31)?,
+                // strftime writes a space in front of a day below 10.
+                'e' => {
+                    while at < text.len() && is_space(text[at]) { at += 1 }
+                    day = number_at(text, mut at, 2, 1, 31)?
+                },
+                'j' => year_day = .Some(number_at(text, mut at, 3, 1, 366)?),
+                'H' => hour = number_at(text, mut at, 2, 0, 23)?,
+                'I' => hour = number_at(text, mut at, 2, 1, 12)?,
+                'M' => minute = number_at(text, mut at, 2, 0, 59)?,
+                'S' => second = number_at(text, mut at, 2, 0, 59)?,
+                'f' => {
+                    let (v, n) = digits_n(text, mut at, 1, 6)?
+                    micros = v * pow10(6 - n)
+                },
+                'b' | 'h' => month = name_at(text, mut at, MONTHS, true)? + 1,
+                'B' => month = name_at(text, mut at, MONTHS, false)? + 1,
+                'a' => { let _ = name_at(text, mut at, WEEKDAYS, true)? },
+                'A' => { let _ = name_at(text, mut at, WEEKDAYS, false)? },
+                _ => pm = .Some(name_at(text, mut at, ["AM", "PM"], false)? == 1),
+            },
+        }
+    }
+    while at < text.len() && is_space(text[at]) { at += 1 }
+    if at != text.len() { return .None }
+    if pm is .Some(after) {
+        if hour > 12 { return .None }
+        hour = hour % 12 + if after { 12 } else { 0 }
+    }
+    if day > days_in_month(year, month) { return .None }
+    let days = days_from_civil(Civil { year, month, day })
+    if year_day is .Some(n) && !has_date {
+        days = days_from_civil(Civil { year, month: 1, day: 1 }) + n - 1
+        if days >= days_from_civil(Civil { year: year + 1, month: 1, day: 1 }) { return .None }
+    }
+    .Some((days * SECONDS_PER_DAY + hour * 3600 + minute * 60 + second) * 1000000 + micros)
+}
+
+priv fn number_at(text: [u8], mut at: u64, most: u64, low: i64, high: i64) -> Option<i64> {
+    let v = digits(text, mut at, 1, most)?
+    if v < low || v > high { .None } else { .Some(v) }
+}
+
+// Which of `names` is next in the text, in upper or lower case. `short` compares three letters.
+priv fn name_at(text: [u8], mut at: u64, names: [str], short: bool) -> Option<i64> {
+    for i in 0..names.len() {
+        let length = if short { 3u64 } else { names[i].len() }
+        if at + length <= text.len() && same_letters(text[at..at + length], std.bytes.of_str(names[i])[..length]) {
+            at += length
+            return .Some(i.to_i64())
+        }
+    }
+    .None
+}
+
+priv fn same_letters(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len() {
+        if (a[i] | 32) != (b[i] | 32) { return false }
+    }
+    true
+}
