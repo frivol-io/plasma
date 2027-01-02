@@ -12,6 +12,7 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `gcd(a, b)`, `lcm(a, b)` | the greatest common divisor, or the least common multiple, of two integers, as `bigint` |
 | `round(x)` | `x` rounded to the nearest integer, as `double precision` |
 | `round(x, digits)` | `x` rounded to `digits` decimal places, as `double precision` |
+| `round_even(x, digits)` | the same, but a half goes to the nearest even digit: `round_even(0.125, 2)` is `0.12` |
 | `sqrt(x)`, `exp(x)`, `ln(x)` | the square root, exponential or natural logarithm of `x`, as `double precision` |
 | `log(x)` | the base-10 logarithm of `x`, as `double precision` |
 | `log(base, x)` | the logarithm of `x` to base `base`, as `double precision` |
@@ -19,14 +20,20 @@ Numbers are `smallint`, `integer`, `bigint`, their unsigned versions, `real`, `d
 | `a ^ b` | the same as `pow(a, b)`; `2 ^ 10` is `1024.0` |
 | `mod(a, b)` | the remainder of `a / b`, with the sign of `a`: the same as `a % b`, but null when `b` is 0 |
 | `div(a, b)` | `a / b` rounded towards zero, of the common type; an error when `b` is 0 |
+| `fdiv(a, b)` | `a / b` rounded down, as `double precision`; `fdiv(-7, 2)` is `-4`; an error when `b` is 0 |
+| `fmod(a, b)` | the remainder that goes with `fdiv`, with the sign of `b`, as `double precision`; `fmod(-7, 2)` is `1`; an error when `b` is 0 |
 | `factorial(n)` | `n!` as `bigint`, for `n` from 0 to 20; outside that, an error |
 | `width_bucket(v, lo, hi, count)` | the 1-based bucket `v` falls in between `lo` and `hi`; 0 outside on the low side, `count + 1` on the high side, as `integer`; with `lo > hi` the buckets run the other way; `width_bucket(4.5, 0, 10, 4)` is `2` |
 | `bit_count(n)` | the number of set bits in `n`, as `bigint`; negative numbers count their two's complement bits |
+| `nextafter(x, y)` | the `double precision` number right after `x` in the direction of `y`; `nextafter(1, 2)` is `1.0000000000000002` |
 | `signbit(x)` | whether `x` has a minus sign, as `boolean`; also true for the `double precision` value -0 |
 | `isfinite(x)`, `isinf(x)`, `isnan(x)` | whether `x` is a finite number, infinite or not a number, as `boolean` |
 
 `round` moves a half away from zero. Only `round(x)` of a `real` or `double precision` takes the nearest even
 number: `round(2.5)` is `3`, but `round(CAST(2.5 AS double precision))` is `2`.
+
+`round_even` looks at the exact value of a `double precision`. Such a number is often a bit more or less than what
+you wrote: `round_even(0.35, 1)` is `0.4`, but `round_even(CAST(0.35 AS double precision), 1)` is `0.3`.
 
 `mod` has the type of [`a % b`](data-types.md#decimal). PostgreSQL raises an error for `mod(a, 0)`;
 here it is null. `div(a, 0)` is an error, as in PostgreSQL, and `width_bucket` needs `count > 0` and
@@ -135,6 +142,17 @@ Every example runs against the engine:
 {'a': [120], 'b': [6], 'c': [12], 'd': [2], 'e': [3]}
 >>> pm.sql("""
 ...     SELECT
+...         fdiv(-7, 2) AS a, fmod(-7, 2) AS b,
+...         round(0.125, 2) AS c, round_even(0.125, 2) AS d,
+...         nextafter(1, 2) AS e
+... """).to_arrow().to_pydict()
+{'a': [-4.0],
+ 'b': [1.0],
+ 'c': [0.13],
+ 'd': [0.12],
+ 'e': [1.0000000000000002]}
+>>> pm.sql("""
+...     SELECT
 ...         sin(0) AS a, cos(0) AS b, tan(0) AS c,
 ...         atan2(0, -1) AS d, degrees(pi()) AS e, radians(180) AS f
 ... """).to_arrow().to_pydict()
@@ -177,7 +195,8 @@ plasma._sql.SqlError: division by zero
 
 - The last digits of a cube root, logarithm or trigonometric function can differ, as they do between C libraries.
 - `log10` of a `decimal` is `double precision`. PostgreSQL returns `numeric`.
-- `log2`, `log1p`, `even` and `signbit` are additions. DuckDB gives minus infinity for `log2(0)`; here it is an error.
+- `log2`, `log1p`, `even`, `signbit`, `fdiv`, `fmod`, `nextafter` and `round_even` are additions. DuckDB gives minus
+  infinity for `log2(0)`, and infinity or NaN for `fdiv` and `fmod` by 0. Here these are errors.
 - `sind`, `cosd` and the other functions with angles in degrees do not exist yet.
 - `ceil`, `floor`, `trunc` and `round` return `double precision` for every input. PostgreSQL keeps
   `numeric` and `real` as they are.
